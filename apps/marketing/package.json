@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "ASTRO_TELEMETRY_DISABLED=1 astro build",
-    "typecheck": "WRANGLER_SEND_METRICS=false WRANGLER_HIDE_BANNER=true wrangler types .astro/worker-configuration.d.ts && ASTRO_TELEMETRY_DISABLED=1 astro check",
+    "typecheck": "ASTRO_TELEMETRY_DISABLED=1 astro sync && WRANGLER_SEND_METRICS=false WRANGLER_HIDE_BANNER=true wrangler types .astro/worker-configuration.d.ts && ASTRO_TELEMETRY_DISABLED=1 astro check",
     "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.ts"
   },
   "dependencies": {
