@@ -59,14 +59,15 @@ test('privacy consent ledger persists append-only account decisions under restri
   function connection(login: string) {
     const url = new URL(settings.connectionUrl)
     url.username = login
+    url.password = 'fixture-runtime'
     return connectDatabase({ ...settings, connectionUrl: url.href })
   }
 
-  await setup.db.execute(sql`create role ${sql.identifier(runtimeRole)} login in role resume_governance_runtime, resume_identity_runtime`)
-  await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login in role resume_governance_bootstrap`)
-  await setup.db.execute(sql`create role ${sql.identifier(privacyRole)} login in role resume_privacy_runtime`)
-  await setup.db.execute(sql`create role ${sql.identifier(publicRole)} login`)
-  await setup.db.execute(sql`create role ${sql.identifier(overRole)} login in role resume_privacy_runtime, resume_governance_runtime`)
+  await setup.db.execute(sql`create role ${sql.identifier(runtimeRole)} login password 'fixture-runtime' in role resume_governance_runtime, resume_identity_runtime`)
+  await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
+  await setup.db.execute(sql`create role ${sql.identifier(privacyRole)} login password 'fixture-runtime' in role resume_privacy_runtime`)
+  await setup.db.execute(sql`create role ${sql.identifier(publicRole)} login password 'fixture-runtime'`)
+  await setup.db.execute(sql`create role ${sql.identifier(overRole)} login password 'fixture-runtime' in role resume_privacy_runtime, resume_governance_runtime`)
   const runtime = connection(runtimeRole)
   const bootstrap = connection(bootstrapRole)
   const privacyDb = connection(privacyRole)

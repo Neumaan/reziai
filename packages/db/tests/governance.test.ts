@@ -68,11 +68,12 @@ test('restricted bootstrap and verified governance against PostgreSQL', async (t
   const runtimeRole = `t74_runtime_${runId}`
   const bootstrapRole = `t74_bootstrap_${runId}`
   const fixtureAccounts: string[] = []
-  await setup.db.execute(sql`create role ${sql.identifier(runtimeRole)} login in role resume_governance_runtime, resume_identity_runtime`)
-  await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login in role resume_governance_bootstrap`)
+  await setup.db.execute(sql`create role ${sql.identifier(runtimeRole)} login password 'fixture-runtime' in role resume_governance_runtime, resume_identity_runtime`)
+  await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
   const restricted = (name: string) => {
     const url = new URL(settings.connectionUrl)
     url.username = name
+    url.password = 'fixture-runtime'
     return connectDatabase({ ...settings, connectionUrl: url.href })
   }
   const runtime = restricted(runtimeRole)
