@@ -1,0 +1,268 @@
+import { z } from 'zod'
+import { identityDraftValuesSchema, storedIdentityPolicySchema } from './auth-policy.ts'
+import { capabilityIds, capabilityRegistry } from './capabilities.ts'
+import type { CapabilityId, PolicySection } from './capabilities.ts'
+import { changeReason, governancePolicyDraft, operatorRequestBytes, settingsSections } from './governance.ts'
+import { brandSchema } from './presentation.ts'
+import { privacyDraftValuesSchema, privacyPolicySchema } from './privacy-policy.ts'
+import { assessCapabilities, baseReference, baseReferenceSchema, decodeRuntime, projectRuntime, publicationReference } from './runtime.ts'
+import type { BaseReference, RuntimeContext, RuntimePolicies } from './runtime.ts'
+import { componentVersion } from './versions.ts'
+
+const proposalSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  expectedActivePublication: baseReferenceSchema.nullable(),
+  reason: changeReason,
+  changes: z.array(z.unknown()).min(1).max(settingsSections.length).pipe(z.array(z.discriminatedUnion('section', [
+    z.strictObject({ section: z.literal('presentation'), values: z.unknown() }),
+    z.strictObject({ section: z.literal('identity'), values: z.unknown(), qualification: componentVersion.optional() }),
+    z.strictObject({ section: z.literal('privacy'), values: z.unknown() }),
+  ]))),
+})
+
+export const publishSettingsInput = z.strictObject({ requestId: z.uuid(), proposal: proposalSchema })
+export const rollbackSettingsInput = z.strictObject({
+  requestId: z.uuid(), reason: changeReason, expectedActivePublication: publicationReference, target: publicationReference,
+})
+export const publishGovernanceInput = z.strictObject({
+  requestId: z.uuid(), reason: changeReason, expectedActivePublication: publicationReference, policy: governancePolicyDraft,
+})
+export const settingsHistoryInput = z.strictObject({
+  sections: z.array(z.enum(settingsSections)).min(1).max(settingsSections.length)
+    .refine((sections) => new Set(sections).size === sections.length),
+})
+const publicationSection = z.enum([...settingsSections, 'governance'])
+export const publicationDiff = z.strictObject({
+  sections: z.array(publicationSection).min(1),
+  versions: z.array(z.strictObject({
+    section: publicationSection, before: componentVersion.nullable(), after: componentVersion.nullable(),
+  })).min(1),
+})
+
+const maxFindings = 100
+const encoder = new TextEncoder()
+const previewVersion = 'draft-preview.1'
+const messages = {
+  unknown_field: 'Remove fields outside the configuration contract.',
+  invalid_type: 'Supply the required value in the expected format.',
+  unsupported_schema: 'Use a supported configuration schema version.',
+  unsafe_bound: 'Use a value within the approved bounds.',
+  policy_conflict: 'Resolve the conflicting or repeated policy values.',
+  dependency_unavailable: 'The capability requires an available dependency.',
+  deployment_mismatch: 'The change is incompatible with the current deployment.',
+  qualification_missing: 'Supply applicable qualification for this change.',
+  qualification_stale: 'The qualification is no longer current.',
+  projection_invalid: 'The result would produce an invalid projection.',
+  restricted_change: 'This change requires a different authorization scope.',
+  stale_base: 'Review the changes against the current publication.',
+  current_context_unavailable: 'Current configuration context is unavailable.',
+  no_change: 'Supply a change to effective policy.',
+} as const
+
+type Code = keyof typeof messages
+type Finding = { code: Code; path: string; message: string; capability?: CapabilityId }
+type Effect = {
+  section: PolicySection
+  scope: 'public' | 'server'
+  capabilities: CapabilityId[]
+}
+type DraftResult = {
+  status: 'valid'
+  base: BaseReference | null
+  effects: Effect[]
+  candidate: RuntimePolicies
+} | {
+  status: 'invalid' | 'stale' | 'unavailable'
+  findings: Finding[]
+  truncated: boolean
+}
+type DraftContext = {
+  base: unknown
+  runtime: RuntimeContext
+  allowedSections: readonly PolicySection[]
+  bootstrap?: boolean
+}
+
+function finding(code: Code, path: string, capability?: CapabilityId): Finding {
+  return { code, path, message: messages[code], ...(capability ? { capability } : {}) }
+}
+
+function reject(status: Exclude<DraftResult['status'], 'valid'>, findings: Finding[]): DraftResult {
+  findings.sort((a, b) => {
+    const first = `${a.path}:${a.code}:${a.capability ?? ''}`
+    const second = `${b.path}:${b.code}:${b.capability ?? ''}`
+    return first < second ? -1 : first > second ? 1 : 0
+  })
+  return { status, findings: findings.slice(0, maxFindings), truncated: findings.length > maxFindings }
+}
+
+function schemaFindings(issues: z.core.$ZodIssue[], prefix?: PolicySection) {
+  // Paths come from the closed schemas. Zod reports unknown keys separately, which can be attacker-controlled.
+  return issues.map(({ code, path }) => {
+    const knownPath = path.filter((part) => typeof part === 'string')
+    const name = [prefix, ...knownPath].filter(Boolean).join('.') || 'proposal'
+    if (code === 'unrecognized_keys') return finding('unknown_field', name)
+    if (code === 'too_small' || code === 'too_big') return finding('unsafe_bound', name)
+    if (code === 'invalid_value' && name === 'schemaVersion') return finding('unsupported_schema', name)
+    if (code === 'custom') return finding(prefix === 'presentation' ? 'projection_invalid' : 'policy_conflict', name)
+    return finding('invalid_type', name)
+  })
+}
+
+function versionsMatch(left: BaseReference | null, right: BaseReference | null) {
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+function unchanged<T extends { version: string }>(base: T | undefined, candidate: T) {
+  return base !== undefined && JSON.stringify(base) === JSON.stringify({ ...candidate, version: base.version })
+}
+
+function parseDraft(json: string) {
+  if (typeof json !== 'string') return { error: 'invalid_type' as const }
+  if (json.length > operatorRequestBytes || encoder.encode(json).byteLength > operatorRequestBytes) {
+    return { error: 'unsafe_bound' as const }
+  }
+  try {
+    return { proposal: proposalSchema.safeParse(JSON.parse(json)) }
+  } catch {
+    return { error: 'invalid_type' as const }
+  }
+}
+
+export function draftSections(json: string): readonly PolicySection[] | undefined {
+  const { proposal } = parseDraft(json)
+  return proposal?.success ? proposal.data.changes.map(({ section }) => section) : undefined
+}
+
+export function draftQualification(json: string) {
+  const { proposal } = parseDraft(json)
+  if (!proposal?.success) return undefined
+  const identity = proposal.data.changes.find(({ section }) => section === 'identity')
+  return identity?.section === 'identity' ? identity.qualification : undefined
+}
+
+export function validateDraft(json: string, context: DraftContext): DraftResult {
+  const draft = parseDraft(json)
+  if (!draft.proposal) return reject('invalid', [finding(draft.error, 'proposal')])
+  const { proposal } = draft
+  if (!proposal.success) return reject('invalid', schemaFindings(proposal.error.issues))
+
+  const changes = proposal.data.changes
+  if (changes.some(({ section }) => !context.allowedSections.includes(section))) {
+    return reject('invalid', [finding('restricted_change', 'changes')])
+  }
+  if (new Set(changes.map(({ section }) => section)).size !== changes.length) {
+    return reject('invalid', [finding('policy_conflict', 'changes')])
+  }
+
+  const environment = context.runtime.environment
+  const decoded = context.base === null && context.bootstrap ? undefined : decodeRuntime(context.base)
+  if (decoded && (!decoded.success || decoded.data.environment !== environment ||
+      (environment === 'production' && decoded.data.source.kind === 'fixture'))) {
+    return reject('unavailable', [finding('current_context_unavailable', 'expectedActivePublication')])
+  }
+  const current = decoded?.data
+  const expected = current ? baseReference(current) : null
+  if (!versionsMatch(proposal.data.expectedActivePublication, expected)) {
+    return reject('stale', [finding('stale_base', 'expectedActivePublication')])
+  }
+
+  let presentation = current?.policies.presentation
+  let identity = current?.policies.identity
+  let privacy = current?.policies.privacy
+  const edited = new Set<PolicySection>()
+  const issues: Finding[] = []
+  for (const change of changes) {
+    if (change.section === 'presentation') {
+      const parsed = brandSchema.safeParse(change.values)
+      if (!parsed.success) {
+        issues.push(...schemaFindings(parsed.error.issues, 'presentation'))
+        continue
+      }
+      const normalized = brandSchema.parse(Object.fromEntries(
+        Object.entries(parsed.data).map(([role, color]) => [role, color.toUpperCase()]),
+      ))
+      const proposed = { schemaVersion: 1 as const, version: previewVersion, brand: normalized }
+      if (unchanged(presentation, proposed)) continue
+      presentation = proposed
+    } else if (change.section === 'identity') {
+      const authored = identityDraftValuesSchema.safeParse(change.values)
+      if (!authored.success) {
+        issues.push(...schemaFindings(authored.error.issues, 'identity'))
+        continue
+      }
+      const parsed = storedIdentityPolicySchema.safeParse({
+        ...authored.data, schemaVersion: 1, version: previewVersion, environment,
+      })
+      if (!parsed.success) {
+        issues.push(...schemaFindings(parsed.error.issues, 'identity'))
+        continue
+      }
+      const qualification = change.qualification ?? identity?.qualification
+      if (!qualification) {
+        issues.push(finding('qualification_missing', 'identity.qualification', 'identity.session'))
+        continue
+      }
+      const samePolicy = unchanged(identity?.policy, parsed.data)
+      if (samePolicy && qualification === identity?.qualification) continue
+      identity = { policy: samePolicy && identity ? identity.policy : parsed.data, qualification }
+    } else {
+      const authored = privacyDraftValuesSchema.safeParse(change.values)
+      if (!authored.success) {
+        issues.push(...schemaFindings(authored.error.issues, 'privacy'))
+        continue
+      }
+      const parsed = privacyPolicySchema.safeParse({
+        ...authored.data, schemaVersion: 1, version: previewVersion, environment,
+      })
+      if (!parsed.success) {
+        issues.push(...schemaFindings(parsed.error.issues, 'privacy'))
+        continue
+      }
+      if (unchanged(privacy, parsed.data)) continue
+      privacy = parsed.data
+    }
+    edited.add(change.section)
+  }
+  if (!presentation) issues.push(finding('invalid_type', 'presentation'))
+  if (issues.length || !presentation) return reject('invalid', issues)
+  if (!edited.size) return reject('invalid', [finding('no_change', 'changes')])
+
+  const governance = current?.policies.governance
+  const candidate: RuntimePolicies = { presentation, ...(identity ? { identity } : {}), ...(governance ? { governance } : {}),
+    ...(privacy ? { privacy } : {}) }
+  const { available, findings } = assessCapabilities(candidate, context.runtime, current?.source.kind === 'fixture')
+  if (findings.length) {
+    return reject(findings.some(({ code }) => code === 'current_context_unavailable') ? 'unavailable' : 'invalid',
+      findings.map(({ code, path, capability }) => finding(code, path, capability)))
+  }
+
+  const projected = projectRuntime(candidate, available)
+  if (!projected) return reject('invalid', [finding('projection_invalid', 'presentation')])
+  const effects: Effect[] = []
+  for (const section of ['presentation', 'identity', 'privacy'] as const) {
+    if (!edited.has(section) || !projected[section]) continue
+    const capabilities = capabilityIds.filter((id) => capabilityRegistry[id].policy === section &&
+      (available.has(id) || (id === 'identity.restricted-enrollment' &&
+        current?.policies.identity?.policy.enrollment === 'restricted-verification')))
+    effects.push({ section, scope: section === 'presentation' ? 'public' : 'server', capabilities })
+  }
+  return { status: 'valid', base: expected, effects, candidate }
+}
+
+export function versionDraftPolicies(candidate: RuntimePolicies, previous: RuntimePolicies, effects: readonly Effect[],
+  version: string): RuntimePolicies {
+  return {
+    ...candidate,
+    presentation: effects.some(({ section }) => section === 'presentation') ?
+      { ...candidate.presentation, version } : candidate.presentation,
+    ...(candidate.identity && effects.some(({ section }) => section === 'identity') &&
+      !unchanged(previous.identity?.policy, candidate.identity.policy) ? {
+        identity: { ...candidate.identity, policy: { ...candidate.identity.policy, version } },
+      } : {}),
+    ...(candidate.privacy && effects.some(({ section }) => section === 'privacy') &&
+      !unchanged(previous.privacy, candidate.privacy) ? {
+        privacy: { ...candidate.privacy, version },
+      } : {}),
+  }
+}

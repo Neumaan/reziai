@@ -1,0 +1,17 @@
+{
+  "$schema": "https://turbo.build/schema.json",
+  "globalDependencies": ["tsconfig.base.json", "packages/config/src/**", "packages/db/src/**", "packages/ui/theme.css"],
+  "tasks": {
+    "build": {
+      "dependsOn": ["^build"],
+      "env": ["CLOUDFLARE_ENV"],
+      "outputs": ["dist/**", ".astro/**", ".wrangler/deploy/config.json"]
+    },
+    "typecheck": {
+      "outputs": []
+    },
+    "test": {
+      "outputs": []
+    }
+  }
+}

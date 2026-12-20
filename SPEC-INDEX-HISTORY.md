@@ -1,0 +1,60 @@
+# Resume Studio spec index
+
+## Start here
+
+| Document | Use it for |
+| --- | --- |
+| [V1.0 feature checklist](v1feature.md) | Agreed first paid release scope, mandatory release gates, and proposed refinements. |
+| [Product requirements](PRD.md) | Product goals, requirement IDs and acceptance criteria, screen specifications, and open questions. |
+| [V1.0 execution plan](EXECUTION-PLAN.md) | Proposed production repository, schema and API contracts, dependency order, and exit evidence. |
+| [Progress update](RESUME-STUDIO-PROGRESS.md) | What the browser prototype supports today and what remains for hosted delivery. |
+
+## Spec review order
+
+| # | Topic | Where to look |
+| --- | --- | --- |
+| 1 | Product scope and release settings | [V1.0 launch scope](v1feature.md#launch-scope) · [P0 requirements and acceptance criteria](PRD.md#v10--first-paid-release) · [Agreed product decisions](PRODUCT-INTERVIEW.md#features-agreed-in-the-product-interview) · [Detailed release scope](PRODUCT-INTERVIEW.md#first-paid-release-scope) · [Release settings](PRODUCT-INTERVIEW.md#release-settings) · [Open product questions](PRD.md#open-questions) · [Later versions](PRODUCT-INTERVIEW.md#subsequent-versions) |
+| 2 | Candidate and operator journeys | [Purchase](workflows.md#1-sign-in-buy-access-and-open-the-editor) · [Import](workflows.md#2-start-blank-or-import-a-resume) · [Edit and restore](workflows.md#3-edit-save-and-restore-a-version) · [Recovery after expiry](workflows.md#7-recover-or-delete-data-after-paid-access-ends) · [Publish product settings](workflows.md#8-publish-product-settings) · [Screen specifications](PRD.md#4-flows-and-screen-specifications) · [Glossary](GLOSSARY.md) |
+| 3 | Production stack and data ownership | [Production stack](REZI-ARCHITECTURE.md#production-stack) · [Cloud resume and fact history decision](docs/adr/0001-cloud-authoritative-resume-and-fact-history.md) · [Shared editor AI decision](docs/adr/0002-share-ai-workflows-in-the-resume-editor.md) · [Information model](PRD.md#6-information-model) · [Schema and API contracts](EXECUTION-PLAN.md#2-database-schema) · [Privacy and security requirements](PRD.md#11-privacy-security-and-compliance-requirements) |
+| 4 | AI, ATS, and document quality | [AI gateway](REZI-ARCHITECTURE.md#ai-gateway) · [AI writing and tailoring](REZI-ARCHITECTURE.md#resume-writing-and-tailoring) · [ATS scoring](REZI-ARCHITECTURE.md#deterministic-ats-engine) · [Final document exports](REZI-ARCHITECTURE.md#final-document-exports) · [Acceptance checks](REZI-ARCHITECTURE.md#acceptance-checks) |
+| 5 | Payments and later integrations | [Monetization and markets](PRD.md#9-monetization-and-regional-rails) · [Payment provider boundary](REZI-ARCHITECTURE.md#payment-provider-boundary) · [Pass lifecycle](REZI-ARCHITECTURE.md#candidate-pass-lifecycle) · [Payment provider research](research/payment-provider-verification.md) · [Institutional sponsorship](REZI-ARCHITECTURE.md#institutional-sponsorship) · [Job source permissions](research/job-source-permissions.md) |
+| 6 | Launch approval and rollout | [V1.0 release gates](v1feature.md#release-gates) · [Implementation phases](EXECUTION-PLAN.md#3-v10-implementation-phases) · [Acceptance evidence](EXECUTION-PLAN.md#cross-cutting-acceptance-checklist) · [Release approval](REZI-ARCHITECTURE.md#production-release-governance) · [Incident coverage](REZI-ARCHITECTURE.md#launch-incident-coverage) · [Controlled rollout](REZI-ARCHITECTURE.md#controlled-paid-rollout) · [Safety pauses](REZI-ARCHITECTURE.md#production-safety-pauses) |
+| 7 | Research and prototype | [Prototype README](README.md) · [Competitive research](REZI-COMPETITIVE-RESEARCH.md) · [Rezi AI workflow research](research/rezi-ai-workflow-technical-research.md) · [Customer feedback](research/voice-of-customer.md) · [Proposed V1.0 workflow refinements](research/rezi-v1-workflow-suggestions.md) |
+
+## Where to resume the review
+
+The interview is at **topic 4, AI, ATS, and document quality**.
+
+### Topic 2 decisions
+
+1. **Free checker to paid editor · Agreed.** Verified payment opens import review, reusing the PDF and its results when available. Missing files and failed imports can be retried under the same active pass. [Approved purchase and import workflows](workflows.md#1-sign-in-buy-access-and-open-the-editor)
+2. **AI entry point · Agreed.** V1.0 includes individual actions and a conversational assistant inside the same structured editor. Blank, document import, and GitHub project creation all lead to that editor. Standalone chat onboarding is deferred. [Editor AI workflow](REZI-ARCHITECTURE.md#resume-writing-and-tailoring)
+3. **GitHub project import · Agreed.** Analyze selected public repositories and separate repository capabilities from personal contributions. Initial proposals affect only Projects. Confirmed facts can support later assistant actions. [GitHub evidence workflow](workflows.md#analyze-a-github-project) · [GitHub import architecture](REZI-ARCHITECTURE.md#github-project-import)
+4. **Finding navigation · Agreed.** Paid findings link to reliable editor or preview targets, with export blockers first, contextual AI assistance, and a return path. The public checker shows scores and basic findings. [ATS scoring and findings requirements](PRD.md#v10--first-paid-release)
+5. **Free checker scope · Agreed.** The job-independent assessment covers technical readability and basic resume quality on the original PDF, runs entirely in the browser, and requires independent validation before public release. [Public checker requirements](PRD.md#v10--first-paid-release)
+6. **Scoring dimensions and initial overall weighting · Agreed.** Display technical readability and basic resume quality as independent scores out of 100. Start the overall ATS assessment at 70% readability and 30% quality for development. Independently validate both rubrics and the final overall weighting. Withhold affected scores when essential assessment is unreliable. The overall result requires both dimensions. Job match remains a separate paid assessment out of 100. [ATS architecture](REZI-ARCHITECTURE.md#deterministic-ats-engine) · [Open rubric details](PRD.md#open-questions)
+7. **Final review format states · Agreed.** Show the selected resume and filename with separate PDF and DOCX validation states, ATS assessments, and issues. Only a passing current format can be downloaded. A format-specific failure offers a fix and leaves the other passing format available. A resume edit invalidates prior results for both formats. [Export status meanings](PRD.md#4-flows-and-screen-specifications) · [Export workflow](workflows.md#6-check-readability-and-export)
+8. **Export validation trigger · Agreed.** Validate only requested formats through **Validate PDF**, **Validate DOCX**, and optional **Validate Both**. Reuse eligible validated artifacts and deduplicate work for unchanged inputs and versions. Use deterministic server checks with zero LLM calls, require fresh validation after relevant changes, and recheck authorization and validity before delivery. [Export architecture](REZI-ARCHITECTURE.md#final-document-exports)
+9. **Download filename · Agreed.** Suggest a professional name that candidates can edit in final review. The backend sanitizes it, keeps the correct extension, and performs the existing delivery checks. A filename-only change preserves the exact validated bytes, digest, assessment, and export credits. [Filename requirements](PRD.md#4-flows-and-screen-specifications)
+
+### Topic 3 decisions
+
+10. **Hosted disaster recovery objectives · Agreed.** Baseline RPO is at most 24 hours and RTO is at most four hours. Critical candidate records target an RPO of at most one hour. Payment and entitlement recovery targets near-zero permanent loss through durable records and provider reconciliation. Demonstrate the targets, account isolation, deletion replay, and correct payment and grant recovery in actual restoration tests before paid launch. [Recovery targets](PRD.md#disaster-recovery-targets) · [Recovery architecture](REZI-ARCHITECTURE.md#disaster-recovery)
+11. **Portable backup limits and timing · Agreed.** Use prelaunch restore benchmarks to set configurable backend ZIP limits and publish measured typical times by supported size. Show preview, progress, and clear errors. Gate paid launch on passing restoration and security tests, including concurrent requests, interrupted operations, archive limits, and intact candidate records after failures. [Portable backup requirements](PRD.md#portable-backup-restoration)
+12. **Confirmed restore after disconnection · Agreed.** After full upload, preliminary checks, and durable acceptance, an Inngest job continues independently of the browser. Neon stores progress and results for cross-device access. Deduplicate retries, commit atomically, notify terminal outcomes, and stop processing on account deletion. Provide safe resume or retry before acceptance and test both interruption paths before paid launch. [Restore architecture](REZI-ARCHITECTURE.md#portable-backup-restoration)
+13. **Restore notification channels · Agreed.** Always show **Queued**, **Restoring**, **Completed**, or **Failed** and the outcome in the Draft Library. An unchecked checkbox opts a candidate into one generic Brevo email on completion or final failure. Keep delivery status separate from the restore outcome. [Restore requirements](PRD.md#portable-backup-restoration)
+
+### Topic 4 decisions
+
+14. **Public scoring validation protocol · Agreed.** Freeze both public rubrics and the final overall weighting. Two independent, blinded reviewers assess a locked set of at least 60 original PDFs. Require at least 90% ranking agreement on clear reviewer-consensus comparisons, zero overall scores when essential content is unassessable, and deterministic repeatability. A failed assessment requires a fresh locked dataset and fixed acceptance criteria. A pass gates score publication and paid launch. [Public validation requirements](PRD.md#public-checker-validation)
+15. **Unfair scoring penalties · Agreed.** A single reproducible deduction that both independent reviewers confirm is unfair blocks publication and paid launch. The zero-unfair-deductions gate and 90% ranking gate both apply. Document, reproduce, correct, and regression-test the deduction, then freeze the updated rubric and repeat independent validation on a fresh locked set. [Fairness requirements](PRD.md#fairness-and-deductions)
+16. **Public scoring language coverage · Agreed.** Publish versioned coverage for validated reading support and writing rubrics. Detect languages deterministically where reliable and score the original text. Explain scores unavailable because of coverage. Add languages only after independent validation of the applicable rubrics. Editing and export follow supported document languages and artifact checks. [Language requirements](PRD.md#scoring-language-coverage)
+17. **Mixed-language scoring · Agreed.** Detect languages at section and block levels. A substantive section outside validated writing coverage makes quality and overall scores unavailable. Identify the affected section, exempt incidental content, and keep technical readability visible where supported. Independently validate the configurable substantive-content and detection thresholds before release. [Mixed-language requirements](PRD.md#mixed-language-resumes)
+18. **Inconclusive language detection · Next open decision.** Decide whether candidates can supply a language for public scoring when the detector cannot reliably identify substantive content. [Public rubric questions](PRD.md#open-questions)
+
+Pricing, included quotas, refund terms, and the release date also remain open. [V1.0 checklist](v1feature.md#proposed-refinements-for-review) · [PRD open questions](PRD.md#open-questions)
+
+## Additional references
+
+- The local technology stack reference records the project’s technology selections. [Final SaaS technology stack](/home/oem/Downloads/finalstack.md)
+- The lowercase filename identifies the historical launch draft. [PRD-LEGACY.md](PRD-LEGACY.md)

@@ -1,0 +1,22 @@
+{
+  "name": "@resume-studio/marketing",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "ASTRO_TELEMETRY_DISABLED=1 astro build",
+    "typecheck": "WRANGLER_SEND_METRICS=false WRANGLER_HIDE_BANNER=true wrangler types .astro/worker-configuration.d.ts && ASTRO_TELEMETRY_DISABLED=1 astro check",
+    "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@astrojs/cloudflare": "14.4.11",
+    "@resume-studio/config": "workspace:*",
+    "@resume-studio/ui": "workspace:*",
+    "astro": "7.5.2",
+    "@resume-studio/api-contract": "workspace:*"
+  },
+  "devDependencies": {
+    "@astrojs/check": "0.9.12",
+    "@tailwindcss/vite": "4.3.5",
+    "wrangler": "4.175.0"
+  }
+}

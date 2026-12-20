@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: resume-studio-api
+    runtime: node
+    autoDeployTrigger: off
+    buildCommand: pnpm install --frozen-lockfile && pnpm --filter @resume-studio/api build
+    startCommand: pnpm --filter @resume-studio/api start
+    healthCheckPath: /readyz
+    envVars:
+      - key: APP_ENVIRONMENT
+        sync: false
+      - key: PUBLIC_ORIGIN
+        sync: false
+      - key: DATABASE_URL
+        sync: false

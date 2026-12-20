@@ -1,0 +1,64 @@
+@import "tailwindcss";
+
+:root {
+  --rs-surface: #fff;
+  --rs-surface-secondary: #f3f1eb;
+  --rs-divider: #e5e3df;
+  --rs-control-border: #7a8697;
+  --rs-success-text: #1d6549;
+  --rs-success-surface: #e9f5ee;
+  --rs-warning-text: #714609;
+  --rs-warning-surface: #fff4d6;
+  --rs-error-text: #9e2435;
+  --rs-error-surface: #fcecef;
+  --rs-info-text: #425268;
+  --rs-info-surface: #eef2f7;
+  --rs-font-ui: "Geist", system-ui, sans-serif;
+  --rs-font-display: "Instrument Serif", Georgia, serif;
+  --rs-radius-control: 0.5rem;
+  --rs-motion-fast: 150ms;
+  --rs-motion-pane: 200ms;
+  --rs-ease-enter: cubic-bezier(.22, 1, .36, 1);
+}
+
+:where(:root, [data-presentation-version]) {
+  --rs-text: var(--rs-brand-primary);
+  --rs-focus: var(--rs-brand-primary);
+}
+
+@theme inline {
+  --color-canvas: var(--rs-brand-canvas);
+  --color-ink: var(--rs-text);
+  --color-primary: var(--rs-brand-primary);
+  --color-muted: var(--rs-text-muted);
+  --font-sans: var(--rs-font-ui);
+  --font-editorial: var(--rs-font-display);
+  --radius-control: var(--rs-radius-control);
+}
+
+@theme {
+  --breakpoint-editor-split: 56rem;
+  --breakpoint-editor-wide: 72rem;
+}
+
+@layer base {
+  body {
+    min-width: 0;
+    min-height: 100vh;
+    font-family: var(--rs-font-ui);
+    color: var(--rs-text);
+    background: var(--rs-brand-canvas);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--rs-focus);
+    outline-offset: 2px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --rs-motion-fast: 0ms;
+    --rs-motion-pane: 0ms;
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "@resume-studio/api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/server.ts --bundle --platform=node --format=cjs --target=node22 --outfile=dist/server.cjs",
+    "start": "node dist/server.cjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.ts",
+    "migrate": "node --disable-warning=ExperimentalWarning scripts/migrate.ts"
+  },
+  "dependencies": {
+    "@resume-studio/config": "workspace:*",
+    "fastify": "5.12.10",
+    "@resume-studio/db": "workspace:*",
+    "@resume-studio/api-contract": "workspace:*",
+    "@resume-studio/auth": "workspace:*",
+    "@resume-studio/rate-limit": "workspace:*",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "esbuild": "0.28.2"
+  }
+}

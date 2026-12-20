@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "resume-studio-marketing",
+  "main": "@astrojs/cloudflare/entrypoints/server",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "keep_vars": true,
+  "vars": {
+    "APP_ENVIRONMENT": "development",
+    "PUBLIC_ORIGIN": "http://localhost:8787"
+  },
+  "services": [
+    { "binding": "WORKSPACE", "service": "resume-studio-web" }
+  ],
+  "env": {
+    "staging": {
+      "vars": { "APP_ENVIRONMENT": "staging" },
+      "services": [
+        { "binding": "WORKSPACE", "service": "resume-studio-web-staging" }
+      ]
+    },
+    "production": {
+      "vars": { "APP_ENVIRONMENT": "production" },
+      "services": [
+        { "binding": "WORKSPACE", "service": "resume-studio-web-production" }
+      ]
+    }
+  }
+}

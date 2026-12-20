@@ -1,0 +1,16 @@
+{
+  "name": "@resume-studio/auth",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/clerk.ts" },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@clerk/backend": "3.41.0",
+    "@resume-studio/config": "workspace:*",
+    "zod": "4.6.7"
+  },
+  "devDependencies": { "@types/node": "22.20.8" }
+}

@@ -1,0 +1,37 @@
+export const routes = Object.freeze({
+  home: '/',
+  workspace: '/app',
+  operations: '/ops',
+  signIn: '/app/sign-in',
+  signUp: '/app/sign-up',
+  account: '/app/settings/account',
+  workspacePresentation: '/app/presentation',
+  authPresentation: '/app/auth/config',
+  authSession: '/api/auth/session',
+  authAccount: '/api/auth/account',
+  privacy: '/api/privacy',
+  privacyConsent: '/api/privacy/consent',
+  privacySettings: '/app/settings/privacy',
+})
+
+function under(pathname: string, prefix: string) {
+  return pathname === prefix || pathname.startsWith(`${prefix}/`)
+}
+
+export function isWorkspacePath(pathname: string) {
+  return under(pathname, routes.workspace) || under(pathname, routes.operations)
+}
+
+export function isAuthApiPath(pathname: string) {
+  return pathname === routes.authSession || pathname === routes.authAccount ||
+    pathname === routes.privacy || pathname === routes.privacyConsent
+}
+
+export function isAuthShellPath(pathname: string) {
+  return pathname === routes.workspace || pathname === routes.account ||
+    pathname === routes.signUp || pathname === routes.signIn || pathname === routes.privacySettings
+}
+
+export function authContinuation(search: string) {
+  return new URLSearchParams(search).get('continue') === 'import' ? '?continue=import' : ''
+}

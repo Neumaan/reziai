@@ -1,0 +1,208 @@
+import { and, desc, eq, isNull, sql } from 'drizzle-orm'
+import {
+  decodeRuntime, decodeRuntimeForRead, localIdentityQualification, localPrivacyQualification, privacyQualificationId, readRuntime,
+} from '@resume-studio/config/runtime'
+import type { PublicationReference, RuntimeContext, RuntimePolicies, RuntimeSnapshot } from '@resume-studio/config/runtime'
+import type { connectDatabase } from './client.ts'
+import type { IdentityTransaction as Tx } from './identity.ts'
+import {
+  activeConfigPublications as active, bootstrapApprovals as approvals, catalogVersions as catalogs,
+  configPublications as publications, operatorActions as actions, outboxEvents as outbox, settingsVersions as settings,
+} from './schema.ts'
+
+type Database = ReturnType<typeof connectDatabase>['db']
+type PublicationConnection = Pick<Database, 'select'>
+type LocalPublication = {
+  environment: 'development' | 'test'
+  deploymentId: string
+  runtimeContext: RuntimeContext
+}
+export type PublishedSnapshot = RuntimeSnapshot & { source: Extract<RuntimeSnapshot['source'], { kind: 'published' }> }
+const eventKind = 'configuration.published'
+
+export function createPublicationStore(db: Database, { environment, deploymentId, runtimeContext }: LocalPublication) {
+  function publicationQuery(connection: PublicationConnection) {
+    return connection.select({
+      publication: { id: publications.id, version: publications.version },
+      settings: { id: settings.id, version: settings.version },
+      catalog: { id: catalogs.id, version: catalogs.version },
+      schemaVersion: settings.schemaVersion, policies: settings.settings,
+    }).from(publications)
+      .innerJoin(settings, and(eq(settings.environment, environment), eq(settings.id, publications.settingsId)))
+      .innerJoin(catalogs, and(eq(catalogs.environment, environment), eq(catalogs.id, publications.catalogId)))
+      .innerJoin(outbox, and(eq(outbox.environment, environment), eq(outbox.aggregateId, publications.id), eq(outbox.eventKind, eventKind)))
+  }
+
+  function decode(row: Awaited<ReturnType<typeof publicationQuery>>[number], isolatePrivacy = false): PublishedSnapshot {
+    const { publication, settings, catalog, schemaVersion, policies } = row
+    const payload = { environment, schemaVersion, policies, source: { kind: 'published' as const, publication, settings, catalog } }
+    const checked = isolatePrivacy ? decodeRuntimeForRead(payload) : decodeRuntime(payload)
+    if (!checked.success || checked.data.source.kind !== 'published' || !checked.data.policies.governance) {
+      throw new Error('Published configuration unavailable')
+    }
+    return { ...checked.data, source: checked.data.source }
+  }
+
+  async function current(connection: PublicationConnection, isolatePrivacy = false) {
+    // Read the whole active pair in one statement. The latest history check also detects a regressed pointer.
+    const [row] = await publicationQuery(connection).innerJoin(active,
+      and(eq(active.environment, environment), eq(active.publicationId, publications.id)))
+      .where(and(eq(publications.environment, environment), sql`${publications.version} = (
+        select max(version) from config_publications where environment = ${environment}
+      )`, sql`exists (
+        select from config_bootstrap_approvals as approval
+        join config_publications as initial on initial.environment = approval.environment
+          and initial.audit_id = approval.consumed_audit_id and initial.version = 1
+        join operator_actions as audit on audit.environment = initial.environment and audit.id = initial.audit_id
+        join release_owner_designations as designation on designation.environment = approval.environment
+        where approval.environment = ${environment} and approval.deployment_id = ${deploymentId}
+          and audit.action_kind = 'bootstrap'
+          and jsonb_array_length(audit.change_summary->'assignments') > 0
+          and not exists (
+            select from jsonb_array_elements(audit.change_summary->'assignments') as entry
+            where not exists (
+              select from privileged_role_assignments as assignment where assignment.environment = approval.environment
+                and assignment.id = (entry->>'id')::uuid and assignment.account_id = (entry->>'accountId')::uuid
+                and assignment.role_id = entry->>'roleId'
+            )
+          )
+      )`))
+    if (!row) throw new Error('Published configuration unavailable')
+    return decode(row, isolatePrivacy)
+  }
+
+  async function context(tx: Tx, ...qualificationIds: (string | undefined)[]) {
+    // Canonical lock order even for a draft that moves between two qualifications.
+    const ids = [...new Set(qualificationIds.filter((id) => id !== undefined))].sort()
+    const qualifications = []
+    const privacyQualifications = []
+    for (const id of ids) {
+      const { rows } = await tx.execute<{ evidence: unknown }>(sql`
+        select governance_access.lock_identity_qualification(${environment}, ${deploymentId}, ${id}) as evidence
+      `)
+      const evidence = rows[0]?.evidence
+      if (evidence == null) continue
+      if (id === privacyQualificationId) {
+        const parsed = localPrivacyQualification.safeParse(evidence)
+        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
+        privacyQualifications.push(parsed.data)
+      } else {
+        const parsed = localIdentityQualification.parse(evidence)
+        if (parsed.id !== id || parsed.environment !== environment) throw new Error('Qualification unavailable')
+        qualifications.push(parsed)
+      }
+    }
+    return { ...runtimeContext, qualifications, privacyQualifications, nowMs: undefined }
+  }
+
+  function candidate(policies: RuntimePolicies, versions: PublishedSnapshot['source']): PublishedSnapshot {
+    return { environment, schemaVersion: 1, policies, source: versions }
+  }
+
+  return {
+    current,
+    context,
+    candidate,
+
+    async read() {
+      return db.transaction(async (tx) => {
+        const snapshot = await current(tx, true)
+        return readRuntime(snapshot, await context(tx, snapshot.policies.identity?.qualification,
+          snapshot.policies.privacy ? privacyQualificationId : undefined))
+      }, { isolationLevel: 'repeatable read' })
+    },
+
+    async byId(publicationId: string) {
+      const [row] = await publicationQuery(db).where(and(eq(publications.environment, environment),
+        eq(publications.id, publicationId)))
+      return row ? decode(row) : undefined
+    },
+
+    async load(tx: Tx, reference: PublicationReference) {
+      const [row] = await publicationQuery(tx).where(and(eq(publications.environment, environment),
+        eq(publications.id, reference.publication.id), eq(publications.version, reference.publication.version)))
+      return row ? decode(row) : undefined
+    },
+
+    async isEmpty(tx: Tx) {
+      const { rows } = await tx.execute<{ occupied: boolean }>(sql`
+        select exists (select from config_publications where environment = ${environment})
+            or exists (select from settings_versions where environment = ${environment})
+            or exists (select from catalog_versions where environment = ${environment})
+            or exists (select from active_config_publications where environment = ${environment})
+            or exists (select from config_bootstrap_approvals where environment = ${environment} and consumed_audit_id is not null)
+          as occupied
+      `)
+      return rows[0]?.occupied === false
+    },
+
+    async approval(tx: Tx, requestId: string) {
+      const [record] = await tx.select().from(approvals).where(and(eq(approvals.environment, environment),
+        eq(approvals.deploymentId, deploymentId), eq(approvals.requestId, requestId))).for('update')
+      return record
+    },
+
+    async founderEvidence(tx: Tx, accountId: string) {
+      const { rows } = await tx.execute<{ reference: string | null }>(sql`
+        select governance_access.lock_founder_evidence(${environment}, ${deploymentId}, ${accountId}) as reference
+      `)
+      return rows[0]?.reference ?? undefined
+    },
+
+    async consume(tx: Tx, requestId: string, auditId: string) {
+      const [record] = await tx.update(approvals).set({ consumedAuditId: auditId }).where(and(
+        eq(approvals.environment, environment), eq(approvals.deploymentId, deploymentId), eq(approvals.requestId, requestId),
+        isNull(approvals.revokedAt), isNull(approvals.consumedAuditId), sql`${approvals.expiresAt} > clock_timestamp()`,
+      )).returning({ requestId: approvals.requestId })
+      if (!record) throw new Error('Bootstrap approval unavailable')
+    },
+
+    async usedRoleIds(tx: Tx) {
+      const { rows } = await tx.execute<{ id: string }>(sql`
+        select distinct role.value->>'id' as id from settings_versions
+          cross join lateral jsonb_array_elements(settings->'governance'->'roles') as role(value)
+        where environment = ${environment}
+      `)
+      return new Set(rows.map(({ id }) => id))
+    },
+
+    async history(tx: Tx, sections: readonly string[]) {
+      // Apply scope before limiting, so hidden rows cannot displace visible history.
+      return tx.select({ id: publications.id, version: publications.version,
+        action: actions.actionKind, occurredAt: actions.occurredAt,
+        changes: sql<unknown>`jsonb_build_object('sections', ${actions.changeSummary}->'sections',
+          'versions', ${actions.changeSummary}->'versions')` })
+        .from(publications).innerJoin(actions, and(eq(actions.environment, environment), eq(actions.id, publications.auditId)))
+        .where(and(eq(publications.environment, environment),
+          sql`jsonb_typeof(${actions.changeSummary}->'sections') = 'array' and
+            ${actions.changeSummary}->'sections' <@ ${JSON.stringify(sections)}::jsonb`))
+        .orderBy(desc(publications.version)).limit(100)
+    },
+
+    async write(tx: Tx, next: PublishedSnapshot, previous: PublishedSnapshot | null, actorId: string, auditId: string) {
+      const { publication, settings: settingsVersion, catalog } = next.source
+      if (previous === null) {
+        await tx.insert(catalogs).values({ ...catalog, environment, createdBy: actorId })
+      }
+      if (settingsVersion.version === publication.version) {
+        await tx.insert(settings).values({ ...settingsVersion, environment, schemaVersion: next.schemaVersion,
+          settings: next.policies, createdBy: actorId, supersedesId: previous?.source.settings.id })
+      }
+      await tx.insert(publications).values({ ...publication, environment, settingsId: settingsVersion.id, catalogId: catalog.id,
+        priorId: previous?.source.publication.id, auditId })
+      if (previous === null) {
+        const [inserted] = await tx.insert(active).values({ environment, publicationId: publication.id })
+          .returning({ id: active.publicationId })
+        if (!inserted) throw new Error('Active publication unavailable')
+      } else {
+        const [updated] = await tx.update(active).set({ publicationId: publication.id }).where(and(
+          eq(active.environment, environment), eq(active.publicationId, previous.source.publication.id),
+        )).returning({ id: active.publicationId })
+        if (!updated) throw new Error('Active publication changed')
+      }
+      const [event] = await tx.insert(outbox).values({ environment, eventKind, aggregateId: publication.id,
+        dedupeKey: `${eventKind}:${environment}:${publication.id}` }).returning({ id: outbox.id })
+      if (!event) throw new Error('Invalidation handoff unavailable')
+    },
+  }
+}

@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { authIngress } from '@resume-studio/api-contract/auth'
+import { routes } from '@resume-studio/config/routes'
+import { forwardAuth } from '../src/auth-gateway.ts'
+
+const origin = 'http://localhost:8787'
+const bindings = {
+  APP_ENVIRONMENT: 'test', PUBLIC_ORIGIN: origin, AUTH_MODE: 'verification',
+  AUTH_API_ORIGIN: 'http://localhost:10000', AUTH_GATEWAY_SECRET: 'a'.repeat(40),
+}
+
+test('forwards only the Clerk cookie, trusted ingress, and validated setup request', async () => {
+  const incoming = new Request(origin + routes.authAccount + '?discard=private', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json', origin, 'sec-fetch-site': 'same-origin',
+      'cf-connecting-ip': '192.0.2.4', 'x-forwarded-for': '203.0.113.99',
+      cookie: '__session=aa.bb.cc; unrelated=private',
+      [authIngress.gateway]: 'caller-value', [authIngress.clientIp]: 'caller-ip', [authIngress.action]: authIngress.setup,
+    },
+    body: '{}',
+  })
+  const result = await forwardAuth(incoming, bindings, async (target, init) => {
+    assert.equal(String(target), bindings.AUTH_API_ORIGIN + routes.authAccount)
+    const headers = new Headers(init?.headers)
+    assert.equal(headers.get('cookie'), '__session=aa.bb.cc')
+    assert.equal(headers.get(authIngress.gateway), bindings.AUTH_GATEWAY_SECRET)
+    assert.equal(headers.get(authIngress.clientIp), '192.0.2.4')
+    assert.equal(headers.get('x-forwarded-for'), null)
+    assert.equal(init?.redirect, 'error')
+    assert.equal(init?.body, '{}')
+    return Response.json({ status: 'verified', accountId: 'baa57201-9fa7-4a90-8a7d-f9778154d91c', policyVersion: 'verification.1' })
+  })
+  assert.equal(result.status, 200)
+  assert.equal(result.headers.get('cache-control'), 'no-store')
+})
+
+test('blocks cross-site and guest requests without forwarding credentials', async () => {
+  const transport = async () => { assert.fail('unexpected forward'); return new Response() }
+  for (const [headers, status] of [
+    [{ origin: 'https://other.invalid' }, 403],
+    [{ cookie: '__session=aa.bb.cc; __session=cc.bb.aa' }, 401],
+    [{}, 401],
+  ] as const) {
+    assert.equal((await forwardAuth(new Request(origin + routes.authSession, { headers }), bindings, transport)).status, status)
+  }
+})
+
+test('forwards privacy reads and validated consent mutations while rejecting invalid or cross-site requests', async () => {
+  const transport = async () => { assert.fail('unexpected forward'); return new Response() }
+  assert.equal((await forwardAuth(new Request(origin + routes.privacy, { method: 'POST' }), bindings, transport)).status, 405)
+  assert.equal((await forwardAuth(new Request(origin + routes.privacyConsent, { method: 'GET' }), bindings, transport)).status, 405)
+  assert.equal((await forwardAuth(new Request(origin + routes.privacyConsent, {
+    method: 'POST',
+    headers: {
+      origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+      cookie: '__session=aa.bb.cc', [authIngress.action]: authIngress.setup,
+    },
+    body: JSON.stringify({
+      requestId: 'baa57201-9fa7-4a90-8a7d-f9778154d91c', purpose: 'optional-analytics', decision: 'withdrawn',
+    }),
+  }), bindings, transport)).status, 403)
+  assert.equal((await forwardAuth(new Request(origin + routes.privacyConsent, {
+    method: 'POST',
+    headers: {
+      origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+      cookie: '__session=aa.bb.cc', [authIngress.action]: authIngress.privacy,
+    },
+    body: JSON.stringify({
+      requestId: 'baa57201-9fa7-4a90-8a7d-f9778154d91c', purpose: 'hosted-ai', decision: 'withdrawn',
+    }),
+  }), bindings, transport)).status, 400)
+
+  const read = await forwardAuth(new Request(origin + routes.privacy, {
+    headers: { origin, 'sec-fetch-site': 'same-origin', cookie: '__session=aa.bb.cc; other=secret' },
+  }), bindings, async (target, init) => {
+    assert.equal(String(target), bindings.AUTH_API_ORIGIN + routes.privacy)
+    const headers = new Headers(init?.headers)
+    assert.equal(headers.get('cookie'), '__session=aa.bb.cc')
+    assert.equal(headers.get(authIngress.gateway), bindings.AUTH_GATEWAY_SECRET)
+    return Response.json({
+      status: 'available',
+      policy: {
+        version: 'privacy.1',
+        notice: { version: 'notice.1', text: 'SYNTHETIC NOTICE' },
+        purposes: { 'optional-analytics': {
+          consent: 'explicit-opt-in', defaultDecision: 'denied', withdrawal: 'immediate', noticeVersion: 'notice.1',
+        } },
+      },
+      consent: { status: 'denied' },
+    })
+  })
+  assert.equal(read.status, 200)
+  assert.equal(read.headers.get('cache-control'), 'no-store')
+
+  const stale = await forwardAuth(new Request(origin + routes.privacyConsent, {
+    method: 'POST',
+    headers: {
+      origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+      cookie: '__session=aa.bb.cc', [authIngress.action]: authIngress.privacy,
+    },
+    body: JSON.stringify({
+      requestId: 'baa57201-9fa7-4a90-8a7d-f9778154d91c',
+      purpose: 'optional-analytics', decision: 'granted', expectedPolicyVersion: 'privacy.1',
+    }),
+  }), bindings, async (target, init) => {
+    assert.equal(String(target), bindings.AUTH_API_ORIGIN + routes.privacyConsent)
+    assert.equal(new Headers(init?.headers).get(authIngress.action), authIngress.privacy)
+    return Response.json({ status: 'stale_policy' }, { status: 409 })
+  })
+  assert.equal(stale.status, 409)
+  assert.deepEqual(await stale.json(), { status: 'stale_policy' })
+
+  const rateLimited = await forwardAuth(new Request(origin + routes.privacy, {
+    headers: { origin, 'sec-fetch-site': 'same-origin', cookie: '__session=aa.bb.cc' },
+  }), bindings, async () => Response.json({ status: 'rate_limited' }, { status: 429, headers: { 'retry-after': '12' } }))
+  assert.equal(rateLimited.status, 429)
+  assert.equal(rateLimited.headers.get('retry-after'), '12')
+})

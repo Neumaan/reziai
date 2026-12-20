@@ -1,0 +1,29 @@
+{
+  "name": "@resume-studio/db",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/client.ts",
+    "./migrate": "./src/migrate.ts",
+    "./identity": "./src/identity.ts",
+    "./governance": "./src/governance.ts",
+    "./outbox": "./src/outbox.ts",
+    "./refresh": "./src/refresh.ts",
+    "./privacy": "./src/privacy.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "generate": "drizzle-kit generate",
+    "test:postgres": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 tests/*.test.ts"
+  },
+  "dependencies": {
+    "@resume-studio/config": "workspace:*",
+    "drizzle-orm": "0.45.4",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "@types/pg": "8.23.1",
+    "drizzle-kit": "0.31.11"
+  }
+}

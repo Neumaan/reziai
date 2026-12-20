@@ -1,0 +1,699 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm'
+import {
+  bootstrapApprovalSchema, bootstrapInput, delegatedPermissions, grantInput, permissionKey, policyActivationInput, publicationBootstrapApprovalSchema, revokeInput, roleId as roleIdSchema,
+  settingsSections, transferInput,
+} from '@resume-studio/config/governance'
+import type { GovernancePolicy, Permission, SettingsAction, SettingsSection } from '@resume-studio/config/governance'
+import {
+  draftQualification, draftSections, publicationDiff, publishGovernanceInput, publishSettingsInput, rollbackSettingsInput, settingsHistoryInput,
+  validateDraft, versionDraftPolicies,
+} from '@resume-studio/config/draft'
+import { baseReference, decodeRuntime, privacyQualificationId, readRuntime } from '@resume-studio/config/runtime'
+import type { BaseReference, PublicationReference, RuntimeContext, RuntimePolicies, RuntimeSnapshot } from '@resume-studio/config/runtime'
+import type { connectDatabase } from './client.ts'
+import { scopeTransaction } from './identity.ts'
+import type { Identity, IdentityContext, IdentityTransaction } from './identity.ts'
+import type { PublishedSnapshot } from './publication.ts'
+import { createPublicationStore } from './publication.ts'
+import { operatorActions, privilegedRoleAssignments as assignments, releaseOwnerDesignations as designations } from './schema.ts'
+
+type Database = ReturnType<typeof connectDatabase>['db']
+type Tx = IdentityTransaction
+type Assignment = typeof assignments.$inferSelect
+type Actor = IdentityContext & { identity: Identity; accountId: string; identityPolicyVersion?: string }
+type Status = 'invalid_request' | 'access_denied' | 'not_found' | 'conflict' | 'unavailable'
+type LocalEnvironment = 'test' | 'development'
+
+export class GovernanceError extends Error {
+  readonly status: Status
+
+  constructor(status: Status) {
+    super(status)
+    this.status = status
+    this.name = 'GovernanceError'
+  }
+}
+
+function requireCondition(condition: unknown, status: Status): asserts condition {
+  if (!condition) throw new GovernanceError(status)
+}
+
+function canonicalJSON(input: unknown) {
+  return JSON.stringify(input, (_key, value: unknown) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+    return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0))
+  })
+}
+
+function fingerprint(input: unknown) {
+  return createHash('sha256').update(JSON.stringify(input)).digest('hex')
+}
+
+function componentVersions(policies?: RuntimePolicies) {
+  return {
+    presentation: policies?.presentation.version ?? null,
+    identity: policies?.identity?.policy.version ?? null,
+    governance: policies?.governance?.version ?? null,
+    privacy: policies?.privacy?.version ?? null,
+  }
+}
+
+function summarize(sections: readonly (SettingsSection | 'governance')[], next: RuntimePolicies, previous?: RuntimePolicies) {
+  const before = componentVersions(previous)
+  const after = componentVersions(next)
+  return { sections, versions: sections.map((section) => ({ section, before: before[section], after: after[section] })) }
+}
+
+function ensureTime(context: IdentityContext) {
+  if (context.signal.aborted || Date.now() >= context.deadline) throw new GovernanceError('unavailable')
+}
+
+function has(permissions: readonly Permission[], needed: Permission) {
+  return permissions.some((permission) => permissionKey(permission) === permissionKey(needed))
+}
+
+function rolesFor(policy: GovernancePolicy, rows: readonly Assignment[], accountId: string) {
+  return rows.filter((row) => row.accountId === accountId).map((row) => {
+    const role = policy.roles.find(({ id }) => id === row.roleId)
+    requireCondition(role?.kind === row.roleKind, 'unavailable')
+    return role
+  })
+}
+function ownerRoles(policy: GovernancePolicy, rows: readonly Assignment[], accountId: string) {
+  return rolesFor(policy, rows, accountId).filter((role) => role.kind === 'founder' && policy.ownerRoles.includes(role.id))
+}
+function isFounder(policy: GovernancePolicy, rows: readonly Assignment[], accountId: string) {
+  return rolesFor(policy, rows, accountId).some(({ kind }) => kind === 'founder')
+}
+function isAdministrator(policy: GovernancePolicy, rows: readonly Assignment[], accountId: string) {
+  return isFounder(policy, rows, accountId) &&
+    rolesFor(policy, rows, accountId).some(({ permissions }) => has(permissions, { action: 'governance.policy.change' }))
+}
+
+type LocalGovernance = {
+  environment: LocalEnvironment
+  issuer: string
+  deploymentId: string
+  runtimeContext: RuntimeContext
+}
+type BootstrapAdapter = {
+  approval: (tx: Tx, requestId: string) => Promise<unknown> | unknown
+  currentPublication: (tx: Tx) => Promise<BaseReference | null>
+  activate: (tx: Tx, candidate: RuntimeSnapshot) => Promise<void>
+}
+
+type FixtureGovernance = LocalGovernance & {
+  currentRuntime: (tx: Tx) => Promise<unknown> | unknown
+  founderEvidence: (tx: Tx, accountId: string) => Promise<string | undefined> | string | undefined
+}
+
+export function createPublicationGovernance(db: Database, deployment: LocalGovernance) {
+  return createGovernanceCommands(db, deployment, createPublicationStore(db, deployment))
+}
+
+export function createGovernance(db: Database, deployment: FixtureGovernance) {
+  return createGovernanceCommands(db, deployment, undefined, deployment)
+}
+
+function createGovernanceCommands(db: Database, deployment: LocalGovernance,
+  publication?: ReturnType<typeof createPublicationStore>, fixture?: FixtureGovernance) {
+  const { environment, issuer, deploymentId, runtimeContext } = deployment
+  requireCondition((environment === 'test' || environment === 'development') &&
+    environment === runtimeContext.environment && issuer === runtimeContext.identityDeployment?.issuer, 'unavailable')
+  const currentFounderEvidence = publication ? publication.founderEvidence : fixture!.founderEvidence
+
+  function transact<T>(context: IdentityContext, write: boolean, run: (tx: Tx) => Promise<T>) {
+    return scopeTransaction(db, context, async (tx) => {
+      // The namespace and environment key also exist before any publication/designation row.
+      const key = `resume-studio:configuration:${environment}`
+      if (write) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`)
+      else await tx.execute(sql`select pg_advisory_xact_lock_shared(hashtextextended(${key}, 0))`)
+      ensureTime(context)
+      const result = await run(tx)
+      ensureTime(context)
+      return result
+    }).catch((error: unknown) => {
+      // Lock timeout, serialization failures, deadlocks and audit errors abort the entire transaction.
+      if (error instanceof GovernanceError) throw error
+      throw new GovernanceError('unavailable')
+    })
+  }
+
+  async function checkDatabaseRole(connection: Pick<Database, 'execute'>, mode: 'runtime' | 'bootstrap') {
+    const group = mode === 'runtime' ? 'resume_governance_runtime' : 'resume_governance_bootstrap'
+    const other = mode === 'runtime' ? 'resume_governance_bootstrap' : 'resume_governance_runtime'
+    const { rows } = await connection.execute<{ restricted: boolean }>(sql`
+      select pg_has_role(current_user, ${group}::name, 'USAGE') and not pg_has_role(current_user, ${other}::name, 'MEMBER')
+        and not exists (
+          select from pg_roles where (rolsuper or rolbypassrls or rolcreaterole or rolcreatedb or rolreplication)
+            and pg_has_role(current_user, oid, 'MEMBER')
+        ) and not exists (
+          select from pg_class where oid in ('public.operator_actions'::regclass, 'public.privileged_role_assignments'::regclass,
+            'public.release_owner_designations'::regclass, 'public.config_publications'::regclass,
+            'public.active_config_publications'::regclass, 'public.config_bootstrap_approvals'::regclass,
+            'public.identity_qualifications'::regclass, 'public.settings_versions'::regclass, 'public.catalog_versions'::regclass,
+            'public.outbox_events'::regclass, 'public.governance_founder_eligibility'::regclass)
+            and pg_has_role(current_user, relowner, 'USAGE')
+        ) as restricted
+    `)
+    requireCondition(rows[0]?.restricted, 'unavailable')
+  }
+
+  async function activeAccounts(tx: Tx, accountIds: readonly string[]) {
+    const ids = [...new Set(accountIds)].sort()
+    if (!ids.length) return new Set<string>()
+    const array = sql`ARRAY[${sql.join(ids.map((id) => sql`${id}::uuid`), sql`, `)}]`
+    const { rows } = await tx.execute<{ id: string }>(sql`select governance_access.active_accounts(${issuer}, ${array}) as id`)
+    return new Set(rows.map(({ id }) => id))
+  }
+
+  async function activeAssignments(tx: Tx) {
+    return tx.select().from(assignments).where(and(eq(assignments.environment, environment), isNull(assignments.revokedAt)))
+      .orderBy(asc(assignments.accountId), asc(assignments.id))
+  }
+
+  async function owner(tx: Tx) {
+    const [current] = await tx.select().from(designations).where(eq(designations.environment, environment))
+    return current
+  }
+
+  async function operatorState(tx: Tx, actor: Actor, includeMembers = false, extra: readonly string[] = []) {
+    requireCondition(actor.identity.issuer === issuer && actor.identity.provider === 'clerk', 'access_denied')
+    const published = await publication?.current(tx)
+    const decoded = decodeRuntime(publication ? published : await fixture?.currentRuntime(tx))
+    requireCondition(decoded.success && decoded.data.source.kind === (publication ? 'published' : 'fixture'), 'unavailable')
+    const runtime = decoded.data
+    const runtimeValidation = publication ? await publication.context(tx, runtime.policies.identity?.qualification) : runtimeContext
+    const projection = readRuntime(runtime, runtimeValidation)
+    const policy = projection.governance
+    requireCondition(policy && (!actor.identityPolicyVersion || actor.identityPolicyVersion === projection.identity?.policy.version),
+      'unavailable')
+    const currentOwner = await owner(tx)
+    const [initialization] = await tx.select({ id: operatorActions.id }).from(operatorActions)
+      .where(and(eq(operatorActions.environment, environment), eq(operatorActions.actionKind, 'bootstrap')))
+    requireCondition(currentOwner && initialization, 'unavailable')
+    const members = await activeAssignments(tx)
+    const current = await activeAccounts(tx, [actor.accountId, ...extra,
+      ...(includeMembers ? [currentOwner.accountId, ...members.map(({ accountId }) => accountId)] : [])])
+    const { rows } = await tx.execute<{ outcome: string; account_id: string }>(
+      sql`select * from identity_access.resolve_clerk_identity(${issuer}, ${actor.identity.subject})`,
+    )
+    requireCondition(current.has(actor.accountId) && rows[0]?.outcome === 'verified' && rows[0].account_id === actor.accountId, 'access_denied')
+    ensureTime(actor)
+    const roles = rolesFor(policy, members, actor.accountId)
+    return { published, runtime, runtimeValidation, policy, members, current, currentOwner, roles, permissions: roles.flatMap(({ permissions }) => permissions) }
+  }
+
+  function enforceGovernanceContinuity(state: Awaited<ReturnType<typeof operatorState>>, next: readonly Assignment[]) {
+    requireCondition(ownerRoles(state.policy, next, state.currentOwner.accountId).length, 'conflict')
+    requireCondition([...state.current].some((id) => isAdministrator(state.policy, next, id)), 'conflict')
+  }
+
+  async function findRequest(tx: Tx, actorId: string, actionKind: string, requestId: string) {
+    const [entry] = await tx.select().from(operatorActions).where(and(
+      eq(operatorActions.environment, environment), eq(operatorActions.actorId, actorId),
+      eq(operatorActions.actionKind, actionKind), eq(operatorActions.requestId, requestId),
+    ))
+    return entry
+  }
+
+  async function replay(tx: Tx, actorId: string, actionKind: string, requestId: string, digest: string) {
+    const entry = await findRequest(tx, actorId, actionKind, requestId)
+    if (!entry) return undefined
+    requireCondition(entry.requestDigest === digest, 'conflict')
+    return { auditId: entry.id, targetId: entry.targetId }
+  }
+
+  async function audit(tx: Tx, entry: Omit<typeof operatorActions.$inferInsert, 'environment' | 'resultCode'>) {
+    const [record] = await tx.insert(operatorActions).values({ ...entry, environment, resultCode: 'committed' }).returning({
+      auditId: operatorActions.id, targetId: operatorActions.targetId,
+    })
+    requireCondition(record, 'unavailable')
+    return record
+  }
+
+  function parsePlan(input: unknown) {
+    const plan = bootstrapInput.safeParse(input)
+    requireCondition(plan.success && plan.data.deploymentId === deploymentId && plan.data.environment === environment, 'invalid_request')
+    const snapshot = decodeRuntime(plan.data.runtime)
+    requireCondition(snapshot.success && snapshot.data.source.kind === 'fixture' && snapshot.data.policies.governance, 'invalid_request')
+    if (publication) requireCondition(snapshot.data.policies.identity, 'invalid_request')
+    if (!publication) readRuntime(snapshot.data, runtimeContext)
+    return { ...plan.data, runtime: snapshot.data }
+  }
+
+  function assertSettingsScope(state: Awaited<ReturnType<typeof operatorState>>, action: SettingsAction, sections: readonly SettingsSection[]) {
+    requireCondition(sections.length && sections.every((section) => has(state.permissions, { action, section })), 'access_denied')
+  }
+
+  function newPublication(current: PublishedSnapshot, policies: RuntimePolicies, reuse?: PublishedSnapshot,
+    freshSettings = false) {
+    requireCondition(publication, 'unavailable')
+    const version = current.source.publication.version + 1
+    return publication.candidate(policies, {
+      kind: 'published', publication: { id: randomUUID(), version },
+      settings: freshSettings || !reuse ? { id: randomUUID(), version } : reuse.source.settings,
+      catalog: reuse?.source.catalog ?? current.source.catalog,
+    })
+  }
+
+  async function commitSettings(tx: Tx, actor: Actor, action: 'settings.publish' | 'settings.rollback',
+    request: { requestId: string; reason: string; digest: string }, sections: readonly SettingsSection[],
+    current: PublishedSnapshot, next: PublishedSnapshot, validation: RuntimeContext) {
+    requireCondition(publication, 'unavailable')
+    const requiresPrivacy = sections.includes('privacy') && next.policies.privacy !== undefined
+    readRuntime(current, validation)
+    readRuntime(next, validation)
+    requireCondition(!requiresPrivacy || readRuntime(next, validation).privacy !== undefined, 'unavailable')
+    const receipt = await audit(tx, { actorId: actor.accountId, actionKind: action, targetId: next.source.publication.id,
+      requestId: request.requestId, requestDigest: request.digest, reason: request.reason,
+      changeSummary: summarize(sections, next.policies, current.policies),
+    })
+    await publication.write(tx, next, current, actor.accountId, receipt.auditId)
+    readRuntime(current, validation)
+    readRuntime(next, validation)
+    requireCondition(!requiresPrivacy || readRuntime(next, validation).privacy !== undefined, 'unavailable')
+    return receipt
+  }
+
+  function applyPolicy(actor: Actor, proposal: unknown, legacy?: {
+    expected: BaseReference
+    usedRoleIds: (tx: Tx) => Promise<ReadonlySet<string>>
+    commit: (tx: Tx, policy: GovernancePolicy, receipt: { auditId: string; targetId: string }) => Promise<void>
+  }) {
+    return transact(actor, true, async (tx) => {
+      const state = await operatorState(tx, actor, true)
+      const published = state.published
+      const action = 'governance.policy.change'
+      requireCondition(isFounder(state.policy, state.members, actor.accountId) && has(state.permissions, { action }), 'access_denied')
+      const authored = published ? publishGovernanceInput.safeParse(proposal) : undefined
+      if (published) requireCondition(authored?.success, 'invalid_request')
+      const input = authored?.success ? {
+        requestId: authored.data.requestId, reason: authored.data.reason, targetId: randomUUID(),
+        policy: { ...authored.data.policy, version: randomUUID(), environment },
+      } : proposal
+      const parsed = policyActivationInput.safeParse(input)
+      requireCondition(parsed.success && parsed.data.policy.environment === environment, 'invalid_request')
+      const { policy: next, reason, requestId, targetId } = parsed.data
+      const expected = authored?.success ? authored.data.expectedActivePublication : legacy?.expected
+      const digest = authored?.success ?
+        fingerprint(canonicalJSON({ expected, reason, policy: { ...next, version: undefined } })) :
+        fingerprint({ expected, targetId, policy: next, reason })
+      const previousReceipt = await replay(tx, actor.accountId, action, requestId, digest)
+      if (previousReceipt) return previousReceipt
+      requireCondition(canonicalJSON(baseReference(state.runtime)) === canonicalJSON(expected), 'conflict')
+      requireCondition(next.version !== state.policy.version, 'invalid_request')
+      if (published) requireCondition(canonicalJSON({ ...next, version: undefined }) !==
+        canonicalJSON({ ...state.policy, version: undefined }), 'invalid_request')
+      const historical = published ? await publication!.usedRoleIds(tx) : await legacy!.usedRoleIds(tx)
+      for (const role of next.roles) {
+        const previousRole = state.policy.roles.find(({ id }) => id === role.id)
+        requireCondition(previousRole ? role.kind === previousRole.kind : !historical.has(role.id), 'conflict')
+        const priorDelegation = previousRole ? delegatedPermissions(state.policy, [previousRole]) : []
+        requireCondition(delegatedPermissions(next, [role]).every((permission) => has(priorDelegation, permission) ||
+          has(state.permissions, permission)), 'access_denied')
+      }
+      requireCondition(state.members.every((row) => next.roles.some((role) => role.id === row.roleId && role.kind === row.roleKind)), 'conflict')
+      const nextActorRoles = rolesFor(next, state.members, actor.accountId)
+      requireCondition(nextActorRoles.flatMap(({ permissions }) => permissions)
+        .every((permission) => has(state.permissions, permission)), 'access_denied')
+      const previousDelegation = delegatedPermissions(state.policy, state.roles)
+      requireCondition(delegatedPermissions(next, nextActorRoles)
+        .every((permission) => has(previousDelegation, permission)), 'access_denied')
+      const addedOwnerRoles = next.ownerRoles.filter((id) => !state.policy.ownerRoles.includes(id))
+      requireCondition(addedOwnerRoles.every((id) => !state.roles.some((role) => role.id === id) &&
+        has(state.permissions, { action: 'governance.role.grant', role: id })), 'access_denied')
+      requireCondition(state.current.has(state.currentOwner.accountId) &&
+        ownerRoles(next, state.members, state.currentOwner.accountId).length &&
+        [...state.current].some((id) => isAdministrator(next, state.members, id)), 'conflict')
+      ensureTime(actor)
+      const activation = published && newPublication(published, { ...published.policies, governance: next })
+      if (activation) readRuntime(activation, state.runtimeValidation)
+      const receipt = await audit(tx, { actorId: actor.accountId, actionKind: action,
+        targetId: activation?.source.publication.id ?? targetId, requestId, reason, requestDigest: digest,
+        changeSummary: { priorPolicyVersion: state.policy.version, policyVersion: next.version },
+      })
+      if (activation && published) {
+        await publication!.write(tx, activation, published, actor.accountId, receipt.auditId)
+        readRuntime(activation, state.runtimeValidation)
+      } else {
+        await legacy!.commit(tx, next, receipt)
+      }
+      return receipt
+    })
+  }
+
+  return {
+    environment,
+    issuer,
+    checkReadiness: () => checkDatabaseRole(db, 'runtime'),
+
+    readPublishedRuntime: publication?.read,
+
+    bootstrap(context: IdentityContext, input: unknown, adapter?: BootstrapAdapter) {
+      return transact(context, true, async (tx) => {
+        await checkDatabaseRole(tx, 'bootstrap')
+        const plan = parsePlan(input)
+        const stored = await publication?.approval(tx, plan.requestId)
+        const checked = publication ? publicationBootstrapApprovalSchema.safeParse(stored && {
+          kind: 'local-publication', approverId: stored.approverId, reference: stored.reference, executor: stored.executor,
+          expiresAtMs: stored.expiresAt.getTime(), current: !stored.revokedAt, plan: stored.plan,
+        }) : bootstrapApprovalSchema.safeParse(await adapter?.approval(tx, plan.requestId))
+        requireCondition(checked.success && checked.data.current && checked.data.expiresAtMs > Date.now(), 'access_denied')
+        const approval = checked.data
+        const approved = parsePlan(approval.plan)
+        const digest = fingerprint(publication ? canonicalJSON(plan) : plan)
+        requireCondition(fingerprint(publication ? canonicalJSON(approved) : approved) === digest, 'access_denied')
+        const requestDigest = fingerprint({ digest, approval: approval.reference, executor: approval.executor })
+        const people = await activeAccounts(tx, [approval.approverId, plan.ownerId, ...plan.grants.map(({ accountId }) => accountId)])
+        requireCondition(people.has(approval.approverId), 'access_denied')
+        const previous = await replay(tx, approval.approverId, 'bootstrap', plan.requestId, requestDigest)
+        if (previous && !publication) return previous
+        if (previous) requireCondition(stored?.consumedAuditId === previous.auditId, 'unavailable')
+        else {
+          requireCondition(!stored?.consumedAuditId, 'unavailable')
+          const [anyAudit] = await tx.select({ id: operatorActions.id }).from(operatorActions)
+            .where(eq(operatorActions.environment, environment)).limit(1)
+          const [anyAssignment] = await tx.select({ id: assignments.id }).from(assignments)
+            .where(eq(assignments.environment, environment)).limit(1)
+          requireCondition(!anyAudit && !anyAssignment && !await owner(tx) &&
+            (publication ? await publication.isEmpty(tx) : await adapter?.currentPublication(tx) === null), 'conflict')
+        }
+        const policy = plan.runtime.policies.governance!
+        const rows: (typeof assignments.$inferInsert)[] = []
+        for (const grant of plan.grants) {
+          const role = policy.roles.find(({ id }) => id === grant.roleId)
+          requireCondition(people.has(grant.accountId) && role, 'not_found')
+          if (role.kind === 'founder') {
+            requireCondition(grant.founderEvidence && grant.founderEvidence ===
+              await currentFounderEvidence(tx, grant.accountId), 'access_denied')
+          } else requireCondition(!grant.founderEvidence, 'invalid_request')
+          rows.push({ environment, accountId: grant.accountId, roleId: role.id, roleKind: role.kind, grantedBy: approval.approverId })
+        }
+        const initialOwner = rows.some((row) => row.accountId === plan.ownerId && policy.ownerRoles.includes(row.roleId))
+        const administrators = new Set(policy.roles.filter(({ permissions }) =>
+          has(permissions, { action: 'governance.policy.change' })).map(({ id }) => id))
+        const administrator = rows.some((row) => row.roleKind === 'founder' &&
+          rows.some((other) => other.accountId === row.accountId && administrators.has(other.roleId)))
+        requireCondition(initialOwner && administrator, 'conflict')
+        ensureTime(context)
+        requireCondition(approval.expiresAtMs > Date.now(), 'access_denied')
+        if (previous) {
+          const current = await publication!.current(tx)
+          readRuntime(current, await publication!.context(tx, current.policies.identity?.qualification))
+          return previous
+        }
+        const initial = publication?.candidate(plan.runtime.policies, {
+          kind: 'published', publication: { id: randomUUID(), version: 1 }, settings: { id: randomUUID(), version: 1 },
+          catalog: { id: randomUUID(), version: 1 },
+        })
+        const eligibility = initial && await publication!.context(tx,
+          initial.policies.identity?.qualification,
+          initial.policies.privacy ? privacyQualificationId : undefined)
+        if (initial && eligibility) {
+          const projection = readRuntime(initial, eligibility)
+          requireCondition(!initial.policies.privacy || projection.privacy !== undefined, 'unavailable')
+        }
+
+        const granted = await tx.insert(assignments).values(rows).returning()
+        requireCondition(granted.length === rows.length, 'unavailable')
+        const [designation] = await tx.insert(designations).values({ environment, accountId: plan.ownerId, version: 1 })
+          .returning({ version: designations.version })
+        requireCondition(designation, 'unavailable')
+        const receipt = await audit(tx, { actorId: approval.approverId, actionKind: 'bootstrap', targetId: plan.ownerId,
+          requestId: plan.requestId, requestDigest,
+          reason: plan.reason, changeSummary: { ...(initial ? summarize(
+            [...settingsSections.filter((section) => initial.policies[section] !== undefined), 'governance'], initial.policies,
+          ) : {}), deploymentId, approval: approval.reference, executor: approval.executor,
+            policyVersion: policy.version, designationVersion: 1, assignments: granted.map(({ id, accountId, roleId }) => ({
+              id, accountId, roleId, founderEvidence: plan.grants.find((grant) =>
+                grant.accountId === accountId && grant.roleId === roleId)?.founderEvidence,
+            })) },
+        })
+        if (initial && eligibility) {
+          await publication!.write(tx, initial, null, approval.approverId, receipt.auditId)
+          for (const grant of plan.grants) {
+            if (grant.founderEvidence) requireCondition(grant.founderEvidence ===
+              await currentFounderEvidence(tx, grant.accountId), 'access_denied')
+          }
+          await publication!.consume(tx, plan.requestId, receipt.auditId)
+          requireCondition(!initial.policies.privacy || readRuntime(initial, eligibility).privacy !== undefined, 'unavailable')
+        } else {
+          requireCondition(adapter, 'unavailable')
+          await adapter.activate(tx, plan.runtime)
+        }
+        return receipt
+      })
+    },
+
+    grant(actor: Actor, input: unknown) {
+      return transact(actor, true, async (tx) => {
+        const plan = grantInput.safeParse(input)
+        requireCondition(plan.success, 'invalid_request')
+        const { accountId, roleId, requestId, reason, expectedPolicy } = plan.data
+        const state = await operatorState(tx, actor, true, [accountId])
+        const action = 'governance.role.grant'
+        requireCondition(accountId !== actor.accountId && has(state.permissions, { action, role: roleId }), 'access_denied')
+        const role = state.policy.roles.find(({ id }) => id === roleId)
+        requireCondition(role && state.current.has(accountId), 'not_found')
+        // A delegate cannot be given a permission or delegation scope the grantor lacks.
+        requireCondition(delegatedPermissions(state.policy, [role]).every((permission) =>
+          has(state.permissions, permission)), 'access_denied')
+        let founderEvidence: string | undefined
+        if (role.kind === 'founder') {
+          const evidence = roleIdSchema.safeParse(await currentFounderEvidence(tx, accountId))
+          requireCondition(state.roles.some(({ kind }) => kind === 'founder') && evidence.success, 'access_denied')
+          founderEvidence = evidence.data
+        }
+        const digest = fingerprint(plan.data)
+        const previous = await replay(tx, actor.accountId, action, requestId, digest)
+        if (previous) return previous
+        requireCondition(expectedPolicy === state.policy.version && !state.members.some((row) =>
+          row.accountId === accountId && row.roleId === roleId), 'conflict')
+        ensureTime(actor)
+        const [row] = await tx.insert(assignments).values({ environment, accountId, roleId, roleKind: role.kind,
+          grantedBy: actor.accountId }).returning()
+        return audit(tx, { actorId: actor.accountId, actionKind: action, targetId: row.id, requestId, reason, requestDigest: digest,
+          changeSummary: { accountId, roleId, policyVersion: state.policy.version, founderEvidence } })
+      })
+    },
+
+    revoke(actor: Actor, input: unknown) {
+      return transact(actor, true, async (tx) => {
+        const plan = revokeInput.safeParse(input)
+        requireCondition(plan.success, 'invalid_request')
+        const { assignmentId, requestId, reason, expectedPolicy } = plan.data
+        const state = await operatorState(tx, actor, true)
+        const action = 'governance.role.revoke'
+        requireCondition(state.permissions.some((permission) => permission.action === action), 'access_denied')
+        const [row] = await tx.select().from(assignments).where(and(eq(assignments.environment, environment), eq(assignments.id, assignmentId)))
+        requireCondition(row && has(state.permissions, { action, role: row.roleId }), 'not_found')
+        const digest = fingerprint(plan.data)
+        const previous = await replay(tx, actor.accountId, action, requestId, digest)
+        if (previous) return previous
+        requireCondition(expectedPolicy === state.policy.version && !row.revokedAt, 'conflict')
+        enforceGovernanceContinuity(state, state.members.filter(({ id }) => id !== assignmentId))
+        ensureTime(actor)
+        await tx.update(assignments).set({ revokedAt: new Date(), revokedBy: actor.accountId })
+          .where(and(eq(assignments.environment, environment), eq(assignments.id, assignmentId), isNull(assignments.revokedAt)))
+        return audit(tx, { actorId: actor.accountId, actionKind: action, targetId: assignmentId, requestId, reason, requestDigest: digest,
+          changeSummary: { accountId: row.accountId, roleId: row.roleId, policyVersion: state.policy.version } })
+      })
+    },
+
+    transfer(actor: Actor, input: unknown) {
+      return transact(actor, true, async (tx) => {
+        const plan = transferInput.safeParse(input)
+        requireCondition(plan.success, 'invalid_request')
+        const { accountId, expectedDesignation, requestId, reason, expectedPolicy } = plan.data
+        const state = await operatorState(tx, actor, true, [accountId])
+        const action = 'governance.owner.transfer'
+        requireCondition(state.roles.some(({ kind }) => kind === 'founder') && has(state.permissions, { action }), 'access_denied')
+        requireCondition(state.current.has(accountId) && ownerRoles(state.policy, state.members, accountId).some(({ id }) =>
+          has(state.permissions, { action: 'governance.role.grant', role: id })), 'not_found')
+        const digest = fingerprint(plan.data)
+        const previous = await replay(tx, actor.accountId, action, requestId, digest)
+        if (previous) return previous
+        const current = state.currentOwner
+        requireCondition(expectedPolicy === state.policy.version && current.version === expectedDesignation, 'conflict')
+        if (current.accountId === accountId) return { status: 'unchanged' as const }
+        ensureTime(actor)
+        const version = current.version + 1
+        await tx.update(designations).set({ accountId, version, assignedAt: new Date() })
+          .where(and(eq(designations.environment, environment), eq(designations.version, current.version)))
+        return audit(tx, { actorId: actor.accountId, actionKind: action, targetId: accountId, requestId, reason, requestDigest: digest,
+          changeSummary: { outgoingId: current.accountId, incomingId: accountId, priorDesignationVersion: current.version,
+            designationVersion: version, policyVersion: state.policy.version } })
+      })
+    },
+
+    governanceHistory(actor: Actor) {
+      return transact(actor, false, async (tx) => {
+        const state = await operatorState(tx, actor)
+        requireCondition(has(state.permissions, { action: 'governance.history.read' }), 'access_denied')
+        return tx.select({ id: operatorActions.id, actorId: operatorActions.actorId, action: operatorActions.actionKind,
+          targetId: operatorActions.targetId, requestId: operatorActions.requestId, reason: operatorActions.reason,
+          summary: operatorActions.changeSummary, occurredAt: operatorActions.occurredAt,
+        }).from(operatorActions).where(and(eq(operatorActions.environment, environment),
+          sql`${operatorActions.actionKind} in ('bootstrap', 'governance.role.grant', 'governance.role.revoke',
+            'governance.owner.transfer', 'governance.policy.change')`))
+          .orderBy(desc(operatorActions.occurredAt), desc(operatorActions.id)).limit(100)
+      })
+    },
+
+    validateSettings(actor: Actor, json: string) {
+      return transact(actor, false, async (tx) => {
+        const state = await operatorState(tx, actor)
+        const action = 'settings.validate'
+        requireCondition(state.permissions.some((permission) => permission.action === action), 'access_denied')
+        const sections = draftSections(json)
+        requireCondition(sections, 'invalid_request')
+        assertSettingsScope(state, action, sections)
+        const validation = publication ? await publication.context(tx,
+          state.runtime.policies.identity?.qualification, draftQualification(json), privacyQualificationId)
+          : state.runtimeValidation
+        const result = validateDraft(json, { base: state.runtime, runtime: validation, allowedSections: sections })
+        if (result.status !== 'valid') return result
+        return { status: result.status, base: result.base, effects: result.effects }
+      })
+    },
+
+    publishSettings(actor: Actor, input: unknown) {
+      return transact(actor, true, async (tx) => {
+        const state = await operatorState(tx, actor)
+        requireCondition(publication && state.published, 'unavailable')
+        const action = 'settings.publish'
+        requireCondition(state.permissions.some((permission) => permission.action === action), 'access_denied')
+        const parsed = publishSettingsInput.safeParse(input)
+        requireCondition(parsed.success, 'invalid_request')
+        const { requestId, proposal } = parsed.data
+        const { expectedActivePublication, reason } = proposal
+        requireCondition(expectedActivePublication?.kind === 'published', 'invalid_request')
+        const sections = proposal.changes.map(({ section }) => section)
+        assertSettingsScope(state, action, sections)
+        const changes = [...proposal.changes].sort((a, b) => a.section.localeCompare(b.section))
+        const digest = fingerprint(canonicalJSON({ ...proposal, changes }))
+        const previous = await replay(tx, actor.accountId, action, requestId, digest)
+        if (previous) return previous
+        const json = JSON.stringify(proposal)
+        const validation = await publication.context(tx, state.runtime.policies.identity?.qualification,
+          draftQualification(json), privacyQualificationId)
+        const result = validateDraft(json, { base: state.runtime, runtime: validation, allowedSections: sections })
+        requireCondition(result.status === 'valid', result.status === 'stale' ? 'conflict' :
+          result.status === 'unavailable' ? 'unavailable' : 'invalid_request')
+        const next = newPublication(state.published,
+          versionDraftPolicies(result.candidate, state.runtime.policies, result.effects, randomUUID()))
+        return commitSettings(tx, actor, action, { requestId, reason, digest },
+          result.effects.map(({ section }) => section), state.published, next, validation)
+      })
+    },
+
+    rollbackSettings(actor: Actor, input: unknown) {
+      return transact(actor, true, async (tx) => {
+        const state = await operatorState(tx, actor)
+        requireCondition(publication && state.published, 'unavailable')
+        const action = 'settings.rollback'
+        requireCondition(state.permissions.some((permission) => permission.action === action), 'access_denied')
+        const parsed = rollbackSettingsInput.safeParse(input)
+        requireCondition(parsed.success, 'invalid_request')
+        const { requestId, reason, expectedActivePublication, target } = parsed.data
+        const next = await publication.load(tx, target)
+        requireCondition(next, 'not_found')
+        requireCondition(canonicalJSON(next.policies.governance) === canonicalJSON(state.policy) &&
+          next.source.catalog.id === state.published.source.catalog.id, 'access_denied')
+        const previous = await findRequest(tx, actor.accountId, action, requestId)
+        const digest = fingerprint(canonicalJSON({ reason, expectedActivePublication, target }))
+        if (previous) {
+          const summary = publicationDiff.parse(previous.changeSummary)
+          const sections = summary.sections.filter((section) => section !== 'governance')
+          assertSettingsScope(state, action, sections)
+          requireCondition(previous.requestDigest === digest, 'conflict')
+          return { auditId: previous.id, targetId: previous.targetId }
+        }
+        const sections = settingsSections.filter((section) =>
+          canonicalJSON(next.policies[section]) !== canonicalJSON(state.runtime.policies[section]))
+        if (sections.length) assertSettingsScope(state, action, sections)
+        requireCondition(canonicalJSON(baseReference(state.runtime)) === canonicalJSON(expectedActivePublication), 'conflict')
+        requireCondition(sections.length, 'invalid_request')
+        const validation = await publication.context(tx, state.runtime.policies.identity?.qualification,
+          next.policies.identity?.qualification, privacyQualificationId)
+        let policies = next.policies
+        if (sections.includes('privacy') && next.policies.privacy) {
+          if (!readRuntime(next, validation).privacy) throw new GovernanceError('unavailable')
+          policies = { ...next.policies, privacy: { ...next.policies.privacy, version: randomUUID() } }
+        }
+        return commitSettings(tx, actor, action, { requestId, reason, digest }, sections, state.published,
+          newPublication(state.published, policies, next,
+            sections.includes('privacy') && next.policies.privacy !== undefined), validation)
+      })
+    },
+
+    publicationHistory(actor: Actor, input: unknown) {
+      return transact(actor, false, async (tx) => {
+        requireCondition(publication, 'unavailable')
+        const state = await operatorState(tx, actor)
+        const parsed = settingsHistoryInput.safeParse(input)
+        requireCondition(parsed.success, 'invalid_request')
+        assertSettingsScope(state, 'settings.history.read', parsed.data.sections)
+        const entries = await publication.history(tx, parsed.data.sections)
+        return entries.map(({ changes, occurredAt, ...entry }) =>
+          ({ ...entry, occurredAt: occurredAt.toISOString(), changes: publicationDiff.parse(changes) }))
+      })
+    },
+
+    settingsHistory<T>(actor: Actor, sections: readonly SettingsSection[],
+      load: (tx: Tx, allowed: readonly SettingsSection[]) => Promise<readonly { sections: readonly SettingsSection[]; projection: T }[]>) {
+      return transact(actor, false, async (tx) => {
+        requireCondition(!publication, 'unavailable')
+        assertSettingsScope(await operatorState(tx, actor), 'settings.history.read', sections)
+        const entries = await load(tx, sections)
+        return entries.filter((entry) => entry.sections.length && entry.sections.every((section) => sections.includes(section)))
+          .map(({ projection }) => projection)
+      })
+    },
+
+    settingsWrite<T>(actor: Actor, action: 'settings.publish' | 'settings.rollback', expected: BaseReference,
+      loadTarget: (tx: Tx) => Promise<unknown>, commit: (tx: Tx, target: RuntimeSnapshot) => Promise<T>) {
+      return transact(actor, true, async (tx) => {
+        const state = await operatorState(tx, actor)
+        requireCondition(!publication && (action === 'settings.publish' || action === 'settings.rollback'), 'invalid_request')
+        requireCondition(state.permissions.some((permission) => permission.action === action), 'access_denied')
+        const next = decodeRuntime(await loadTarget(tx))
+        requireCondition(next.success && next.data.environment === environment && next.data.source.kind === 'fixture', 'not_found')
+        requireCondition(JSON.stringify(next.data.policies.governance) === JSON.stringify(state.policy), 'access_denied')
+        const sections = settingsSections.filter((section) =>
+          JSON.stringify(next.data.policies[section]) !== JSON.stringify(state.runtime.policies[section]))
+        assertSettingsScope(state, action, sections)
+        requireCondition(JSON.stringify(baseReference(state.runtime)) === JSON.stringify(expected), 'conflict')
+        readRuntime(next.data, runtimeContext)
+        ensureTime(actor)
+        return commit(tx, next.data)
+      })
+    },
+
+    policyWrite(actor: Actor, expected: BaseReference, proposal: unknown,
+      usedRoleIds: (tx: Tx) => Promise<ReadonlySet<string>>,
+      commit: (tx: Tx, policy: GovernancePolicy, receipt: { auditId: string; targetId: string }) => Promise<void>) {
+      requireCondition(!publication, 'unavailable')
+      return applyPolicy(actor, proposal, { expected, usedRoleIds, commit })
+    },
+
+    publishGovernance(actor: Actor, input: unknown) {
+      requireCondition(publication, 'unavailable')
+      return applyPolicy(actor, input)
+    },
+
+
+    withCurrentOwner<T>(actor: Actor, expectedDesignation: number, commit: (tx: Tx) => Promise<T>) {
+      return transact(actor, true, async (tx) => {
+        const state = await operatorState(tx, actor, true)
+        requireCondition(state.currentOwner.accountId === actor.accountId &&
+          ownerRoles(state.policy, state.members, actor.accountId).length, 'access_denied')
+        requireCondition(state.currentOwner.version === expectedDesignation, 'conflict')
+        ensureTime(actor)
+        return commit(tx)
+      })
+    },
+  }
+}

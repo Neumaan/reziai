@@ -1,0 +1,26 @@
+{
+  "name": "@resume-studio/config",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./deployment": "./src/deployment.ts",
+    "./presentation": "./src/presentation.ts",
+    "./routes": "./src/routes.ts",
+    "./auth-policy": "./src/auth-policy.ts",
+    "./auth-presentation": "./src/auth-presentation.ts",
+    "./auth-fixture": "./src/auth-fixture.ts",
+    "./runtime": "./src/runtime.ts",
+    "./projection": "./src/projection.ts",
+    "./draft": "./src/draft.ts",
+    "./governance": "./src/governance.ts",
+    "./privacy-policy": "./src/privacy-policy.ts",
+    "./privacy": "./src/privacy.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  }
+}

@@ -1,0 +1,14 @@
+packages:
+  - apps/*
+  - apps/web/prototype
+  - packages/*
+
+onlyBuiltDependencies:
+  - esbuild
+  - sharp
+  - workerd
+
+# SVGO and its selector engine still resolve the affected selector parser.
+overrides:
+  css-what@7.0.0: 8.1.0
+  '@esbuild-kit/core-utils>esbuild': 0.28.2

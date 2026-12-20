@@ -1,0 +1,11 @@
+{
+  "name": "@resume-studio/ui",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./theme.css": "./theme.css"
+  },
+  "dependencies": {
+    "tailwindcss": "4.3.5"
+  }
+}

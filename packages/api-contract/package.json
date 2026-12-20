@@ -1,0 +1,19 @@
+{
+  "name": "@resume-studio/api-contract",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./auth": "./src/auth.ts",
+    "./auth-routes": "./src/auth-routes.ts",
+    "./governance": "./src/governance.ts",
+    "./privacy": "./src/privacy.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@orpc/contract": "1.17.4",
+    "@resume-studio/config": "workspace:*",
+    "zod": "4.6.7"
+  }
+}
