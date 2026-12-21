@@ -4,6 +4,10 @@ import { identityPolicyMatchesDeployment, storedIdentityPolicySchema } from './a
 import { capabilityRegistry, orderCapabilities } from './capabilities.ts'
 import type { CapabilityId, PolicySection } from './capabilities.ts'
 import { deploymentEnvironment } from './deployment.ts'
+import {
+  eligibilityPolicySchema, eligibilityQualificationSchema, eligibilityStatementDigest, localEligibilityQualification,
+} from './eligibility-policy.ts'
+import type { EligibilityMarket, EligibilityPolicy, EligibilityQualification } from './eligibility-policy.ts'
 import { governancePolicySchema } from './governance.ts'
 import { foundationPresentation, presentationSchema } from './presentation.ts'
 import { privacyPolicySchema } from './privacy-policy.ts'
@@ -22,6 +26,7 @@ const policiesSchema = z.strictObject({
   presentation: presentationSchema,
   identity: z.strictObject({ policy: storedIdentityPolicySchema, qualification: componentVersion }).optional(),
   privacy: privacyPolicySchema.optional(),
+  eligibility: eligibilityPolicySchema.optional(),
 })
 export type RuntimePolicies = z.output<typeof policiesSchema>
 
@@ -42,6 +47,9 @@ const snapshotV1 = z.strictObject({
 ).refine(
   (snapshot) => !snapshot.policies.privacy || snapshot.policies.privacy.environment === snapshot.environment,
   { path: ['policies', 'privacy'], message: 'Privacy environment mismatch' },
+).refine(
+  (snapshot) => !snapshot.policies.eligibility || snapshot.policies.eligibility.environment === snapshot.environment,
+  { path: ['policies', 'eligibility'], message: 'Eligibility environment mismatch' },
 )
 export type RuntimeSnapshot = z.output<typeof snapshotV1>
 export type RuntimeEnvironment = RuntimeSnapshot['environment']
@@ -50,13 +58,14 @@ export function decodeRuntime(input: unknown) {
   return snapshotV1.safeParse(input)
 }
 
-// Read-only decoding isolates the optional privacy section so a missing or malformed privacy
-// policy can never prevent identity verification, session reads or consent withdrawal.
+// Read-only decoding isolates optional privacy and eligibility sections so missing or malformed policy
+// can never prevent identity verification, session reads, consent withdrawal or eligibility revocation.
 const readPoliciesSchema = z.strictObject({
   governance: governancePolicySchema.optional(),
   presentation: presentationSchema,
   identity: z.strictObject({ policy: storedIdentityPolicySchema, qualification: componentVersion }).optional(),
   privacy: z.unknown().optional(),
+  eligibility: z.unknown().optional(),
 })
 const readSnapshotV1 = z.strictObject({
   environment: deploymentEnvironment,
@@ -77,15 +86,20 @@ const readSnapshotV1 = z.strictObject({
 export function decodeRuntimeForRead(input: unknown) {
   const core = readSnapshotV1.safeParse(input)
   if (!core.success) return core
-  const { privacy: raw, ...policies } = core.data.policies
+  const { privacy: rawPrivacy, eligibility: rawEligibility, ...policies } = core.data.policies
   let privacy: PrivacyPolicy | undefined
-  if (raw !== undefined) {
-    const parsed = privacyPolicySchema.safeParse(raw)
+  if (rawPrivacy !== undefined) {
+    const parsed = privacyPolicySchema.safeParse(rawPrivacy)
     if (parsed.success && parsed.data.environment === core.data.environment) privacy = parsed.data
+  }
+  let eligibility: EligibilityPolicy | undefined
+  if (rawEligibility !== undefined) {
+    const parsed = eligibilityPolicySchema.safeParse(rawEligibility)
+    if (parsed.success && parsed.data.environment === core.data.environment) eligibility = parsed.data
   }
   const data: RuntimeSnapshot = {
     ...core.data,
-    policies: { ...policies, ...(privacy ? { privacy } : {}) },
+    policies: { ...policies, ...(privacy ? { privacy } : {}), ...(eligibility ? { eligibility } : {}) },
   }
   return { success: true as const, data }
 }
@@ -144,12 +158,14 @@ export const localPrivacyQualification = z.strictObject({
   source: z.literal('local-publication'),
 })
 
+export { eligibilityQualificationSchema, localEligibilityQualification }
 export type RuntimeContext = {
   environment: RuntimeEnvironment
   supportedCapabilities: readonly CapabilityId[]
   identityDeployment?: VerificationDeployment
   qualifications?: readonly VerificationQualification[]
   privacyQualifications?: readonly PrivacyQualification[]
+  eligibilityQualifications?: readonly EligibilityQualification[]
   nowMs?: number
 }
 
@@ -173,7 +189,7 @@ export function verificationRuntimeContext(deployment: VerificationDeployment): 
   return {
     environment,
     supportedCapabilities: [
-      'public.presentation', 'identity.session', 'identity.restricted-enrollment', 'privacy.controls',
+      'public.presentation', 'identity.session', 'identity.restricted-enrollment', 'privacy.controls', 'eligibility.adult-market',
     ],
     identityDeployment: { environment, issuer, providerMaxSessionAgeMs, providerActivityQualified, providerTokenLifetimeMs },
     qualifications: [{ environment, issuer, providerMaxSessionAgeMs, providerActivityQualified, providerTokenLifetimeMs,
@@ -222,6 +238,89 @@ function privacyEligibility(context: RuntimeContext, fixture: boolean): Eligibil
   }
 }
 
+function assessEligibilityMarket(
+  market: EligibilityMarket,
+  policy: EligibilityPolicy,
+  context: RuntimeContext,
+  fixture: boolean,
+): EligibilityCode | undefined {
+  const evidence = context.eligibilityQualifications?.find(({ id }) => id === market.qualification)
+  const parsed = eligibilityQualificationSchema.safeParse(evidence)
+  if (!parsed.success || parsed.data.source !== (fixture ? undefined : 'local-publication')) {
+    return 'qualification_missing'
+  }
+  const coverage = parsed.data.markets.find(({ code }) => code === market.code)
+  if (!coverage) return 'qualification_missing'
+  if (parsed.data.status !== 'current' ||
+      (parsed.data.expiresAtMs !== undefined && parsed.data.expiresAtMs <= (context.nowMs ?? Date.now()))) {
+    return 'qualification_stale'
+  }
+  if (parsed.data.environment !== context.environment ||
+      parsed.data.evidenceClass !== policy.evidenceClass ||
+      coverage.minimumAgeYears !== market.minimumAgeYears ||
+      coverage.statementVersion !== market.statement.version ||
+      coverage.statementDigest !== eligibilityStatementDigest(market.statement.text)) {
+    return 'deployment_mismatch'
+  }
+}
+
+export type EligibilityReadResult =
+  | { status: 'absent' }
+  | {
+      status: 'unavailable'
+      reason: EligibilityCode
+      sectionVersion?: string
+      unavailableMarkets: readonly { code: string; reason: EligibilityCode }[]
+    }
+  | {
+      status: 'available'
+      policy: EligibilityPolicy
+      sectionVersion: string
+      qualifiedMarkets: readonly EligibilityMarket[]
+      unavailableMarkets: readonly { code: string; reason: EligibilityCode }[]
+    }
+
+function evaluateEligibilitySection(
+  eligibility: EligibilityPolicy,
+  context: RuntimeContext,
+  fixture: boolean,
+  identityAvailable: boolean,
+): Exclude<EligibilityReadResult, { status: 'absent' }> {
+  if (!identityAvailable) {
+    return { status: 'unavailable', reason: 'dependency_unavailable', sectionVersion: eligibility.version, unavailableMarkets: [] }
+  }
+  if (!context.supportedCapabilities.includes('eligibility.adult-market') ||
+      (context.environment !== 'test' && context.environment !== 'development') ||
+      eligibility.environment !== context.environment) {
+    return { status: 'unavailable', reason: 'deployment_mismatch', sectionVersion: eligibility.version, unavailableMarkets: [] }
+  }
+  if (context.eligibilityQualifications === undefined) {
+    return { status: 'unavailable', reason: 'current_context_unavailable', sectionVersion: eligibility.version, unavailableMarkets: [] }
+  }
+  const qualifiedMarkets: EligibilityMarket[] = []
+  const unavailableMarkets: { code: string; reason: EligibilityCode }[] = []
+  for (const market of eligibility.markets) {
+    const code = assessEligibilityMarket(market, eligibility, context, fixture)
+    if (code) unavailableMarkets.push({ code: market.code, reason: code })
+    else qualifiedMarkets.push(market)
+  }
+  if (!qualifiedMarkets.length) {
+    return {
+      status: 'unavailable',
+      reason: unavailableMarkets[0]?.reason ?? 'qualification_missing',
+      sectionVersion: eligibility.version,
+      unavailableMarkets,
+    }
+  }
+  return {
+    status: 'available',
+    policy: { ...eligibility, markets: qualifiedMarkets },
+    sectionVersion: eligibility.version,
+    qualifiedMarkets,
+    unavailableMarkets,
+  }
+}
+
 export function assessCapabilities(policies: RuntimePolicies, context: RuntimeContext, fixture: boolean) {
   const available = new Set<CapabilityId>()
   const findings: EligibilityFinding[] = []
@@ -230,10 +329,28 @@ export function assessCapabilities(policies: RuntimePolicies, context: RuntimeCo
     'identity.session': Boolean(policies.identity),
     'identity.restricted-enrollment': policies.identity?.policy.enrollment === 'restricted-verification',
     'privacy.controls': Boolean(policies.privacy),
+    'eligibility.adult-market': Boolean(policies.eligibility),
   }
   for (const capability of deployedCapabilities) {
     if (!requested[capability]) continue
     const entry = capabilityRegistry[capability]
+    if (capability === 'eligibility.adult-market' && policies.eligibility) {
+      const evaluation = evaluateEligibilitySection(
+        policies.eligibility,
+        context,
+        fixture,
+        entry.dependencies.every((dependency) => available.has(dependency)),
+      )
+      if (evaluation.unavailableMarkets.length === 0 && evaluation.status === 'available') {
+        available.add(capability)
+      } else {
+        const codes = evaluation.unavailableMarkets.length
+          ? [...new Set(evaluation.unavailableMarkets.map(({ reason }) => reason))]
+          : [evaluation.status === 'unavailable' ? evaluation.reason : 'qualification_missing' as const]
+        for (const code of codes) findings.push({ code, capability, path: entry.policy })
+      }
+      continue
+    }
     let code: EligibilityCode | undefined
     if (entry.dependencies.some((dependency) => !available.has(dependency))) {
       code = 'dependency_unavailable'
@@ -250,9 +367,16 @@ export function assessCapabilities(policies: RuntimePolicies, context: RuntimeCo
   return { available, findings }
 }
 
-export function projectRuntime(policies: RuntimePolicies, available: ReadonlySet<CapabilityId>) {
+export function projectRuntime(policies: RuntimePolicies, available: ReadonlySet<CapabilityId>): {
+  presentation: ReturnType<typeof presentationSchema.parse>
+  governance?: RuntimePolicies['governance']
+  identity?: { policy: NonNullable<RuntimePolicies['identity']>['policy']; restrictedEnrollment: boolean }
+  privacy?: PrivacyPolicy
+  eligibility?: EligibilityPolicy
+} | undefined {
   const presentation = presentationSchema.safeParse(policies.presentation)
   if (!presentation.success) return undefined
+  const eligibility = policies.eligibility && available.has('eligibility.adult-market') ? policies.eligibility : undefined
   return {
     presentation: presentation.data,
     ...(policies.governance ? { governance: policies.governance } : {}),
@@ -261,7 +385,26 @@ export function projectRuntime(policies: RuntimePolicies, available: ReadonlySet
       restrictedEnrollment: available.has('identity.restricted-enrollment'),
     } : undefined,
     privacy: policies.privacy && available.has('privacy.controls') ? policies.privacy : undefined,
+    ...(eligibility ? { eligibility } : {}),
   }
+}
+
+export function assessEligibilityRead(input: unknown, context: RuntimeContext): EligibilityReadResult {
+  const core = readSnapshotV1.safeParse(input)
+  if (!core.success || core.data.environment !== context.environment ||
+      (core.data.source.kind === 'fixture' && context.environment === 'production')) {
+    return { status: 'unavailable', reason: 'current_context_unavailable', unavailableMarkets: [] }
+  }
+  const decoded = decodeRuntimeForRead(input)
+  if (!decoded.success) return { status: 'unavailable', reason: 'current_context_unavailable', unavailableMarkets: [] }
+  const { policies, source } = decoded.data
+  const { available, findings } = assessCapabilities(policies, context, source.kind === 'fixture')
+  if (findings.some(({ capability }) => capability !== 'privacy.controls' && capability !== 'eligibility.adult-market')) {
+    return { status: 'unavailable', reason: 'dependency_unavailable', unavailableMarkets: [] }
+  }
+  if (core.data.policies.eligibility === undefined) return { status: 'absent' }
+  if (!policies.eligibility) return { status: 'unavailable', reason: 'deployment_mismatch', unavailableMarkets: [] }
+  return evaluateEligibilitySection(policies.eligibility, context, source.kind === 'fixture', available.has('identity.session'))
 }
 
 export function readRuntime(input: unknown, context: RuntimeContext) {
@@ -272,12 +415,23 @@ export function readRuntime(input: unknown, context: RuntimeContext) {
   }
   const { policies, source } = decoded.data
   const { available, findings } = assessCapabilities(policies, context, source.kind === 'fixture')
-  // Privacy unavailability is isolated to the privacy projection; core identity, governance and
-  // presentation reads must stay available so authenticating a withdrawal never depends on privacy policy.
-  if (findings.some(({ capability }) => capability !== 'privacy.controls')) {
+  // Privacy and eligibility failures are isolated to their own projections so core identity,
+  // governance, presentation and consent/eligibility revocations stay available.
+  if (findings.some(({ capability }) => capability !== 'privacy.controls' && capability !== 'eligibility.adult-market')) {
     throw new Error('Runtime configuration unavailable')
   }
   const projected = projectRuntime(policies, available)
   if (!projected) throw new Error('Runtime configuration unavailable')
+  if (policies.eligibility) {
+    const eligibilityEvaluation = evaluateEligibilitySection(
+      policies.eligibility,
+      context,
+      source.kind === 'fixture',
+      available.has('identity.session'),
+    )
+    if (eligibilityEvaluation.status === 'available') {
+      return { ...projected, eligibility: eligibilityEvaluation.policy }
+    }
+  }
   return projected
 }

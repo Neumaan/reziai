@@ -5,6 +5,7 @@ import { capabilityRegistry, orderCapabilities } from '../src/capabilities.ts'
 test('orders dependencies before consumers and rejects cyclic or invalid declarations', () => {
   const ordered = orderCapabilities(capabilityRegistry)
   assert.ok(ordered.indexOf('identity.session') < ordered.indexOf('identity.restricted-enrollment'))
+  assert.ok(ordered.indexOf('identity.session') < ordered.indexOf('eligibility.adult-market'))
   assert.throws(() => orderCapabilities({
     ...capabilityRegistry,
     'identity.session': { dependencies: ['identity.restricted-enrollment'] },

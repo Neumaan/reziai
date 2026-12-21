@@ -2,6 +2,9 @@ import { z } from 'zod'
 import { identityDraftValuesSchema, storedIdentityPolicySchema } from './auth-policy.ts'
 import { capabilityIds, capabilityRegistry } from './capabilities.ts'
 import type { CapabilityId, PolicySection } from './capabilities.ts'
+import {
+  eligibilityDraftValuesSchema, eligibilityPolicySchema, sameEligibilityMarketContent, sameEligibilityPolicyContent, versionEligibilityPolicy,
+} from './eligibility-policy.ts'
 import { changeReason, governancePolicyDraft, operatorRequestBytes, settingsSections } from './governance.ts'
 import { brandSchema } from './presentation.ts'
 import { privacyDraftValuesSchema, privacyPolicySchema } from './privacy-policy.ts'
@@ -17,6 +20,7 @@ const proposalSchema = z.strictObject({
     z.strictObject({ section: z.literal('presentation'), values: z.unknown() }),
     z.strictObject({ section: z.literal('identity'), values: z.unknown(), qualification: componentVersion.optional() }),
     z.strictObject({ section: z.literal('privacy'), values: z.unknown() }),
+    z.strictObject({ section: z.literal('eligibility'), values: z.unknown() }),
   ]))),
 })
 
@@ -141,6 +145,21 @@ export function draftQualification(json: string) {
   return identity?.section === 'identity' ? identity.qualification : undefined
 }
 
+export function draftEligibilityQualifications(json: string) {
+  const { proposal } = parseDraft(json)
+  if (!proposal?.success) return []
+  const change = proposal.data.changes.find(({ section }) => section === 'eligibility')
+  if (!change || change.section !== 'eligibility' || !change.values || typeof change.values !== 'object') return []
+  const markets = (change.values as { markets?: unknown }).markets
+  if (!Array.isArray(markets)) return []
+  const ids = markets
+    .map((entry) => entry && typeof entry === 'object' ? (entry as { qualification?: unknown }).qualification : undefined)
+    .map((id) => componentVersion.safeParse(id))
+    .filter((parsed): parsed is { success: true; data: string } => parsed.success)
+    .map(({ data }) => data)
+  return [...new Set(ids)].sort()
+}
+
 export function validateDraft(json: string, context: DraftContext): DraftResult {
   const draft = parseDraft(json)
   if (!draft.proposal) return reject('invalid', [finding(draft.error, 'proposal')])
@@ -170,6 +189,7 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
   let presentation = current?.policies.presentation
   let identity = current?.policies.identity
   let privacy = current?.policies.privacy
+  let eligibility = current?.policies.eligibility
   const edited = new Set<PolicySection>()
   const issues: Finding[] = []
   for (const change of changes) {
@@ -206,7 +226,7 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
       const samePolicy = unchanged(identity?.policy, parsed.data)
       if (samePolicy && qualification === identity?.qualification) continue
       identity = { policy: samePolicy && identity ? identity.policy : parsed.data, qualification }
-    } else {
+    } else if (change.section === 'privacy') {
       const authored = privacyDraftValuesSchema.safeParse(change.values)
       if (!authored.success) {
         issues.push(...schemaFindings(authored.error.issues, 'privacy'))
@@ -221,6 +241,37 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
       }
       if (unchanged(privacy, parsed.data)) continue
       privacy = parsed.data
+    } else {
+      const authored = eligibilityDraftValuesSchema.safeParse(change.values)
+      if (!authored.success) {
+        issues.push(...schemaFindings(authored.error.issues, 'eligibility'))
+        continue
+      }
+      const currentMarkets = new Map((eligibility?.markets ?? []).map((market) => [market.code, market]))
+      const sharedUnchanged = eligibility !== undefined && eligibility.schemaVersion === 1 &&
+        eligibility.environment === environment &&
+        eligibility.evidenceClass === authored.data.evidenceClass &&
+        eligibility.defaultDecision === authored.data.defaultDecision
+      const parsed = eligibilityPolicySchema.safeParse({
+        schemaVersion: 1,
+        version: previewVersion,
+        environment,
+        evidenceClass: authored.data.evidenceClass,
+        defaultDecision: authored.data.defaultDecision,
+        markets: authored.data.markets.map((market) => {
+          const prior = sharedUnchanged ? currentMarkets.get(market.code) : undefined
+          return {
+            ...market,
+            policyVersion: prior && sameEligibilityMarketContent(prior, market) ? prior.policyVersion : previewVersion,
+          }
+        }),
+      })
+      if (!parsed.success) {
+        issues.push(...schemaFindings(parsed.error.issues, 'eligibility'))
+        continue
+      }
+      if (sameEligibilityPolicyContent(eligibility, parsed.data)) continue
+      eligibility = parsed.data
     }
     edited.add(change.section)
   }
@@ -229,8 +280,13 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
   if (!edited.size) return reject('invalid', [finding('no_change', 'changes')])
 
   const governance = current?.policies.governance
-  const candidate: RuntimePolicies = { presentation, ...(identity ? { identity } : {}), ...(governance ? { governance } : {}),
-    ...(privacy ? { privacy } : {}) }
+  const candidate: RuntimePolicies = {
+    presentation,
+    ...(identity ? { identity } : {}),
+    ...(governance ? { governance } : {}),
+    ...(privacy ? { privacy } : {}),
+    ...(eligibility ? { eligibility } : {}),
+  }
   const { available, findings } = assessCapabilities(candidate, context.runtime, current?.source.kind === 'fixture')
   if (findings.length) {
     return reject(findings.some(({ code }) => code === 'current_context_unavailable') ? 'unavailable' : 'invalid',
@@ -240,7 +296,7 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
   const projected = projectRuntime(candidate, available)
   if (!projected) return reject('invalid', [finding('projection_invalid', 'presentation')])
   const effects: Effect[] = []
-  for (const section of ['presentation', 'identity', 'privacy'] as const) {
+  for (const section of ['presentation', 'identity', 'privacy', 'eligibility'] as const) {
     if (!edited.has(section) || !projected[section]) continue
     const capabilities = capabilityIds.filter((id) => capabilityRegistry[id].policy === section &&
       (available.has(id) || (id === 'identity.restricted-enrollment' &&
@@ -250,8 +306,21 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
   return { status: 'valid', base: expected, effects, candidate }
 }
 
-export function versionDraftPolicies(candidate: RuntimePolicies, previous: RuntimePolicies, effects: readonly Effect[],
-  version: string): RuntimePolicies {
+function defaultMarketVersionAllocator(version: string) {
+  return (code: string) => {
+    const normalized = code.toLowerCase()
+    const prefix = version.slice(0, Math.max(1, 63 - normalized.length))
+    return `${prefix}-${normalized}`
+  }
+}
+
+export function versionDraftPolicies(
+  candidate: RuntimePolicies,
+  previous: RuntimePolicies,
+  effects: readonly Effect[],
+  version: string,
+  nextMarketVersion: (marketCode: string) => string = defaultMarketVersionAllocator(version),
+): RuntimePolicies {
   return {
     ...candidate,
     presentation: effects.some(({ section }) => section === 'presentation') ?
@@ -263,6 +332,10 @@ export function versionDraftPolicies(candidate: RuntimePolicies, previous: Runti
     ...(candidate.privacy && effects.some(({ section }) => section === 'privacy') &&
       !unchanged(previous.privacy, candidate.privacy) ? {
         privacy: { ...candidate.privacy, version },
+      } : {}),
+    ...(candidate.eligibility && effects.some(({ section }) => section === 'eligibility') &&
+      !sameEligibilityPolicyContent(previous.eligibility, candidate.eligibility) ? {
+        eligibility: versionEligibilityPolicy(candidate.eligibility, previous.eligibility, version, nextMarketVersion),
       } : {}),
   }
 }

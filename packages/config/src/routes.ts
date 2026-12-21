@@ -12,6 +12,8 @@ export const routes = Object.freeze({
   privacy: '/api/privacy',
   privacyConsent: '/api/privacy/consent',
   privacySettings: '/app/settings/privacy',
+  eligibility: '/api/eligibility',
+  eligibilityAttestation: '/api/eligibility/attestation',
 })
 
 function under(pathname: string, prefix: string) {

@@ -29,7 +29,7 @@ test('production feature modules read deployment settings through the startup ad
 test('browser entry points only import public policy and exclude the standalone prototype', () => {
   const browserSources = sourceFiles('apps/web/src')
   for (const file of browserSources) {
-    assert.doesNotMatch(readFileSync(file, 'utf8'), /(?:config\/(?:src\/)?(?:deployment|auth-policy|auth-fixture|runtime|draft|capabilities|governance)|@resume-studio\/(?:auth|db|rate-limit|api-contract\/(?:auth-routes|governance))|@clerk\/backend|cloudflare:workers|(?:\.\.\/)+.*\bprototype\b)/, file)
+    assert.doesNotMatch(readFileSync(file, 'utf8'), /(?:config\/(?:src\/)?(?:deployment|auth-policy|auth-fixture|runtime|draft|capabilities|governance|eligibility-policy)|@resume-studio\/(?:auth|db|rate-limit|api-contract\/(?:auth-routes|governance))|@clerk\/backend|cloudflare:workers|(?:\.\.\/)+.*\bprototype\b)/, file)
   }
   assert.doesNotMatch(readFileSync('apps/web/index.html', 'utf8'), /prototype/, 'apps/web/index.html')
   assert.doesNotMatch(readFileSync('apps/web/worker.ts', 'utf8'), /from ['"][^'"]*prototype/, 'apps/web/worker.ts')

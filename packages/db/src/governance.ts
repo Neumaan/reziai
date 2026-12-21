@@ -5,6 +5,7 @@ import {
   settingsSections, transferInput,
 } from '@resume-studio/config/governance'
 import type { GovernancePolicy, Permission, SettingsAction, SettingsSection } from '@resume-studio/config/governance'
+import { rollbackEligibilityPolicy, sameEligibilityPolicyContent } from '@resume-studio/config/eligibility-policy'
 import {
   draftQualification, draftSections, publicationDiff, publishGovernanceInput, publishSettingsInput, rollbackSettingsInput, settingsHistoryInput,
   validateDraft, versionDraftPolicies,
@@ -56,6 +57,7 @@ function componentVersions(policies?: RuntimePolicies) {
     identity: policies?.identity?.policy.version ?? null,
     governance: policies?.governance?.version ?? null,
     privacy: policies?.privacy?.version ?? null,
+    eligibility: policies?.eligibility?.version ?? null,
   }
 }
 
@@ -263,9 +265,12 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     current: PublishedSnapshot, next: PublishedSnapshot, validation: RuntimeContext) {
     requireCondition(publication, 'unavailable')
     const requiresPrivacy = sections.includes('privacy') && next.policies.privacy !== undefined
+    const requiresEligibility = sections.includes('eligibility') && next.policies.eligibility !== undefined
     readRuntime(current, validation)
     readRuntime(next, validation)
     requireCondition(!requiresPrivacy || readRuntime(next, validation).privacy !== undefined, 'unavailable')
+    requireCondition(!requiresEligibility || readRuntime(next, validation).eligibility?.markets.length ===
+      next.policies.eligibility?.markets.length, 'unavailable')
     const receipt = await audit(tx, { actorId: actor.accountId, actionKind: action, targetId: next.source.publication.id,
       requestId: request.requestId, requestDigest: request.digest, reason: request.reason,
       changeSummary: summarize(sections, next.policies, current.policies),
@@ -274,6 +279,8 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     readRuntime(current, validation)
     readRuntime(next, validation)
     requireCondition(!requiresPrivacy || readRuntime(next, validation).privacy !== undefined, 'unavailable')
+    requireCondition(!requiresEligibility || readRuntime(next, validation).eligibility?.markets.length ===
+      next.policies.eligibility?.markets.length, 'unavailable')
     return receipt
   }
 
@@ -583,7 +590,7 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         requireCondition(result.status === 'valid', result.status === 'stale' ? 'conflict' :
           result.status === 'unavailable' ? 'unavailable' : 'invalid_request')
         const next = newPublication(state.published,
-          versionDraftPolicies(result.candidate, state.runtime.policies, result.effects, randomUUID()))
+          versionDraftPolicies(result.candidate, state.runtime.policies, result.effects, randomUUID(), () => randomUUID()))
         return commitSettings(tx, actor, action, { requestId, reason, digest },
           result.effects.map(({ section }) => section), state.published, next, validation)
       })
@@ -611,8 +618,9 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
           requireCondition(previous.requestDigest === digest, 'conflict')
           return { auditId: previous.id, targetId: previous.targetId }
         }
-        const sections = settingsSections.filter((section) =>
-          canonicalJSON(next.policies[section]) !== canonicalJSON(state.runtime.policies[section]))
+        const sections = settingsSections.filter((section) => section === 'eligibility'
+          ? !sameEligibilityPolicyContent(next.policies.eligibility, state.runtime.policies.eligibility)
+          : canonicalJSON(next.policies[section]) !== canonicalJSON(state.runtime.policies[section]))
         if (sections.length) assertSettingsScope(state, action, sections)
         requireCondition(canonicalJSON(baseReference(state.runtime)) === canonicalJSON(expectedActivePublication), 'conflict')
         requireCondition(sections.length, 'invalid_request')
@@ -621,11 +629,37 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         let policies = next.policies
         if (sections.includes('privacy') && next.policies.privacy) {
           if (!readRuntime(next, validation).privacy) throw new GovernanceError('unavailable')
-          policies = { ...next.policies, privacy: { ...next.policies.privacy, version: randomUUID() } }
+          policies = { ...policies, privacy: { ...next.policies.privacy, version: randomUUID() } }
         }
+        if (sections.includes('eligibility')) {
+          if (next.policies.eligibility) {
+            const readEligibility = readRuntime(next, validation).eligibility
+            if (!readEligibility || readEligibility.markets.length !== next.policies.eligibility.markets.length) {
+              throw new GovernanceError('unavailable')
+            }
+          }
+          const reVersioned = rollbackEligibilityPolicy(
+            next.policies.eligibility,
+            state.runtime.policies.eligibility,
+            randomUUID(),
+            () => randomUUID(),
+          )
+          if (reVersioned) {
+            policies = { ...policies, eligibility: reVersioned }
+          } else {
+            const { eligibility: _removed, ...rest } = policies
+            policies = rest
+          }
+        } else if (state.runtime.policies.eligibility) {
+          policies = { ...policies, eligibility: state.runtime.policies.eligibility }
+        } else if (policies.eligibility) {
+          const { eligibility: _removed, ...rest } = policies
+          policies = rest
+        }
+        const freshSettings = (sections.includes('privacy') && next.policies.privacy !== undefined) ||
+          canonicalJSON(policies.eligibility) !== canonicalJSON(next.policies.eligibility)
         return commitSettings(tx, actor, action, { requestId, reason, digest }, sections, state.published,
-          newPublication(state.published, policies, next,
-            sections.includes('privacy') && next.policies.privacy !== undefined), validation)
+          newPublication(state.published, policies, next, freshSettings), validation)
       })
     },
 

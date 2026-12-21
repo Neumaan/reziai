@@ -14,7 +14,8 @@
     "./draft": "./src/draft.ts",
     "./governance": "./src/governance.ts",
     "./privacy-policy": "./src/privacy-policy.ts",
-    "./privacy": "./src/privacy.ts"
+    "./privacy": "./src/privacy.ts",
+    "./eligibility-policy": "./src/eligibility-policy.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
