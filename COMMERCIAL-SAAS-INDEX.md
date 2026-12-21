@@ -10,7 +10,7 @@ The readiness audit cleared local implementation. Track the verified local found
 
 ## How to read this index
 
-Each topic name links to its record. The [server-verified identity slice in Topic 8.1](docs/specs/commercial/part-c/08/8.1.md) is implemented and locally verified, with [hosted verification pending](docs/v1.0/IMPLEMENTATION-READINESS.md#hosted-identity-verification-pending). See the [incremental delivery workflow](docs/specs/commercial/README.md) for approval and verification steps and the [generated frontend assessment](docs/specs/commercial/FRONTEND-REFERENCE.md) for screen and component mappings to existing tickets.
+Each topic name links to its record. The server-verified identity slice (Topic 8.1), publication lifecycle (Topic 4.3), scoped governance (Topic 7.4) and privacy controls (Topic 15.1) are implemented and locally verified, with hosted verification pending. See the [incremental delivery workflow](docs/specs/commercial/README.md) for approval and verification steps and the [generated frontend assessment](docs/specs/commercial/FRONTEND-REFERENCE.md) for screen and component mappings to existing tickets.
 
 Sections follow delivery order. Part A decides and sets up the business. Parts B to E build the platform and product. Parts F to I open the business to customers and run it. Parts J and K prove readiness, launch and learn. Within each section, rows follow dependency order.
 

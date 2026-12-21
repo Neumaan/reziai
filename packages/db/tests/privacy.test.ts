@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { performance } from 'node:perf_hooks'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
@@ -812,6 +813,47 @@ test('privacy consent ledger persists append-only account decisions under restri
     const failTwice = await delivery.deliver(async () => { throw new Error('delivery failure') }, 1)
     assert.equal(failTwice.dead, 1)
     assert.equal((await delivery.status()).counts.dead, 1)
+
+    // Local privacy latency and contention baseline. No pass threshold is defined.
+    const currentView = await privacyStore.read(actor(alice), context())
+    assert.equal(currentView.status, 'available')
+    if (currentView.status !== 'available') assert.fail()
+    await privacyStore.grant(actor(alice), { requestId: randomUUID(), purpose: 'optional-analytics',
+      decision: 'granted', expectedPolicyVersion: currentView.policy.version }, context())
+    assert.equal((await privacyStore.admit(actor(alice), candidate, context())).admitted, true)
+    assert.deepEqual(await privacyStore.admit(actor(bob), candidate, context()), {
+      admitted: false, reason: 'consent_withdrawn',
+    })
+    async function measure(label: string, count: number, concurrency: number, run: (index: number) => Promise<void>) {
+      const durations: number[] = []
+      for (let i = 0; i < count; i += concurrency) {
+        await Promise.all(Array.from({ length: Math.min(concurrency, count - i) }, async (_, index) => {
+          const start = performance.now()
+          await run(i + index)
+          durations.push(performance.now() - start)
+        }))
+      }
+      durations.sort((a, b) => a - b)
+      const percentile = (fraction: number) => Number(durations[Math.ceil(count * fraction) - 1].toFixed(2))
+      t.diagnostic(JSON.stringify({ label, count, concurrency, p50: percentile(0.5), p95: percentile(0.95),
+        p99: percentile(0.99), max: percentile(1), unit: 'ms' }))
+    }
+    await measure('PostgreSQL privacy view read', 100, 1, async () => {
+      assert.equal((await privacyStore.read(actor(alice), context())).status, 'available')
+    })
+    await measure('PostgreSQL optional-analytics admission (granted)', 100, 1, async () => {
+      assert.equal((await privacyStore.admit(actor(alice), candidate, context())).admitted, true)
+    })
+    await measure('PostgreSQL optional-analytics admission (withdrawn)', 100, 1, async () => {
+      assert.deepEqual(await privacyStore.admit(actor(bob), candidate, context()), {
+        admitted: false, reason: 'consent_withdrawn',
+      })
+    })
+    await measure('PostgreSQL privacy read/admission contention', 48, 24, async (index) => {
+      assert.equal(index % 2 === 0
+        ? (await privacyStore.read(actor(alice), context())).status === 'available'
+        : (await privacyStore.admit(actor(alice), candidate, context())).admitted, true)
+    })
   })
 })
 
