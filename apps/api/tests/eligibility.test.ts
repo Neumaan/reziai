@@ -268,6 +268,13 @@ test('enforces eligibility API security, operation matrix, provenance, independe
     if (id !== ownResourceId) return reply.code(404).send({ status: 'not_found' })
     return reply.send({ ok: true, market: grant.market, evidenceClass: grant.evidenceClass })
   }))
+  app.post('/api/test-protected/:id', guard(async (request, reply, { grant }) => {
+    protectedExecutions++
+    const { id } = request.params as { id: string }
+    if (id !== ownResourceId) return reply.code(404).send({ status: 'not_found' })
+    const body = (request.body ?? {}) as { note?: string }
+    return reply.send({ ok: true, note: body.note ?? null, market: grant.market })
+  }))
 
   t.after(() => app.close())
   await app.ready()
@@ -378,6 +385,25 @@ test('enforces eligibility API security, operation matrix, provenance, independe
   assert.equal(okProbe.statusCode, 200)
   assert.deepEqual(okProbe.json(), { ok: true, market: syntheticMarketA, evidenceClass: 'self-attestation' })
   assert.equal((await app.inject({ method: 'GET', url: `/api/test-protected/${randomUUID()}`, headers })).statusCode, 404)
+
+  // Protected mutation accepts custom domain JSON with authIngress.protected, rejects wrong CSRF action, and isolates rate buckets
+  const bucketsBeforePost = reservedBuckets.length
+  assert.equal((await app.inject({
+    method: 'POST', url: `/api/test-protected/${ownResourceId}`, headers: eligibilityHeaders, payload: { note: 'wrong-action' },
+  })).statusCode, 403)
+  const okPostProbe = await app.inject({
+    method: 'POST',
+    url: `/api/test-protected/${ownResourceId}`,
+    headers: { ...headers, [authIngress.action]: authIngress.protected, 'content-type': 'application/json' },
+    payload: { note: 'domain-payload' },
+  })
+  assert.equal(okPostProbe.statusCode, 200)
+  assert.deepEqual(okPostProbe.json(), { ok: true, note: 'domain-payload', market: syntheticMarketA })
+  const bucketsForPost = reservedBuckets.slice(bucketsBeforePost)
+  assert.ok(bucketsForPost.includes('ingress'))
+  assert.ok(bucketsForPost.includes('account'))
+  assert.equal(bucketsForPost.includes('eligibility.ingress'), false)
+  assert.equal(bucketsForPost.includes('eligibility.account'), false)
 
   // Market removal vs outage vs durable qualification invalidation
   policyState = 'market_a_removed'

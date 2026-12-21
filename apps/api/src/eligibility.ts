@@ -38,30 +38,62 @@ export function eligibilityFailure(reply: FastifyReply, request: FastifyRequest,
   return reply.code(503).send(eligibilityError.parse({ status: 'eligibility_unavailable', trace: request.id }))
 }
 
+export type GuardReply = {
+  code(statusCode: number): GuardReply
+  header(name: string, value: string): GuardReply
+  send(payload: unknown): symbol
+}
+
 export function eligibilityGuard(
   auth: AuthDependencies,
   eligibility: Pick<EligibilityStoreApi, 'withEligibleAccount'>,
   publishedRuntime?: PublishedRuntimeReader,
+  action: string = authIngress.protected,
 ) {
   const authenticate = authenticatedHandler(auth, publishedRuntime)
+  const sent = Symbol('eligibility-guard-reply')
   return function guard(
     run: (
       request: FastifyRequest,
-      reply: FastifyReply,
+      reply: GuardReply,
       context: { actor: VerifiedEligibilityActor; tx: IdentityTransaction; grant: EligibleAccountGrant & { recheck: () => Promise<EligibleAccountGrant> } },
     ) => Promise<unknown>,
   ) {
     return (request: FastifyRequest, reply: FastifyReply) =>
-      authenticate(request, reply, 'eligibility', async (req, res, actor) => {
+      authenticate(request, reply, 'protected', async (req, res, actor) => {
+        let staged: { code?: number; headers: [string, string][]; hasBody: boolean; body?: unknown } | undefined
+        const buffer: GuardReply = {
+          code(statusCode: number) {
+            staged = { ...(staged ?? { headers: [], hasBody: false }), code: statusCode }
+            return buffer
+          },
+          header(name: string, value: string) {
+            staged = { ...(staged ?? { headers: [], hasBody: false }), headers: [...(staged?.headers ?? []), [name, value]] }
+            return buffer
+          },
+          send(payload: unknown) {
+            staged = { ...(staged ?? { headers: [], hasBody: false }), hasBody: true, body: payload }
+            return sent
+          },
+        }
         try {
-          return await eligibility.withEligibleAccount(actor, actor, async (tx, grant) => {
+          const outcome = await eligibility.withEligibleAccount(actor, actor, async (tx, grant) => {
+            staged = undefined
             actor.noteMarketPolicyVersion?.(grant.marketPolicyVersion)
-            return await run(req, res, { actor, tx, grant })
+            return await run(req, buffer, { actor, tx, grant })
           })
+          // Emit HTTP response only after withEligibleAccount commit-boundary recheck and DB commit succeed.
+          if (staged !== undefined) {
+            const response: { code?: number; headers: [string, string][]; hasBody: boolean; body?: unknown } = staged
+            for (const [k, v] of response.headers) res.header(k, v)
+            if (response.code !== undefined) res.code(response.code)
+            return response.hasBody ? res.send(response.body) : res.send(outcome === sent ? undefined : outcome)
+          }
+          return res.send(outcome === sent ? undefined : outcome)
         } catch (error) {
           return eligibilityFailure(res, req, error)
         }
-      })
+      }, action)
   }
 }
 

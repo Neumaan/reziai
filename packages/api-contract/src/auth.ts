@@ -25,6 +25,7 @@ export const authIngress = Object.freeze({
   governance: 'governance',
   privacy: 'privacy',
   eligibility: 'eligibility',
+  protected: 'protected',
   setupBodyLimit: 1024,
   privacyBodyLimit: 1024,
   eligibilityBodyLimit: 1024,

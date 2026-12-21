@@ -67,7 +67,8 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
   }
 
   return async function handle(request: FastifyRequest, reply: FastifyReply,
-    mode: 'session' | 'setup' | 'governance' | 'privacy' | 'eligibility', verified?: VerifiedHandler) {
+    mode: 'session' | 'setup' | 'governance' | 'privacy' | 'eligibility' | 'protected', verified?: VerifiedHandler,
+    protectedAction: string = authIngress.protected) {
     const provision = mode === 'setup'
     const started = Date.now()
     const releases: (() => void)[] = []
@@ -86,7 +87,7 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
       const fetchSite = request.headers['sec-fetch-site']
       if ((origin !== undefined && origin !== deployment.origin) ||
           (fetchSite !== undefined && fetchSite !== 'same-origin')) return fail(403, 'access_denied')
-      const mutation = (provision || mode === 'governance' || mode === 'privacy' || mode === 'eligibility') && request.method !== 'GET'
+      const mutation = (provision || mode === 'governance' || mode === 'privacy' || mode === 'eligibility' || mode === 'protected') && request.method !== 'GET'
       if (mutation) {
         const action = provision
           ? authIngress.setup
@@ -94,7 +95,9 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
             ? authIngress.privacy
             : mode === 'eligibility'
               ? authIngress.eligibility
-              : authIngress.governance
+              : mode === 'protected'
+                ? protectedAction
+                : authIngress.governance
         if (origin !== deployment.origin || request.headers[authIngress.action] !== action) {
           return fail(403, 'access_denied')
         }
