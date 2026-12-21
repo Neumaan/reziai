@@ -118,3 +118,82 @@ test('forwards privacy reads and validated consent mutations while rejecting inv
   assert.equal(rateLimited.status, 429)
   assert.equal(rateLimited.headers.get('retry-after'), '12')
 })
+
+test('forwards eligibility reads and validated attest/revoke mutations while blocking invalid or cross-site calls', async () => {
+  const transport = async () => { assert.fail('unexpected forward'); return new Response() }
+  assert.equal((await forwardAuth(new Request(origin + routes.eligibility, { method: 'POST' }), bindings, transport)).status, 405)
+  assert.equal((await forwardAuth(new Request(origin + routes.eligibilityAttestation, { method: 'GET' }), bindings, transport)).status, 405)
+  assert.equal((await forwardAuth(new Request(origin + routes.eligibilityAttestation, {
+    method: 'POST',
+    headers: {
+      origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+      cookie: '__session=aa.bb.cc', [authIngress.action]: authIngress.privacy,
+    },
+    body: JSON.stringify({ requestId: 'baa57201-9fa7-4a90-8a7d-f9778154d91c', action: 'revoke' }),
+  }), bindings, transport)).status, 403)
+  assert.equal((await forwardAuth(new Request(origin + routes.eligibilityAttestation, {
+    method: 'POST',
+    headers: {
+      origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+      cookie: '__session=aa.bb.cc', [authIngress.action]: authIngress.eligibility,
+    },
+    body: JSON.stringify({
+      requestId: 'baa57201-9fa7-4a90-8a7d-f9778154d91c',
+      action: 'attest',
+      market: 'MKT-ALPHA',
+      expectedMarketPolicyVersion: 'elig-mkt-alpha.1',
+      expectedStatementVersion: 'synthetic-stmt-a.1',
+      confirm: false,
+    }),
+  }), bindings, transport)).status, 400)
+
+  const read = await forwardAuth(new Request(origin + routes.eligibility, {
+    headers: { origin, 'sec-fetch-site': 'same-origin', cookie: '__session=aa.bb.cc; other=secret' },
+  }), bindings, async (target, init) => {
+    assert.equal(String(target), bindings.AUTH_API_ORIGIN + routes.eligibility)
+    const hdrs = new Headers(init?.headers)
+    assert.equal(hdrs.get('cookie'), '__session=aa.bb.cc')
+    assert.equal(hdrs.get(authIngress.gateway), bindings.AUTH_GATEWAY_SECRET)
+    return Response.json({ status: 'policy_unavailable' })
+  })
+  assert.equal(read.status, 200)
+  assert.deepEqual(await read.json(), { status: 'policy_unavailable' })
+
+  const revoke = await forwardAuth(new Request(origin + routes.eligibilityAttestation, {
+    method: 'POST',
+    headers: {
+      origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+      cookie: '__session=aa.bb.cc', [authIngress.action]: authIngress.eligibility,
+    },
+    body: JSON.stringify({ requestId: 'baa57201-9fa7-4a90-8a7d-f9778154d91c', action: 'revoke' }),
+  }), bindings, async (target, init) => {
+    assert.equal(String(target), bindings.AUTH_API_ORIGIN + routes.eligibilityAttestation)
+    assert.equal(new Headers(init?.headers).get(authIngress.action), authIngress.eligibility)
+    return Response.json({ status: 'recorded', decision: 'revoked', recordedAt: '2026-12-21T10:05:00.000Z' })
+  })
+  assert.equal(revoke.status, 200)
+
+  const marketDenied = await forwardAuth(new Request(origin + routes.eligibilityAttestation, {
+    method: 'POST',
+    headers: {
+      origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+      cookie: '__session=aa.bb.cc', [authIngress.action]: authIngress.eligibility,
+    },
+    body: JSON.stringify({
+      requestId: 'baa57201-9fa7-4a90-8a7d-f9778154d91c',
+      action: 'attest',
+      market: 'MKT-ALPHA',
+      expectedMarketPolicyVersion: 'elig-mkt-alpha.1',
+      expectedStatementVersion: 'synthetic-stmt-a.1',
+      confirm: true,
+    }),
+  }), bindings, async () => Response.json({ status: 'market_unavailable' }, { status: 403 }))
+  assert.equal(marketDenied.status, 403)
+  assert.deepEqual(await marketDenied.json(), { status: 'market_unavailable' })
+
+  const limited = await forwardAuth(new Request(origin + routes.eligibility, {
+    headers: { origin, 'sec-fetch-site': 'same-origin', cookie: '__session=aa.bb.cc' },
+  }), bindings, async () => Response.json({ status: 'rate_limited' }, { status: 429, headers: { 'retry-after': '15' } }))
+  assert.equal(limited.status, 429)
+  assert.equal(limited.headers.get('retry-after'), '15')
+})

@@ -6,7 +6,8 @@
     "./auth": "./src/auth.ts",
     "./auth-routes": "./src/auth-routes.ts",
     "./governance": "./src/governance.ts",
-    "./privacy": "./src/privacy.ts"
+    "./privacy": "./src/privacy.ts",
+    "./eligibility": "./src/eligibility.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json"

@@ -8,9 +8,12 @@ import { registerGovernanceRoutes } from './governance.ts'
 import type { createGovernance } from '@resume-studio/db/governance'
 import { registerPrivacyRoutes } from './privacy.ts'
 import type { createPrivacyStore } from '@resume-studio/db/privacy'
+import { registerEligibilityRoutes } from './eligibility.ts'
+import type { EligibilityStoreApi } from './eligibility.ts'
 
 export function createApi(bindings: unknown, checkReadiness: () => Promise<void>, auth?: AuthDependencies,
-  governance?: ReturnType<typeof createGovernance>, privacy?: ReturnType<typeof createPrivacyStore>) {
+  governance?: ReturnType<typeof createGovernance>, privacy?: ReturnType<typeof createPrivacyStore>,
+  eligibility?: Pick<EligibilityStoreApi, 'environment' | 'issuer' | 'checkReadiness' | 'read' | 'attest' | 'revoke'>) {
   const deployment = readApiDeployment(bindings)
   if (auth && (auth.deployment.origin !== deployment.origin || auth.deployment.environment !== deployment.environment ||
       auth.runtimeContext.environment !== deployment.environment)) {
@@ -21,6 +24,10 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
   if (privacy && (!auth || (deployment.environment !== 'test' && deployment.environment !== 'development') ||
       privacy.environment !== deployment.environment || privacy.issuer !== auth.deployment.issuer)) {
     throw new Error('Privacy HTTP requires matching identity deployment')
+  }
+  if (eligibility && (!auth || (deployment.environment !== 'test' && deployment.environment !== 'development') ||
+      eligibility.environment !== deployment.environment || eligibility.issuer !== auth.deployment.issuer)) {
+    throw new Error('Eligibility HTTP requires matching identity deployment')
   }
   const app = fastify({ genReqId: () => randomUUID(), requestIdHeader: false })
 
@@ -57,6 +64,10 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
 
   if (privacy && auth) {
     app.register(async (privacyApi) => registerPrivacyRoutes(privacyApi, auth, privacy, governance?.readPublishedRuntime))
+  }
+
+  if (eligibility && auth) {
+    app.register(async (eligibilityApi) => registerEligibilityRoutes(eligibilityApi, auth, eligibility, governance?.readPublishedRuntime))
   }
 
   return { app, deployment }

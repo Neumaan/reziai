@@ -2,6 +2,9 @@ import {
   authError, authIngress, clerkSessionCookie, sessionResult, setupInput, verifiedAccount,
 } from '@resume-studio/api-contract/auth'
 import { consentInput, consentReceipt, privacyError, privacyView } from '@resume-studio/api-contract/privacy'
+import {
+  eligibilityError, eligibilityInput, eligibilityReceipt, eligibilityView,
+} from '@resume-studio/api-contract/eligibility'
 import { readGatewayAuthDeployment } from '@resume-studio/config/deployment'
 import { routes } from '@resume-studio/config/routes'
 
@@ -48,18 +51,26 @@ export async function forwardAuth(request: Request, bindings: unknown, transport
     const setup = url.pathname === routes.authAccount
     const privacy = url.pathname === routes.privacy
     const consent = url.pathname === routes.privacyConsent
-    const known = setup || privacy || consent || url.pathname === routes.authSession
+    const eligibility = url.pathname === routes.eligibility
+    const attestation = url.pathname === routes.eligibilityAttestation
+    const known = setup || privacy || consent || eligibility || attestation || url.pathname === routes.authSession
     if (url.origin !== deployment.origin || !known) {
       return response({ status: 'access_denied' }, 403)
     }
-    const mutation = setup || consent
+    const mutation = setup || consent || attestation
     if (request.method !== (mutation ? 'POST' : 'GET')) return response({ status: 'invalid_request' }, 405)
     const source = request.headers.get('origin')
     const fetchSite = request.headers.get('sec-fetch-site')
     if ((source !== null && source !== deployment.origin) || (fetchSite !== null && fetchSite !== 'same-origin')) {
       return response({ status: 'access_denied' }, 403)
     }
-    const action = setup ? authIngress.setup : consent ? authIngress.privacy : undefined
+    const action = setup
+      ? authIngress.setup
+      : consent
+        ? authIngress.privacy
+        : attestation
+          ? authIngress.eligibility
+          : undefined
     if (action && (source !== deployment.origin || request.headers.get(authIngress.action) !== action)) {
       return response({ status: 'access_denied' }, 403)
     }
@@ -90,12 +101,34 @@ export async function forwardAuth(request: Request, bindings: unknown, transport
       headers.set('content-type', 'application/json')
       headers.set(authIngress.action, authIngress.privacy)
     }
+    if (attestation) {
+      const parsedBody = eligibilityInput.safeParse(await readJsonBody(request, authIngress.eligibilityBodyLimit))
+      if (!parsedBody.success) return response({ status: 'invalid_request' }, 400)
+      body = JSON.stringify(parsedBody.data)
+      headers.set('content-type', 'application/json')
+      headers.set(authIngress.action, authIngress.eligibility)
+    }
     const upstream = await transport(new URL(url.pathname, deployment.apiOrigin), {
       method: request.method, headers, body, signal: request.signal, redirect: 'error',
     })
-    const successSchema = setup ? verifiedAccount : consent ? consentReceipt : privacy ? privacyView : sessionResult
-    const parsed = (upstream.status === 200 ? successSchema : privacy || consent ? privacyError : authError)
-      .parse(await upstream.json())
+    const successSchema = setup
+      ? verifiedAccount
+      : consent
+        ? consentReceipt
+        : privacy
+          ? privacyView
+          : attestation
+            ? eligibilityReceipt
+            : eligibility
+              ? eligibilityView
+              : sessionResult
+    const parsed = (upstream.status === 200
+      ? successSchema
+      : (eligibility || attestation)
+        ? eligibilityError
+        : (privacy || consent)
+          ? privacyError
+          : authError).parse(await upstream.json())
     return response(parsed, upstream.status, upstream.status === 429 ? upstream.headers.get('retry-after') : null)
   } catch {
     return response({ status: 'unavailable' }, 503)

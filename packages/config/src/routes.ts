@@ -26,7 +26,8 @@ export function isWorkspacePath(pathname: string) {
 
 export function isAuthApiPath(pathname: string) {
   return pathname === routes.authSession || pathname === routes.authAccount ||
-    pathname === routes.privacy || pathname === routes.privacyConsent
+    pathname === routes.privacy || pathname === routes.privacyConsent ||
+    pathname === routes.eligibility || pathname === routes.eligibilityAttestation
 }
 
 export function isAuthShellPath(pathname: string) {

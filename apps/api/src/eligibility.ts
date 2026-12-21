@@ -1,0 +1,114 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
+import { authIngress } from '@resume-studio/api-contract/auth'
+import {
+  eligibilityContract, eligibilityError, eligibilityInput, eligibilityReceipt, eligibilityView,
+} from '@resume-studio/api-contract/eligibility'
+import { EligibilityError } from '@resume-studio/db/eligibility'
+import type { createEligibilityStore, EligibleAccountGrant } from '@resume-studio/db/eligibility'
+import type { Identity, IdentityContext, IdentityTransaction } from '@resume-studio/db/identity'
+import { authenticatedHandler } from './auth.ts'
+import type { AuthDependencies, PublishedRuntimeReader } from './auth.ts'
+
+export type EligibilityStoreApi = Pick<
+  ReturnType<typeof createEligibilityStore>,
+  'environment' | 'issuer' | 'deploymentId' | 'checkReadiness' | 'read' | 'attest' | 'revoke' | 'withEligibleAccount'
+>
+
+export type VerifiedEligibilityActor = IdentityContext & {
+  accountId: string
+  identity: Identity
+  identityPolicyVersion: string
+  noteMarketPolicyVersion?: (version: string | undefined) => void
+}
+
+const eligibilityErrors = {
+  stale_policy: 409,
+  idempotency_conflict: 409,
+  market_unavailable: 403,
+  eligibility_required: 403,
+  access_denied: 403,
+} as const
+
+export function eligibilityFailure(reply: FastifyReply, request: FastifyRequest, error: unknown) {
+  if (reply.sent) return
+  if (error instanceof EligibilityError && error.status in eligibilityErrors) {
+    const status = error.status as keyof typeof eligibilityErrors
+    return reply.code(eligibilityErrors[status]).send(eligibilityError.parse({ status }))
+  }
+  return reply.code(503).send(eligibilityError.parse({ status: 'eligibility_unavailable', trace: request.id }))
+}
+
+export function eligibilityGuard(
+  auth: AuthDependencies,
+  eligibility: Pick<EligibilityStoreApi, 'withEligibleAccount'>,
+  publishedRuntime?: PublishedRuntimeReader,
+) {
+  const authenticate = authenticatedHandler(auth, publishedRuntime)
+  return function guard(
+    run: (
+      request: FastifyRequest,
+      reply: FastifyReply,
+      context: { actor: VerifiedEligibilityActor; tx: IdentityTransaction; grant: EligibleAccountGrant & { recheck: () => Promise<EligibleAccountGrant> } },
+    ) => Promise<unknown>,
+  ) {
+    return (request: FastifyRequest, reply: FastifyReply) =>
+      authenticate(request, reply, 'eligibility', async (req, res, actor) => {
+        try {
+          return await eligibility.withEligibleAccount(actor, actor, async (tx, grant) => {
+            actor.noteMarketPolicyVersion?.(grant.marketPolicyVersion)
+            return await run(req, res, { actor, tx, grant })
+          })
+        } catch (error) {
+          return eligibilityFailure(res, req, error)
+        }
+      })
+  }
+}
+
+export function registerEligibilityRoutes(
+  app: FastifyInstance,
+  auth: AuthDependencies,
+  eligibility: Pick<EligibilityStoreApi, 'environment' | 'issuer' | 'checkReadiness' | 'read' | 'attest' | 'revoke'>,
+  publishedRuntime?: PublishedRuntimeReader,
+) {
+  if (eligibility.environment !== auth.deployment.environment || eligibility.issuer !== auth.deployment.issuer) {
+    throw new Error('Eligibility HTTP requires matching identity deployment')
+  }
+  const authenticate = authenticatedHandler(auth, publishedRuntime)
+
+  app.addHook('onReady', async () => eligibility.checkReadiness())
+  app.setErrorHandler((_error, _request, reply) => {
+    void reply.code(400).send(eligibilityError.parse({ status: 'invalid_request' }))
+  })
+  app.addHook('onRequest', (_request, reply, done) => {
+    reply.header('cache-control', 'no-store')
+    reply.header('x-robots-tag', 'noindex, nofollow')
+    reply.header('content-security-policy', "frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+    done()
+  })
+
+  const wrap = (run: (request: FastifyRequest, reply: FastifyReply, actor: VerifiedEligibilityActor) => Promise<unknown>) =>
+    (request: FastifyRequest, reply: FastifyReply) => authenticate(request, reply, 'eligibility', async (req, res, actor) => {
+      try {
+        return await run(req, res, actor)
+      } catch (error) {
+        return eligibilityFailure(res, req, error)
+      }
+    })
+
+  app.get(eligibilityContract.view['~orpc'].route.path!, { exposeHeadRoute: false }, wrap(async (_request, reply, actor) => {
+    const view = await eligibility.read(actor, actor)
+    if (view.status === 'eligible') actor.noteMarketPolicyVersion?.(view.marketPolicyVersion)
+    return reply.send(eligibilityView.parse(view))
+  }))
+
+  app.post(eligibilityContract.attestation['~orpc'].route.path!, { bodyLimit: authIngress.eligibilityBodyLimit },
+    wrap(async (request, reply, actor) => {
+      const input = eligibilityInput.parse(request.body)
+      const receipt = input.action === 'attest'
+        ? await eligibility.attest(actor, input, actor)
+        : await eligibility.revoke(actor, input, actor)
+      if (receipt.decision === 'attested') actor.noteMarketPolicyVersion?.(receipt.marketPolicyVersion)
+      return reply.send(eligibilityReceipt.parse(receipt))
+    }))
+}

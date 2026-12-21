@@ -5,6 +5,7 @@ import {
   authError, authIngress, clerkSessionCookie, sessionResult, setupInput, verifiedAccount,
 } from '@resume-studio/api-contract/auth'
 import { authContract } from '@resume-studio/api-contract/auth-routes'
+import { eligibilityInput } from '@resume-studio/api-contract/eligibility'
 import { consentInput } from '@resume-studio/api-contract/privacy'
 import { readRuntime } from '@resume-studio/config/runtime'
 import type { RuntimeContext } from '@resume-studio/config/runtime'
@@ -23,7 +24,14 @@ export type AuthDependencies = {
   limiter: AuthLimiter
   runtimeContext: RuntimeContext
   currentRuntime: () => unknown
-  report?: (event: { outcome: string; elapsedMs: number; environment: string; policyVersion?: string; trace: string }) => void
+  report?: (event: {
+    outcome: string
+    elapsedMs: number
+    environment: string
+    policyVersion?: string
+    marketPolicyVersion?: string
+    trace: string
+  }) => void
 }
 
 type Status = z.output<typeof authError>['status']
@@ -40,7 +48,12 @@ function matchesGateway(received: string | string[] | undefined, secret: string)
 }
 
 type VerifiedHandler = (request: FastifyRequest, reply: FastifyReply,
-  actor: IdentityContext & { accountId: string; identity: Identity; identityPolicyVersion: string }) => Promise<unknown>
+  actor: IdentityContext & {
+    accountId: string
+    identity: Identity
+    identityPolicyVersion: string
+    noteMarketPolicyVersion?: (version: string | undefined) => void
+  }) => Promise<unknown>
 
 export type PublishedRuntimeReader = () => Promise<ReturnType<typeof readRuntime>>
 
@@ -54,11 +67,12 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
   }
 
   return async function handle(request: FastifyRequest, reply: FastifyReply,
-    mode: 'session' | 'setup' | 'governance' | 'privacy', verified?: VerifiedHandler) {
+    mode: 'session' | 'setup' | 'governance' | 'privacy' | 'eligibility', verified?: VerifiedHandler) {
     const provision = mode === 'setup'
     const started = Date.now()
     const releases: (() => void)[] = []
     let policy: IdentityPolicy | undefined
+    let marketPolicyVersion: string | undefined
     let outcome = 'unavailable'
     function fail(code: number, status: Status, trace?: string) {
       outcome = status
@@ -72,15 +86,22 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
       const fetchSite = request.headers['sec-fetch-site']
       if ((origin !== undefined && origin !== deployment.origin) ||
           (fetchSite !== undefined && fetchSite !== 'same-origin')) return fail(403, 'access_denied')
-      const mutation = (provision || mode === 'governance' || mode === 'privacy') && request.method !== 'GET'
+      const mutation = (provision || mode === 'governance' || mode === 'privacy' || mode === 'eligibility') && request.method !== 'GET'
       if (mutation) {
-        const action = provision ? authIngress.setup : mode === 'privacy' ? authIngress.privacy : authIngress.governance
+        const action = provision
+          ? authIngress.setup
+          : mode === 'privacy'
+            ? authIngress.privacy
+            : mode === 'eligibility'
+              ? authIngress.eligibility
+              : authIngress.governance
         if (origin !== deployment.origin || request.headers[authIngress.action] !== action) {
           return fail(403, 'access_denied')
         }
         if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json' ||
             (provision && !setupInput.safeParse(request.body).success) ||
-            (mode === 'privacy' && !consentInput.safeParse(request.body).success)) return fail(400, 'invalid_request')
+            (mode === 'privacy' && !consentInput.safeParse(request.body).success) ||
+            (mode === 'eligibility' && !eligibilityInput.safeParse(request.body).success)) return fail(400, 'invalid_request')
       }
 
       const token = clerkSessionCookie(request.headers.cookie)
@@ -95,7 +116,8 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
       reply.raw.once('close', abortOnClose)
       releases.push(() => { reply.raw.removeListener('close', abortOnClose) })
       const signal = AbortSignal.any([AbortSignal.timeout(Math.max(1, started + authRequestDeadlineMs - Date.now())), disconnected.signal])
-      const releaseIngress = await limiter.reserve('ingress', ip, rates.ingress, authRequestDeadlineMs, signal)
+      const ingressBucket = mode === 'eligibility' ? 'eligibility.ingress' : 'ingress'
+      const releaseIngress = await limiter.reserve(ingressBucket, ip, rates.ingress, authRequestDeadlineMs, signal)
       releases.push(releaseIngress)
       async function callProvider<T>(read: (attempt: AbortSignal) => Promise<T>) {
         const release = await limiter.reserve('provider', 'clerk', rates.provider, authRequestDeadlineMs, signal)
@@ -120,14 +142,22 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
       const result = await (provision ? store.provision(identity, context) : store.resolve(identity, context))
       if (result.status === 'access_denied') return fail(403, 'access_denied')
       if (result.status === 'verified' && !provision) {
-        releases.push(await limiter.reserve('account', result.accountId, rates.account, authRequestDeadlineMs, signal))
+        const accountBucket = mode === 'eligibility' ? 'eligibility.account' : 'account'
+        releases.push(await limiter.reserve(accountBucket, result.accountId, rates.account, authRequestDeadlineMs, signal))
       }
       signal.throwIfAborted()
       if (Date.now() >= session.expiresAt) return fail(401, 'session_expired')
       if (verified) {
         if (result.status !== 'verified') return fail(403, 'access_denied')
-        const value = await verified(request, reply, { ...context, identity, accountId: result.accountId,
-          identityPolicyVersion: policy.version })
+        const value = await verified(request, reply, {
+          ...context,
+          identity,
+          accountId: result.accountId,
+          identityPolicyVersion: policy.version,
+          noteMarketPolicyVersion(version) {
+            if (version) marketPolicyVersion = version
+          },
+        })
         outcome = String(reply.statusCode)
         return value
       }
@@ -142,8 +172,14 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
       return fail(503, 'unavailable', request.id)
     } finally {
       for (const release of releases.reverse()) release()
-      deps.report?.({ outcome, elapsedMs: Date.now() - started, environment: deployment.environment,
-        policyVersion: policy?.version, trace: request.id })
+      deps.report?.({
+        outcome,
+        elapsedMs: Date.now() - started,
+        environment: deployment.environment,
+        policyVersion: policy?.version,
+        ...(marketPolicyVersion ? { marketPolicyVersion } : {}),
+        trace: request.id,
+      })
     }
   }
 
