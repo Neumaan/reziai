@@ -2,6 +2,7 @@ import { ClerkFailed, ClerkLoaded, ClerkLoading, ClerkProvider, SignIn, UserProf
 import { useEffect, useState } from 'react'
 import { accountLink as link, IdentityFrame, Notice } from './auth-frame.tsx'
 import { PrivacyScreen } from './privacy.tsx'
+import { EligibilityGate } from './eligibility.tsx'
 import { authError, authIngress, sessionResult } from '@resume-studio/api-contract/auth'
 import type { authPresentationSchema } from '@resume-studio/config/auth-presentation'
 import { authContinuation, routes } from '@resume-studio/config/routes'
@@ -118,19 +119,27 @@ function SessionAccess({ signInTitle }: { signInTitle: string }) {
           <>
             <h1 className="mb-5 font-editorial text-3xl">Account settings</h1>
             <UserProfile routing="hash" />
-            <a href={routes.privacySettings} className={`${link} mt-4 block`}>Privacy settings</a>
+            <nav aria-label="Workspace and privacy links" className="mt-4 flex flex-wrap gap-4">
+              <a href={routes.workspace} className={link}>Workspace eligibility</a>
+              <a href={routes.privacySettings} className={link}>Privacy settings</a>
+            </nav>
           </>
         ) : path === routes.privacySettings ? (
           <>
             <PrivacyScreen sessionId={sessionId} />
-            <a href={routes.account} className={`${link} mt-4 block`}>Account settings</a>
+            <nav aria-label="Workspace and account links" className="mt-4 flex flex-wrap gap-4">
+              <a href={routes.workspace} className={link}>Workspace eligibility</a>
+              <a href={routes.account} className={link}>Account settings</a>
+            </nav>
           </>
         ) : (
-          <Notice title="Account verified">
-            <p>Your account is ready. Candidate features are currently unavailable.</p>
-            <a href={routes.account} className={`${link} mt-4 block`}>Account settings</a>
-            <a href={routes.privacySettings} className={`${link} mt-2 block`}>Privacy settings</a>
-          </Notice>
+          <>
+            <EligibilityGate sessionId={sessionId} onSessionLost={retry} />
+            <nav aria-label="Account and privacy links" className="mt-6 flex flex-wrap gap-4 border-t border-slate-200 pt-4 text-sm">
+              <a href={routes.account} className={link}>Account settings</a>
+              <a href={routes.privacySettings} className={link}>Privacy settings</a>
+            </nav>
+          </>
         )
       )}
       {(result?.status === 'access_denied' || result?.status === 'enrollment_closed') &&

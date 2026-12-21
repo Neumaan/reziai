@@ -124,3 +124,24 @@ test('gates /app/settings/privacy to GET and HEAD on valid deployments and keeps
     assert.equal((await worker.fetch(new Request(origin + closed), valid)).status, expected)
   }
 })
+
+test('serves /app workspace shell for eligibility gate while keeping public eligibility routes closed', async () => {
+  const key = `pk_test_${btoa('verification.clerk.accounts.dev$').replace(/=+$/, '')}`
+  const valid = {
+    APP_ENVIRONMENT: 'test', PUBLIC_ORIGIN: origin, AUTH_MODE: 'verification', CLERK_PUBLISHABLE_KEY: key,
+    ASSETS: { fetch: async () => new Response('<main>shell</main>') },
+  }
+  for (const method of ['GET', 'HEAD'] as const) {
+    const response = await worker.fetch(new Request(origin + '/app', { method }), valid)
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('Cache-Control'), 'no-store')
+    assert.equal(response.headers.get('X-Robots-Tag'), 'noindex, nofollow')
+    assert.equal(response.headers.get('X-Content-Type-Options'), 'nosniff')
+    assert.match(response.headers.get('Content-Security-Policy') ?? '', /verification\.clerk\.accounts\.dev/)
+  }
+  assert.equal((await worker.fetch(new Request(origin + '/app', { method: 'POST' }), valid)).status, 405)
+  for (const closedPublic of ['/eligibility', '/eligibility/attestation', '/api/eligibility']) {
+    assert.equal((await worker.fetch(new Request(origin + closedPublic), valid)).status, 404)
+  }
+  assert.equal((await worker.fetch(new Request(origin + '/app/eligibility'), valid)).status, 503)
+})
