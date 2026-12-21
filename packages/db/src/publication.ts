@@ -1,6 +1,7 @@
 import { and, desc, eq, isNull, sql } from 'drizzle-orm'
 import {
-  decodeRuntime, decodeRuntimeForRead, localIdentityQualification, localPrivacyQualification, privacyQualificationId, readRuntime,
+  decodeRuntime, decodeRuntimeForRead, localEligibilityQualification, localIdentityQualification, localPrivacyQualification,
+  privacyQualificationId, readRuntime,
 } from '@resume-studio/config/runtime'
 import type { PublicationReference, RuntimeContext, RuntimePolicies, RuntimeSnapshot } from '@resume-studio/config/runtime'
 import type { connectDatabase } from './client.ts'
@@ -76,23 +77,31 @@ export function createPublicationStore(db: Database, { environment, deploymentId
     const ids = [...new Set(qualificationIds.filter((id) => id !== undefined))].sort()
     const qualifications = []
     const privacyQualifications = []
+    const eligibilityQualifications = []
     for (const id of ids) {
       const { rows } = await tx.execute<{ evidence: unknown }>(sql`
         select governance_access.lock_identity_qualification(${environment}, ${deploymentId}, ${id}) as evidence
       `)
       const evidence = rows[0]?.evidence
       if (evidence == null) continue
+      const kind = typeof evidence === 'object' && !Array.isArray(evidence)
+        ? (evidence as { kind?: unknown }).kind
+        : undefined
       if (id === privacyQualificationId) {
         const parsed = localPrivacyQualification.safeParse(evidence)
         if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
         privacyQualifications.push(parsed.data)
-      } else {
+      } else if (kind === 'market-adult-eligibility') {
+        const parsed = localEligibilityQualification.safeParse(evidence)
+        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
+        eligibilityQualifications.push(parsed.data)
+      } else if (kind === 'identity-verification') {
         const parsed = localIdentityQualification.parse(evidence)
         if (parsed.id !== id || parsed.environment !== environment) throw new Error('Qualification unavailable')
         qualifications.push(parsed)
       }
     }
-    return { ...runtimeContext, qualifications, privacyQualifications, nowMs: undefined }
+    return { ...runtimeContext, qualifications, privacyQualifications, eligibilityQualifications, nowMs: undefined }
   }
 
   function candidate(policies: RuntimePolicies, versions: PublishedSnapshot['source']): PublishedSnapshot {
@@ -108,7 +117,8 @@ export function createPublicationStore(db: Database, { environment, deploymentId
       return db.transaction(async (tx) => {
         const snapshot = await current(tx, true)
         return readRuntime(snapshot, await context(tx, snapshot.policies.identity?.qualification,
-          snapshot.policies.privacy ? privacyQualificationId : undefined))
+          snapshot.policies.privacy ? privacyQualificationId : undefined,
+          ...(snapshot.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? [])))
       }, { isolationLevel: 'repeatable read' })
     },
 
@@ -170,8 +180,12 @@ export function createPublicationStore(db: Database, { environment, deploymentId
       // Apply scope before limiting, so hidden rows cannot displace visible history.
       return tx.select({ id: publications.id, version: publications.version,
         action: actions.actionKind, occurredAt: actions.occurredAt,
-        changes: sql<unknown>`jsonb_build_object('sections', ${actions.changeSummary}->'sections',
-          'versions', ${actions.changeSummary}->'versions')` })
+        changes: sql<unknown>`case when ${actions.changeSummary} ? 'markets'
+          then jsonb_build_object('sections', ${actions.changeSummary}->'sections',
+            'versions', ${actions.changeSummary}->'versions', 'markets', ${actions.changeSummary}->'markets')
+          else jsonb_build_object('sections', ${actions.changeSummary}->'sections',
+            'versions', ${actions.changeSummary}->'versions')
+        end` })
         .from(publications).innerJoin(actions, and(eq(actions.environment, environment), eq(actions.id, publications.auditId)))
         .where(and(eq(publications.environment, environment),
           sql`jsonb_typeof(${actions.changeSummary}->'sections') = 'array' and

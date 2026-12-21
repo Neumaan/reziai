@@ -21,6 +21,7 @@ const auditFields = z.strictObject({
     priorDesignationVersion: z.int().optional(), designationVersion: z.int().optional(),
     priorPolicyVersion: z.string().optional(),
     sections: publicationDiff.shape.sections.optional(), versions: publicationDiff.shape.versions.optional(),
+    markets: publicationDiff.shape.markets,
   }),
 })
 export const governanceAudit = z.array(auditFields)

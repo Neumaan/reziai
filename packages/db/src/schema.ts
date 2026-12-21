@@ -232,3 +232,27 @@ export const consentEvents = pgTable('consent_events', {
   check('consent_events_decision_check', sql`${table.decision} in ('granted', 'withdrawn')`),
   check('consent_events_account_revision_positive', sql`${table.accountRevision} > 0`),
 ])
+
+export const eligibilityEvents = pgTable('eligibility_events', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  accountId: uuid('account_id').notNull().references(() => accounts.id),
+  decision: text('decision').notNull(),
+  market: text('market'),
+  evidenceClass: text('evidence_class'),
+  policyVersion: text('policy_version'),
+  publicationId: uuid('publication_id').references(() => configPublications.id),
+  qualificationId: text('qualification_id'),
+  statementVersion: text('statement_version'),
+  origin: text('origin').notNull(),
+  requestId: uuid('request_id'),
+  requestDigest: text('request_digest'),
+  accountRevision: integer('account_revision').notNull(),
+  priorEventId: uuid('prior_event_id'),
+  occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique('eligibility_events_revision_unique').on(table.accountId, table.accountRevision),
+  unique('eligibility_events_chain_unique').on(table.accountId, table.id),
+  check('eligibility_events_decision_check', sql`${table.decision} in ('attested', 'revoked')`),
+  check('eligibility_events_origin_check', sql`${table.origin} in ('candidate', 'account-state')`),
+  check('eligibility_events_account_revision_positive', sql`${table.accountRevision} > 0`),
+])

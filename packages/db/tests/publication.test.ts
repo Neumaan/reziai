@@ -59,6 +59,12 @@ test('authoritative PostgreSQL first activation and settings lifecycle', async (
         await tx.execute(sql`delete from identity_qualifications where deployment_id = ${deploymentId}`)
         await tx.execute(sql`delete from governance_founder_eligibility where deployment_id = ${deploymentId}`)
         if (accountIds.length) {
+          await tx.execute(sql`alter table public.eligibility_events disable trigger eligibility_events_no_update_delete`)
+          try {
+            await tx.execute(sql`delete from public.eligibility_events where account_id in (${ids})`)
+          } finally {
+            await tx.execute(sql`alter table public.eligibility_events enable trigger eligibility_events_no_update_delete`)
+          }
           const publicationIds = sql`select p.id from config_publications p join operator_actions a
             on a.id = p.audit_id where a.actor_id in (${ids})`
           await tx.execute(sql`delete from outbox_events where aggregate_id in (${publicationIds})`)

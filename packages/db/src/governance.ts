@@ -7,8 +7,8 @@ import {
 import type { GovernancePolicy, Permission, SettingsAction, SettingsSection } from '@resume-studio/config/governance'
 import { rollbackEligibilityPolicy, sameEligibilityPolicyContent } from '@resume-studio/config/eligibility-policy'
 import {
-  draftQualification, draftSections, publicationDiff, publishGovernanceInput, publishSettingsInput, rollbackSettingsInput, settingsHistoryInput,
-  validateDraft, versionDraftPolicies,
+  draftEligibilityQualifications, draftQualification, draftSections, publicationDiff, publishGovernanceInput, publishSettingsInput,
+  rollbackSettingsInput, settingsHistoryInput, validateDraft, versionDraftPolicies,
 } from '@resume-studio/config/draft'
 import { baseReference, decodeRuntime, privacyQualificationId, readRuntime } from '@resume-studio/config/runtime'
 import type { BaseReference, PublicationReference, RuntimeContext, RuntimePolicies, RuntimeSnapshot } from '@resume-studio/config/runtime'
@@ -64,7 +64,17 @@ function componentVersions(policies?: RuntimePolicies) {
 function summarize(sections: readonly (SettingsSection | 'governance')[], next: RuntimePolicies, previous?: RuntimePolicies) {
   const before = componentVersions(previous)
   const after = componentVersions(next)
-  return { sections, versions: sections.map((section) => ({ section, before: before[section], after: after[section] })) }
+  const base = { sections, versions: sections.map((section) => ({ section, before: before[section], after: after[section] })) }
+  if (!sections.includes('eligibility')) return base
+  const priorMarkets = new Map((previous?.eligibility?.markets ?? []).map((entry) => [entry.code, entry.policyVersion]))
+  const nextMarkets = new Map((next.eligibility?.markets ?? []).map((entry) => [entry.code, entry.policyVersion]))
+  const codes = [...new Set([...priorMarkets.keys(), ...nextMarkets.keys()])].sort()
+  const markets = codes.map((code) => ({
+    code,
+    before: priorMarkets.get(code) ?? null,
+    after: nextMarkets.get(code) ?? null,
+  })).filter((entry) => entry.before !== entry.after)
+  return markets.length ? { ...base, markets } : base
 }
 
 function ensureTime(context: IdentityContext) {
@@ -408,7 +418,8 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         requireCondition(approval.expiresAtMs > Date.now(), 'access_denied')
         if (previous) {
           const current = await publication!.current(tx)
-          readRuntime(current, await publication!.context(tx, current.policies.identity?.qualification))
+          readRuntime(current, await publication!.context(tx, current.policies.identity?.qualification,
+            ...(current.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? [])))
           return previous
         }
         const initial = publication?.candidate(plan.runtime.policies, {
@@ -417,10 +428,13 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         })
         const eligibility = initial && await publication!.context(tx,
           initial.policies.identity?.qualification,
-          initial.policies.privacy ? privacyQualificationId : undefined)
+          initial.policies.privacy ? privacyQualificationId : undefined,
+          ...(initial.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []))
         if (initial && eligibility) {
           const projection = readRuntime(initial, eligibility)
           requireCondition(!initial.policies.privacy || projection.privacy !== undefined, 'unavailable')
+          requireCondition(!initial.policies.eligibility ||
+            projection.eligibility?.markets.length === initial.policies.eligibility.markets.length, 'unavailable')
         }
 
         const granted = await tx.insert(assignments).values(rows).returning()
@@ -446,6 +460,8 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
           }
           await publication!.consume(tx, plan.requestId, receipt.auditId)
           requireCondition(!initial.policies.privacy || readRuntime(initial, eligibility).privacy !== undefined, 'unavailable')
+          requireCondition(!initial.policies.eligibility ||
+            readRuntime(initial, eligibility).eligibility?.markets.length === initial.policies.eligibility.markets.length, 'unavailable')
         } else {
           requireCondition(adapter, 'unavailable')
           await adapter.activate(tx, plan.runtime)
@@ -558,7 +574,9 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         requireCondition(sections, 'invalid_request')
         assertSettingsScope(state, action, sections)
         const validation = publication ? await publication.context(tx,
-          state.runtime.policies.identity?.qualification, draftQualification(json), privacyQualificationId)
+          state.runtime.policies.identity?.qualification, draftQualification(json),
+          ...(state.runtime.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []),
+          ...draftEligibilityQualifications(json), privacyQualificationId)
           : state.runtimeValidation
         const result = validateDraft(json, { base: state.runtime, runtime: validation, allowedSections: sections })
         if (result.status !== 'valid') return result
@@ -585,7 +603,9 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         if (previous) return previous
         const json = JSON.stringify(proposal)
         const validation = await publication.context(tx, state.runtime.policies.identity?.qualification,
-          draftQualification(json), privacyQualificationId)
+          draftQualification(json),
+          ...(state.runtime.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []),
+          ...draftEligibilityQualifications(json), privacyQualificationId)
         const result = validateDraft(json, { base: state.runtime, runtime: validation, allowedSections: sections })
         requireCondition(result.status === 'valid', result.status === 'stale' ? 'conflict' :
           result.status === 'unavailable' ? 'unavailable' : 'invalid_request')
@@ -625,7 +645,10 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         requireCondition(canonicalJSON(baseReference(state.runtime)) === canonicalJSON(expectedActivePublication), 'conflict')
         requireCondition(sections.length, 'invalid_request')
         const validation = await publication.context(tx, state.runtime.policies.identity?.qualification,
-          next.policies.identity?.qualification, privacyQualificationId)
+          next.policies.identity?.qualification,
+          ...(state.runtime.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []),
+          ...(next.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []),
+          privacyQualificationId)
         let policies = next.policies
         if (sections.includes('privacy') && next.policies.privacy) {
           if (!readRuntime(next, validation).privacy) throw new GovernanceError('unavailable')

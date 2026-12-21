@@ -113,8 +113,16 @@ test('provisions one stable identity under concurrency and isolates pooled reque
     assert.deepEqual(await store.resolve(second, context()), { status: 'access_denied' })
     assert.deepEqual(await store.resolve(deleted, context()), { status: 'access_denied' })
   } finally {
-    await owner.db.delete(authIdentities).where(sql`issuer = ${first.issuer}`)
-    await owner.db.execute(sql`delete from identity_scope_fixture`)
-    await owner.db.delete(accounts).where(sql`id in (${winner.accountId}, ${other.accountId}, ${erased.accountId})`)
+    await owner.db.transaction(async (tx) => {
+      await tx.execute(sql`alter table public.eligibility_events disable trigger eligibility_events_no_update_delete`)
+      try {
+        await tx.execute(sql`delete from public.eligibility_events where account_id in (${winner.accountId}, ${other.accountId}, ${erased.accountId})`)
+      } finally {
+        await tx.execute(sql`alter table public.eligibility_events enable trigger eligibility_events_no_update_delete`)
+      }
+      await tx.delete(authIdentities).where(sql`issuer = ${first.issuer}`)
+      await tx.execute(sql`delete from identity_scope_fixture`)
+      await tx.delete(accounts).where(sql`id in (${winner.accountId}, ${other.accountId}, ${erased.accountId})`)
+    })
   }
 })

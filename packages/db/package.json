@@ -9,7 +9,8 @@
     "./governance": "./src/governance.ts",
     "./outbox": "./src/outbox.ts",
     "./refresh": "./src/refresh.ts",
-    "./privacy": "./src/privacy.ts"
+    "./privacy": "./src/privacy.ts",
+    "./eligibility": "./src/eligibility.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

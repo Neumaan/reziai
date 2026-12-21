@@ -3,7 +3,8 @@ import { identityDraftValuesSchema, storedIdentityPolicySchema } from './auth-po
 import { capabilityIds, capabilityRegistry } from './capabilities.ts'
 import type { CapabilityId, PolicySection } from './capabilities.ts'
 import {
-  eligibilityDraftValuesSchema, eligibilityPolicySchema, sameEligibilityMarketContent, sameEligibilityPolicyContent, versionEligibilityPolicy,
+  canonicalMarketCode, eligibilityDraftValuesSchema, eligibilityPolicySchema, sameEligibilityMarketContent,
+  sameEligibilityPolicyContent, versionEligibilityPolicy,
 } from './eligibility-policy.ts'
 import { changeReason, governancePolicyDraft, operatorRequestBytes, settingsSections } from './governance.ts'
 import { brandSchema } from './presentation.ts'
@@ -41,6 +42,9 @@ export const publicationDiff = z.strictObject({
   versions: z.array(z.strictObject({
     section: publicationSection, before: componentVersion.nullable(), after: componentVersion.nullable(),
   })).min(1),
+  markets: z.array(z.strictObject({
+    code: canonicalMarketCode, before: componentVersion.nullable(), after: componentVersion.nullable(),
+  })).optional(),
 })
 
 const maxFindings = 100

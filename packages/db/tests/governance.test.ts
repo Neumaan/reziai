@@ -84,6 +84,12 @@ test('restricted bootstrap and verified governance against PostgreSQL', async (t
       if (fixtureAccounts.length) {
         const ids = sql.join(fixtureAccounts.map((id) => sql`${id}::uuid`), sql`, `)
         await setup.db.transaction(async (tx) => {
+          await tx.execute(sql`alter table public.eligibility_events disable trigger eligibility_events_no_update_delete`)
+          try {
+            await tx.execute(sql`delete from public.eligibility_events where account_id in (${ids})`)
+          } finally {
+            await tx.execute(sql`alter table public.eligibility_events enable trigger eligibility_events_no_update_delete`)
+          }
           await tx.execute(sql`delete from operator_actions where actor_id in (${ids})`)
           await tx.execute(sql`delete from release_owner_designations where account_id in (${ids})`)
           await tx.execute(sql`delete from privileged_role_assignments where account_id in (${ids})`)
