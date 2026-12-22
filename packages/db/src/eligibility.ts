@@ -7,8 +7,9 @@ import {
 } from '@resume-studio/config/runtime'
 import type { RuntimeContext, RuntimeEnvironment } from '@resume-studio/config/runtime'
 import type { connectDatabase } from './client.ts'
-import { scopeTransaction } from './identity.ts'
+import { isInfrastructureFailure, ProtectedDomainError, scopeTransaction } from './identity.ts'
 import type { Identity, IdentityContext, IdentityTransaction as Tx } from './identity.ts'
+export { ProtectedDomainError } from './identity.ts'
 
 type Database = ReturnType<typeof connectDatabase>['db']
 
@@ -280,18 +281,35 @@ export function createEligibilityStore(db: Database, deployment: LocalEligibilit
     throw new Error('Eligibility deployment mismatch')
   }
 
-  async function transact<T>(context: IdentityContext, run: (tx: Tx) => Promise<T>) {
+  async function transact<T>(
+    context: IdentityContext,
+    run: (tx: Tx) => Promise<T>,
+    preserveDomainError?: (error: unknown) => boolean,
+  ) {
+    let preservedError: { error: unknown } | undefined
     try {
       return await scopeTransaction(db, context, async (tx) => {
         context.signal.throwIfAborted()
         if (Date.now() >= context.deadline) throw new EligibilityError('unavailable')
-        const result = await run(tx)
-        context.signal.throwIfAborted()
-        if (Date.now() >= context.deadline) throw new EligibilityError('unavailable')
-        return result
+        try {
+          const result = await run(tx)
+          context.signal.throwIfAborted()
+          if (Date.now() >= context.deadline) throw new EligibilityError('unavailable')
+          return result
+        } catch (error) {
+          if (error instanceof EligibilityError) throw error
+          if (!isInfrastructureFailure(error, context) &&
+              (error instanceof ProtectedDomainError || preserveDomainError?.(error) === true)) {
+            preservedError = { error }
+          }
+          throw error
+        }
       })
     } catch (error) {
       if (error instanceof EligibilityError) throw error
+      if (preservedError && error === preservedError.error && !isInfrastructureFailure(error, context)) {
+        throw error
+      }
       throw new EligibilityError('unavailable')
     }
   }
@@ -496,6 +514,7 @@ export function createEligibilityStore(db: Database, deployment: LocalEligibilit
       actor: EligibilityActor,
       context: IdentityContext,
       run: (tx: Tx, grant: EligibleAccountGrant & { recheck: () => Promise<EligibleAccountGrant> }) => Promise<T>,
+      options?: { isDomainError?: (error: unknown) => boolean },
     ): Promise<T> {
       return transact(context, async (tx) => {
         await scope(tx, actor, true, false)
@@ -509,7 +528,7 @@ export function createEligibilityStore(db: Database, deployment: LocalEligibilit
         // Re-verify expiry and active status at commit boundary after any protected resource lock wait.
         await assertEligible()
         return result
-      })
+      }, options?.isDomainError)
     },
   }
 }

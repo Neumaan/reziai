@@ -3,7 +3,7 @@ import { authIngress } from '@resume-studio/api-contract/auth'
 import {
   eligibilityContract, eligibilityError, eligibilityInput, eligibilityReceipt, eligibilityView,
 } from '@resume-studio/api-contract/eligibility'
-import { EligibilityError } from '@resume-studio/db/eligibility'
+import { EligibilityError, ProtectedDomainError } from '@resume-studio/db/eligibility'
 import type { createEligibilityStore, EligibleAccountGrant } from '@resume-studio/db/eligibility'
 import type { Identity, IdentityContext, IdentityTransaction } from '@resume-studio/db/identity'
 import { authenticatedHandler } from './auth.ts'
@@ -35,6 +35,9 @@ export function eligibilityFailure(reply: FastifyReply, request: FastifyRequest,
     const status = error.status as keyof typeof eligibilityErrors
     return reply.code(eligibilityErrors[status]).send(eligibilityError.parse({ status }))
   }
+  if (error instanceof ProtectedDomainError) {
+    return reply.code(error.httpStatus).send({ status: error.status })
+  }
   return reply.code(503).send(eligibilityError.parse({ status: 'eligibility_unavailable', trace: request.id }))
 }
 
@@ -44,12 +47,22 @@ export type GuardReply = {
   send(payload: unknown): symbol
 }
 
+export type EligibilityGuardOptions = {
+  action?: string
+  isDomainError?: (error: unknown) => boolean
+  mapError?: (reply: FastifyReply, request: FastifyRequest, error: unknown) => unknown | undefined
+}
+
 export function eligibilityGuard(
   auth: AuthDependencies,
   eligibility: Pick<EligibilityStoreApi, 'withEligibleAccount'>,
   publishedRuntime?: PublishedRuntimeReader,
-  action: string = authIngress.protected,
+  actionOrOptions: string | EligibilityGuardOptions = authIngress.protected,
 ) {
+  const options: EligibilityGuardOptions = typeof actionOrOptions === 'string'
+    ? { action: actionOrOptions }
+    : actionOrOptions
+  const action = options.action ?? authIngress.protected
   const authenticate = authenticatedHandler(auth, publishedRuntime)
   const sent = Symbol('eligibility-guard-reply')
   return function guard(
@@ -81,7 +94,7 @@ export function eligibilityGuard(
             staged = undefined
             actor.noteMarketPolicyVersion?.(grant.marketPolicyVersion)
             return await run(req, buffer, { actor, tx, grant })
-          })
+          }, options.isDomainError ? { isDomainError: options.isDomainError } : undefined)
           // Emit HTTP response only after withEligibleAccount commit-boundary recheck and DB commit succeed.
           if (staged !== undefined) {
             const response: { code?: number; headers: [string, string][]; hasBody: boolean; body?: unknown } = staged
@@ -91,6 +104,10 @@ export function eligibilityGuard(
           }
           return res.send(outcome === sent ? undefined : outcome)
         } catch (error) {
+          if (!(error instanceof EligibilityError) && options.mapError) {
+            const mapped = options.mapError(res, req, error)
+            if (res.sent || mapped !== undefined) return mapped
+          }
           return eligibilityFailure(res, req, error)
         }
       }, action)

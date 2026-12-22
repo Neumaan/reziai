@@ -17,6 +17,46 @@ function fromRow(row: Row | undefined): IdentityResult {
   throw new Error('Unexpected identity result')
 }
 
+export type DomainErrorKind = 'validation' | 'conflict' | 'forbidden' | 'not_found'
+export type DomainErrorHttpStatus = 400 | 403 | 404 | 409 | 422
+
+const domainErrorStatuses = new Set<number>([400, 403, 404, 409, 422])
+const statusCodePattern = /^[a-z0-9][a-z0-9_-]{0,63}$/
+
+export class ProtectedDomainError extends Error {
+  readonly kind: DomainErrorKind
+  readonly status: string
+  readonly httpStatus: DomainErrorHttpStatus
+
+  constructor(kind: DomainErrorKind, status: string, httpStatus?: DomainErrorHttpStatus) {
+    if (!statusCodePattern.test(status)) throw new Error('Invalid domain error status code')
+    const resolved = httpStatus ?? (
+      kind === 'forbidden' ? 403 : kind === 'not_found' ? 404 : kind === 'conflict' ? 409 : 400
+    )
+    if (!domainErrorStatuses.has(resolved)) throw new Error('Invalid domain error HTTP status')
+    super(status)
+    this.name = 'ProtectedDomainError'
+    this.kind = kind
+    this.status = status
+    this.httpStatus = resolved
+  }
+}
+
+export function isInfrastructureFailure(error: unknown, context: IdentityContext, depth = 0): boolean {
+  if (context.signal.aborted || Date.now() >= context.deadline) return true
+  if (!error || typeof error !== 'object') return true
+  if (error instanceof Error && error.name === 'AbortError') return true
+  if ('query' in error && 'params' in error && 'cause' in error) return true
+  if ('errno' in error && 'syscall' in error) return true
+  const code = (error as { code?: unknown }).code
+  const severity = (error as { severity?: unknown }).severity
+  if (typeof severity === 'string' && typeof code === 'string') return true
+  if (depth < 4 && 'cause' in error && error.cause !== undefined) {
+    return isInfrastructureFailure(error.cause, context, depth + 1)
+  }
+  return false
+}
+
 export async function scopeTransaction<T>(db: Database, context: IdentityContext, callback: (tx: IdentityTransaction) => Promise<T>) {
   return db.transaction(async (tx) => {
     context.signal.throwIfAborted()
