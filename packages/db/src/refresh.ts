@@ -1,9 +1,11 @@
+import { eq } from 'drizzle-orm'
 import { createPresentationCache, projectionSnapshot } from '@resume-studio/config/projection'
 import type { RuntimeContext } from '@resume-studio/config/runtime'
 import type { connectDatabase } from './client.ts'
 import { OutboxHandlerError } from './outbox.ts'
 import type { OutboxEvent } from './outbox.ts'
 import { createPublicationStore } from './publication.ts'
+import { activeConfigPublications } from './schema.ts'
 
 type Database = ReturnType<typeof connectDatabase>['db']
 
@@ -43,5 +45,22 @@ export function createPublicationPresentationRefresh(db: Database, deployment: P
     return admission
   }
 
-  return { store, cache, refresh }
+  async function hydrate() {
+    try {
+      const [active] = await db.select({ publicationId: activeConfigPublications.publicationId })
+        .from(activeConfigPublications)
+        .where(eq(activeConfigPublications.environment, deployment.environment))
+      if (!active) return undefined
+      const snapshot = await store.byId(active.publicationId)
+      if (!snapshot) return undefined
+      const candidate = projectionSnapshot(deployment.environment, snapshot.source.publication.version,
+        snapshot.policies.presentation)
+      cache.admit(candidate)
+      return snapshot
+    } catch {
+      return undefined
+    }
+  }
+
+  return { store, cache, refresh, hydrate }
 }

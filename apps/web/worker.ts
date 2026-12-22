@@ -1,5 +1,10 @@
-import { clerkAuthContentSecurityPolicy, readBrowserAuthDeployment, readSiteDeployment } from '@resume-studio/config/deployment'
-import { seedPresentationProjection } from '@resume-studio/config/projection'
+import {
+  clerkAuthContentSecurityPolicy,
+  readBrowserAuthDeployment,
+  readPresentationSourceDeployment,
+  readSiteDeployment,
+} from '@resume-studio/config/deployment'
+import { createPresentationCache, fetchPresentationSnapshot } from '@resume-studio/config/projection'
 import { authPresentation } from '@resume-studio/config/auth-presentation'
 import { isAuthShellPath, isWorkspacePath, routes } from '@resume-studio/config/routes'
 
@@ -8,6 +13,9 @@ type Bindings = {
   PUBLIC_ORIGIN: string
   AUTH_MODE?: string
   CLERK_PUBLISHABLE_KEY?: string
+  PRESENTATION_API_ORIGIN?: string
+  PRESENTATION_TIMEOUT_MS?: string
+  API?: { fetch(request: Request): Promise<Response> }
   ASSETS: { fetch(request: Request): Promise<Response> }
 }
 
@@ -20,43 +28,81 @@ function privateResponse(body: BodyInit | null, status: number, initialHeaders?:
   return new Response(body, { status, headers })
 }
 
-export default {
-  async fetch(request: Request, env: Bindings) {
-    const url = new URL(request.url)
-    let deployment: ReturnType<typeof readBrowserAuthDeployment>
-    try {
-      if (url.origin !== readSiteDeployment(env).origin || !isWorkspacePath(url.pathname)) {
-        return privateResponse('Not found', 404)
+export function createWorkspaceWorker(transport: typeof fetch = fetch) {
+  const caches = new Map<string, ReturnType<typeof createPresentationCache>>()
+
+  function cacheFor(environment: ReturnType<typeof readSiteDeployment>['environment'], key: string) {
+    const cacheKey = `${environment}:${key}`
+    let entry = caches.get(cacheKey)
+    if (!entry) {
+      entry = createPresentationCache(environment)
+      caches.set(cacheKey, entry)
+    }
+    return entry
+  }
+
+  return {
+    async fetch(request: Request, env: Bindings) {
+      const url = new URL(request.url)
+      let site: ReturnType<typeof readSiteDeployment>
+      let deployment: ReturnType<typeof readBrowserAuthDeployment>
+      let presentationSource: ReturnType<typeof readPresentationSourceDeployment>
+      try {
+        site = readSiteDeployment(env)
+        if (url.origin !== site.origin || !isWorkspacePath(url.pathname)) {
+          return privateResponse('Not found', 404)
+        }
+        deployment = readBrowserAuthDeployment(env)
+        presentationSource = readPresentationSourceDeployment(env)
+      } catch {
+        return privateResponse('Workspace unavailable', 503)
       }
-      deployment = readBrowserAuthDeployment(env)
-    } catch {
-      return privateResponse('Workspace unavailable', 503)
-    }
-    if (!['GET', 'HEAD'].includes(request.method)) {
-      return privateResponse('Method not allowed', 405, new Headers({ Allow: 'GET, HEAD' }))
-    }
+      if (!['GET', 'HEAD'].includes(request.method)) {
+        return privateResponse('Method not allowed', 405, new Headers({ Allow: 'GET, HEAD' }))
+      }
 
-    if (url.pathname === routes.workspacePresentation) {
-      return privateResponse(request.method === 'HEAD' ? null : JSON.stringify(seedPresentationProjection),
-        200, new Headers({ 'content-type': 'application/json' }))
-    }
-    if (url.pathname === routes.authPresentation) {
-      return deployment ?
-        privateResponse(request.method === 'HEAD' ? null : JSON.stringify(authPresentation(deployment)),
-          200, new Headers({ 'content-type': 'application/json' })) :
-        privateResponse(null, 503)
-    }
-    const assetPrefix = `${routes.workspace}/assets/`
-    if (url.pathname.startsWith(assetPrefix)) {
-      url.pathname = url.pathname.slice(routes.workspace.length)
-      return env.ASSETS.fetch(new Request(url, { method: request.method }))
-    }
+      if (url.pathname === routes.workspacePresentation) {
+        const apiOrigin = presentationSource?.apiOrigin ?? (env.API ? 'http://api.internal' : undefined)
+        const cache = cacheFor(site.environment, apiOrigin ?? 'seed')
+        if (apiOrigin) {
+          const fetcher: typeof fetch = env.API
+            ? (input, init) => env.API!.fetch(new Request(input, init))
+            : transport
+          const snapshot = await fetchPresentationSnapshot(
+            apiOrigin,
+            site.environment,
+            presentationSource?.timeoutMs ?? 400,
+            fetcher,
+            routes.apiPresentation,
+          )
+          if (snapshot) cache.admit(snapshot)
+        }
+        return privateResponse(
+          request.method === 'HEAD' ? null : JSON.stringify(cache.safeFallback()),
+          200,
+          new Headers({ 'content-type': 'application/json' }),
+        )
+      }
+      if (url.pathname === routes.authPresentation) {
+        return deployment
+          ? privateResponse(request.method === 'HEAD' ? null : JSON.stringify(authPresentation(deployment)),
+            200, new Headers({ 'content-type': 'application/json' }))
+          : privateResponse(null, 503)
+      }
+      const assetPrefix = `${routes.workspace}/assets/`
+      if (url.pathname.startsWith(assetPrefix)) {
+        url.pathname = url.pathname.slice(routes.workspace.length)
+        return env.ASSETS.fetch(new Request(url, { method: request.method }))
+      }
 
-    // The workspace shell carries no account data. Unsupported candidate and operator routes remain closed.
-    const shell = await env.ASSETS.fetch(new Request(new URL('/index.html', url), { method: request.method }))
-    const enabled = Boolean(deployment && isAuthShellPath(url.pathname))
-    const csp = deployment && enabled && url.pathname !== routes.signUp ? clerkAuthContentSecurityPolicy(deployment) : undefined
-    return privateResponse(request.method === 'HEAD' ? null : shell.body,
-      shell.ok && enabled ? 200 : 503, shell.headers, csp)
-  },
+      // The workspace shell carries no account data. Unsupported candidate and operator routes remain closed.
+      const shell = await env.ASSETS.fetch(new Request(new URL('/index.html', url), { method: request.method }))
+      const enabled = Boolean(deployment && isAuthShellPath(url.pathname))
+      const csp = deployment && enabled && url.pathname !== routes.signUp ? clerkAuthContentSecurityPolicy(deployment) : undefined
+      return privateResponse(request.method === 'HEAD' ? null : shell.body,
+        shell.ok && enabled ? 200 : 503, shell.headers, csp)
+    },
+  }
 }
+
+export default createWorkspaceWorker()

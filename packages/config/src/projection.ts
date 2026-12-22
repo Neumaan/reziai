@@ -137,6 +137,41 @@ export function createPresentationCache(environment: RuntimeEnvironment,
 }
 
 // Last validated public metadata, or the validated seed. Never consults private policy or qualification.
+export const projectionSnapshotSchema = z.strictObject({
+  environment: z.enum(['development', 'test', 'staging', 'production']),
+  scope: z.literal('public.presentation'),
+  publicationVersion: publicationVersionSchema,
+  componentVersion: presentationSchema.shape.version,
+  projection: presentationProjectionSchema,
+}).refine((value) => (
+  value.publicationVersion === value.projection.publicationVersion &&
+  value.componentVersion === value.projection.presentation.version
+))
+
+export async function fetchPresentationSnapshot(
+  sourceOrigin: string,
+  environment: RuntimeEnvironment,
+  timeoutMs: number,
+  transport: typeof fetch = fetch,
+  path = '/api/presentation',
+): Promise<ProjectionSnapshot | undefined> {
+  try {
+    const response = await transport(new URL(path, sourceOrigin), {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'error',
+      cache: 'no-store',
+    })
+    if (!response.ok) return undefined
+    const parsed = projectionSnapshotSchema.safeParse(await response.json())
+    if (!parsed.success || parsed.data.environment !== environment) return undefined
+    return Object.freeze(parsed.data)
+  } catch {
+    return undefined
+  }
+}
+
 export function safePresentationProjection(snapshot: ProjectionSnapshot | undefined,
   environment: RuntimeEnvironment): PresentationProjection {
   if (!snapshot || snapshot.environment !== environment || snapshot.scope !== 'public.presentation') {

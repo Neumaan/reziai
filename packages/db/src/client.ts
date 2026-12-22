@@ -9,6 +9,7 @@ export function connectDatabase(settings: DatabaseDeployment) {
     connectionString: settings.connectionUrl,
     connectionTimeoutMillis: settings.timeoutMs,
     query_timeout: settings.timeoutMs,
+    max: settings.poolMax ?? 4,
   })
   pool.on('error', () => console.error('Idle database connection failed'))
 

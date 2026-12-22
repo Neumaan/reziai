@@ -1,0 +1,73 @@
+import type { z } from 'zod'
+import { routes } from '@resume-studio/config/routes'
+import { authError, authIngress, sessionResult, setupInput, verifiedAccount } from './auth.ts'
+import { eligibilityError, eligibilityInput, eligibilityReceipt, eligibilityView } from './eligibility.ts'
+import { consentInput, consentReceipt, privacyError, privacyView } from './privacy.ts'
+
+export type GatewayRouteSpec = Readonly<{
+  path: string
+  method: 'GET' | 'POST'
+  action?: string
+  bodyLimit?: number
+  input?: z.ZodType
+  successSchema: z.ZodType
+  errorSchema: z.ZodType
+}>
+
+export const gatewayRouteList: readonly GatewayRouteSpec[] = Object.freeze([
+  Object.freeze({
+    path: routes.authSession,
+    method: 'GET',
+    successSchema: sessionResult,
+    errorSchema: authError,
+  }),
+  Object.freeze({
+    path: routes.authAccount,
+    method: 'POST',
+    action: authIngress.setup,
+    bodyLimit: authIngress.setupBodyLimit,
+    input: setupInput,
+    successSchema: verifiedAccount,
+    errorSchema: authError,
+  }),
+  Object.freeze({
+    path: routes.privacy,
+    method: 'GET',
+    successSchema: privacyView,
+    errorSchema: privacyError,
+  }),
+  Object.freeze({
+    path: routes.privacyConsent,
+    method: 'POST',
+    action: authIngress.privacy,
+    bodyLimit: authIngress.privacyBodyLimit,
+    input: consentInput,
+    successSchema: consentReceipt,
+    errorSchema: privacyError,
+  }),
+  Object.freeze({
+    path: routes.eligibility,
+    method: 'GET',
+    successSchema: eligibilityView,
+    errorSchema: eligibilityError,
+  }),
+  Object.freeze({
+    path: routes.eligibilityAttestation,
+    method: 'POST',
+    action: authIngress.eligibility,
+    bodyLimit: authIngress.eligibilityBodyLimit,
+    input: eligibilityInput,
+    successSchema: eligibilityReceipt,
+    errorSchema: eligibilityError,
+  }),
+])
+
+const routeIndex = new Map<string, GatewayRouteSpec>(gatewayRouteList.map((route) => [route.path, route]))
+
+export const gatewayRoutes: Readonly<Record<string, GatewayRouteSpec>> = Object.freeze(
+  Object.fromEntries(gatewayRouteList.map((route) => [route.path, route])),
+)
+
+export function matchGatewayRoute(pathname: string): GatewayRouteSpec | undefined {
+  return routeIndex.get(pathname)
+}

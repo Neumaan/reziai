@@ -21,6 +21,20 @@ const databaseBindings = z.object({
   APP_ENVIRONMENT: deploymentEnvironment,
   DATABASE_URL: z.url(),
   DATABASE_TIMEOUT_MS: z.coerce.number().int().min(250).max(30_000).default(5000),
+  DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(20).optional(),
+})
+const serverDatabaseBindings = databaseBindings.extend({
+  DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(20).default(4),
+  GOVERNANCE_DATABASE_URL: z.url().optional(),
+  PRIVACY_DATABASE_URL: z.url().optional(),
+  ELIGIBILITY_DATABASE_URL: z.url().optional(),
+  DEPLOYMENT_ID: z.string().regex(/^[a-z0-9][a-z0-9.-]{1,63}$/).optional(),
+  OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60_000).default(1000),
+  OUTBOX_BATCH_SIZE: z.coerce.number().int().min(1).max(100).default(25),
+})
+const presentationSourceBindings = siteBindings.extend({
+  PRESENTATION_API_ORIGIN: origin.optional(),
+  PRESENTATION_TIMEOUT_MS: z.coerce.number().int().min(100).max(5000).default(400),
 })
 const loopback = ['localhost', '127.0.0.1', '[::1]']
 
@@ -62,10 +76,15 @@ export function readApiDeployment(bindings: unknown) {
   return Object.freeze({ ...siteDeployment(inputs), port: inputs.PORT })
 }
 
-export function readDatabaseDeployment(bindings: unknown) {
-  const inputs = validate(databaseBindings, bindings)
-  const url = new URL(inputs.DATABASE_URL)
-  const isHosted = inputs.APP_ENVIRONMENT === 'staging' || inputs.APP_ENVIRONMENT === 'production'
+function validateDatabaseUrl(
+  rawUrl: string,
+  environment: z.infer<typeof deploymentEnvironment>,
+  timeoutMs: number,
+  poolMax: number | undefined,
+  field: string,
+) {
+  const url = new URL(rawUrl)
+  const isHosted = environment === 'staging' || environment === 'production'
   const allowedOptions = ['sslmode', 'channel_binding']
   const isLocal = loopback.includes(url.hostname)
   const hostsMatch = Boolean(url.hostname) && (isHosted ? !isLocal : isLocal)
@@ -76,13 +95,99 @@ export function readDatabaseDeployment(bindings: unknown) {
 
   if (!['postgres:', 'postgresql:'].includes(url.protocol) || !hostsMatch || !url.pathname.slice(1) ||
     url.hash || !optionsMatch || !tlsVerified) {
-    throw new DeploymentConfigError(['DATABASE_URL'])
+    throw new DeploymentConfigError([field])
   }
 
-  return Object.freeze({ connectionUrl: inputs.DATABASE_URL, timeoutMs: inputs.DATABASE_TIMEOUT_MS })
+  return Object.freeze({
+    connectionUrl: rawUrl,
+    timeoutMs,
+    ...(poolMax !== undefined ? { poolMax } : {}),
+  })
 }
 
-export type DatabaseDeployment = ReturnType<typeof readDatabaseDeployment>
+export function readDatabaseDeployment(bindings: unknown) {
+  const inputs = validate(databaseBindings, bindings)
+  return validateDatabaseUrl(inputs.DATABASE_URL, inputs.APP_ENVIRONMENT, inputs.DATABASE_TIMEOUT_MS,
+    inputs.DATABASE_POOL_MAX, 'DATABASE_URL')
+}
+
+export type DatabaseDeployment = Readonly<{ connectionUrl: string; timeoutMs: number; poolMax?: number }>
+
+export function readServerDatabaseDeployments(bindings: unknown) {
+  const inputs = validate(serverDatabaseBindings, bindings)
+  const identity = validateDatabaseUrl(inputs.DATABASE_URL, inputs.APP_ENVIRONMENT, inputs.DATABASE_TIMEOUT_MS,
+    inputs.DATABASE_POOL_MAX, 'DATABASE_URL')
+  const roleEntries = [
+    ['DATABASE_URL', identity],
+    ...(inputs.GOVERNANCE_DATABASE_URL
+      ? [['GOVERNANCE_DATABASE_URL', validateDatabaseUrl(inputs.GOVERNANCE_DATABASE_URL, inputs.APP_ENVIRONMENT,
+        inputs.DATABASE_TIMEOUT_MS, inputs.DATABASE_POOL_MAX, 'GOVERNANCE_DATABASE_URL')] as const]
+      : []),
+    ...(inputs.PRIVACY_DATABASE_URL
+      ? [['PRIVACY_DATABASE_URL', validateDatabaseUrl(inputs.PRIVACY_DATABASE_URL, inputs.APP_ENVIRONMENT,
+        inputs.DATABASE_TIMEOUT_MS, inputs.DATABASE_POOL_MAX, 'PRIVACY_DATABASE_URL')] as const]
+      : []),
+    ...(inputs.ELIGIBILITY_DATABASE_URL
+      ? [['ELIGIBILITY_DATABASE_URL', validateDatabaseUrl(inputs.ELIGIBILITY_DATABASE_URL, inputs.APP_ENVIRONMENT,
+        inputs.DATABASE_TIMEOUT_MS, inputs.DATABASE_POOL_MAX, 'ELIGIBILITY_DATABASE_URL')] as const]
+      : []),
+  ] as const
+
+  const hasCapabilityStore = Boolean(
+    inputs.GOVERNANCE_DATABASE_URL || inputs.PRIVACY_DATABASE_URL || inputs.ELIGIBILITY_DATABASE_URL,
+  )
+  if (hasCapabilityStore) {
+    if (inputs.APP_ENVIRONMENT === 'staging' || inputs.APP_ENVIRONMENT === 'production') {
+      throw new DeploymentConfigError(['APP_ENVIRONMENT'])
+    }
+    if (!inputs.GOVERNANCE_DATABASE_URL) {
+      throw new DeploymentConfigError(['GOVERNANCE_DATABASE_URL'])
+    }
+    if (!inputs.DEPLOYMENT_ID) {
+      throw new DeploymentConfigError(['DEPLOYMENT_ID'])
+    }
+    const usernames = new Set<string>()
+    for (const [field, entry] of roleEntries) {
+      const username = decodeURIComponent(new URL(entry.connectionUrl).username)
+      if (!username || usernames.has(username)) {
+        throw new DeploymentConfigError([field])
+      }
+      usernames.add(username)
+    }
+  }
+
+  return Object.freeze({
+    environment: inputs.APP_ENVIRONMENT,
+    timeoutMs: inputs.DATABASE_TIMEOUT_MS,
+    poolMax: inputs.DATABASE_POOL_MAX,
+    deploymentId: inputs.DEPLOYMENT_ID,
+    outboxPollIntervalMs: inputs.OUTBOX_POLL_INTERVAL_MS,
+    outboxBatchSize: inputs.OUTBOX_BATCH_SIZE,
+    identity,
+    governance: roleEntries.find(([field]) => field === 'GOVERNANCE_DATABASE_URL')?.[1],
+    privacy: roleEntries.find(([field]) => field === 'PRIVACY_DATABASE_URL')?.[1],
+    eligibility: roleEntries.find(([field]) => field === 'ELIGIBILITY_DATABASE_URL')?.[1],
+  })
+}
+
+export type ServerDatabaseDeployments = ReturnType<typeof readServerDatabaseDeployments>
+
+export function readPresentationSourceDeployment(bindings: unknown) {
+  const site = readSiteDeployment(bindings)
+  const inputs = validate(presentationSourceBindings, bindings)
+  if (!inputs.PRESENTATION_API_ORIGIN) return undefined
+  siteDeployment({ APP_ENVIRONMENT: site.environment, PUBLIC_ORIGIN: inputs.PRESENTATION_API_ORIGIN })
+  if (inputs.PRESENTATION_API_ORIGIN === site.origin) {
+    throw new DeploymentConfigError(['PRESENTATION_API_ORIGIN'])
+  }
+  return Object.freeze({
+    environment: site.environment,
+    apiOrigin: inputs.PRESENTATION_API_ORIGIN,
+    timeoutMs: inputs.PRESENTATION_TIMEOUT_MS,
+  })
+}
+
+export type PresentationSourceDeployment = NonNullable<ReturnType<typeof readPresentationSourceDeployment>>
 
 // An auth-enabled deployment before publication is an isolated verification deployment.
 const authToggle = z.object({ AUTH_MODE: z.literal('verification').optional() })

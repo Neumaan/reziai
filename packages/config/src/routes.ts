@@ -6,6 +6,7 @@ export const routes = Object.freeze({
   signUp: '/app/sign-up',
   account: '/app/settings/account',
   workspacePresentation: '/app/presentation',
+  apiPresentation: '/api/presentation',
   authPresentation: '/app/auth/config',
   authSession: '/api/auth/session',
   authAccount: '/api/auth/account',

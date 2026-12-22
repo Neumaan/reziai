@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import fastify from 'fastify'
 import { readApiDeployment } from '@resume-studio/config/deployment'
-import { isAuthApiPath } from '@resume-studio/config/routes'
+import { safePresentationProjection } from '@resume-studio/config/projection'
+import type { ProjectionSnapshot } from '@resume-studio/config/projection'
+import { isAuthApiPath, routes } from '@resume-studio/config/routes'
 import { registerAuthRoutes } from './auth.ts'
-import type { AuthDependencies } from './auth.ts'
+import type { AuthDependencies, PublishedRuntimeReader } from './auth.ts'
 import { registerGovernanceRoutes } from './governance.ts'
 import type { createGovernance } from '@resume-studio/db/governance'
 import { registerPrivacyRoutes } from './privacy.ts'
@@ -11,13 +13,23 @@ import type { createPrivacyStore } from '@resume-studio/db/privacy'
 import { registerEligibilityRoutes } from './eligibility.ts'
 import type { EligibilityStoreApi } from './eligibility.ts'
 
+export type ApiCompositionOptions = {
+  publishedRuntime?: PublishedRuntimeReader
+  readPresentationSnapshot?: () => ProjectionSnapshot | undefined
+}
+
 export function createApi(bindings: unknown, checkReadiness: () => Promise<void>, auth?: AuthDependencies,
   governance?: ReturnType<typeof createGovernance>, privacy?: ReturnType<typeof createPrivacyStore>,
-  eligibility?: Pick<EligibilityStoreApi, 'environment' | 'issuer' | 'checkReadiness' | 'read' | 'attest' | 'revoke'>) {
+  eligibility?: Pick<EligibilityStoreApi, 'environment' | 'issuer' | 'checkReadiness' | 'read' | 'attest' | 'revoke'>,
+  options?: ApiCompositionOptions) {
   const deployment = readApiDeployment(bindings)
+  const runtimeReader = options?.publishedRuntime ?? governance?.readPublishedRuntime
   if (auth && (auth.deployment.origin !== deployment.origin || auth.deployment.environment !== deployment.environment ||
       auth.runtimeContext.environment !== deployment.environment)) {
     throw new Error('Identity deployment mismatch')
+  }
+  if (runtimeReader && (!auth || (deployment.environment !== 'test' && deployment.environment !== 'development'))) {
+    throw new Error('Published runtime requires matching verification identity deployment')
   }
   if (governance && (!auth || deployment.environment !== 'test' || governance.environment !== deployment.environment ||
       governance.issuer !== auth.deployment.issuer)) throw new Error('Governance HTTP requires matching test identity')
@@ -51,23 +63,38 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
     }
   })
 
+  if (options?.readPresentationSnapshot) {
+    app.get(routes.apiPresentation, async (_request, reply) => {
+      const snapshot = options.readPresentationSnapshot!()
+      const projection = safePresentationProjection(snapshot, deployment.environment)
+      const safeSnapshot: ProjectionSnapshot = {
+        environment: deployment.environment,
+        scope: 'public.presentation',
+        publicationVersion: projection.publicationVersion,
+        componentVersion: projection.presentation.version,
+        projection,
+      }
+      return reply.send(safeSnapshot)
+    })
+  }
+
   if (auth) {
     app.register(async (identityApi) => {
       identityApi.setErrorHandler((_error, _request, reply) => {
         void reply.code(400).send({ status: 'invalid_request' })
       })
-      registerAuthRoutes(identityApi, auth, governance?.readPublishedRuntime)
+      registerAuthRoutes(identityApi, auth, runtimeReader)
     })
   }
 
   if (governance && auth) app.register(async (operatorApi) => registerGovernanceRoutes(operatorApi, auth, governance))
 
   if (privacy && auth) {
-    app.register(async (privacyApi) => registerPrivacyRoutes(privacyApi, auth, privacy, governance?.readPublishedRuntime))
+    app.register(async (privacyApi) => registerPrivacyRoutes(privacyApi, auth, privacy, runtimeReader))
   }
 
   if (eligibility && auth) {
-    app.register(async (eligibilityApi) => registerEligibilityRoutes(eligibilityApi, auth, eligibility, governance?.readPublishedRuntime))
+    app.register(async (eligibilityApi) => registerEligibilityRoutes(eligibilityApi, auth, eligibility, runtimeReader))
   }
 
   return { app, deployment }

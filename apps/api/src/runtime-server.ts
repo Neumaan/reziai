@@ -1,0 +1,213 @@
+import {
+  DeploymentConfigError,
+  readServerAuthDeployment,
+  readServerDatabaseDeployments,
+} from '@resume-studio/config/deployment'
+import { readIdentityPolicy } from '@resume-studio/config/auth-policy'
+import { seedProjectionSnapshot } from '@resume-studio/config/projection'
+import { readRuntime, verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
+import { connectDatabase } from '@resume-studio/db'
+import { createEligibilityStore } from '@resume-studio/db/eligibility'
+import { createPublicationGovernance } from '@resume-studio/db/governance'
+import { createIdentityStore } from '@resume-studio/db/identity'
+import { createOutboxDelivery } from '@resume-studio/db/outbox'
+import { createPrivacyStore } from '@resume-studio/db/privacy'
+import { createPublicationPresentationRefresh } from '@resume-studio/db/refresh'
+import { createClerkVerifier } from '@resume-studio/auth'
+import { createAuthLimiter } from '@resume-studio/rate-limit'
+import type { AuthLimiter } from '@resume-studio/rate-limit'
+import { createApi } from './app.ts'
+import type { AuthDependencies, PublishedRuntimeReader } from './auth.ts'
+
+export type ServerStartOptions = {
+  host?: string
+  port?: number
+  listen?: boolean
+  transport?: typeof fetch
+  limiter?: AuthLimiter
+  skipProviderBindingCheck?: boolean
+  report?: AuthDependencies['report']
+}
+
+export async function createConfiguredApiServer(bindings: unknown, options: ServerStartOptions = {}) {
+  const databases = readServerDatabaseDeployments(bindings)
+  const identityDeployment = readServerAuthDeployment(bindings)
+  const hasCapabilityDb = Boolean(databases.governance || databases.privacy || databases.eligibility)
+  if (hasCapabilityDb && !identityDeployment) {
+    throw new DeploymentConfigError(['AUTH_MODE'])
+  }
+
+  const pools: ReturnType<typeof connectDatabase>[] = []
+  const identityPool = connectDatabase(databases.identity)
+  pools.push(identityPool)
+  const governancePool = databases.governance ? connectDatabase(databases.governance) : undefined
+  if (governancePool) pools.push(governancePool)
+  const privacyPool = databases.privacy ? connectDatabase(databases.privacy) : undefined
+  if (privacyPool) pools.push(privacyPool)
+  const eligibilityPool = databases.eligibility ? connectDatabase(databases.eligibility) : undefined
+  if (eligibilityPool) pools.push(eligibilityPool)
+
+  let outboxTimer: ReturnType<typeof setInterval> | undefined
+  let inFlightDrain: Promise<void> | undefined
+
+  async function closeAll() {
+    if (outboxTimer) {
+      clearInterval(outboxTimer)
+      outboxTimer = undefined
+    }
+    if (inFlightDrain) {
+      await inFlightDrain.catch(() => undefined)
+    }
+    await Promise.allSettled(pools.map((pool) => pool.close()))
+  }
+
+  try {
+    let auth: AuthDependencies | undefined
+    let readiness = identityPool.checkReadiness
+    let governance: ReturnType<typeof createPublicationGovernance> | undefined
+    let privacy: ReturnType<typeof createPrivacyStore> | undefined
+    let eligibility: ReturnType<typeof createEligibilityStore> | undefined
+    let publishedRuntime: PublishedRuntimeReader | undefined
+    let readPresentationSnapshot: (() => ReturnType<typeof seedProjectionSnapshot>) | undefined
+    let drainOutbox: (() => Promise<void>) | undefined
+
+    if (identityDeployment) {
+      const env = identityDeployment.environment
+      const store = createIdentityStore(identityPool.db)
+      const clerk = createClerkVerifier(identityDeployment, options.transport)
+      const runtimeContext = verificationRuntimeContext(identityDeployment)
+      const readinessChecks: Array<() => Promise<void>> = [store.checkReadiness]
+
+      if (governancePool) {
+        const publicationConfig = {
+          environment: env as 'development' | 'test',
+          issuer: identityDeployment.issuer,
+          deploymentId: databases.deploymentId!,
+          runtimeContext,
+        }
+        const governanceStore = createPublicationGovernance(governancePool.db, publicationConfig)
+        readinessChecks.push(governanceStore.checkReadiness)
+        if (env === 'test') {
+          governance = governanceStore
+        }
+        const delivery = createOutboxDelivery(governancePool.db, {
+          environment: publicationConfig.environment,
+          maxAttempts: 5,
+          leaseMs: 5_000,
+          baseBackoffMs: 100,
+          maxBackoffMs: 2_000,
+        })
+        const presentation = createPublicationPresentationRefresh(governancePool.db, publicationConfig)
+        let drainRequested = false
+        drainOutbox = async () => {
+          if (inFlightDrain) {
+            drainRequested = true
+            await inFlightDrain
+            return
+          }
+          inFlightDrain = (async () => {
+            try {
+              do {
+                drainRequested = false
+                for (let batch = 0; batch < 10; batch++) {
+                  const result = await delivery.deliver(presentation.refresh, databases.outboxBatchSize)
+                  if (result.claimed < databases.outboxBatchSize) break
+                }
+              } while (drainRequested)
+            } catch {
+              console.error('Outbox presentation refresh failed')
+            } finally {
+              inFlightDrain = undefined
+            }
+          })()
+          await inFlightDrain
+        }
+        readPresentationSnapshot = () => presentation.cache.read()
+        publishedRuntime = governanceStore.readPublishedRuntime
+
+        if (privacyPool) {
+          privacy = createPrivacyStore(privacyPool.db, publicationConfig)
+          readinessChecks.push(privacy.checkReadiness)
+        }
+        if (eligibilityPool) {
+          eligibility = createEligibilityStore(eligibilityPool.db, publicationConfig)
+          readinessChecks.push(eligibility.checkReadiness)
+        }
+
+        await Promise.all(readinessChecks.map((check) => check()))
+
+        const initialSnapshot = await presentation.hydrate()
+        await drainOutbox()
+        const bootstrapFixture = verificationRuntimeFixture(env)
+        const startupPolicy = readIdentityPolicy(
+          initialSnapshot?.policies.identity?.policy ?? bootstrapFixture.policies.identity.policy,
+          identityDeployment,
+        )
+        if (!options.skipProviderBindingCheck) {
+          await clerk.verifyBinding(startupPolicy)
+        }
+        outboxTimer = setInterval(() => {
+          void drainOutbox?.()
+        }, databases.outboxPollIntervalMs)
+        outboxTimer.unref()
+      } else {
+        const fixture = verificationRuntimeFixture(env)
+        const policy = readIdentityPolicy(fixture.policies.identity.policy, identityDeployment)
+        readRuntime(fixture, runtimeContext)
+        await store.checkReadiness()
+        if (!options.skipProviderBindingCheck) {
+          await clerk.verifyBinding(policy)
+        }
+        readPresentationSnapshot = () => seedProjectionSnapshot(env)
+      }
+
+      readiness = async () => {
+        await Promise.all(readinessChecks.map((check) => check()))
+      }
+
+      auth = {
+        deployment: identityDeployment,
+        clerk,
+        store,
+        limiter: options.limiter ?? createAuthLimiter(identityDeployment, options.transport),
+        runtimeContext,
+        currentRuntime: publishedRuntime
+          ? () => { throw new Error('Published runtime is authoritative when governance DB is configured') }
+          : () => verificationRuntimeFixture(identityDeployment.environment),
+        report: options.report ?? ((event) => console.info(JSON.stringify(event))),
+      }
+    }
+
+    const { app, deployment } = createApi(
+      bindings,
+      readiness,
+      auth,
+      governance,
+      privacy,
+      eligibility,
+      { publishedRuntime, readPresentationSnapshot },
+    )
+    app.addHook('onClose', async () => {
+      await closeAll()
+    })
+
+    if (options.listen !== false) {
+      await app.listen({ host: options.host ?? '0.0.0.0', port: options.port ?? deployment.port })
+    } else {
+      await app.ready()
+    }
+
+    return {
+      app,
+      deployment,
+      drainOutbox,
+      readPresentationSnapshot,
+      close: () => app.close(),
+    }
+  } catch (error) {
+    await closeAll()
+    // Driver errors may contain connection details. Deployment validation errors contain field names only.
+    if (error instanceof Error && error.name === 'DeploymentConfigError') throw error
+    throw new Error('API startup failed while initializing the database or identity service')
+  }
+}

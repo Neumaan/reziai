@@ -3,6 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { verifyToken } from '@clerk/backend'
 import { decodeJwt } from '@clerk/backend/jwt'
 import type { ServerAuthDeployment } from '@resume-studio/config/deployment'
+import { authProtocolLimits } from '@resume-studio/config/auth-policy'
 import type { IdentityPolicy } from '@resume-studio/config/auth-policy'
 import { z } from 'zod'
 
@@ -127,10 +128,10 @@ export function createClerkVerifier(deployment: ServerAuthDeployment, transport:
     }
   }
 
-  async function verify(
-    token: string, policy: IdentityPolicy, signal: AbortSignal,
-    callProvider: <T>(action: (signal: AbortSignal) => Promise<T>) => Promise<T>,
-  ): Promise<SessionCheck> {
+  async function verifyLocalJwt(token: string, clockSkewMs: number, checkImmediateExpiry: boolean): Promise<
+    | { status: 'verified'; data: z.output<typeof claims> }
+    | { status: 'sign_in_required' | 'session_expired' }
+  > {
     if (token.length > 8192) return { status: 'sign_in_required' }
     let payload: Awaited<ReturnType<typeof verifyToken>>
     try {
@@ -142,7 +143,7 @@ export function createClerkVerifier(deployment: ServerAuthDeployment, transport:
         issuer: deployment.issuer,
         authorizedParties: [deployment.origin],
         audience: deployment.audience,
-        clockSkewInMs: policy.clockSkewMs,
+        clockSkewInMs: clockSkewMs,
       })
     } catch (error) {
       const expired = error instanceof Error && 'reason' in error && error.reason === 'token-expired'
@@ -150,10 +151,27 @@ export function createClerkVerifier(deployment: ServerAuthDeployment, transport:
     }
     const parsed = claims.safeParse(payload)
     if (!parsed.success) return { status: 'sign_in_required' }
-    const { iss, azp, sub, sid, exp, iat, nbf } = parsed.data
+    const { iss, azp, exp, iat, nbf } = parsed.data
     if (iss !== deployment.issuer || azp !== deployment.origin || exp <= Math.max(iat, nbf) ||
         (exp - iat) * 1000 > deployment.providerTokenLifetimeMs) return { status: 'sign_in_required' }
-    if (exp * 1000 <= now()) return { status: 'session_expired' }
+    if (checkImmediateExpiry ? exp * 1000 <= now() : exp * 1000 + clockSkewMs <= now()) {
+      return { status: 'session_expired' }
+    }
+    return { status: 'verified', data: parsed.data }
+  }
+
+  async function preVerify(token: string): Promise<{ status: 'verified' | 'sign_in_required' | 'session_expired' }> {
+    const local = await verifyLocalJwt(token, authProtocolLimits.maxClockSkewMs, false)
+    return { status: local.status }
+  }
+
+  async function verify(
+    token: string, policy: IdentityPolicy, signal: AbortSignal,
+    callProvider: <T>(action: (signal: AbortSignal) => Promise<T>) => Promise<T>,
+  ): Promise<SessionCheck> {
+    const local = await verifyLocalJwt(token, policy.clockSkewMs, true)
+    if (local.status !== 'verified') return local
+    const { iss, sub, sid, exp } = local.data
 
     let session: Awaited<ReturnType<typeof readSession>>
     try {
@@ -177,5 +195,5 @@ export function createClerkVerifier(deployment: ServerAuthDeployment, transport:
     return { status: 'verified', expiresAt, identity: { provider: 'clerk', issuer: iss, subject: sub } }
   }
 
-  return { verify, verifyBinding, hasRestrictedEnrollment }
+  return { preVerify, verify, verifyBinding, hasRestrictedEnrollment }
 }

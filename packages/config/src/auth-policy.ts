@@ -61,6 +61,11 @@ export const storedIdentityPolicySchema = storedValues.extend(identityMetadata).
 
 export type IdentityPolicy = z.output<typeof storedIdentityPolicySchema>
 export type AuthRate = IdentityPolicy['rates'][keyof IdentityPolicy['rates']]
+export const authProtocolLimits = Object.freeze({
+  maxClockSkewMs: 5000,
+  preAuthDeadlineMs: 5000,
+  preAuthIngress: Object.freeze(rate.parse({ windowMs: 60_000, limit: 120, concurrency: 20 })),
+})
 export type IdentityPolicyDeployment = {
   environment: string
   providerMaxSessionAgeMs: number

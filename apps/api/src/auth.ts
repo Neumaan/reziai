@@ -9,6 +9,7 @@ import { eligibilityInput } from '@resume-studio/api-contract/eligibility'
 import { consentInput } from '@resume-studio/api-contract/privacy'
 import { readRuntime } from '@resume-studio/config/runtime'
 import type { RuntimeContext } from '@resume-studio/config/runtime'
+import { authProtocolLimits, readIdentityPolicy } from '@resume-studio/config/auth-policy'
 import type { IdentityPolicy } from '@resume-studio/config/auth-policy'
 import type { ServerAuthDeployment } from '@resume-studio/config/deployment'
 import type { createClerkVerifier } from '@resume-studio/auth'
@@ -19,7 +20,9 @@ import type { z } from 'zod'
 
 export type AuthDependencies = {
   deployment: ServerAuthDeployment
-  clerk: Pick<ReturnType<typeof createClerkVerifier>, 'verify' | 'hasRestrictedEnrollment'>
+  clerk: Pick<ReturnType<typeof createClerkVerifier>, 'verify' | 'hasRestrictedEnrollment'> & {
+    preVerify?: ReturnType<typeof createClerkVerifier>['preVerify']
+  }
   store: Pick<ReturnType<typeof createIdentityStore>, 'resolve' | 'provision'>
   limiter: AuthLimiter
   runtimeContext: RuntimeContext
@@ -109,15 +112,35 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
 
       const token = clerkSessionCookie(request.headers.cookie)
       if (!token) return fail(401, 'sign_in_required')
-      const runtime = publishedRuntime ? await publishedRuntime() : readRuntime(await currentRuntime(), runtimeContext)
-      const identityConfig = runtime.identity
-      if (!identityConfig) return fail(503, 'unavailable', request.id)
-      policy = identityConfig.policy
-      const { rates, authRequestDeadlineMs, providerAttemptTimeoutMs } = policy
       const disconnected = new AbortController()
       const abortOnClose = () => { if (!reply.raw.writableEnded) disconnected.abort() }
       reply.raw.once('close', abortOnClose)
       releases.push(() => { reply.raw.removeListener('close', abortOnClose) })
+
+      // Enforce static protocol ingress rate limits and local JWT signature/claim verification before
+      // consulting published PostgreSQL runtime policy so unauthenticated traffic cannot trigger DB reads.
+      const preAuthSignal = AbortSignal.any([
+        AbortSignal.timeout(Math.max(1, started + authProtocolLimits.preAuthDeadlineMs - Date.now())),
+        disconnected.signal,
+      ])
+      const preAuthBucket = mode === 'eligibility' ? 'preauth.eligibility' : 'preauth.ingress'
+      releases.push(await limiter.reserve(
+        preAuthBucket,
+        ip,
+        authProtocolLimits.preAuthIngress,
+        authProtocolLimits.preAuthDeadlineMs,
+        preAuthSignal,
+      ))
+      if (clerk.preVerify) {
+        const preliminary = await clerk.preVerify(token)
+        if (preliminary.status !== 'verified') return fail(401, preliminary.status)
+      }
+
+      const runtime = publishedRuntime ? await publishedRuntime() : readRuntime(await currentRuntime(), runtimeContext)
+      const identityConfig = runtime.identity
+      if (!identityConfig) return fail(503, 'unavailable', request.id)
+      policy = readIdentityPolicy(identityConfig.policy, deployment)
+      const { rates, authRequestDeadlineMs, providerAttemptTimeoutMs } = policy
       const signal = AbortSignal.any([AbortSignal.timeout(Math.max(1, started + authRequestDeadlineMs - Date.now())), disconnected.signal])
       const ingressBucket = mode === 'eligibility' ? 'eligibility.ingress' : 'ingress'
       const releaseIngress = await limiter.reserve(ingressBucket, ip, rates.ingress, authRequestDeadlineMs, signal)
