@@ -311,7 +311,7 @@ export function App() {
 
   return <main className="app">
     <header className="app-header">
-      <div className="brand" aria-label="Resume Studio"><span className="brand-icon"><FileText size={19} strokeWidth={2.1} /></span><strong>Resume<span>Studio</span></strong></div>
+      <div className="brand"><span className="brand-icon" aria-hidden="true"><FileText size={19} strokeWidth={2.1} /></span><strong>Resume<span>Studio</span></strong></div>
       <div className="document-name">
         <input aria-label="Resume name" title="Rename resume" value={resume.title} placeholder="Untitled resume" maxLength={100}
           onChange={(event) => {

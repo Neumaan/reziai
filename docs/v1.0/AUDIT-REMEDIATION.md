@@ -23,3 +23,27 @@
 - Preserve strict V1.0 scope, global-first configuration-driven architecture, [RS-003](../specs/v1.0/RS-003.md) typed single-source configuration, immutable `publication_id` provenance, post-commit buffered `eligibilityGuard`, and policy-independent revocation/withdrawal.
 - Do **not** remove `test`/`development` restrictions or Clerk `pk_test_`/`sk_test_` guards prematurely; `0` production markets and `0` staging/production qualification records are approved.
 - Every remediation checkpoint (`R-1` → `R-2` → `R-3` → `R-4`) must pass local tests, PostgreSQL integration (when applicable), and clean commits before advancing.
+
+## 3. F-04 Environment-Qualification & Forward-Migration Plan (Staging / Production Gate)
+
+All `staging` and `production` capability locks remain intentionally active and strictly enforced. Zero hosted markets and zero external qualification records are approved in this release.
+
+### 3.1 Inventory of active verification-only locks
+
+- **Deployment & auth contracts:** [deployment.ts](../../packages/config/src/deployment.ts) (`verificationEnvironment`, `pk_test_` / `sk_test_` Clerk checks, Upstash TLS check, `readServerDatabaseDeployments` blocking `staging`/`production` capability stores), [auth-presentation.ts](../../packages/config/src/auth-presentation.ts) (`pk_test_` regex).
+- **Policy & qualification schemas:** [runtime.ts](../../packages/config/src/runtime.ts) and [eligibility-policy.ts](../../packages/config/src/eligibility-policy.ts) restrict qualification records to `environment: 'test' | 'development'` and `source: 'local-publication'`; [governance.ts](../../packages/config/src/governance.ts) restricts publication bootstrap approvals to `kind: 'local-publication'`.
+- **PostgreSQL constraints & PL/pgSQL gates:** [schema.ts](../../packages/db/src/schema.ts) and [0003_publication.sql](../../packages/db/migrations/0003_publication.sql) enforce `bootstrap_approval_local_only`, `founder_eligibility_local_only`, and `identity_qualification_local_only` (`environment in ('test', 'development')`); [0005_privacy_consent.sql](../../packages/db/migrations/0005_privacy_consent.sql) and [0006_eligibility.sql](../../packages/db/migrations/0006_eligibility.sql) verify `'test' | 'development'` and `source = 'local-publication'` inside `privacy_access` and `eligibility_access` `SECURITY DEFINER` routines.
+- **API routes:** [app.ts](../../apps/api/src/app.ts) and [governance.ts](../../apps/api/src/governance.ts) limit `/api/ops/*` operator endpoints strictly to `environment === 'test'`, and restrict `privacy` / `eligibility` HTTP registration to `'test' | 'development'`.
+
+### 3.2 External qualification prerequisites before unlocking hosted environments
+
+1. **Identity provider qualification:** Separate staging/production Clerk instances (`pk_live_`/`sk_live_` or staging issuer), verified restricted-enrollment binding, signing key rotation policy, and activity-timeout qualification.
+2. **Governance & release-owner qualification:** Non-synthetic release-owner designation and hardware/multisig-backed operator authentication outside verification fixture roles ([RS-022](../specs/v1.0/RS-022.md)).
+3. **Legal & market qualification (`RS-004`, `RS-002`):** Approved legal notices and policy-acceptance contracts ([RS-004 Topic 3.2](../specs/commercial/part-a/03/3.2.md)), plus explicit per-market regulatory/age qualification evidence records before setting any live market in `staging` or `production`.
+4. **Rate limiter & distributed cache:** Production Upstash Redis tenant per environment and CDN/Worker distributed `presentationCache` invalidation ([RS-003](../specs/v1.0/RS-003.md)).
+
+### 3.3 Bounded forward migration path (`0008+`) when explicitly approved
+
+1. Author a forward SQL migration (`0008+`) replacing local-only table `CHECK` constraints (`bootstrap_approval_local_only`, `founder_eligibility_local_only`, `identity_qualification_local_only`) and updating PL/pgSQL qualification provenance checks from `'test', 'development'` / `'local-publication'` to environment-scoped verified qualification sources (never weakening append-only triggers, RLS, or `REVOKE ALL ... FROM PUBLIC`).
+2. Parameterize typed RS-003 schemas (`deployment.ts`, `auth-presentation.ts`, `runtime.ts`, `governance.ts`, `eligibility-policy.ts`) by `DeploymentEnvironment` with explicit non-test qualification provenance schemas so `'test'`/`'development'` fixtures can never validate in `'staging'` or `'production'`.
+3. Add negative cross-environment rejection tests verifying `'local-publication'` and `pk_test_` remain permanently rejected in `staging` and `production`.

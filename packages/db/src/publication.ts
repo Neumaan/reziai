@@ -96,9 +96,9 @@ export function createPublicationStore(db: Database, { environment, deploymentId
         if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
         eligibilityQualifications.push(parsed.data)
       } else if (kind === 'identity-verification') {
-        const parsed = localIdentityQualification.parse(evidence)
-        if (parsed.id !== id || parsed.environment !== environment) throw new Error('Qualification unavailable')
-        qualifications.push(parsed)
+        const parsed = localIdentityQualification.safeParse(evidence)
+        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
+        qualifications.push(parsed.data)
       }
     }
     return { ...runtimeContext, qualifications, privacyQualifications, eligibilityQualifications, nowMs: undefined }

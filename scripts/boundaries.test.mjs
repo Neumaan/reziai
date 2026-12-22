@@ -13,6 +13,30 @@ function sourceFiles(root) {
   })
 }
 
+const allowedBrowserConfigSubmodules = new Set([
+  'auth-presentation',
+  'eligibility',
+  'presentation',
+  'privacy',
+  'projection',
+  'routes',
+  'versions',
+])
+
+function assertBrowserSurface(content, label) {
+  assert.doesNotMatch(
+    content,
+    /@resume-studio\/(?:auth|db|rate-limit|api-contract\/(?:auth-routes|governance))|@clerk\/backend|cloudflare:workers|(?:\.\.\/)+.*\bprototype\b/,
+    label,
+  )
+  for (const match of content.matchAll(/@resume-studio\/config\/([A-Za-z0-9_-]+)/g)) {
+    assert.ok(allowedBrowserConfigSubmodules.has(match[1]), `${label}: disallowed config submodule @resume-studio/config/${match[1]}`)
+  }
+  for (const match of content.matchAll(/packages\/config\/(?:src\/)?([A-Za-z0-9_-]+)/g)) {
+    assert.ok(allowedBrowserConfigSubmodules.has(match[1]), `${label}: disallowed config path packages/config/${match[1]}`)
+  }
+}
+
 test('production feature modules read deployment settings through the startup adapter', () => {
   const allowedEnvironmentReaders = new Set([
     'apps/api/src/server.ts',
@@ -26,11 +50,31 @@ test('production feature modules read deployment settings through the startup ad
   }
 })
 
-test('browser entry points only import public policy and exclude the standalone prototype', () => {
-  const browserSources = sourceFiles('apps/web/src')
-  for (const file of browserSources) {
-    assert.doesNotMatch(readFileSync(file, 'utf8'), /(?:config\/(?:src\/)?(?:deployment|auth-policy|auth-fixture|runtime|draft|capabilities|governance|eligibility-policy)|@resume-studio\/(?:auth|db|rate-limit|api-contract\/(?:auth-routes|governance))|@clerk\/backend|cloudflare:workers|(?:\.\.\/)+.*\bprototype\b)/, file)
+test('browser entry points only import allowlisted public config and exclude server/prototype internals', () => {
+  for (const file of sourceFiles('apps/web/src')) {
+    assertBrowserSurface(readFileSync(file, 'utf8'), file)
   }
   assert.doesNotMatch(readFileSync('apps/web/index.html', 'utf8'), /prototype/, 'apps/web/index.html')
   assert.doesNotMatch(readFileSync('apps/web/worker.ts', 'utf8'), /from ['"][^'"]*prototype/, 'apps/web/worker.ts')
+
+  const allowedMarketingServerModules = new Set([
+    'apps/marketing/src/auth-gateway.ts',
+    'apps/marketing/src/middleware.ts',
+    'apps/marketing/src/presentation.ts',
+    'apps/marketing/src/pages/[...path].ts',
+  ])
+  for (const file of sourceFiles('apps/marketing/src')) {
+    const content = readFileSync(file, 'utf8')
+    if (file.endsWith('.astro')) {
+      const clientMarkup = content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '')
+      assertBrowserSurface(clientMarkup, `${file} (client template)`)
+      for (const script of content.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
+        assertBrowserSurface(script[1] ?? '', `${file} (<script>)`)
+      }
+      continue
+    }
+    if (!allowedMarketingServerModules.has(file)) {
+      assertBrowserSurface(content, file)
+    }
+  }
 })

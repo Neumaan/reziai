@@ -2,10 +2,14 @@ import { oc } from '@orpc/contract'
 import { z } from 'zod'
 import { grantInput, revokeInput, transferInput } from '@resume-studio/config/governance'
 import {
-  publicationDiff, publishGovernanceInput, publishSettingsInput, rollbackSettingsInput, settingsHistoryInput,
+  draftValidationResultSchema, proposalSchema, publicationDiff, publishGovernanceInput, publishSettingsInput,
+  rollbackSettingsInput, settingsHistoryInput,
 } from '@resume-studio/config/draft'
+import { routes } from '@resume-studio/config/routes'
 
-const prefix = '/api/ops'
+const prefix = `/api${routes.operations}` as const
+export const validateSettingsInput = proposalSchema
+export const validateSettingsResult = draftValidationResultSchema
 export const operatorReceipt = z.strictObject({ auditId: z.uuid(), targetId: z.uuid() })
 const auditFields = z.strictObject({
   id: z.uuid(), actorId: z.uuid(), action: z.string(), targetId: z.uuid(),
@@ -35,7 +39,8 @@ export const governanceContract = {
   transfer: oc.route({ method: 'POST', path: `${prefix}/access/transfer` }).input(transferInput)
     .output(z.union([operatorReceipt, z.strictObject({ status: z.literal('unchanged') })])),
   history: oc.route({ method: 'GET', path: `${prefix}/access/history` }).output(governanceAudit),
-  validate: oc.route({ method: 'POST', path: `${prefix}/settings/validate` }),
+  validate: oc.route({ method: 'POST', path: `${prefix}/settings/validate` })
+    .input(validateSettingsInput).output(validateSettingsResult),
   publish: oc.route({ method: 'POST', path: `${prefix}/settings/publish` }).input(publishSettingsInput).output(operatorReceipt),
   rollback: oc.route({ method: 'POST', path: `${prefix}/settings/rollback` }).input(rollbackSettingsInput).output(operatorReceipt),
   settingsHistory: oc.route({ method: 'POST', path: `${prefix}/settings/history` }).input(settingsHistoryInput).output(settingsHistory),

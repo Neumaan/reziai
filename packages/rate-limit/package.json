@@ -3,7 +3,10 @@
   "private": true,
   "type": "module",
   "exports": { ".": "./src/upstash.ts" },
-  "scripts": { "typecheck": "tsc -p tsconfig.json" },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.ts"
+  },
   "dependencies": {
     "@resume-studio/config": "workspace:*",
     "zod": "4.6.7"

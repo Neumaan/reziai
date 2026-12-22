@@ -15,7 +15,7 @@ export const routes = Object.freeze({
   privacySettings: '/app/settings/privacy',
   eligibility: '/api/eligibility',
   eligibilityAttestation: '/api/eligibility/attestation',
-})
+} as const)
 
 function under(pathname: string, prefix: string) {
   return pathname === prefix || pathname.startsWith(`${prefix}/`)

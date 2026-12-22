@@ -192,7 +192,10 @@ export function EligibilityGate({
         setSelectedMarket('')
         setConfirmed(false)
         setMessage('Self-attestation recorded. Checking current eligibility…')
-        await load(gen)
+        const nextKind = await load(gen)
+        if (generation.current === gen && nextKind) {
+          setMessage((prev) => (prev === 'Self-attestation recorded. Checking current eligibility…' ? undefined : prev))
+        }
         return
       }
       const failure = eligibilityError.safeParse(await response.json().catch(() => undefined))

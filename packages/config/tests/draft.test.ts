@@ -202,3 +202,101 @@ test('validates privacy drafts strictly, versions changed content and requires q
   assert.equal(added.status, 'valid')
   if (added.status === 'valid') assert.deepEqual(added.candidate.privacy, { ...policy, version: 'draft-preview.1' })
 })
+
+test('F-08 draft validator preserves array indices in findings and uses canonical comparison for unchanged()', async () => {
+  const { eligibilityPolicyFixture, eligibilityQualificationRecordFixture, syntheticMarketA, syntheticMarketB,
+    syntheticStatementTextA, syntheticStatementTextB } = await import('./eligibility-fixture.ts')
+  const eligPolicy = eligibilityPolicyFixture('test', {
+    markets: [
+      { code: syntheticMarketA, minimumAgeYears: 18, statement: { version: 'stmt-a.1', text: syntheticStatementTextA }, qualification: 'qual-a.1' },
+      { code: syntheticMarketB, minimumAgeYears: 21, statement: { version: 'stmt-b.1', text: syntheticStatementTextB }, qualification: 'qual-b.1' },
+    ],
+  })
+  const eligFixture = { ...fixture, policies: { ...fixture.policies, eligibility: eligPolicy } }
+  const eligRuntime = {
+    ...runtime,
+    eligibilityQualifications: [
+      eligibilityQualificationRecordFixture({
+        id: 'qual-a.1',
+        markets: [{ code: syntheticMarketA, minimumAgeYears: 18, statementVersion: 'stmt-a.1', statementText: syntheticStatementTextA }],
+      }),
+      eligibilityQualificationRecordFixture({
+        id: 'qual-b.1',
+        markets: [{ code: syntheticMarketB, minimumAgeYears: 21, statementVersion: 'stmt-b.1', statementText: syntheticStatementTextB }],
+      }),
+    ],
+  }
+  const eligCtx = { base: eligFixture, runtime: eligRuntime, allowedSections: ['eligibility'] as const }
+
+  // Invalid nested market field at index 1 MUST report index 1 cleanly in path
+  const badMarket = validateDraft(JSON.stringify({
+    schemaVersion: 1,
+    expectedActivePublication: eligFixture.source,
+    reason: 'Check array path index preservation',
+    changes: [{
+      section: 'eligibility',
+      values: {
+        evidenceClass: 'self-attestation',
+        defaultDecision: 'denied',
+        markets: [
+          { code: syntheticMarketA, minimumAgeYears: 18, statement: { version: 'stmt-a.1', text: syntheticStatementTextA }, qualification: 'qual-a.1' },
+          { code: syntheticMarketB, minimumAgeYears: 12, statement: { version: 'stmt-b.1', text: syntheticStatementTextB }, qualification: 'qual-b.1' },
+        ],
+      },
+    }],
+  }), eligCtx)
+  assert.equal(badMarket.status, 'invalid')
+  if (badMarket.status !== 'invalid') assert.fail()
+  assert.ok(badMarket.findings.some(({ path }) => path === 'eligibility.markets.1.minimumAgeYears'), JSON.stringify(badMarket.findings))
+
+  // Reordered keys (as returned from PostgreSQL jsonb) MUST match canonically in versionsMatch and unchanged()
+  const basePolicy = fixture.policies.identity.policy
+  const sourceRef = fixture.source as { kind: 'fixture'; id: string }
+  const reorderedBaseIdentity = {
+    ...fixture,
+    source: { id: sourceRef.id, kind: 'fixture' as const },
+    policies: {
+      ...fixture.policies,
+      identity: {
+        ...fixture.policies.identity,
+        policy: {
+          version: basePolicy.version,
+          schemaVersion: basePolicy.schemaVersion,
+          environment: basePolicy.environment,
+          enrollment: basePolicy.enrollment,
+          maxSessionAgeMs: basePolicy.maxSessionAgeMs,
+          clockSkewMs: basePolicy.clockSkewMs,
+          providerAttemptTimeoutMs: basePolicy.providerAttemptTimeoutMs,
+          authRequestDeadlineMs: basePolicy.authRequestDeadlineMs,
+          retry: { maxRetries: basePolicy.retry.maxRetries, backoffMs: basePolicy.retry.backoffMs },
+          rates: {
+            provisioning: basePolicy.rates.provisioning,
+            account: basePolicy.rates.account,
+            provider: basePolicy.rates.provider,
+            ingress: basePolicy.rates.ingress,
+          },
+        },
+      },
+    },
+  }
+  const reorderedProposal = validateDraft(JSON.stringify({
+    schemaVersion: 1,
+    expectedActivePublication: fixture.source,
+    reason: 'Reordered keys same effective identity policy',
+    changes: [{
+      section: 'identity',
+      values: {
+        enrollment: basePolicy.enrollment,
+        maxSessionAgeMs: basePolicy.maxSessionAgeMs,
+        clockSkewMs: basePolicy.clockSkewMs,
+        providerAttemptTimeoutMs: basePolicy.providerAttemptTimeoutMs,
+        authRequestDeadlineMs: basePolicy.authRequestDeadlineMs,
+        retry: basePolicy.retry,
+        rates: basePolicy.rates,
+      },
+    }],
+  }), { base: reorderedBaseIdentity, runtime, allowedSections: ['identity'] })
+  assert.equal(reorderedProposal.status, 'invalid')
+  if (reorderedProposal.status !== 'invalid') assert.fail()
+  assert.ok(reorderedProposal.findings.some(({ code }) => code === 'no_change'), JSON.stringify(reorderedProposal.findings))
+})

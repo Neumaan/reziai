@@ -142,7 +142,7 @@ export function Editor({ resume, update }: { resume: Resume; update: Update }) {
   const endDrag = () => { dragging.current = undefined; setDropTarget(undefined) }
 
   return <section className="editor-panel" aria-label="Resume editor">
-    <div className="editor-tabs" aria-label="Editor mode">
+    <div className="editor-tabs" role="group" aria-label="Editor mode">
       <button className={tab === 'content' ? 'active' : ''} aria-pressed={tab === 'content'} onClick={() => setTab('content')}><Type size={16} /> Content</button>
       <button className={tab === 'design' ? 'active' : ''} aria-pressed={tab === 'design'} onClick={() => setTab('design')}><SlidersHorizontal size={15} /> Design</button>
     </div>

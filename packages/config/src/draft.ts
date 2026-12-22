@@ -13,7 +13,7 @@ import { assessCapabilities, baseReference, baseReferenceSchema, decodeRuntime, 
 import type { BaseReference, RuntimeContext, RuntimePolicies } from './runtime.ts'
 import { componentVersion } from './versions.ts'
 
-const proposalSchema = z.strictObject({
+export const proposalSchema = z.strictObject({
   schemaVersion: z.literal(1),
   expectedActivePublication: baseReferenceSchema.nullable(),
   reason: changeReason,
@@ -67,6 +67,49 @@ const messages = {
   no_change: 'Supply a change to effective policy.',
 } as const
 
+export const draftFindingCodes = [
+  'unknown_field',
+  'invalid_type',
+  'unsupported_schema',
+  'unsafe_bound',
+  'policy_conflict',
+  'dependency_unavailable',
+  'deployment_mismatch',
+  'qualification_missing',
+  'qualification_stale',
+  'projection_invalid',
+  'restricted_change',
+  'stale_base',
+  'current_context_unavailable',
+  'no_change',
+] as const
+
+export const draftEffectSchema = z.strictObject({
+  section: z.enum(settingsSections),
+  scope: z.enum(['public', 'server']),
+  capabilities: z.array(z.enum(capabilityIds)),
+})
+
+export const draftFindingSchema = z.strictObject({
+  code: z.enum(draftFindingCodes),
+  path: z.string(),
+  message: z.string(),
+  capability: z.enum(capabilityIds).optional(),
+})
+
+export const draftValidationResultSchema = z.discriminatedUnion('status', [
+  z.strictObject({
+    status: z.literal('valid'),
+    base: baseReferenceSchema.nullable(),
+    effects: z.array(draftEffectSchema),
+  }),
+  z.strictObject({
+    status: z.enum(['invalid', 'stale', 'unavailable']),
+    findings: z.array(draftFindingSchema),
+    truncated: z.boolean(),
+  }),
+])
+
 type Code = keyof typeof messages
 type Finding = { code: Code; path: string; message: string; capability?: CapabilityId }
 type Effect = {
@@ -104,10 +147,21 @@ function reject(status: Exclude<DraftResult['status'], 'valid'>, findings: Findi
   return { status, findings: findings.slice(0, maxFindings), truncated: findings.length > maxFindings }
 }
 
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, entry]) => entry !== undefined)
+      .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+    return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
 function schemaFindings(issues: z.core.$ZodIssue[], prefix?: PolicySection) {
-  // Paths come from the closed schemas. Zod reports unknown keys separately, which can be attacker-controlled.
+  // Paths come from the closed schemas. Preserve object keys and numeric array indices cleanly.
   return issues.map(({ code, path }) => {
-    const knownPath = path.filter((part) => typeof part === 'string')
+    const knownPath = path.filter((part) => typeof part === 'string' || typeof part === 'number').map(String)
     const name = [prefix, ...knownPath].filter(Boolean).join('.') || 'proposal'
     if (code === 'unrecognized_keys') return finding('unknown_field', name)
     if (code === 'too_small' || code === 'too_big') return finding('unsafe_bound', name)
@@ -118,11 +172,11 @@ function schemaFindings(issues: z.core.$ZodIssue[], prefix?: PolicySection) {
 }
 
 function versionsMatch(left: BaseReference | null, right: BaseReference | null) {
-  return JSON.stringify(left) === JSON.stringify(right)
+  return canonicalJson(left) === canonicalJson(right)
 }
 
 function unchanged<T extends { version: string }>(base: T | undefined, candidate: T) {
-  return base !== undefined && JSON.stringify(base) === JSON.stringify({ ...candidate, version: base.version })
+  return base !== undefined && canonicalJson(base) === canonicalJson({ ...candidate, version: base.version })
 }
 
 function parseDraft(json: string) {

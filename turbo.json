@@ -1,6 +1,22 @@
 {
   "$schema": "https://turbo.build/schema.json",
-  "globalDependencies": ["tsconfig.base.json", "packages/config/src/**", "packages/db/src/**", "packages/ui/theme.css"],
+  "globalDependencies": [
+    "package.json",
+    "pnpm-lock.yaml",
+    "tsconfig.base.json",
+    "packages/config/package.json",
+    "packages/config/src/**",
+    "packages/api-contract/package.json",
+    "packages/api-contract/src/**",
+    "packages/auth/package.json",
+    "packages/auth/src/**",
+    "packages/rate-limit/package.json",
+    "packages/rate-limit/src/**",
+    "packages/db/package.json",
+    "packages/db/src/**",
+    "packages/db/migrations/**",
+    "packages/ui/theme.css"
+  ],
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
@@ -8,9 +24,11 @@
       "outputs": ["dist/**", ".astro/**", ".wrangler/deploy/config.json"]
     },
     "typecheck": {
+      "dependsOn": ["^typecheck"],
       "outputs": []
     },
     "test": {
+      "dependsOn": ["^typecheck"],
       "outputs": []
     }
   }

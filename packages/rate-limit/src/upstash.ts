@@ -67,7 +67,7 @@ export function createAuthLimiter(deployment: ServerAuthDeployment, transport: t
         settings.windowMs, settings.limit, settings.concurrency, durationMs, requestId], signal)
       if (retry) throw new AuthRateLimited(Math.ceil(retry / 1000))
       return () => {
-        void command(['ZREM', leases, requestId], AbortSignal.timeout(durationMs)).catch(() => undefined)
+        void command(['ZREM', leases, requestId], AbortSignal.timeout(Math.min(Math.max(1, durationMs), 2000))).catch(() => undefined)
       }
     },
   }
