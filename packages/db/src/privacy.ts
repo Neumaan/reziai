@@ -6,8 +6,9 @@ import { admitOptionalAnalytics } from '@resume-studio/config/privacy'
 import type { AdmissionConsent, AdmissionState, OptionalAnalyticsAdmission } from '@resume-studio/config/privacy'
 import type { PrivacyPolicy } from '@resume-studio/config/privacy-policy'
 import type { connectDatabase } from './client.ts'
-import { scopeTransaction } from './identity.ts'
+import { isInfrastructureFailure, ProtectedDomainError, scopeTransaction } from './identity.ts'
 import type { Identity, IdentityContext, IdentityTransaction as Tx } from './identity.ts'
+export { ProtectedDomainError } from './identity.ts'
 
 type Database = ReturnType<typeof connectDatabase>['db']
 export type PrivacyStatus = 'access_denied' | 'stale_policy' | 'idempotency_conflict' | 'unavailable'
@@ -172,6 +173,40 @@ function prunedPolicy(policy: PrivacyPolicy): Extract<PrivacyView, { status: 'av
   }
 }
 
+export async function transactPrivacy<T>(
+  db: Database,
+  context: IdentityContext,
+  run: (tx: Tx) => Promise<T>,
+  preserveDomainError?: (error: unknown) => boolean,
+) {
+  let preservedError: { error: unknown } | undefined
+  try {
+    return await scopeTransaction(db, context, async (tx) => {
+      context.signal.throwIfAborted()
+      if (Date.now() >= context.deadline) throw new PrivacyError('unavailable')
+      try {
+        const result = await run(tx)
+        context.signal.throwIfAborted()
+        if (Date.now() >= context.deadline) throw new PrivacyError('unavailable')
+        return result
+      } catch (error) {
+        if (error instanceof PrivacyError) throw error
+        if (!isInfrastructureFailure(error, context) &&
+            (error instanceof ProtectedDomainError || preserveDomainError?.(error) === true)) {
+          preservedError = { error }
+        }
+        throw error
+      }
+    })
+  } catch (error) {
+    if (error instanceof PrivacyError) throw error
+    if (preservedError && error === preservedError.error && !isInfrastructureFailure(error, context)) {
+      throw error
+    }
+    throw new PrivacyError('unavailable')
+  }
+}
+
 export function createPrivacyStore(db: Database, deployment: LocalPrivacy) {
   const { environment, issuer, deploymentId, runtimeContext } = deployment
   if ((environment !== 'test' && environment !== 'development') ||
@@ -179,20 +214,12 @@ export function createPrivacyStore(db: Database, deployment: LocalPrivacy) {
     throw new Error('Privacy deployment mismatch')
   }
 
-  async function transact<T>(context: IdentityContext, run: (tx: Tx) => Promise<T>) {
-    try {
-      return await scopeTransaction(db, context, async (tx) => {
-        context.signal.throwIfAborted()
-        if (Date.now() >= context.deadline) throw new PrivacyError('unavailable')
-        const result = await run(tx)
-        context.signal.throwIfAborted()
-        if (Date.now() >= context.deadline) throw new PrivacyError('unavailable')
-        return result
-      })
-    } catch (error) {
-      if (error instanceof PrivacyError) throw error
-      throw new PrivacyError('unavailable')
-    }
+  function transact<T>(
+    context: IdentityContext,
+    run: (tx: Tx) => Promise<T>,
+    preserveDomainError?: (error: unknown) => boolean,
+  ) {
+    return transactPrivacy(db, context, run, preserveDomainError)
   }
 
   async function scope(tx: Tx, actor: PrivacyActor, exclusive: boolean) {

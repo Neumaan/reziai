@@ -68,18 +68,176 @@ function startStaticServers() {
     },
   }
 
+  const publishableKey = `pk_test_${Buffer.from('resume-verify.clerk.accounts.dev$').toString('base64url')}`
+  const authConfig = {
+    version: 'auth-presentation.1',
+    publishableKey,
+    issuer: 'https://resume-verify.clerk.accounts.dev',
+    publicSignup: false,
+    copy: {
+      signIn: 'Sign in to Resume Studio',
+      signupClosed: 'Signup is closed',
+      existingAccount: 'Sign in to an existing account',
+    },
+  }
+  const marketA = {
+    code: 'US',
+    marketPolicyVersion: 'market.us.1',
+    minimumAgeYears: 18,
+    statement: {
+      version: 'stmt.us.1',
+      text: 'Synthetic verification fixture: I am an adult in the US. This is not production legal copy.',
+    },
+  }
+  const marketB = {
+    code: 'CA',
+    marketPolicyVersion: 'market.ca.2',
+    minimumAgeYears: 18,
+    statement: {
+      version: 'stmt.ca.2',
+      text: 'Updated synthetic verification fixture: I am an adult in CA. This is not production legal copy.',
+    },
+  }
+  const recordedAt = '2026-12-22T12:00:00.000Z'
+  const eligibleView = {
+    status: 'eligible',
+    market: marketA.code,
+    marketPolicyVersion: marketA.marketPolicyVersion,
+    evidenceClass: 'self-attestation',
+    statementVersion: marketA.statement.version,
+    attestedAt: recordedAt,
+  }
+  const eligibilityScenario = {
+    name: 'fallback',
+    attested: false,
+    stale: false,
+    revoked: false,
+    reads: 0,
+    posts: [],
+  }
+
+  function resetEligibilityScenario(name) {
+    eligibilityScenario.name = name
+    eligibilityScenario.attested = false
+    eligibilityScenario.stale = false
+    eligibilityScenario.revoked = false
+    eligibilityScenario.reads = 0
+    eligibilityScenario.posts = []
+  }
+
+  function sendJson(res, statusCode, payload) {
+    res.writeHead(statusCode, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+    res.end(JSON.stringify(payload))
+  }
+
+  function readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+      let raw = ''
+      req.on('data', (chunk) => {
+        raw += chunk
+        if (raw.length > 64 * 1024) reject(new Error('Request body too large'))
+      })
+      req.on('end', () => {
+        try {
+          resolve(raw ? JSON.parse(raw) : undefined)
+        } catch (error) {
+          reject(error)
+        }
+      })
+      req.on('error', reject)
+    })
+  }
+
   let authConfigReads = 0
-  const webServer = http.createServer((req, res) => {
+  const webServer = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     if (url.pathname === '/app/presentation') {
-      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
-      res.end(JSON.stringify(livePresentation))
+      sendJson(res, 200, livePresentation)
       return
     }
     if (url.pathname === '/app/auth/config') {
       authConfigReads++
-      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
-      res.end(JSON.stringify({ status: 'verification_disabled' }))
+      sendJson(res, 200, eligibilityScenario.name === 'fallback' ? { status: 'verification_disabled' } : authConfig)
+      return
+    }
+    if (url.pathname === '/api/auth/session' && req.method === 'GET') {
+      if (eligibilityScenario.name === 'fallback') {
+        sendJson(res, 503, { status: 'unavailable' })
+        return
+      }
+      sendJson(res, 200, {
+        status: 'verified',
+        accountId: '00000000-0000-4000-8000-000000000001',
+        policyVersion: 'identity.1',
+      })
+      return
+    }
+    if (url.pathname === '/api/eligibility' && req.method === 'GET') {
+      eligibilityScenario.reads++
+      if (eligibilityScenario.name === 'policy-unavailable') {
+        sendJson(res, 503, { status: 'unavailable' })
+        return
+      }
+      if (eligibilityScenario.name === 'attestation') {
+        sendJson(res, 200, eligibilityScenario.attested
+          ? eligibleView
+          : { status: 'attestation_required', markets: [marketA] })
+        return
+      }
+      if (eligibilityScenario.name === 'revocation') {
+        sendJson(res, 200, eligibilityScenario.revoked
+          ? { status: 'attestation_required', markets: [marketA] }
+          : eligibleView)
+        return
+      }
+      if (eligibilityScenario.name === 'stale-policy') {
+        sendJson(res, 200, eligibilityScenario.stale
+          ? { status: 'market_unavailable', markets: [marketB] }
+          : { status: 'attestation_required', markets: [marketA] })
+        return
+      }
+      sendJson(res, 200, { status: 'policy_unavailable' })
+      return
+    }
+    if (url.pathname === '/api/eligibility/attestation' && req.method === 'POST') {
+      let body
+      try {
+        body = await readJsonBody(req)
+      } catch {
+        sendJson(res, 400, { status: 'invalid_request' })
+        return
+      }
+      eligibilityScenario.posts.push(body)
+      if (body?.action === 'revoke') {
+        eligibilityScenario.revoked = true
+        sendJson(res, 200, { status: 'recorded', decision: 'revoked', recordedAt })
+        return
+      }
+      if (body?.action === 'attest' && eligibilityScenario.name === 'stale-policy') {
+        eligibilityScenario.stale = true
+        sendJson(res, 409, { status: 'stale_policy' })
+        return
+      }
+      if (body?.action === 'attest' && eligibilityScenario.name === 'attestation') {
+        if (body.market !== marketA.code || body.confirm !== true ||
+            body.expectedMarketPolicyVersion !== marketA.marketPolicyVersion ||
+            body.expectedStatementVersion !== marketA.statement.version) {
+          sendJson(res, 400, { status: 'invalid_request' })
+          return
+        }
+        eligibilityScenario.attested = true
+        sendJson(res, 200, {
+          status: 'recorded',
+          decision: 'attested',
+          market: marketA.code,
+          evidenceClass: 'self-attestation',
+          marketPolicyVersion: marketA.marketPolicyVersion,
+          statementVersion: marketA.statement.version,
+          recordedAt,
+        })
+        return
+      }
+      sendJson(res, 400, { status: 'invalid_request' })
       return
     }
     if (url.pathname === '/' || url.pathname === '/marketing') {
@@ -148,6 +306,8 @@ function startStaticServers() {
           webOrigin: `http://127.0.0.1:${webAddr.port}`,
           protoOrigin: `http://127.0.0.1:${protoAddr.port}`,
           getAuthConfigReads: () => authConfigReads,
+          resetEligibilityScenario,
+          eligibilityScenario,
           close: () => new Promise((done) => {
             webServer.closeAllConnections?.()
             protoServer.closeAllConnections?.()
@@ -287,6 +447,176 @@ async function launchBrowser() {
   }
 }
 
+const CLERK_STUB_SCRIPT = `(() => {
+  const session = {
+    id: 'sess_browser_verify',
+    status: 'active',
+    actor: null,
+    factorVerificationAge: null,
+    lastActiveToken: { jwt: { claims: {} } },
+    getToken: async () => 'browser-verify-token',
+  };
+  const user = { id: 'user_browser_verify', organizationMemberships: [] };
+  const state = { user, session, organization: null, client: { sessions: [session] } };
+  const listeners = new Set();
+  const statusListeners = new Set();
+  const Clerk = {
+    loaded: false,
+    status: 'loading',
+    session,
+    user,
+    client: { sessions: [session] },
+    __internal_lastEmittedResources: state,
+    addListener(listener, options) {
+      listeners.add(listener);
+      if (!options || options.skipInitialEmit !== true) {
+        try { listener(state); } catch {}
+      }
+      return () => listeners.delete(listener);
+    },
+    on(event, listener) {
+      if (event === 'status') {
+        statusListeners.add(listener);
+        try { listener(Clerk.status); } catch {}
+      }
+    },
+    off(event, listener) {
+      if (event === 'status') statusListeners.delete(listener);
+    },
+    load: async () => {
+      Clerk.loaded = true;
+      Clerk.status = 'ready';
+      for (const listener of [...listeners]) {
+        try { listener(state); } catch {}
+      }
+      for (const listener of [...statusListeners]) {
+        try { listener(Clerk.status); } catch {}
+      }
+    },
+    signOut: async () => {},
+    __internal_updateProps: async () => {},
+  };
+  globalThis.Clerk = Clerk;
+})();`
+
+const CLERK_UI_STUB_SCRIPT = `globalThis.__internal_ClerkUICtor = globalThis.__internal_ClerkUICtor || function ClerkUI() {};`
+
+async function installClerkInterception(browser) {
+  await browser.send('Fetch.enable', {
+    patterns: [{ urlPattern: '*clerk.accounts.dev*', requestStage: 'Request' }],
+  })
+  browser.on('Fetch.requestPaused', (params) => {
+    const isUi = params.request.url.includes('/npm/@clerk/ui@') || params.request.url.includes('ui.browser.js')
+    const script = isUi ? CLERK_UI_STUB_SCRIPT : CLERK_STUB_SCRIPT
+    void browser.send('Fetch.fulfillRequest', {
+      requestId: params.requestId,
+      responseCode: 200,
+      responseHeaders: [
+        { name: 'content-type', value: 'application/javascript; charset=utf-8' },
+        { name: 'access-control-allow-origin', value: '*' },
+        { name: 'cache-control', value: 'no-store' },
+      ],
+      body: Buffer.from(script).toString('base64'),
+    }).catch((error) => {
+      console.error('Failed to fulfill Clerk verification stub:', error)
+    })
+  })
+}
+
+async function waitForHeading(browser, expected, label) {
+  const result = await browser.evalJs(`new Promise((resolve) => {
+    const start = Date.now()
+    const check = () => {
+      const h1 = document.querySelector('h1')?.textContent?.trim() ?? ''
+      if (h1 === ${JSON.stringify(expected)}) return resolve(h1)
+      if (Date.now() - start > 8000) {
+        return resolve('TIMEOUT:' + h1 + '|' + (document.body?.innerText ?? '').slice(0, 300))
+      }
+      setTimeout(check, 25)
+    }
+    check()
+  })`)
+  assert.equal(result, expected, `${label} expected heading "${expected}" but got "${result}"`)
+}
+
+async function clickWhenReady(browser, description, elementExpression, label) {
+  const clicked = await browser.evalJs(`new Promise((resolve) => {
+    const start = Date.now()
+    const check = () => {
+      const element = ${elementExpression}
+      if (element && !element.disabled) {
+        element.click()
+        return resolve(true)
+      }
+      if (Date.now() - start > 5000) return resolve(false)
+      setTimeout(check, 25)
+    }
+    check()
+  })`)
+  assert.equal(clicked, true, `${label} could not click ${description}`)
+}
+
+async function waitForBodyText(browser, expected, label) {
+  const found = await browser.evalJs(`new Promise((resolve) => {
+    const start = Date.now()
+    const check = () => {
+      if ((document.body?.innerText ?? '').includes(${JSON.stringify(expected)})) return resolve(true)
+      if (Date.now() - start > 5000) return resolve(false)
+      setTimeout(check, 25)
+    }
+    check()
+  })`)
+  assert.equal(found, true, `${label} missing expected body text: ${expected}`)
+}
+
+function consumeExpectedNetworkErrors(entries, expected) {
+  const matched = []
+  const remaining = []
+  for (const raw of entries) {
+    let entry
+    try {
+      entry = JSON.parse(raw)
+    } catch {
+      remaining.push(raw)
+      continue
+    }
+    const isExpected = expected.some(({ status, suffix }) =>
+      entry.source === 'network' &&
+      String(entry.text).includes(`status of ${status}`) &&
+      String(entry.url).endsWith(suffix))
+    if (isExpected) matched.push(entry)
+    else remaining.push(raw)
+  }
+  const required = expected.reduce((sum, item) => sum + item.count, 0)
+  assert.ok(
+    matched.length >= required,
+    `Expected at least ${required} expected HTTP rejection network log(s), saw ${matched.length}: ${JSON.stringify(matched)}`,
+  )
+  return remaining
+}
+
+async function checkPageAccessibility(browser, label, heading, consoleErrors, exceptions) {
+  const layout = await browser.evalJs(`({
+    overflow: document.documentElement.scrollWidth - window.innerWidth,
+    reducedMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+  })`)
+  assert.ok(layout.overflow <= 0, `${label} horizontal overflow: ${layout.overflow}px`)
+  assert.equal(layout.reducedMotion, true, `${label} reduced motion preference`)
+  await browser.evalJs(`${axe.source}; true`)
+  const violations = await browser.evalJs(`axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa'] } })
+    .then((r) => r.violations.map((v) => ({
+      id: v.id,
+      impact: v.impact,
+      nodes: v.nodes.length,
+      targets: v.nodes.map((n) => n.html.slice(0, 120)),
+      help: v.help,
+    })))`)
+  assert.deepEqual(violations, [], `${label} WCAG 2a/2aa axe violations: ${JSON.stringify(violations)}`)
+  assert.deepEqual(consoleErrors, [], `${label} console errors: ${consoleErrors.join('; ')}`)
+  assert.deepEqual(exceptions, [], `${label} uncaught exceptions: ${exceptions.join('; ')}`)
+  console.log(`PASS ${label} h1="${heading}" axe_violations=0 console_errors=0`)
+}
+
 async function run() {
   const servers = await startStaticServers()
   const browser = await launchBrowser()
@@ -297,6 +627,7 @@ async function run() {
     await browser.send('Page.enable')
     await browser.send('Runtime.enable')
     await browser.send('Log.enable')
+    await installClerkInterception(browser)
     browser.on('Runtime.consoleAPICalled', (params) => {
       if (params.type === 'error') consoleErrors.push(JSON.stringify(params.args))
     })
@@ -416,6 +747,112 @@ async function run() {
         assert.deepEqual(consoleErrors, [], `${target.label} (${viewport.name}) console errors: ${consoleErrors.join('; ')}`)
         assert.deepEqual(exceptions, [], `${target.label} (${viewport.name}) uncaught exceptions: ${exceptions.join('; ')}`)
         console.log(`PASS ${target.label} [${viewport.name}] h1="${ready}" axe_violations=0 console_errors=0`)
+      }
+    }
+
+    const eligibilityScenarios = [
+      { name: 'attestation', initialHeading: 'Confirm market and adult eligibility', finalHeading: 'Workspace ready' },
+      { name: 'revocation', initialHeading: 'Workspace ready', finalHeading: 'Confirm market and adult eligibility' },
+      { name: 'stale-policy', initialHeading: 'Confirm market and adult eligibility', finalHeading: 'Review updated eligibility policy' },
+      { name: 'policy-unavailable', initialHeading: 'Eligibility unavailable', finalHeading: 'Eligibility unavailable' },
+    ]
+
+    for (const scenario of eligibilityScenarios) {
+      for (const viewport of viewports) {
+        const label = `eligibility-${scenario.name} [${viewport.name}]`
+        consoleErrors.length = 0
+        exceptions.length = 0
+        servers.resetEligibilityScenario(scenario.name)
+
+        await browser.send('Emulation.setDeviceMetricsOverride', {
+          width: viewport.width,
+          height: viewport.height,
+          deviceScaleFactor: viewport.mobile ? 2 : 1,
+          mobile: viewport.mobile,
+        })
+        await browser.send('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+        })
+
+        const loaded = browser.once('Page.loadEventFired')
+        await browser.send('Page.navigate', { url: `${servers.webOrigin}/app` })
+        await loaded
+        await waitForHeading(browser, scenario.initialHeading, label)
+
+        const posts = () => servers.eligibilityScenario.posts
+        const selectAndSubmitAttestation = async () => {
+          await clickWhenReady(browser, 'market US radio', `document.querySelector('#elig-market-US')`, label)
+          await clickWhenReady(browser, 'attestation confirmation checkbox', `document.querySelector('#eligibility-confirm-checkbox')`, label)
+          await clickWhenReady(browser, 'attestation submit button',
+            `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Confirm and submit self-attestation')`, label)
+        }
+        const revokeAttestation = async () => {
+          await clickWhenReady(browser, 'revoke trigger',
+            `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Revoke self-attestation')`, label)
+          await clickWhenReady(browser, 'confirm revocation',
+            `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Confirm revocation')`, label)
+        }
+
+        if (scenario.name === 'attestation') {
+          await selectAndSubmitAttestation()
+          await waitForHeading(browser, scenario.finalHeading, label)
+          const text = await browser.evalJs(`document.body.innerText`)
+          assert.match(text, /Active market: US/, `${label} active market summary`)
+          assert.doesNotMatch(text, /Checking current eligibility/, `${label} stale eligibility copy must clear after attestation`)
+          assert.equal(posts().length, 1, `${label} attestation POST count`)
+          const [post] = posts()
+          assert.equal(post.action, 'attest')
+          assert.equal(post.market, 'US')
+          assert.equal(post.expectedMarketPolicyVersion, 'market.us.1')
+          assert.equal(post.expectedStatementVersion, 'stmt.us.1')
+          assert.equal(post.confirm, true)
+          assert.match(post.requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+          assert.ok(servers.eligibilityScenario.reads >= 2, `${label} reload after attestation`)
+        } else if (scenario.name === 'revocation') {
+          await revokeAttestation()
+          await waitForHeading(browser, scenario.finalHeading, label)
+          await waitForBodyText(browser,
+            'Your self-attestation was revoked. Candidate features stay closed unless you submit a new self-attestation.', label)
+          assert.equal(posts().length, 1, `${label} revocation POST count`)
+          const [post] = posts()
+          assert.equal(post.action, 'revoke')
+          assert.match(post.requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+          assert.ok(servers.eligibilityScenario.reads >= 2, `${label} reload after revocation`)
+        } else if (scenario.name === 'stale-policy') {
+          await selectAndSubmitAttestation()
+          await waitForHeading(browser, scenario.finalHeading, label)
+          await waitForBodyText(browser,
+            'The market policy or statement changed. Review the updated terms and confirm again, or revoke your self-attestation below.', label)
+          const text = await browser.evalJs(`document.body.innerText`)
+          assert.match(text, /CA \(Minimum age 18\+\)/, `${label} shows updated market`)
+          assert.match(text, /Policy market\.ca\.2/, `${label} shows updated market policy version`)
+          assert.match(text, /Statement stmt\.ca\.2/, `${label} shows updated statement version`)
+          assert.match(text, /Self-attestation revocation/, `${label} keeps revocation available after stale policy`)
+          assert.equal(posts().length, 1, `${label} stale attestation POST count`)
+          assert.equal(posts()[0].action, 'attest')
+          assert.ok(servers.eligibilityScenario.reads >= 2, `${label} reload after stale policy`)
+        } else {
+          const text = await browser.evalJs(`document.body.innerText`)
+          assert.match(text, /Protected candidate features remain closed\./, `${label} fail-closed policy unavailable copy`)
+          assert.match(text, /Self-attestation revocation/, `${label} keeps revocation available when policy unavailable`)
+          await revokeAttestation()
+          await waitForBodyText(browser, 'Your self-attestation was revoked. Candidate access remains closed.', label)
+          assert.equal(posts().length, 1, `${label} policy-independent revocation POST count`)
+          assert.equal(posts()[0].action, 'revoke')
+          assert.ok(servers.eligibilityScenario.reads >= 2, `${label} reload after policy-independent revocation`)
+        }
+
+        let unexpectedConsoleErrors = consoleErrors
+        if (scenario.name === 'stale-policy') {
+          unexpectedConsoleErrors = consumeExpectedNetworkErrors(consoleErrors, [
+            { status: 409, suffix: '/api/eligibility/attestation', count: 1 },
+          ])
+        } else if (scenario.name === 'policy-unavailable') {
+          unexpectedConsoleErrors = consumeExpectedNetworkErrors(consoleErrors, [
+            { status: 503, suffix: '/api/eligibility', count: 2 },
+          ])
+        }
+        await checkPageAccessibility(browser, label, scenario.finalHeading, unexpectedConsoleErrors, exceptions)
       }
     }
   } finally {

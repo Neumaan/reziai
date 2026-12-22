@@ -7,7 +7,7 @@ import { createClerkVerifier } from '@resume-studio/auth'
 import { AuthRateLimited } from '@resume-studio/rate-limit'
 import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { routes } from '@resume-studio/config/routes'
-import { PrivacyError } from '@resume-studio/db/privacy'
+import { PrivacyError, ProtectedDomainError } from '@resume-studio/db/privacy'
 import type { EffectiveConsent } from '@resume-studio/db/privacy'
 import { privacyPolicyFixture, privacyQualificationFixture } from '../../../packages/config/tests/privacy-fixture.ts'
 import { deployment, fixtureBindings, providerSession, sessionToken } from '../../../packages/auth/tests/fixtures.ts'
@@ -298,4 +298,77 @@ test('handles privacy API rate limits, abort deadlines and store outages without
   })
   assert.equal(failedGrant.statusCode, 503)
   assert.doesNotMatch(failedGrant.body, /secret_driver_detail|postgres/)
+})
+
+test('R-2 privacy routes preserve typed domain errors while redacting unexpected failures', async (t) => {
+  const clerk = createClerkVerifier(deployment, async () => Response.json(providerSession()))
+  let outcome: 'conflict' | 'validation' | 'forbidden' | 'driver' = 'conflict'
+  const { app } = createApi(
+    fixtureBindings,
+    async () => {},
+    {
+      deployment,
+      clerk,
+      store: {
+        resolve: async () => ({ status: 'verified', accountId }),
+        provision: async () => ({ status: 'verified', accountId }),
+      },
+      limiter: { reserve: async () => () => undefined },
+      runtimeContext,
+      currentRuntime: () => runtimeFixture,
+    },
+    undefined,
+    {
+      environment: 'test',
+      issuer: deployment.issuer,
+      deploymentId: 'local-privacy.test',
+      async checkReadiness() {},
+      async read() {
+        if (outcome === 'driver') throw new Error('postgres://dbuser:secret_driver_detail@127.0.0.1/prod')
+        if (outcome === 'validation') throw new ProtectedDomainError('validation', 'consent_invalid', 422)
+        if (outcome === 'forbidden') throw new ProtectedDomainError('forbidden', 'consent_forbidden')
+        throw new ProtectedDomainError('conflict', 'consent_conflict')
+      },
+      async grant() {
+        if (outcome === 'validation') throw new ProtectedDomainError('validation', 'consent_invalid', 422)
+        return {
+          status: 'recorded' as const, purpose: 'optional-analytics' as const,
+          decision: 'granted' as const, policyVersion: privacyPolicy.version, recordedAt: '2026-12-20T10:00:00.000Z',
+        }
+      },
+      async withdraw() { throw new ProtectedDomainError('forbidden', 'withdrawal_forbidden') },
+      async admit() { return { admitted: false, reason: 'unavailable' } },
+    },
+  )
+  t.after(() => app.close())
+
+  const read = await app.inject({ method: 'GET', url: routes.privacy, headers })
+  assert.equal(read.statusCode, 409)
+  assert.deepEqual(read.json(), { status: 'consent_conflict' })
+
+  outcome = 'validation'
+  const validation = await app.inject({
+    method: 'POST', url: routes.privacyConsent, headers: consentHeaders,
+    payload: { requestId: randomUUID(), purpose: 'optional-analytics', decision: 'granted', expectedPolicyVersion: privacyPolicy.version },
+  })
+  assert.equal(validation.statusCode, 422)
+  assert.deepEqual(validation.json(), { status: 'consent_invalid' })
+
+  outcome = 'forbidden'
+  const forbidden = await app.inject({
+    method: 'POST', url: routes.privacyConsent, headers: consentHeaders,
+    payload: { requestId: randomUUID(), purpose: 'optional-analytics', decision: 'withdrawn' },
+  })
+  assert.equal(forbidden.statusCode, 403)
+  assert.deepEqual(forbidden.json(), { status: 'withdrawal_forbidden' })
+  const forbiddenRead = await app.inject({ method: 'GET', url: routes.privacy, headers })
+  assert.equal(forbiddenRead.statusCode, 403)
+  assert.deepEqual(forbiddenRead.json(), { status: 'consent_forbidden' })
+
+  outcome = 'driver'
+  const driver = await app.inject({ method: 'GET', url: routes.privacy, headers })
+  assert.equal(driver.statusCode, 503)
+  assert.equal(driver.json().status, 'unavailable')
+  assert.match(driver.json().trace, /^[a-f\d-]{36}$/)
+  assert.doesNotMatch(driver.body, /secret_driver_detail|postgres|dbuser/)
 })

@@ -8,7 +8,10 @@ onlyBuiltDependencies:
   - sharp
   - workerd
 
-# SVGO and its selector engine still resolve the affected selector parser.
+# Scoped transitive overrides for production dependency advisories and the
+# dev-only drizzle-kit toolchain's esbuild (resolved from the single canonical
+# pnpm-workspace.yaml overrides source; root package.json has no pnpm.overrides).
 overrides:
-  css-what@7.0.0: 8.1.0
+  svgo>css-select: ^7.0.0
+  svgo>css-what: ^8.1.0
   '@esbuild-kit/core-utils>esbuild': 0.28.2

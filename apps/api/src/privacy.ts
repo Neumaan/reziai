@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { authIngress } from '@resume-studio/api-contract/auth'
 import { consentInput, consentReceipt, privacyContract, privacyError, privacyView } from '@resume-studio/api-contract/privacy'
-import { PrivacyError } from '@resume-studio/db/privacy'
+import { PrivacyError, ProtectedDomainError } from '@resume-studio/db/privacy'
 import type { createPrivacyStore } from '@resume-studio/db/privacy'
 import type { Identity, IdentityContext } from '@resume-studio/db/identity'
 import { authenticatedHandler } from './auth.ts'
@@ -37,6 +37,9 @@ export function registerPrivacyRoutes(app: FastifyInstance, auth: AuthDependenci
     }
     if (error instanceof PrivacyError && error.status === 'access_denied') {
       return reply.code(403).send(privacyError.parse({ status: 'access_denied' }))
+    }
+    if (error instanceof ProtectedDomainError) {
+      return reply.code(error.httpStatus).send({ status: error.status })
     }
     return reply.code(503).send(privacyError.parse({ status: 'unavailable', trace: request.id }))
   }
