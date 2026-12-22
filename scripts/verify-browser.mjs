@@ -329,41 +329,102 @@ async function launchBrowser() {
     '--disable-dev-shm-usage',
     '--no-first-run',
     '--no-default-browser-check',
+    '--disable-background-networking',
+    '--disable-component-update',
+    '--disable-sync',
+    '--disable-default-apps',
+    '--metrics-recording-only',
+    '--no-service-autorun',
+    '--password-store=basic',
     '--remote-debugging-port=0',
     `--user-data-dir=${profileDir}`,
     'about:blank',
   ], { stdio: ['ignore', 'ignore', 'pipe'], detached: true })
 
-  const port = await new Promise((resolve, reject) => {
-    let stderr = ''
-    const timer = setTimeout(() => reject(new Error(`Timed out waiting for headless browser port: ${stderr}`)), 15_000)
-    const onData = (chunk) => {
-      stderr += chunk.toString()
-      const match = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//)
-      if (match) {
+  let ws
+  try {
+    const port = await new Promise((resolve, reject) => {
+      let stderr = ''
+      let settled = false
+      const devToolsPortPath = join(profileDir, 'DevToolsActivePort')
+      const cleanup = () => {
         clearTimeout(timer)
+        clearInterval(portFileTimer)
         child.stderr.off('data', onData)
+        child.off('exit', onExit)
+      }
+      const finishResolve = (foundPort) => {
+        if (settled) return
+        settled = true
+        cleanup()
         child.stderr.destroy()
-        resolve(Number(match[1]))
+        resolve(foundPort)
+      }
+      const finishReject = (err) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(err)
+      }
+      const timer = setTimeout(() => {
+        finishReject(new Error(`Timed out waiting for headless browser port (${binary}): ${stderr}`))
+      }, 45_000)
+      const portFileTimer = setInterval(() => {
+        if (!existsSync(devToolsPortPath)) return
+        try {
+          const [firstLine] = readFileSync(devToolsPortPath, 'utf8').trim().split(/\r?\n/)
+          const parsed = Number(firstLine)
+          if (Number.isInteger(parsed) && parsed > 0) finishResolve(parsed)
+        } catch {
+          // Ignore partial write while Chromium flushes DevToolsActivePort.
+        }
+      }, 200)
+      const onData = (chunk) => {
+        stderr += chunk.toString()
+        const match = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//)
+        if (match) finishResolve(Number(match[1]))
+      }
+      const onExit = (code) => {
+        finishReject(new Error(`Headless browser exited early (${code}, ${binary}): ${stderr}`))
+      }
+      child.stderr.on('data', onData)
+      child.once('exit', onExit)
+    })
+    const deadline = Date.now() + 10_000
+    let pageTarget
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/json/list`)
+        if (res.ok) {
+          const targets = await res.json()
+          pageTarget = targets.find((t) => t.type === 'page') ?? targets[0]
+          if (pageTarget?.webSocketDebuggerUrl) break
+        }
+      } catch {
+        // Retry briefly while DevTools HTTP listener finishes binding targets.
+      }
+      await new Promise((done) => setTimeout(done, 100))
+    }
+    if (!pageTarget?.webSocketDebuggerUrl) {
+      throw new Error('No page target found in headless browser')
+    }
+    ws = new WebSocket(pageTarget.webSocketDebuggerUrl)
+    await new Promise((resolve, reject) => {
+      ws.addEventListener('open', resolve, { once: true })
+      ws.addEventListener('error', (err) => reject(err), { once: true })
+    })
+  } catch (error) {
+    child.stderr.destroy()
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      try {
+        process.kill(-child.pid, 'SIGKILL')
+      } catch {
+        child.kill('SIGKILL')
       }
     }
-    child.stderr.on('data', onData)
-    child.once('exit', (code) => {
-      clearTimeout(timer)
-      reject(new Error(`Headless browser exited early (${code}): ${stderr}`))
-    })
-  })
-
-  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
-  const pageTarget = targets.find((t) => t.type === 'page') ?? targets[0]
-  if (!pageTarget?.webSocketDebuggerUrl) {
-    throw new Error('No page target found in headless browser')
+    rmSync(profileDir, { recursive: true, force: true })
+    throw error
   }
-  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl)
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve, { once: true })
-    ws.addEventListener('error', (err) => reject(err), { once: true })
-  })
 
   let nextId = 1
   const pending = new Map()
