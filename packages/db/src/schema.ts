@@ -49,6 +49,7 @@ export const privilegedRoleAssignments = pgTable('privileged_role_assignments', 
   uniqueIndex('privileged_roles_one_active').on(table.environment, table.accountId, table.roleId)
     .where(sql`${table.revokedAt} is null`),
   index('privileged_roles_environment_history').on(table.environment, table.roleId),
+  index('privileged_roles_account_idx').on(table.accountId),
   check('privileged_roles_known_kind', sql`${table.roleKind} in ('founder', 'operator')`),
   check('privileged_roles_revocation_pair', sql`(${table.revokedAt} is null) = (${table.revokedBy} is null)`),
 ])
@@ -77,6 +78,7 @@ export const operatorActions = pgTable('operator_actions', {
   unique('operator_actions_request').on(table.environment, table.actorId, table.actionKind, table.requestId),
   uniqueIndex('operator_actions_single_bootstrap').on(table.environment).where(sql`${table.actionKind} = 'bootstrap'`),
   index('operator_actions_history').on(table.environment, table.occurredAt, table.id),
+  index('operator_actions_actor_idx').on(table.actorId),
 ])
 
 const createdAt = () => timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
@@ -215,7 +217,7 @@ export const founderEligibility = pgTable('governance_founder_eligibility', {
 
 export const consentEvents = pgTable('consent_events', {
   id: uuid('id').primaryKey().defaultRandom(),
-  accountId: uuid('account_id').notNull().references(() => accounts.id),
+  accountId: uuid('account_id').notNull(),
   purpose: text('purpose').notNull(),
   decision: text('decision').notNull(),
   policyVersion: text('policy_version'),
@@ -225,22 +227,32 @@ export const consentEvents = pgTable('consent_events', {
   priorEventId: uuid('prior_event_id'),
   occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
+  foreignKey({ name: 'consent_events_account_fk', columns: [table.accountId], foreignColumns: [accounts.id] }),
+  check('consent_events_purpose_check', sql`${table.purpose} = 'optional-analytics'`),
+  check('consent_events_decision_check', sql`${table.decision} in ('granted', 'withdrawn')`),
+  check('consent_events_policy_version_shape', sql`(${table.decision} = 'granted' AND ${table.policyVersion} IS NOT NULL AND ${table.policyVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$') OR (${table.decision} = 'withdrawn' AND ${table.policyVersion} IS NULL)`),
+  check('consent_events_request_digest_shape', sql`${table.requestDigest} ~ '^[0-9a-f]{64}$'`),
+  check('consent_events_account_revision_positive', sql`${table.accountRevision} > 0`),
+  check('consent_events_prior_shape', sql`(${table.accountRevision} = 1) = (${table.priorEventId} IS NULL)`),
   unique('consent_events_request_unique').on(table.accountId, table.purpose, table.requestId),
   unique('consent_events_revision_unique').on(table.accountId, table.purpose, table.accountRevision),
   unique('consent_events_chain_unique').on(table.accountId, table.purpose, table.id),
-  check('consent_events_purpose_check', sql`${table.purpose} = 'optional-analytics'`),
-  check('consent_events_decision_check', sql`${table.decision} in ('granted', 'withdrawn')`),
-  check('consent_events_account_revision_positive', sql`${table.accountRevision} > 0`),
+  index('consent_events_prior_idx').on(table.accountId, table.purpose, table.priorEventId),
+  foreignKey({
+    name: 'consent_events_prior_fk',
+    columns: [table.accountId, table.purpose, table.priorEventId],
+    foreignColumns: [table.accountId, table.purpose, table.id],
+  }),
 ])
 
 export const eligibilityEvents = pgTable('eligibility_events', {
   id: uuid('id').primaryKey().defaultRandom(),
-  accountId: uuid('account_id').notNull().references(() => accounts.id),
+  accountId: uuid('account_id').notNull(),
   decision: text('decision').notNull(),
   market: text('market'),
   evidenceClass: text('evidence_class'),
   policyVersion: text('policy_version'),
-  publicationId: uuid('publication_id').references(() => configPublications.id),
+  publicationId: uuid('publication_id'),
   qualificationId: text('qualification_id'),
   statementVersion: text('statement_version'),
   origin: text('origin').notNull(),
@@ -250,9 +262,55 @@ export const eligibilityEvents = pgTable('eligibility_events', {
   priorEventId: uuid('prior_event_id'),
   occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
-  unique('eligibility_events_revision_unique').on(table.accountId, table.accountRevision),
-  unique('eligibility_events_chain_unique').on(table.accountId, table.id),
+  foreignKey({ name: 'eligibility_events_account_fk', columns: [table.accountId], foreignColumns: [accounts.id] }),
+  foreignKey({ name: 'eligibility_events_publication_fk', columns: [table.publicationId], foreignColumns: [configPublications.id] }),
   check('eligibility_events_decision_check', sql`${table.decision} in ('attested', 'revoked')`),
   check('eligibility_events_origin_check', sql`${table.origin} in ('candidate', 'account-state')`),
+  check('eligibility_events_shape_check', sql`(
+    ${table.decision} = 'attested'
+    AND ${table.origin} = 'candidate'
+    AND ${table.market} IS NOT NULL AND char_length(${table.market}) BETWEEN 2 AND 32
+    AND ${table.market} ~ '^[A-Z0-9]{2,16}(?:-[A-Z0-9]{1,16})*$'
+    AND ${table.evidenceClass} = 'self-attestation'
+    AND ${table.policyVersion} IS NOT NULL AND ${table.policyVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    AND ${table.publicationId} IS NOT NULL
+    AND ${table.qualificationId} IS NOT NULL AND ${table.qualificationId} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    AND ${table.statementVersion} IS NOT NULL AND ${table.statementVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    AND ${table.requestId} IS NOT NULL
+    AND ${table.requestDigest} IS NOT NULL AND ${table.requestDigest} ~ '^[0-9a-f]{64}$'
+  ) OR (
+    ${table.decision} = 'revoked'
+    AND ${table.origin} = 'candidate'
+    AND ${table.market} IS NULL
+    AND ${table.evidenceClass} IS NULL
+    AND ${table.policyVersion} IS NULL
+    AND ${table.publicationId} IS NULL
+    AND ${table.qualificationId} IS NULL
+    AND ${table.statementVersion} IS NULL
+    AND ${table.requestId} IS NOT NULL
+    AND ${table.requestDigest} IS NOT NULL AND ${table.requestDigest} ~ '^[0-9a-f]{64}$'
+  ) OR (
+    ${table.decision} = 'revoked'
+    AND ${table.origin} = 'account-state'
+    AND ${table.market} IS NULL
+    AND ${table.evidenceClass} IS NULL
+    AND ${table.policyVersion} IS NULL
+    AND ${table.publicationId} IS NULL
+    AND ${table.qualificationId} IS NULL
+    AND ${table.statementVersion} IS NULL
+    AND ${table.requestId} IS NULL
+    AND ${table.requestDigest} IS NULL
+  )`),
   check('eligibility_events_account_revision_positive', sql`${table.accountRevision} > 0`),
+  check('eligibility_events_prior_shape', sql`(${table.accountRevision} = 1) = (${table.priorEventId} IS NULL)`),
+  unique('eligibility_events_revision_unique').on(table.accountId, table.accountRevision),
+  unique('eligibility_events_chain_unique').on(table.accountId, table.id),
+  foreignKey({
+    name: 'eligibility_events_prior_fk',
+    columns: [table.accountId, table.priorEventId],
+    foreignColumns: [table.accountId, table.id],
+  }),
+  uniqueIndex('eligibility_events_request_unique').on(table.accountId, table.requestId).where(sql`${table.requestId} is not null`),
+  index('eligibility_events_prior_idx').on(table.accountId, table.priorEventId),
+  index('eligibility_events_publication_idx').on(table.publicationId),
 ])

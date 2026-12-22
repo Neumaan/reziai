@@ -140,15 +140,21 @@ export function createOutboxDelivery(db: Database, options: OutboxDeliveryOption
           order by available_at asc, created_at asc, id asc
           limit ${limit}
           for update skip locked
+        ),
+        claimed as (
+          update outbox_events as event
+          set state = 'leased', lease_until = ${leaseUntil}, attempts = event.attempts + 1, failure_code = null
+          from candidates
+          where event.id = candidates.id
+          returning event.id, event.environment, event.event_kind as "eventKind", event.aggregate_id as "aggregateId",
+            event.dedupe_key as "dedupeKey", event.state, event.available_at as "availableAt",
+            event.lease_until as "leaseUntil", event.attempts, event.failure_code as "failureCode",
+            event.created_at as "createdAt", event.delivered_at as "deliveredAt"
         )
-        update outbox_events as event
-        set state = 'leased', lease_until = ${leaseUntil}, attempts = event.attempts + 1, failure_code = null
-        from candidates
-        where event.id = candidates.id
-        returning event.id, event.environment, event.event_kind as "eventKind", event.aggregate_id as "aggregateId",
-          event.dedupe_key as "dedupeKey", event.state, event.available_at as "availableAt",
-          event.lease_until as "leaseUntil", event.attempts, event.failure_code as "failureCode",
-          event.created_at as "createdAt", event.delivered_at as "deliveredAt"
+        select id, environment, "eventKind", "aggregateId", "dedupeKey", state, "availableAt", "leaseUntil",
+          attempts, "failureCode", "createdAt", "deliveredAt"
+        from claimed
+        order by "availableAt" asc, "createdAt" asc, id asc
       `)
       return rows.map(eventFromRow) as ClaimedOutboxEvent[]
     })
