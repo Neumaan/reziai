@@ -145,3 +145,30 @@ test('serves /app workspace shell for eligibility gate while keeping public elig
   }
   assert.equal((await worker.fetch(new Request(origin + '/app/eligibility'), valid)).status, 503)
 })
+
+test('serves /app/legal fail-closed seed and /app/settings/policy SPA shell with strict auth CSP', async () => {
+  const key = `pk_test_${btoa('verification.clerk.accounts.dev$').replace(/=+$/, '')}`
+  const valid = {
+    APP_ENVIRONMENT: 'test', PUBLIC_ORIGIN: origin, AUTH_MODE: 'verification', CLERK_PUBLISHABLE_KEY: key,
+    ASSETS: { fetch: async () => new Response('<main>shell</main>') },
+  }
+  const legalSeed = await worker.fetch(new Request(origin + '/app/legal'), valid)
+  assert.equal(legalSeed.status, 200)
+  assert.equal(legalSeed.headers.get('Cache-Control'), 'no-store')
+  assert.equal(legalSeed.headers.get('X-Robots-Tag'), 'noindex, nofollow')
+  assert.deepEqual(await legalSeed.json(), { schemaVersion: 1, publicationVersion: 0, status: 'unavailable' })
+
+  for (const method of ['GET', 'HEAD'] as const) {
+    const response = await worker.fetch(new Request(origin + '/app/settings/policy', { method }), valid)
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('Cache-Control'), 'no-store')
+    assert.equal(response.headers.get('X-Robots-Tag'), 'noindex, nofollow')
+    assert.equal(response.headers.get('X-Content-Type-Options'), 'nosniff')
+    assert.match(response.headers.get('Content-Security-Policy') ?? '', /verification\.clerk\.accounts\.dev/)
+  }
+  assert.equal((await worker.fetch(new Request(origin + '/app/settings/policy', { method: 'POST' }), valid)).status, 405)
+  assert.equal((await worker.fetch(new Request(origin + '/app/settings/policy'), {
+    APP_ENVIRONMENT: 'test', PUBLIC_ORIGIN: origin,
+    ASSETS: { fetch: async () => new Response('<main>shell</main>') },
+  })).status, 503)
+})

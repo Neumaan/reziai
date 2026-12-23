@@ -59,6 +59,7 @@ test('browser entry points only import allowlisted public config and exclude ser
 
   const allowedMarketingServerModules = new Set([
     'apps/marketing/src/auth-gateway.ts',
+    'apps/marketing/src/legal.ts',
     'apps/marketing/src/middleware.ts',
     'apps/marketing/src/presentation.ts',
     'apps/marketing/src/pages/[...path].ts',

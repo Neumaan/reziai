@@ -115,6 +115,118 @@ function startStaticServers() {
     reads: 0,
     posts: [],
   }
+  const policyV1 = {
+    policyVersion: 'legal.1',
+    notice: {
+      version: 'legal-notice.1',
+      documentVersion: 'synthetic-privacy-notice.1',
+      title: 'Synthetic Privacy Notice',
+      summary: 'Synthetic informational privacy notice summary.',
+      bodyPlainText: 'SYNTHETIC PRIVACY NOTICE v1.',
+      digestSha256: '1'.repeat(64),
+      changeNotice: {
+        kind: 'initial',
+        summaryPlainText: 'Initial privacy notice.',
+        announcedAt: '2026-12-20T00:00:00.000Z',
+        effectiveAt: '2026-12-21T00:00:00.000Z',
+        supersedesVersion: null,
+      },
+    },
+    contractual: {
+      version: 'legal-contract.1',
+      materialVersion: 'legal-contract.1',
+      bundleDigestSha256: 'a'.repeat(64),
+      acceptanceScope: {
+        marketScope: { kind: 'all-qualified' },
+        offerScope: { kind: 'all-active' },
+      },
+      linkedPrivacyNotice: null,
+      documents: {
+        'terms-of-service': {
+          version: 'synthetic-tos.1',
+          title: 'Synthetic Terms of Service',
+          summary: 'Synthetic candidate terms summary.',
+          bodyPlainText: 'SYNTHETIC TERMS [plain-text-only] & v1.',
+          digestSha256: '2'.repeat(64),
+        },
+        'refund-pass-terms': {
+          version: 'synthetic-refund.1',
+          title: 'Synthetic Pass & Refund Rules',
+          summary: 'Synthetic pass rules summary.',
+          bodyPlainText: 'SYNTHETIC PASS RULES v1.',
+          digestSha256: '3'.repeat(64),
+        },
+      },
+      changeNotice: {
+        kind: 'initial',
+        summaryPlainText: 'Initial contractual terms.',
+        announcedAt: '2026-12-20T00:00:00.000Z',
+        effectiveAt: '2026-12-21T00:00:00.000Z',
+        supersedesVersion: null,
+        reacceptanceRequired: true,
+      },
+    },
+  }
+  const policyV1Clarified = {
+    policyVersion: 'legal.2',
+    notice: {
+      ...policyV1.notice,
+      version: 'legal-notice.2',
+      documentVersion: 'synthetic-privacy-notice.2',
+      changeNotice: {
+        ...policyV1.notice.changeNotice,
+        kind: 'clarification',
+        summaryPlainText: 'Clarified notice formatting only.',
+        supersedesVersion: 'legal-notice.1',
+      },
+    },
+    contractual: {
+      ...policyV1.contractual,
+      version: 'legal-contract.1.clarified',
+      bundleDigestSha256: 'b'.repeat(64),
+      changeNotice: {
+        ...policyV1.contractual.changeNotice,
+        kind: 'clarification',
+        summaryPlainText: 'Clarified section spacing without material changes.',
+        supersedesVersion: 'legal-contract.1',
+        reacceptanceRequired: false,
+      },
+    },
+  }
+  const policyV2Material = {
+    policyVersion: 'legal.3',
+    notice: policyV1.notice,
+    contractual: {
+      ...policyV1.contractual,
+      version: 'legal-contract.2',
+      materialVersion: 'legal-contract.2',
+      bundleDigestSha256: 'c'.repeat(64),
+      documents: {
+        'terms-of-service': {
+          ...policyV1.contractual.documents['terms-of-service'],
+          version: 'synthetic-tos.2',
+          bodyPlainText: 'UPDATED MATERIAL TERMS v2.',
+          digestSha256: '4'.repeat(64),
+        },
+        'refund-pass-terms': policyV1.contractual.documents['refund-pass-terms'],
+      },
+      changeNotice: {
+        ...policyV1.contractual.changeNotice,
+        kind: 'material',
+        summaryPlainText: 'Updated contractual arbitration and pass terms.',
+        supersedesVersion: 'legal-contract.1',
+        reacceptanceRequired: true,
+      },
+    },
+  }
+  const policyScenario = {
+    name: 'fallback',
+    accepted: false,
+    stale: false,
+    acceptanceId: '00000000-0000-4000-8000-000000000099',
+    reads: 0,
+    posts: [],
+  }
 
   function resetEligibilityScenario(name) {
     eligibilityScenario.name = name
@@ -123,6 +235,16 @@ function startStaticServers() {
     eligibilityScenario.revoked = false
     eligibilityScenario.reads = 0
     eligibilityScenario.posts = []
+    policyScenario.name = 'fallback'
+  }
+
+  function resetPolicyScenario(name) {
+    eligibilityScenario.name = 'fallback'
+    policyScenario.name = name
+    policyScenario.accepted = false
+    policyScenario.stale = false
+    policyScenario.reads = 0
+    policyScenario.posts = []
   }
 
   function sendJson(res, statusCode, payload) {
@@ -155,13 +277,25 @@ function startStaticServers() {
       sendJson(res, 200, livePresentation)
       return
     }
+    if (url.pathname === '/app/legal') {
+      sendJson(res, 200, {
+        schemaVersion: 1,
+        publicationVersion: 7,
+        status: 'available',
+        policyVersion: policyV1.policyVersion,
+        notice: policyV1.notice,
+        contractual: policyV1.contractual,
+      })
+      return
+    }
     if (url.pathname === '/app/auth/config') {
       authConfigReads++
-      sendJson(res, 200, eligibilityScenario.name === 'fallback' ? { status: 'verification_disabled' } : authConfig)
+      const enabled = eligibilityScenario.name !== 'fallback' || policyScenario.name !== 'fallback'
+      sendJson(res, 200, enabled ? authConfig : { status: 'verification_disabled' })
       return
     }
     if (url.pathname === '/api/auth/session' && req.method === 'GET') {
-      if (eligibilityScenario.name === 'fallback') {
+      if (eligibilityScenario.name === 'fallback' && policyScenario.name === 'fallback') {
         sendJson(res, 503, { status: 'unavailable' })
         return
       }
@@ -169,6 +303,139 @@ function startStaticServers() {
         status: 'verified',
         accountId: '00000000-0000-4000-8000-000000000001',
         policyVersion: 'identity.1',
+      })
+      return
+    }
+    if (url.pathname === '/api/policy' && req.method === 'GET') {
+      policyScenario.reads++
+      if (policyScenario.name === 'fallback') {
+        sendJson(res, 200, { status: 'unavailable' })
+        return
+      }
+      if (policyScenario.name === 'policy-unavailable') {
+        sendJson(res, 503, { status: 'unavailable' })
+        return
+      }
+      if (policyScenario.name === 'clarification-banner') {
+        sendJson(res, 200, {
+          status: 'available',
+          acceptanceStatus: 'accepted_current',
+          appliesToClarification: true,
+          requestedScopeSupported: true,
+          purchasedTermsPreserved: true,
+          policy: policyV1Clarified,
+          latestAcceptance: {
+            acceptanceId: policyScenario.acceptanceId,
+            sourceContext: 'settings',
+            sectionVersion: policyV1.policyVersion,
+            contractualVersion: policyV1.contractual.version,
+            materialVersion: policyV1.contractual.materialVersion,
+            bundleDigestSha256: policyV1.contractual.bundleDigestSha256,
+            documentVersions: {
+              'terms-of-service': {
+                version: policyV1.contractual.documents['terms-of-service'].version,
+                digestSha256: policyV1.contractual.documents['terms-of-service'].digestSha256,
+              },
+              'refund-pass-terms': {
+                version: policyV1.contractual.documents['refund-pass-terms'].version,
+                digestSha256: policyV1.contractual.documents['refund-pass-terms'].digestSha256,
+              },
+            },
+            noticeDocumentVersion: null,
+            noticeDigestSha256: null,
+            acceptedMarket: null,
+            acceptedOfferId: null,
+            acceptedAt: recordedAt,
+          },
+        })
+        return
+      }
+      const activePol = policyScenario.name === 'stale-material-update' && policyScenario.stale
+        ? policyV2Material
+        : policyV1
+      const acceptanceStatus = policyScenario.accepted
+        ? 'accepted_current'
+        : policyScenario.stale
+          ? 'stale_version'
+          : 'acceptance_required'
+      sendJson(res, 200, {
+        status: 'available',
+        acceptanceStatus,
+        appliesToClarification: false,
+        requestedScopeSupported: true,
+        purchasedTermsPreserved: true,
+        policy: activePol,
+        latestAcceptance: policyScenario.accepted ? {
+          acceptanceId: policyScenario.acceptanceId,
+          sourceContext: policyScenario.stale ? 'reacceptance_notice' : 'settings',
+          sectionVersion: activePol.policyVersion,
+          contractualVersion: activePol.contractual.version,
+          materialVersion: activePol.contractual.materialVersion,
+          bundleDigestSha256: activePol.contractual.bundleDigestSha256,
+          documentVersions: {
+            'terms-of-service': {
+              version: activePol.contractual.documents['terms-of-service'].version,
+              digestSha256: activePol.contractual.documents['terms-of-service'].digestSha256,
+            },
+            'refund-pass-terms': {
+              version: activePol.contractual.documents['refund-pass-terms'].version,
+              digestSha256: activePol.contractual.documents['refund-pass-terms'].digestSha256,
+            },
+          },
+          noticeDocumentVersion: null,
+          noticeDigestSha256: null,
+          acceptedMarket: null,
+          acceptedOfferId: null,
+          acceptedAt: recordedAt,
+        } : null,
+      })
+      return
+    }
+    if (url.pathname === '/api/policy/acceptance' && req.method === 'POST') {
+      let body
+      try {
+        body = await readJsonBody(req)
+      } catch {
+        sendJson(res, 400, { status: 'invalid_request' })
+        return
+      }
+      policyScenario.posts.push(body)
+      if (policyScenario.name === 'stale-material-update' && !policyScenario.stale) {
+        policyScenario.stale = true
+        sendJson(res, 409, { status: 'stale_policy' })
+        return
+      }
+      const activePol = policyScenario.stale ? policyV2Material : policyV1
+      if (body?.expectedContractualVersion !== activePol.contractual.version ||
+          body?.expectedBundleDigest !== activePol.contractual.bundleDigestSha256) {
+        sendJson(res, 409, { status: 'stale_policy' })
+        return
+      }
+      policyScenario.accepted = true
+      sendJson(res, 200, {
+        status: 'recorded',
+        decision: 'accepted',
+        acceptanceId: policyScenario.acceptanceId,
+        sourceContext: body.sourceContext,
+        sectionVersion: activePol.policyVersion,
+        contractualVersion: activePol.contractual.version,
+        materialVersion: activePol.contractual.materialVersion,
+        bundleDigestSha256: activePol.contractual.bundleDigestSha256,
+        documentVersions: {
+          'terms-of-service': {
+            version: activePol.contractual.documents['terms-of-service'].version,
+            digestSha256: activePol.contractual.documents['terms-of-service'].digestSha256,
+          },
+          'refund-pass-terms': {
+            version: activePol.contractual.documents['refund-pass-terms'].version,
+            digestSha256: activePol.contractual.documents['refund-pass-terms'].digestSha256,
+          },
+        },
+        noticeDocumentVersion: null,
+        noticeDigestSha256: null,
+        acceptedMarket: null,
+        acceptedOfferId: null,
+        acceptedAt: recordedAt,
       })
       return
     }
@@ -261,6 +528,74 @@ function startStaticServers() {
 </html>`)
       return
     }
+    if (url.pathname === '/terms') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Terms &amp; Pass Rules — Resume Studio</title>
+    <link rel="stylesheet" href="/_astro/${marketingCss}" />
+  </head>
+  <body style="--rs-brand-canvas:#FFFEFB;--rs-brand-primary:#002350;--rs-brand-accent:#DE3546;--rs-brand-highlight:#FFDF94;--rs-text-muted:#5C687A"
+    class="min-h-dvh bg-canvas text-ink">
+    <div class="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-12">
+      <header class="border-b border-slate-200 pb-4">
+        <nav aria-label="Primary legal navigation" class="flex flex-wrap items-center gap-4 text-sm">
+          <a href="/" class="font-semibold text-primary underline underline-offset-4">Resume Studio</a>
+          <a href="/terms" aria-current="page" class="font-semibold text-primary underline underline-offset-4">Terms</a>
+          <a href="/privacy" class="font-semibold text-primary underline underline-offset-4">Privacy Notice</a>
+          <a href="/app/settings/policy" class="font-semibold text-primary underline underline-offset-4">Policy Settings</a>
+        </nav>
+      </header>
+      <main class="mt-8 space-y-6">
+        <h1 class="font-editorial text-3xl text-ink sm:text-4xl">Terms &amp; Pass Rules</h1>
+        <p class="text-sm text-ink">Contractual version ${policyV1.contractual.version} · Bundle SHA-256 <span class="break-all font-mono text-xs">${policyV1.contractual.bundleDigestSha256}</span></p>
+        <article class="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
+          <h2 class="font-editorial text-2xl text-ink">${policyV1.contractual.documents['terms-of-service'].title}</h2>
+          <div class="mt-3 whitespace-pre-wrap rounded-md border border-slate-200 bg-slate-50 p-4 text-sm text-ink">SYNTHETIC TERMS [plain-text-only] &amp; v1.</div>
+        </article>
+      </main>
+    </div>
+  </body>
+</html>`)
+      return
+    }
+    if (url.pathname === '/privacy') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
+      res.end(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Privacy Notice — Resume Studio</title>
+    <link rel="stylesheet" href="/_astro/${marketingCss}" />
+  </head>
+  <body style="--rs-brand-canvas:#FFFEFB;--rs-brand-primary:#002350;--rs-brand-accent:#DE3546;--rs-brand-highlight:#FFDF94;--rs-text-muted:#5C687A"
+    class="min-h-dvh bg-canvas text-ink">
+    <div class="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-12">
+      <header class="border-b border-slate-200 pb-4">
+        <nav aria-label="Primary legal navigation" class="flex flex-wrap items-center gap-4 text-sm">
+          <a href="/" class="font-semibold text-primary underline underline-offset-4">Resume Studio</a>
+          <a href="/terms" class="font-semibold text-primary underline underline-offset-4">Terms</a>
+          <a href="/privacy" aria-current="page" class="font-semibold text-primary underline underline-offset-4">Privacy Notice</a>
+          <a href="/app/settings/privacy" class="font-semibold text-primary underline underline-offset-4">Privacy Controls</a>
+        </nav>
+      </header>
+      <main class="mt-8 space-y-6">
+        <h1 class="font-editorial text-3xl text-ink sm:text-4xl">Informational Privacy Notice</h1>
+        <p class="text-sm text-ink">Notice ${policyV1.notice.version} · Document ${policyV1.notice.documentVersion}</p>
+        <article class="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
+          <h2 class="font-editorial text-2xl text-ink">${policyV1.notice.title}</h2>
+          <div class="mt-3 whitespace-pre-wrap rounded-md border border-slate-200 bg-slate-50 p-4 text-sm text-ink">${policyV1.notice.bodyPlainText}</div>
+        </article>
+      </main>
+    </div>
+  </body>
+</html>`)
+      return
+    }
     if (url.pathname.startsWith('/_astro/')) {
       const target = safeStaticPath(marketingClient, url.pathname)
       if (target && existsSync(target)) {
@@ -308,6 +643,8 @@ function startStaticServers() {
           getAuthConfigReads: () => authConfigReads,
           resetEligibilityScenario,
           eligibilityScenario,
+          resetPolicyScenario,
+          policyScenario,
           close: () => new Promise((done) => {
             webServer.closeAllConnections?.()
             protoServer.closeAllConnections?.()
@@ -701,8 +1038,11 @@ async function run() {
 
     const targets = [
       { label: 'marketing-ssr', url: `${servers.webOrigin}/marketing` },
+      { label: 'terms-ssr', url: `${servers.webOrigin}/terms` },
+      { label: 'privacy-ssr', url: `${servers.webOrigin}/privacy` },
       { label: 'web-app', url: `${servers.webOrigin}/app`, checkWebProjection: true },
       { label: 'web-privacy-route', url: `${servers.webOrigin}/app/settings/privacy`, checkWebProjection: true },
+      { label: 'web-policy-route', url: `${servers.webOrigin}/app/settings/policy`, checkWebProjection: true },
       { label: 'prototype-studio', url: `${servers.protoOrigin}/`, checkPrototype: true },
     ]
     const viewports = [
@@ -911,6 +1251,152 @@ async function run() {
         } else if (scenario.name === 'policy-unavailable') {
           unexpectedConsoleErrors = consumeExpectedNetworkErrors(consoleErrors, [
             { status: 503, suffix: '/api/eligibility', count: 2 },
+          ])
+        }
+        await checkPageAccessibility(browser, label, scenario.finalHeading, unexpectedConsoleErrors, exceptions)
+      }
+    }
+
+    const policyScenarios = [
+      {
+        name: 'initial-accept',
+        initialHeading: 'Accept current contractual terms',
+        finalHeading: 'Policy acceptance active',
+      },
+      {
+        name: 'clarification-banner',
+        initialHeading: 'Policy acceptance active',
+        finalHeading: 'Policy acceptance active',
+      },
+      {
+        name: 'stale-material-update',
+        initialHeading: 'Accept current contractual terms',
+        finalHeading: 'Policy acceptance active',
+      },
+      {
+        name: 'policy-unavailable',
+        initialHeading: 'Legal policy unavailable',
+        finalHeading: 'Legal policy unavailable',
+      },
+    ]
+
+    for (const scenario of policyScenarios) {
+      for (const viewport of viewports) {
+        const label = `policy-${scenario.name} [${viewport.name}]`
+        consoleErrors.length = 0
+        exceptions.length = 0
+        servers.resetPolicyScenario(scenario.name)
+
+        await browser.send('Emulation.setDeviceMetricsOverride', {
+          width: viewport.width,
+          height: viewport.height,
+          deviceScaleFactor: viewport.mobile ? 2 : 1,
+          mobile: viewport.mobile,
+        })
+        await browser.send('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+        })
+
+        // Clear browser-local dismissal state before starting each scenario
+        const initLoad = browser.once('Page.loadEventFired')
+        await browser.send('Page.navigate', { url: `${servers.webOrigin}/app/settings/policy` })
+        await initLoad
+        await browser.evalJs(`window.localStorage.clear(); true`)
+        const loaded = browser.once('Page.loadEventFired')
+        await browser.send('Page.navigate', { url: `${servers.webOrigin}/app/settings/policy` })
+        await loaded
+        await waitForHeading(browser, scenario.initialHeading, label)
+
+        const posts = () => servers.policyScenario.posts
+        if (scenario.name === 'initial-accept') {
+          const domCheck = await browser.evalJs(`(() => {
+            const box = document.querySelector('#policy-accept-checkbox')
+            const btn = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Accept current terms')
+            return {
+              hasBox: Boolean(box),
+              checked: box?.checked,
+              btnDisabled: btn?.disabled,
+              injectedElements: document.querySelectorAll('not-html').length,
+              hasLiteralText: (document.body?.innerText ?? '').includes('SYNTHETIC TERMS [plain-text-only] & v1.'),
+            }
+          })()`)
+          assert.equal(domCheck.hasBox, true, `${label} checkbox missing`)
+          assert.equal(domCheck.checked, false, `${label} checkbox must not be prechecked`)
+          assert.equal(domCheck.btnDisabled, true, `${label} submit must stay disabled until checked`)
+          assert.equal(domCheck.injectedElements, 0, `${label} plain text must not parse as HTML`)
+          assert.equal(domCheck.hasLiteralText, true, `${label} plain text missing`)
+
+          await clickWhenReady(browser, 'policy acceptance checkbox', `document.querySelector('#policy-accept-checkbox')`, label)
+          await clickWhenReady(browser, 'accept policy submit button',
+            `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Accept current terms')`, label)
+          await waitForHeading(browser, scenario.finalHeading, label)
+          await waitForBodyText(browser, 'Recorded acceptance', label)
+          assert.equal(posts().length, 1, `${label} acceptance POST count`)
+          assert.equal(posts()[0].sourceContext, 'settings')
+          assert.equal(posts()[0].expectedContractualVersion, 'legal-contract.1')
+          assert.equal(posts()[0].expectedBundleDigest, 'a'.repeat(64))
+          assert.ok(servers.policyScenario.reads >= 2, `${label} reload after accept`)
+        } else if (scenario.name === 'clarification-banner') {
+          const bannerBefore = await browser.evalJs(
+            `Boolean(document.querySelector('[data-policy-banner-kind="non-material-notice"]'))`,
+          )
+          assert.equal(bannerBefore, true, `${label} expected dismissible clarification banner`)
+          await clickWhenReady(browser, 'dismiss notice button',
+            `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Dismiss notice')`, label)
+          const bannerAfter = await browser.evalJs(
+            `Boolean(document.querySelector('[data-policy-banner-kind="non-material-notice"]'))`,
+          )
+          assert.equal(bannerAfter, false, `${label} expected banner to dismiss locally`)
+          assert.equal(posts().length, 0, `${label} banner dismissal must never POST to backend`)
+
+          const reloaded = browser.once('Page.loadEventFired')
+          await browser.send('Page.reload')
+          await reloaded
+          await waitForHeading(browser, scenario.finalHeading, label)
+          const bannerPersistedDismiss = await browser.evalJs(
+            `Boolean(document.querySelector('[data-policy-banner-kind="non-material-notice"]'))`,
+          )
+          assert.equal(bannerPersistedDismiss, false, `${label} expected browser-local dismissal to persist across reload`)
+        } else if (scenario.name === 'stale-material-update') {
+          await clickWhenReady(browser, 'initial policy checkbox', `document.querySelector('#policy-accept-checkbox')`, label)
+          await clickWhenReady(browser, 'initial accept button',
+            `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Accept current terms')`, label)
+          await waitForHeading(browser, 'Review updated terms', label)
+          await waitForBodyText(browser,
+            'The published contractual terms or linked privacy notice changed. Review the updated terms and confirm acceptance again.',
+            label)
+          const staleState = await browser.evalJs(`(() => ({
+            checked: document.querySelector('#policy-accept-checkbox')?.checked,
+            hasMaterialBanner: Boolean(document.querySelector('[data-policy-banner-kind="material-required"]')),
+            hasDismissBtn: [...document.querySelectorAll('button')].some((b) => b.textContent?.trim() === 'Dismiss notice'),
+            text: document.body?.innerText ?? '',
+          }))()`)
+          assert.equal(staleState.checked, false, `${label} checkbox must reset on stale_policy`)
+          assert.equal(staleState.hasMaterialBanner, true, `${label} expected non-dismissible material banner`)
+          assert.equal(staleState.hasDismissBtn, false, `${label} material update banner must not be dismissible`)
+          assert.match(staleState.text, /UPDATED MATERIAL TERMS v2\./)
+
+          await clickWhenReady(browser, 'updated policy checkbox', `document.querySelector('#policy-accept-checkbox')`, label)
+          await clickWhenReady(browser, 'reaccept submit button',
+            `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Accept current terms')`, label)
+          await waitForHeading(browser, scenario.finalHeading, label)
+          assert.equal(posts().length, 2, `${label} expected stale 409 + reacceptance POST`)
+          assert.equal(posts()[1].expectedContractualVersion, 'legal-contract.2')
+          assert.equal(posts()[1].sourceContext, 'reacceptance_notice')
+        } else {
+          await waitForBodyText(browser,
+            'New purchases and checkout remain closed while existing purchased pass terms stay preserved.', label)
+          assert.equal(posts().length, 0, `${label} must not submit while unavailable`)
+        }
+
+        let unexpectedConsoleErrors = consoleErrors
+        if (scenario.name === 'stale-material-update') {
+          unexpectedConsoleErrors = consumeExpectedNetworkErrors(consoleErrors, [
+            { status: 409, suffix: '/api/policy/acceptance', count: 1 },
+          ])
+        } else if (scenario.name === 'policy-unavailable') {
+          unexpectedConsoleErrors = consumeExpectedNetworkErrors(consoleErrors, [
+            { status: 503, suffix: '/api/policy', count: 1 },
           ])
         }
         await checkPageAccessibility(browser, label, scenario.finalHeading, unexpectedConsoleErrors, exceptions)

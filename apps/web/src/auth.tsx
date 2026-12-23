@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import { accountLink as link, IdentityFrame, Notice } from './auth-frame.tsx'
 import { PrivacyScreen } from './privacy.tsx'
 import { EligibilityGate } from './eligibility.tsx'
+import { PolicyAcceptanceGate, PolicyChangeBanner } from './policy.tsx'
 import { authError, authIngress, sessionResult } from '@resume-studio/api-contract/auth'
 import type { authPresentationSchema } from '@resume-studio/config/auth-presentation'
 import { authContinuation, routes } from '@resume-studio/config/routes'
@@ -117,27 +118,44 @@ function SessionAccess({ signInTitle }: { signInTitle: string }) {
       {result?.status === 'verified' && (
         path === routes.account ? (
           <>
+            <PolicyChangeBanner sessionId={sessionId} />
             <h1 className="mb-5 font-editorial text-3xl">Account settings</h1>
             <UserProfile routing="hash" />
             <nav aria-label="Workspace and privacy links" className="mt-4 flex flex-wrap gap-4">
               <a href={routes.workspace} className={link}>Workspace eligibility</a>
               <a href={routes.privacySettings} className={link}>Privacy settings</a>
+              <a href={routes.policySettings} className={link}>Policy &amp; terms</a>
             </nav>
           </>
         ) : path === routes.privacySettings ? (
           <>
+            <PolicyChangeBanner sessionId={sessionId} />
             <PrivacyScreen sessionId={sessionId} />
             <nav aria-label="Workspace and account links" className="mt-4 flex flex-wrap gap-4">
               <a href={routes.workspace} className={link}>Workspace eligibility</a>
               <a href={routes.account} className={link}>Account settings</a>
+              <a href={routes.policySettings} className={link}>Policy &amp; terms</a>
+            </nav>
+          </>
+        ) : path === routes.policySettings ? (
+          <>
+            <PolicyAcceptanceGate sessionId={sessionId} onSessionLost={retry} />
+            <nav aria-label="Workspace, privacy and account links" className="mt-6 flex flex-wrap gap-4 border-t border-slate-200 pt-4 text-sm">
+              <a href={routes.workspace} className={link}>Workspace eligibility</a>
+              <a href={routes.privacySettings} className={link}>Privacy settings</a>
+              <a href={routes.account} className={link}>Account settings</a>
+              <a href={routes.terms} className={link}>Terms</a>
+              <a href={routes.privacyPage} className={link}>Privacy Notice</a>
             </nav>
           </>
         ) : (
           <>
+            <PolicyChangeBanner sessionId={sessionId} />
             <EligibilityGate sessionId={sessionId} onSessionLost={retry} />
             <nav aria-label="Account and privacy links" className="mt-6 flex flex-wrap gap-4 border-t border-slate-200 pt-4 text-sm">
               <a href={routes.account} className={link}>Account settings</a>
               <a href={routes.privacySettings} className={link}>Privacy settings</a>
+              <a href={routes.policySettings} className={link}>Policy &amp; terms</a>
             </nav>
           </>
         )

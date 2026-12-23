@@ -1,12 +1,12 @@
 import { oc } from '@orpc/contract'
 import { z } from 'zod'
-import { canonicalMarketCode } from '@resume-studio/config/legal-policy'
 import {
   publicLegalContractualProjectionSchema, publicLegalNoticeProjectionSchema,
 } from '@resume-studio/config/projection'
 import { routes } from '@resume-studio/config/routes'
 import { componentVersion } from '@resume-studio/config/versions'
 
+const canonicalMarketCode = z.string().min(2).max(32).regex(/^[A-Z0-9]{2,16}(?:-[A-Z0-9]{1,16})*$/)
 const digestSha256 = z.string().regex(/^[0-9a-f]{64}$/)
 
 export const policySourceContext = z.enum(['checkout_gate', 'settings', 'reacceptance_notice'])

@@ -4,7 +4,12 @@ import {
   readPresentationSourceDeployment,
   readSiteDeployment,
 } from '@resume-studio/config/deployment'
-import { createPresentationCache, fetchPresentationSnapshot } from '@resume-studio/config/projection'
+import {
+  createLegalProjectionCache,
+  createPresentationCache,
+  fetchLegalProjectionSnapshot,
+  fetchPresentationSnapshot,
+} from '@resume-studio/config/projection'
 import { authPresentation } from '@resume-studio/config/auth-presentation'
 import { isAuthShellPath, isWorkspacePath, routes } from '@resume-studio/config/routes'
 
@@ -30,6 +35,7 @@ function privateResponse(body: BodyInit | null, status: number, initialHeaders?:
 
 export function createWorkspaceWorker(transport: typeof fetch = fetch) {
   const caches = new Map<string, ReturnType<typeof createPresentationCache>>()
+  const legalCaches = new Map<string, ReturnType<typeof createLegalProjectionCache>>()
 
   function cacheFor(environment: ReturnType<typeof readSiteDeployment>['environment'], key: string) {
     const cacheKey = `${environment}:${key}`
@@ -37,6 +43,16 @@ export function createWorkspaceWorker(transport: typeof fetch = fetch) {
     if (!entry) {
       entry = createPresentationCache(environment)
       caches.set(cacheKey, entry)
+    }
+    return entry
+  }
+
+  function legalCacheFor(environment: ReturnType<typeof readSiteDeployment>['environment'], key: string) {
+    const cacheKey = `${environment}:${key}`
+    let entry = legalCaches.get(cacheKey)
+    if (!entry) {
+      entry = createLegalProjectionCache(environment)
+      legalCaches.set(cacheKey, entry)
     }
     return entry
   }
@@ -79,6 +95,28 @@ export function createWorkspaceWorker(transport: typeof fetch = fetch) {
         }
         return privateResponse(
           request.method === 'HEAD' ? null : JSON.stringify(cache.safeFallback()),
+          200,
+          new Headers({ 'content-type': 'application/json' }),
+        )
+      }
+      if (url.pathname === routes.workspaceLegal) {
+        const apiOrigin = presentationSource?.apiOrigin ?? (env.API ? 'http://api.internal' : undefined)
+        const legalCache = legalCacheFor(site.environment, apiOrigin ?? 'seed')
+        if (apiOrigin) {
+          const fetcher: typeof fetch = env.API
+            ? (input, init) => env.API!.fetch(new Request(input, init))
+            : transport
+          const snapshot = await fetchLegalProjectionSnapshot(
+            apiOrigin,
+            site.environment,
+            presentationSource?.timeoutMs ?? 400,
+            fetcher,
+            routes.apiPublicLegal,
+          )
+          if (snapshot) legalCache.admit(snapshot)
+        }
+        return privateResponse(
+          request.method === 'HEAD' ? null : JSON.stringify(legalCache.safeFallback()),
           200,
           new Headers({ 'content-type': 'application/json' }),
         )

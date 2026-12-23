@@ -41,7 +41,8 @@ export function isAuthApiPath(pathname: string) {
 
 export function isAuthShellPath(pathname: string) {
   return pathname === routes.workspace || pathname === routes.account ||
-    pathname === routes.signUp || pathname === routes.signIn || pathname === routes.privacySettings
+    pathname === routes.signUp || pathname === routes.signIn ||
+    pathname === routes.privacySettings || pathname === routes.policySettings
 }
 
 export function authContinuation(search: string) {
