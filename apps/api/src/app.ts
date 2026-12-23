@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import fastify from 'fastify'
 import { readApiDeployment } from '@resume-studio/config/deployment'
-import { safePresentationProjection } from '@resume-studio/config/projection'
-import type { ProjectionSnapshot } from '@resume-studio/config/projection'
+import {
+  legalProjectionSnapshot, safeLegalProjection, safePresentationProjection,
+} from '@resume-studio/config/projection'
+import type { LegalProjectionSnapshot, ProjectionSnapshot } from '@resume-studio/config/projection'
 import { isAuthApiPath, routes } from '@resume-studio/config/routes'
 import { registerAuthRoutes } from './auth.ts'
 import type { AuthDependencies, PublishedRuntimeReader } from './auth.ts'
@@ -12,10 +14,14 @@ import { registerPrivacyRoutes } from './privacy.ts'
 import type { createPrivacyStore } from '@resume-studio/db/privacy'
 import { registerEligibilityRoutes } from './eligibility.ts'
 import type { EligibilityStoreApi } from './eligibility.ts'
+import { registerPolicyRoutes } from './policy.ts'
+import type { PolicyStoreApi } from './policy.ts'
 
 export type ApiCompositionOptions = {
   publishedRuntime?: PublishedRuntimeReader
   readPresentationSnapshot?: () => ProjectionSnapshot | undefined
+  readLegalSnapshot?: () => LegalProjectionSnapshot | undefined
+  policy?: Pick<PolicyStoreApi, 'environment' | 'issuer' | 'checkReadiness' | 'read' | 'accept'>
 }
 
 export function createApi(bindings: unknown, checkReadiness: () => Promise<void>, auth?: AuthDependencies,
@@ -24,6 +30,7 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
   options?: ApiCompositionOptions) {
   const deployment = readApiDeployment(bindings)
   const runtimeReader = options?.publishedRuntime ?? governance?.readPublishedRuntime
+  const policy = options?.policy
   if (auth && (auth.deployment.origin !== deployment.origin || auth.deployment.environment !== deployment.environment ||
       auth.runtimeContext.environment !== deployment.environment)) {
     throw new Error('Identity deployment mismatch')
@@ -40,6 +47,10 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
   if (eligibility && (!auth || (deployment.environment !== 'test' && deployment.environment !== 'development') ||
       eligibility.environment !== deployment.environment || eligibility.issuer !== auth.deployment.issuer)) {
     throw new Error('Eligibility HTTP requires matching identity deployment')
+  }
+  if (policy && (!auth || (deployment.environment !== 'test' && deployment.environment !== 'development') ||
+      policy.environment !== deployment.environment || policy.issuer !== auth.deployment.issuer)) {
+    throw new Error('Policy HTTP requires matching identity deployment')
   }
   const app = fastify({ genReqId: () => randomUUID(), requestIdHeader: false })
 
@@ -78,6 +89,15 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
     })
   }
 
+  if (options?.readLegalSnapshot) {
+    app.get(routes.apiPublicLegal, async (_request, reply) => {
+      reply.header('cache-control', 'no-store')
+      const snapshot = options.readLegalSnapshot!()
+      const projection = safeLegalProjection(snapshot, deployment.environment)
+      return reply.send(legalProjectionSnapshot(deployment.environment, projection))
+    })
+  }
+
   if (auth) {
     app.register(async (identityApi) => {
       identityApi.setErrorHandler((_error, _request, reply) => {
@@ -95,6 +115,10 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
 
   if (eligibility && auth) {
     app.register(async (eligibilityApi) => registerEligibilityRoutes(eligibilityApi, auth, eligibility, runtimeReader))
+  }
+
+  if (policy && auth) {
+    app.register(async (policyApi) => registerPolicyRoutes(policyApi, auth, policy, runtimeReader))
   }
 
   return { app, deployment }

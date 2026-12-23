@@ -6,6 +6,7 @@ import {
 } from '@resume-studio/api-contract/auth'
 import { authContract } from '@resume-studio/api-contract/auth-routes'
 import { eligibilityInput } from '@resume-studio/api-contract/eligibility'
+import { policyAcceptanceInput } from '@resume-studio/api-contract/policy'
 import { consentInput } from '@resume-studio/api-contract/privacy'
 import { readRuntime } from '@resume-studio/config/runtime'
 import type { RuntimeContext } from '@resume-studio/config/runtime'
@@ -70,7 +71,7 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
   }
 
   return async function handle(request: FastifyRequest, reply: FastifyReply,
-    mode: 'session' | 'setup' | 'governance' | 'privacy' | 'eligibility' | 'protected', verified?: VerifiedHandler,
+    mode: 'session' | 'setup' | 'governance' | 'privacy' | 'eligibility' | 'policy' | 'protected', verified?: VerifiedHandler,
     protectedAction: string = authIngress.protected) {
     const provision = mode === 'setup'
     const started = Date.now()
@@ -90,7 +91,8 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
       const fetchSite = request.headers['sec-fetch-site']
       if ((origin !== undefined && origin !== deployment.origin) ||
           (fetchSite !== undefined && fetchSite !== 'same-origin')) return fail(403, 'access_denied')
-      const mutation = (provision || mode === 'governance' || mode === 'privacy' || mode === 'eligibility' || mode === 'protected') && request.method !== 'GET'
+      const mutation = (provision || mode === 'governance' || mode === 'privacy' || mode === 'eligibility' ||
+        mode === 'policy' || mode === 'protected') && request.method !== 'GET'
       if (mutation) {
         const action = provision
           ? authIngress.setup
@@ -98,16 +100,19 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
             ? authIngress.privacy
             : mode === 'eligibility'
               ? authIngress.eligibility
-              : mode === 'protected'
-                ? protectedAction
-                : authIngress.governance
+              : mode === 'policy'
+                ? authIngress.policy
+                : mode === 'protected'
+                  ? protectedAction
+                  : authIngress.governance
         if (origin !== deployment.origin || request.headers[authIngress.action] !== action) {
           return fail(403, 'access_denied')
         }
         if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json' ||
             (provision && !setupInput.safeParse(request.body).success) ||
             (mode === 'privacy' && !consentInput.safeParse(request.body).success) ||
-            (mode === 'eligibility' && !eligibilityInput.safeParse(request.body).success)) return fail(400, 'invalid_request')
+            (mode === 'eligibility' && !eligibilityInput.safeParse(request.body).success) ||
+            (mode === 'policy' && !policyAcceptanceInput.safeParse(request.body).success)) return fail(400, 'invalid_request')
       }
 
       const token = clerkSessionCookie(request.headers.cookie)

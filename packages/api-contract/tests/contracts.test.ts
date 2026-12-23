@@ -6,6 +6,7 @@ import { authContract } from '../src/auth-routes.ts'
 import { eligibilityContract, eligibilityError } from '../src/eligibility.ts'
 import { gatewayRouteList, gatewayRoutes, matchGatewayRoute } from '../src/gateway.ts'
 import { governanceContract, validateSettingsResult } from '../src/governance.ts'
+import { policyContract, policyError, policyView } from '../src/policy.ts'
 import { privacyContract, privacyError } from '../src/privacy.ts'
 
 test('R-4 gatewayRouteList covers every isAuthApiPath route uniquely with matching actions and schemas', () => {
@@ -16,6 +17,8 @@ test('R-4 gatewayRouteList covers every isAuthApiPath route uniquely with matchi
     routes.privacyConsent,
     routes.eligibility,
     routes.eligibilityAttestation,
+    routes.policy,
+    routes.policyAcceptance,
   ]
   assert.deepEqual(gatewayRouteList.map((r) => r.path), expectedPaths)
   for (const route of gatewayRouteList) {
@@ -43,6 +46,8 @@ test('R-4 API contract routes align with routes.ts and validate input/output sch
   assert.equal(privacyContract.consent['~orpc'].route.path, routes.privacyConsent)
   assert.equal(eligibilityContract.view['~orpc'].route.path, routes.eligibility)
   assert.equal(eligibilityContract.attestation['~orpc'].route.path, routes.eligibilityAttestation)
+  assert.equal(policyContract.view['~orpc'].route.path, routes.policy)
+  assert.equal(policyContract.acceptance['~orpc'].route.path, routes.policyAcceptance)
 
   const opsPrefix = `/api${routes.operations}/`
   for (const endpoint of Object.values(governanceContract)) {
@@ -65,5 +70,8 @@ test('R-4 API contract routes align with routes.ts and validate input/output sch
   // Schema checks reject extra fields and allow expected errors
   assert.equal(privacyError.safeParse({ status: 'unavailable' }).success, true)
   assert.equal(eligibilityError.safeParse({ status: 'market_unavailable', extra: true }).success, false)
+  assert.equal(policyError.safeParse({ status: 'stale_policy' }).success, true)
+  assert.equal(policyError.safeParse({ status: 'scope_unavailable', extra: true }).success, false)
+  assert.equal(policyView.safeParse({ status: 'unavailable' }).success, true)
   assert.ok(foundationPresentation.brand['--rs-brand-primary'])
 })

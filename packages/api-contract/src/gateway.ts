@@ -2,6 +2,9 @@ import type { z } from 'zod'
 import { routes } from '@resume-studio/config/routes'
 import { authError, authIngress, sessionResult, setupInput, verifiedAccount } from './auth.ts'
 import { eligibilityError, eligibilityInput, eligibilityReceipt, eligibilityView } from './eligibility.ts'
+import {
+  policyAcceptanceInput, policyAcceptanceReceipt, policyError, policyQueryInput, policyView,
+} from './policy.ts'
 import { consentInput, consentReceipt, privacyError, privacyView } from './privacy.ts'
 
 export type GatewayRouteSpec = Readonly<{
@@ -9,6 +12,7 @@ export type GatewayRouteSpec = Readonly<{
   method: 'GET' | 'POST'
   action?: string
   bodyLimit?: number
+  query?: z.ZodType
   input?: z.ZodType
   successSchema: z.ZodType
   errorSchema: z.ZodType
@@ -59,6 +63,22 @@ export const gatewayRouteList: readonly GatewayRouteSpec[] = Object.freeze([
     input: eligibilityInput,
     successSchema: eligibilityReceipt,
     errorSchema: eligibilityError,
+  }),
+  Object.freeze({
+    path: routes.policy,
+    method: 'GET',
+    query: policyQueryInput,
+    successSchema: policyView,
+    errorSchema: policyError,
+  }),
+  Object.freeze({
+    path: routes.policyAcceptance,
+    method: 'POST',
+    action: authIngress.policy,
+    bodyLimit: authIngress.policyBodyLimit,
+    input: policyAcceptanceInput,
+    successSchema: policyAcceptanceReceipt,
+    errorSchema: policyError,
   }),
 ])
 

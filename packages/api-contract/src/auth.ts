@@ -25,10 +25,12 @@ export const authIngress = Object.freeze({
   governance: 'governance',
   privacy: 'privacy',
   eligibility: 'eligibility',
+  policy: 'policy',
   protected: 'protected',
   setupBodyLimit: 1024,
   privacyBodyLimit: 1024,
   eligibilityBodyLimit: 1024,
+  policyBodyLimit: 1024,
 })
 
 export function clerkSessionCookie(header: string | null | undefined) {

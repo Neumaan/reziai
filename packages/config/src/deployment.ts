@@ -28,6 +28,7 @@ const serverDatabaseBindings = databaseBindings.extend({
   GOVERNANCE_DATABASE_URL: z.url().optional(),
   PRIVACY_DATABASE_URL: z.url().optional(),
   ELIGIBILITY_DATABASE_URL: z.url().optional(),
+  POLICY_DATABASE_URL: z.url().optional(),
   DEPLOYMENT_ID: z.string().regex(/^[a-z0-9][a-z0-9.-]{1,63}$/).optional(),
   OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60_000).default(1000),
   OUTBOX_BATCH_SIZE: z.coerce.number().int().min(1).max(100).default(25),
@@ -131,10 +132,15 @@ export function readServerDatabaseDeployments(bindings: unknown) {
       ? [['ELIGIBILITY_DATABASE_URL', validateDatabaseUrl(inputs.ELIGIBILITY_DATABASE_URL, inputs.APP_ENVIRONMENT,
         inputs.DATABASE_TIMEOUT_MS, inputs.DATABASE_POOL_MAX, 'ELIGIBILITY_DATABASE_URL')] as const]
       : []),
+    ...(inputs.POLICY_DATABASE_URL
+      ? [['POLICY_DATABASE_URL', validateDatabaseUrl(inputs.POLICY_DATABASE_URL, inputs.APP_ENVIRONMENT,
+        inputs.DATABASE_TIMEOUT_MS, inputs.DATABASE_POOL_MAX, 'POLICY_DATABASE_URL')] as const]
+      : []),
   ] as const
 
   const hasCapabilityStore = Boolean(
-    inputs.GOVERNANCE_DATABASE_URL || inputs.PRIVACY_DATABASE_URL || inputs.ELIGIBILITY_DATABASE_URL,
+    inputs.GOVERNANCE_DATABASE_URL || inputs.PRIVACY_DATABASE_URL ||
+    inputs.ELIGIBILITY_DATABASE_URL || inputs.POLICY_DATABASE_URL,
   )
   if (hasCapabilityStore) {
     if (inputs.APP_ENVIRONMENT === 'staging' || inputs.APP_ENVIRONMENT === 'production') {
@@ -167,6 +173,7 @@ export function readServerDatabaseDeployments(bindings: unknown) {
     governance: roleEntries.find(([field]) => field === 'GOVERNANCE_DATABASE_URL')?.[1],
     privacy: roleEntries.find(([field]) => field === 'PRIVACY_DATABASE_URL')?.[1],
     eligibility: roleEntries.find(([field]) => field === 'ELIGIBILITY_DATABASE_URL')?.[1],
+    policy: roleEntries.find(([field]) => field === 'POLICY_DATABASE_URL')?.[1],
   })
 }
 

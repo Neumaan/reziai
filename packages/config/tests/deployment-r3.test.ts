@@ -12,6 +12,7 @@ const identityUrl = 'postgresql://identity_role:pw@localhost:5432/resume_test'
 const governanceUrl = 'postgresql://governance_role:pw@localhost:5432/resume_test'
 const privacyUrl = 'postgresql://privacy_role:pw@localhost:5432/resume_test'
 const eligibilityUrl = 'postgresql://eligibility_role:pw@localhost:5432/resume_test'
+const policyUrl = 'postgresql://policy_role:pw@localhost:5432/resume_test'
 
 test('R-3 readServerDatabaseDeployments validates per-role pools, distinct logins, and F-04 staging lock', () => {
   assert.deepEqual(readDatabaseDeployment({ APP_ENVIRONMENT: 'development', DATABASE_URL: identityUrl, DATABASE_POOL_MAX: '8' }), {
@@ -26,6 +27,7 @@ test('R-3 readServerDatabaseDeployments validates per-role pools, distinct login
     GOVERNANCE_DATABASE_URL: governanceUrl,
     PRIVACY_DATABASE_URL: privacyUrl,
     ELIGIBILITY_DATABASE_URL: eligibilityUrl,
+    POLICY_DATABASE_URL: policyUrl,
     DEPLOYMENT_ID: 'local-deploy.1',
     DATABASE_POOL_MAX: '5',
     OUTBOX_POLL_INTERVAL_MS: '250',
@@ -37,6 +39,7 @@ test('R-3 readServerDatabaseDeployments validates per-role pools, distinct login
   assert.equal(configured.governance?.connectionUrl, governanceUrl)
   assert.equal(configured.privacy?.connectionUrl, privacyUrl)
   assert.equal(configured.eligibility?.connectionUrl, eligibilityUrl)
+  assert.equal(configured.policy?.connectionUrl, policyUrl)
 
   // Shared role username across capability pools is rejected at startup without leaking credentials
   assert.throws(() => readServerDatabaseDeployments({
@@ -45,6 +48,21 @@ test('R-3 readServerDatabaseDeployments validates per-role pools, distinct login
     GOVERNANCE_DATABASE_URL: identityUrl.replace(':pw@', ':othersecret@'),
     DEPLOYMENT_ID: 'local-deploy.1',
   }), (error) => error instanceof DeploymentConfigError && !error.message.includes('othersecret') && !error.message.includes('identity_role'))
+
+  assert.throws(() => readServerDatabaseDeployments({
+    APP_ENVIRONMENT: 'test',
+    DATABASE_URL: identityUrl,
+    GOVERNANCE_DATABASE_URL: governanceUrl,
+    POLICY_DATABASE_URL: identityUrl.replace(':pw@', ':polsecret@'),
+    DEPLOYMENT_ID: 'local-deploy.1',
+  }), (error) => error instanceof DeploymentConfigError && !error.message.includes('polsecret') && !error.message.includes('identity_role'))
+
+  assert.throws(() => readServerDatabaseDeployments({
+    APP_ENVIRONMENT: 'test',
+    DATABASE_URL: identityUrl,
+    POLICY_DATABASE_URL: policyUrl,
+    DEPLOYMENT_ID: 'local-deploy.1',
+  }), /GOVERNANCE_DATABASE_URL/)
 
   // Capability stores require governance + DEPLOYMENT_ID and stay blocked in staging/production
   assert.throws(() => readServerDatabaseDeployments({

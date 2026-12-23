@@ -8,7 +8,8 @@
     "./gateway": "./src/gateway.ts",
     "./governance": "./src/governance.ts",
     "./privacy": "./src/privacy.ts",
-    "./eligibility": "./src/eligibility.ts"
+    "./eligibility": "./src/eligibility.ts",
+    "./policy": "./src/policy.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

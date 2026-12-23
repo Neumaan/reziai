@@ -197,3 +197,69 @@ test('forwards eligibility reads and validated attest/revoke mutations while blo
   assert.equal(limited.status, 429)
   assert.equal(limited.headers.get('retry-after'), '15')
 })
+
+test('forwards validated policy reads/acceptances with whitelisted query params and fail-closed validation', async () => {
+  const transport = async () => { assert.fail('unexpected forward'); return new Response() }
+  assert.equal((await forwardAuth(new Request(origin + routes.policy, { method: 'POST' }), bindings, transport)).status, 405)
+  assert.equal((await forwardAuth(new Request(origin + routes.policyAcceptance, { method: 'GET' }), bindings, transport)).status, 405)
+
+  // Invalid, unexpected or duplicate query parameters fail closed before contacting API
+  for (const qs of ['?unknown=1', '?market=us', '?market=SYNTH-AA&market=SYNTH-BB']) {
+    const res = await forwardAuth(new Request(origin + routes.policy + qs, {
+      headers: { origin, 'sec-fetch-site': 'same-origin', cookie: '__session=aa.bb.cc' },
+    }), bindings, transport)
+    assert.equal(res.status, 400, qs)
+  }
+
+  // Wrong action header or invalid body fails closed
+  assert.equal((await forwardAuth(new Request(origin + routes.policyAcceptance, {
+    method: 'POST',
+    headers: {
+      origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+      cookie: '__session=aa.bb.cc', [authIngress.action]: authIngress.eligibility,
+    },
+    body: '{}',
+  }), bindings, transport)).status, 403)
+  assert.equal((await forwardAuth(new Request(origin + routes.policyAcceptance, {
+    method: 'POST',
+    headers: {
+      origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+      cookie: '__session=aa.bb.cc', [authIngress.action]: authIngress.policy,
+    },
+    body: JSON.stringify({ requestId: 'baa57201-9fa7-4a90-8a7d-f9778154d91c', extra: true }),
+  }), bindings, transport)).status, 400)
+
+  const digest = 'a'.repeat(64)
+  const validRead = await forwardAuth(new Request(`${origin}${routes.policy}?market=SYNTH-AA&offerId=offer-pass-30d`, {
+    headers: { origin, 'sec-fetch-site': 'same-origin', cookie: '__session=aa.bb.cc; other=secret' },
+  }), bindings, async (target, init) => {
+    assert.equal(String(target), `${bindings.AUTH_API_ORIGIN}${routes.policy}?market=SYNTH-AA&offerId=offer-pass-30d`)
+    assert.equal(new Headers(init?.headers).get('cookie'), '__session=aa.bb.cc')
+    return Response.json({ status: 'unavailable' })
+  })
+  assert.equal(validRead.status, 200)
+  assert.equal(validRead.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await validRead.json(), { status: 'unavailable' })
+
+  const acceptRes = await forwardAuth(new Request(origin + routes.policyAcceptance, {
+    method: 'POST',
+    headers: {
+      origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+      cookie: '__session=aa.bb.cc', [authIngress.action]: authIngress.policy,
+    },
+    body: JSON.stringify({
+      requestId: 'baa57201-9fa7-4a90-8a7d-f9778154d91c',
+      expectedContractualVersion: 'contract.1',
+      expectedBundleDigest: digest,
+      market: 'SYNTH-AA',
+      offerId: 'offer-pass-30d',
+      sourceContext: 'checkout_gate',
+    }),
+  }), bindings, async (target, init) => {
+    assert.equal(String(target), bindings.AUTH_API_ORIGIN + routes.policyAcceptance)
+    assert.equal(new Headers(init?.headers).get(authIngress.action), authIngress.policy)
+    return Response.json({ status: 'stale_policy' }, { status: 409 })
+  })
+  assert.equal(acceptRes.status, 409)
+  assert.deepEqual(await acceptRes.json(), { status: 'stale_policy' })
+})

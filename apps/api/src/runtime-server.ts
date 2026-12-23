@@ -4,13 +4,14 @@ import {
   readServerDatabaseDeployments,
 } from '@resume-studio/config/deployment'
 import { readIdentityPolicy } from '@resume-studio/config/auth-policy'
-import { seedProjectionSnapshot } from '@resume-studio/config/projection'
+import { seedLegalProjectionSnapshot, seedProjectionSnapshot } from '@resume-studio/config/projection'
 import { readRuntime, verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { connectDatabase } from '@resume-studio/db'
 import { createEligibilityStore } from '@resume-studio/db/eligibility'
 import { createPublicationGovernance } from '@resume-studio/db/governance'
 import { createIdentityStore } from '@resume-studio/db/identity'
 import { createOutboxDelivery } from '@resume-studio/db/outbox'
+import { createPolicyStore } from '@resume-studio/db/policy'
 import { createPrivacyStore } from '@resume-studio/db/privacy'
 import { createPublicationPresentationRefresh } from '@resume-studio/db/refresh'
 import { createClerkVerifier } from '@resume-studio/auth'
@@ -32,7 +33,7 @@ export type ServerStartOptions = {
 export async function createConfiguredApiServer(bindings: unknown, options: ServerStartOptions = {}) {
   const databases = readServerDatabaseDeployments(bindings)
   const identityDeployment = readServerAuthDeployment(bindings)
-  const hasCapabilityDb = Boolean(databases.governance || databases.privacy || databases.eligibility)
+  const hasCapabilityDb = Boolean(databases.governance || databases.privacy || databases.eligibility || databases.policy)
   if (hasCapabilityDb && !identityDeployment) {
     throw new DeploymentConfigError(['AUTH_MODE'])
   }
@@ -46,6 +47,8 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
   if (privacyPool) pools.push(privacyPool)
   const eligibilityPool = databases.eligibility ? connectDatabase(databases.eligibility) : undefined
   if (eligibilityPool) pools.push(eligibilityPool)
+  const policyPool = databases.policy ? connectDatabase(databases.policy) : undefined
+  if (policyPool) pools.push(policyPool)
 
   let outboxTimer: ReturnType<typeof setInterval> | undefined
   let inFlightDrain: Promise<void> | undefined
@@ -67,8 +70,10 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
     let governance: ReturnType<typeof createPublicationGovernance> | undefined
     let privacy: ReturnType<typeof createPrivacyStore> | undefined
     let eligibility: ReturnType<typeof createEligibilityStore> | undefined
+    let policyStore: ReturnType<typeof createPolicyStore> | undefined
     let publishedRuntime: PublishedRuntimeReader | undefined
     let readPresentationSnapshot: (() => ReturnType<typeof seedProjectionSnapshot>) | undefined
+    let readLegalSnapshot: (() => ReturnType<typeof seedLegalProjectionSnapshot>) | undefined
     let drainOutbox: (() => Promise<void>) | undefined
 
     if (identityDeployment) {
@@ -123,6 +128,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
           await inFlightDrain
         }
         readPresentationSnapshot = () => presentation.cache.read()
+        readLegalSnapshot = () => presentation.legalCache.read()
         publishedRuntime = governanceStore.readPublishedRuntime
 
         if (privacyPool) {
@@ -132,6 +138,10 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
         if (eligibilityPool) {
           eligibility = createEligibilityStore(eligibilityPool.db, publicationConfig)
           readinessChecks.push(eligibility.checkReadiness)
+        }
+        if (policyPool) {
+          policyStore = createPolicyStore(policyPool.db, publicationConfig)
+          readinessChecks.push(policyStore.checkReadiness)
         }
 
         await Promise.all(readinessChecks.map((check) => check()))
@@ -159,6 +169,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
           await clerk.verifyBinding(policy)
         }
         readPresentationSnapshot = () => seedProjectionSnapshot(env)
+        readLegalSnapshot = () => seedLegalProjectionSnapshot(env)
       }
 
       readiness = async () => {
@@ -185,7 +196,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
       governance,
       privacy,
       eligibility,
-      { publishedRuntime, readPresentationSnapshot },
+      { publishedRuntime, readPresentationSnapshot, readLegalSnapshot, policy: policyStore },
     )
     app.addHook('onClose', async () => {
       await closeAll()
@@ -202,6 +213,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
       deployment,
       drainOutbox,
       readPresentationSnapshot,
+      readLegalSnapshot,
       close: () => app.close(),
     }
   } catch (error) {

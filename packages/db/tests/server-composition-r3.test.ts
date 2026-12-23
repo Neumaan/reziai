@@ -37,6 +37,7 @@ test('R-3 boots standalone multi-pool API server, Worker, and Gateway against is
   const bootstrapRole = `tr3_boot_${suffix}`
   const privacyRole = `tr3_priv_${suffix}`
   const eligibilityRole = `tr3_elig_${suffix}`
+  const policyRole = `tr3_pol_${suffix}`
   const accountIds: string[] = []
   const extraClosers: Array<() => Promise<unknown>> = []
 
@@ -52,6 +53,7 @@ test('R-3 boots standalone multi-pool API server, Worker, and Gateway against is
   await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
   await setup.db.execute(sql`create role ${sql.identifier(privacyRole)} login password 'fixture-runtime' in role resume_privacy_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(eligibilityRole)} login password 'fixture-runtime' in role resume_eligibility_runtime`)
+  await setup.db.execute(sql`create role ${sql.identifier(policyRole)} login password 'fixture-runtime' in role resume_policy_runtime`)
 
   t.after(async () => {
     await Promise.allSettled(extraClosers.map((fn) => fn()))
@@ -86,6 +88,7 @@ test('R-3 boots standalone multi-pool API server, Worker, and Gateway against is
         await setup.db.execute(sql`delete from accounts where id in (${ids})`)
       }
       await setup.db.execute(sql`drop role if exists
+        ${sql.identifier(policyRole)},
         ${sql.identifier(eligibilityRole)},
         ${sql.identifier(privacyRole)},
         ${sql.identifier(bootstrapRole)},
@@ -120,6 +123,7 @@ test('R-3 boots standalone multi-pool API server, Worker, and Gateway against is
     GOVERNANCE_DATABASE_URL: roleUrl(governanceRole),
     PRIVACY_DATABASE_URL: roleUrl(privacyRole),
     ELIGIBILITY_DATABASE_URL: roleUrl(eligibilityRole),
+    POLICY_DATABASE_URL: roleUrl(policyRole),
     DEPLOYMENT_ID: deploymentId,
     DATABASE_POOL_MAX: '3',
     OUTBOX_POLL_INTERVAL_MS: '100',
@@ -397,11 +401,25 @@ test('R-3 boots standalone multi-pool API server, Worker, and Gateway against is
   const eligAfter = await (await gw(alice, routes.eligibility)).json()
   assert.equal(eligAfter.status, 'eligible')
 
-  // 5. Revoking eligibility role immediately degrades /readyz -> 503; restoring returns 200
+  // 5. Revoking eligibility or policy role immediately degrades /readyz -> 503; restoring returns 200
   await setup.db.execute(sql`revoke resume_eligibility_runtime from ${sql.identifier(eligibilityRole)}`)
   assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 503)
   await setup.db.execute(sql`grant resume_eligibility_runtime to ${sql.identifier(eligibilityRole)}`)
   assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 200)
+
+  await setup.db.execute(sql`revoke resume_policy_runtime from ${sql.identifier(policyRole)}`)
+  assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 503)
+  await setup.db.execute(sql`grant resume_policy_runtime to ${sql.identifier(policyRole)}`)
+  assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 200)
+
+  // Public /api/legal and protected /api/policy fail closed when no legal section is published yet
+  const legalSeedRes = await fetch(`${apiOrigin}${routes.apiPublicLegal}`)
+  assert.equal(legalSeedRes.status, 200)
+  assert.equal(legalSeedRes.headers.get('cache-control'), 'no-store')
+  assert.equal((await legalSeedRes.json()).projection.status, 'unavailable')
+  const polUnavail = await gw(alice, `${routes.policy}?market=${syntheticMarketA}`)
+  assert.equal(polUnavail.status, 200)
+  assert.deepEqual(await polUnavail.json(), { status: 'unavailable' })
 
   // 6. Clean restart hydrates active presentation projection from active_config_publications immediately
   await server.close()
@@ -420,4 +438,7 @@ test('R-3 boots standalone multi-pool API server, Worker, and Gateway against is
   assert.equal(snapRes.statusCode, 200)
   assert.equal(snapRes.json().publicationVersion, updatedWorkerPres.publicationVersion)
   assert.equal(snapRes.json().projection.presentation.brand['--rs-brand-highlight'], '#FFDF94')
+  const restartedLegal = await restarted.app.inject({ method: 'GET', url: routes.apiPublicLegal })
+  assert.equal(restartedLegal.statusCode, 200)
+  assert.equal(restartedLegal.json().projection.status, 'unavailable')
 })

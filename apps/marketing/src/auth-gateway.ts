@@ -75,7 +75,22 @@ export async function forwardAuth(request: Request, bindings: unknown, transport
       headers.set('content-type', 'application/json')
       headers.set(authIngress.action, route.action)
     }
-    const upstream = await transport(new URL(url.pathname, deployment.apiOrigin), {
+    let targetUrl = new URL(url.pathname, deployment.apiOrigin)
+    if (route.query) {
+      const seenKeys = new Set<string>()
+      const queryInput: Record<string, string> = {}
+      for (const [key, value] of url.searchParams.entries()) {
+        if (seenKeys.has(key)) return response({ status: 'invalid_request' }, 400)
+        seenKeys.add(key)
+        queryInput[key] = value
+      }
+      const parsedQuery = route.query.safeParse(queryInput)
+      if (!parsedQuery.success) return response({ status: 'invalid_request' }, 400)
+      for (const [key, value] of Object.entries(parsedQuery.data as Record<string, unknown>)) {
+        if (value !== undefined) targetUrl.searchParams.set(key, String(value))
+      }
+    }
+    const upstream = await transport(targetUrl, {
       method: request.method, headers, body, signal: request.signal, redirect: 'error',
     })
     const parsed = (upstream.status === 200 ? route.successSchema : route.errorSchema).parse(await upstream.json())
