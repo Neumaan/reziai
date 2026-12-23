@@ -314,3 +314,140 @@ export const eligibilityEvents = pgTable('eligibility_events', {
   index('eligibility_events_prior_idx').on(table.accountId, table.priorEventId),
   index('eligibility_events_publication_idx').on(table.publicationId),
 ])
+
+export const policyBundleSnapshots = pgTable('policy_bundle_snapshots', {
+  publicationId: uuid('publication_id').primaryKey(),
+  environment: publicationEnvironment(),
+  catalogId: uuid('catalog_id').notNull(),
+  sectionVersion: text('section_version').notNull(),
+  contractualVersion: text('contractual_version').notNull(),
+  materialVersion: text('material_version').notNull(),
+  bundleDigestSha256: text('bundle_digest_sha256').notNull(),
+  noticeVersion: text('notice_version').notNull(),
+  noticeDigestSha256: text('notice_digest_sha256').notNull(),
+  legalPolicy: jsonb('legal_policy').notNull(),
+  createdAt: createdAt(),
+}, (table) => [
+  foreignKey({
+    name: 'policy_bundle_snapshots_pub_fk',
+    columns: [table.environment, table.publicationId],
+    foreignColumns: [configPublications.environment, configPublications.id],
+  }),
+  foreignKey({
+    name: 'policy_bundle_snapshots_catalog_fk',
+    columns: [table.environment, table.catalogId],
+    foreignColumns: [catalogVersions.environment, catalogVersions.id],
+  }),
+  index('policy_bundle_snapshots_contractual_idx').on(table.environment, table.contractualVersion),
+  check('policy_bundle_snapshots_local_only', sql`${table.environment} in ('test', 'development')`),
+  check('policy_bundle_snapshots_shape_check', sql`
+    ${table.sectionVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    AND ${table.contractualVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    AND ${table.materialVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    AND ${table.bundleDigestSha256} ~ '^[0-9a-f]{64}$'
+    AND ${table.noticeVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    AND ${table.noticeDigestSha256} ~ '^[0-9a-f]{64}$'
+    AND jsonb_typeof(${table.legalPolicy}) = 'object'
+  `),
+])
+
+export const policyAcceptanceEvents = pgTable('policy_acceptance_events', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  accountId: uuid('account_id').notNull(),
+  decision: text('decision').notNull(),
+  origin: text('origin').notNull(),
+  sourceContext: text('source_context'),
+  sectionVersion: text('section_version'),
+  contractualVersion: text('contractual_version'),
+  materialVersion: text('material_version'),
+  bundleDigestSha256: text('bundle_digest_sha256'),
+  documentVersions: jsonb('document_versions'),
+  noticeDocumentVersion: text('notice_document_version'),
+  noticeDigestSha256: text('notice_digest_sha256'),
+  marketScope: jsonb('market_scope'),
+  offerScope: jsonb('offer_scope'),
+  acceptedMarket: text('accepted_market'),
+  acceptedOfferId: text('accepted_offer_id'),
+  publicationId: uuid('publication_id'),
+  catalogId: uuid('catalog_id'),
+  qualificationId: text('qualification_id'),
+  requestId: uuid('request_id'),
+  requestDigest: text('request_digest'),
+  accountRevision: integer('account_revision').notNull(),
+  priorEventId: uuid('prior_event_id'),
+  occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  foreignKey({ name: 'policy_acceptance_events_account_fk', columns: [table.accountId], foreignColumns: [accounts.id] }),
+  foreignKey({
+    name: 'policy_acceptance_events_publication_fk',
+    columns: [table.publicationId],
+    foreignColumns: [configPublications.id],
+  }),
+  foreignKey({
+    name: 'policy_acceptance_events_snapshot_fk',
+    columns: [table.publicationId],
+    foreignColumns: [policyBundleSnapshots.publicationId],
+  }),
+  foreignKey({
+    name: 'policy_acceptance_events_catalog_fk',
+    columns: [table.catalogId],
+    foreignColumns: [catalogVersions.id],
+  }),
+  check('policy_acceptance_events_decision_check', sql`${table.decision} in ('accepted', 'invalidated')`),
+  check('policy_acceptance_events_origin_check', sql`${table.origin} in ('candidate', 'account-state')`),
+  check('policy_acceptance_events_shape_check', sql`(
+    ${table.decision} = 'accepted'
+    AND ${table.origin} = 'candidate'
+    AND ${table.sourceContext} in ('checkout_gate', 'settings', 'reacceptance_notice')
+    AND ${table.sectionVersion} IS NOT NULL AND ${table.sectionVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    AND ${table.contractualVersion} IS NOT NULL AND ${table.contractualVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    AND ${table.materialVersion} IS NOT NULL AND ${table.materialVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    AND ${table.bundleDigestSha256} IS NOT NULL AND ${table.bundleDigestSha256} ~ '^[0-9a-f]{64}$'
+    AND ${table.documentVersions} IS NOT NULL AND jsonb_typeof(${table.documentVersions}) = 'object'
+    AND (${table.documentVersions} ?& ARRAY['terms-of-service', 'refund-pass-terms'])
+    AND (${table.noticeDocumentVersion} IS NULL) = (${table.noticeDigestSha256} IS NULL)
+    AND (${table.noticeDocumentVersion} IS NULL OR ${table.noticeDocumentVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$')
+    AND (${table.noticeDigestSha256} IS NULL OR ${table.noticeDigestSha256} ~ '^[0-9a-f]{64}$')
+    AND ${table.marketScope} IS NOT NULL AND jsonb_typeof(${table.marketScope}) = 'object'
+    AND ${table.offerScope} IS NOT NULL AND jsonb_typeof(${table.offerScope}) = 'object'
+    AND (${table.acceptedMarket} IS NULL OR (char_length(${table.acceptedMarket}) BETWEEN 2 AND 32 AND ${table.acceptedMarket} ~ '^[A-Z0-9]{2,16}(?:-[A-Z0-9]{1,16})*$'))
+    AND (${table.acceptedOfferId} IS NULL OR ${table.acceptedOfferId} ~ '^[a-z0-9][a-z0-9.-]{0,63}$')
+    AND ${table.publicationId} IS NOT NULL
+    AND ${table.catalogId} IS NOT NULL
+    AND ${table.qualificationId} IS NOT NULL AND ${table.qualificationId} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    AND ${table.requestId} IS NOT NULL
+    AND ${table.requestDigest} IS NOT NULL AND ${table.requestDigest} ~ '^[0-9a-f]{64}$'
+  ) OR (
+    ${table.decision} = 'invalidated'
+    AND ${table.origin} = 'account-state'
+    AND ${table.sourceContext} IS NULL
+    AND ${table.sectionVersion} IS NULL
+    AND ${table.contractualVersion} IS NULL
+    AND ${table.materialVersion} IS NULL
+    AND ${table.bundleDigestSha256} IS NULL
+    AND ${table.documentVersions} IS NULL
+    AND ${table.noticeDocumentVersion} IS NULL
+    AND ${table.noticeDigestSha256} IS NULL
+    AND ${table.marketScope} IS NULL
+    AND ${table.offerScope} IS NULL
+    AND ${table.acceptedMarket} IS NULL
+    AND ${table.acceptedOfferId} IS NULL
+    AND ${table.publicationId} IS NULL
+    AND ${table.catalogId} IS NULL
+    AND ${table.qualificationId} IS NULL
+    AND ${table.requestId} IS NULL
+    AND ${table.requestDigest} IS NULL
+  )`),
+  check('policy_acceptance_events_account_revision_positive', sql`${table.accountRevision} > 0`),
+  check('policy_acceptance_events_prior_shape', sql`(${table.accountRevision} = 1) = (${table.priorEventId} IS NULL)`),
+  unique('policy_acceptance_events_revision_unique').on(table.accountId, table.accountRevision),
+  unique('policy_acceptance_events_chain_unique').on(table.accountId, table.id),
+  foreignKey({
+    name: 'policy_acceptance_events_prior_fk',
+    columns: [table.accountId, table.priorEventId],
+    foreignColumns: [table.accountId, table.id],
+  }),
+  uniqueIndex('policy_acceptance_events_request_unique').on(table.accountId, table.requestId).where(sql`${table.requestId} is not null`),
+  index('policy_acceptance_events_prior_idx').on(table.accountId, table.priorEventId),
+  index('policy_acceptance_events_publication_idx').on(table.publicationId),
+])

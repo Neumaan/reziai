@@ -6,9 +6,11 @@ import {
 } from '@resume-studio/config/governance'
 import type { GovernancePolicy, Permission, SettingsAction, SettingsSection } from '@resume-studio/config/governance'
 import { rollbackEligibilityPolicy, sameEligibilityPolicyContent } from '@resume-studio/config/eligibility-policy'
+import { rollbackLegalPolicy, sameLegalPolicyContent } from '@resume-studio/config/legal-policy'
 import {
-  draftEligibilityQualifications, draftQualification, draftSections, publicationDiff, publishGovernanceInput, publishSettingsInput,
-  rollbackSettingsInput, settingsHistoryInput, validateDraft, versionDraftPolicies,
+  draftEligibilityQualifications, draftLegalQualification, draftQualification, draftSections, publicationDiff,
+  publishGovernanceInput, publishSettingsInput, rollbackSettingsInput, settingsHistoryInput, validateDraft,
+  versionDraftPolicies,
 } from '@resume-studio/config/draft'
 import { baseReference, decodeRuntime, privacyQualificationId, readRuntime } from '@resume-studio/config/runtime'
 import type { BaseReference, PublicationReference, RuntimeContext, RuntimePolicies, RuntimeSnapshot } from '@resume-studio/config/runtime'
@@ -277,11 +279,13 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     requireCondition(publication, 'unavailable')
     const requiresPrivacy = sections.includes('privacy') && next.policies.privacy !== undefined
     const requiresEligibility = sections.includes('eligibility') && next.policies.eligibility !== undefined
+    const requiresLegal = sections.includes('legal') && next.policies.legal !== undefined
     readRuntime(current, validation)
     readRuntime(next, validation)
     requireCondition(!requiresPrivacy || readRuntime(next, validation).privacy !== undefined, 'unavailable')
     requireCondition(!requiresEligibility || readRuntime(next, validation).eligibility?.markets.length ===
       next.policies.eligibility?.markets.length, 'unavailable')
+    requireCondition(!requiresLegal || readRuntime(next, validation).legal !== undefined, 'unavailable')
     const receipt = await audit(tx, { actorId: actor.accountId, actionKind: action, targetId: next.source.publication.id,
       requestId: request.requestId, requestDigest: request.digest, reason: request.reason,
       changeSummary: summarize(sections, next.policies, current.policies),
@@ -292,6 +296,7 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     requireCondition(!requiresPrivacy || readRuntime(next, validation).privacy !== undefined, 'unavailable')
     requireCondition(!requiresEligibility || readRuntime(next, validation).eligibility?.markets.length ===
       next.policies.eligibility?.markets.length, 'unavailable')
+    requireCondition(!requiresLegal || readRuntime(next, validation).legal !== undefined, 'unavailable')
     return receipt
   }
 
@@ -420,6 +425,8 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         if (previous) {
           const current = await publication!.current(tx)
           readRuntime(current, await publication!.context(tx, current.policies.identity?.qualification,
+            current.policies.privacy ? privacyQualificationId : undefined,
+            current.policies.legal?.qualification,
             ...(current.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? [])))
           return previous
         }
@@ -430,12 +437,14 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         const eligibility = initial && await publication!.context(tx,
           initial.policies.identity?.qualification,
           initial.policies.privacy ? privacyQualificationId : undefined,
+          initial.policies.legal?.qualification,
           ...(initial.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []))
         if (initial && eligibility) {
           const projection = readRuntime(initial, eligibility)
           requireCondition(!initial.policies.privacy || projection.privacy !== undefined, 'unavailable')
           requireCondition(!initial.policies.eligibility ||
             projection.eligibility?.markets.length === initial.policies.eligibility.markets.length, 'unavailable')
+          requireCondition(!initial.policies.legal || projection.legal !== undefined, 'unavailable')
         }
 
         const granted = await tx.insert(assignments).values(rows).returning()
@@ -463,6 +472,7 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
           requireCondition(!initial.policies.privacy || readRuntime(initial, eligibility).privacy !== undefined, 'unavailable')
           requireCondition(!initial.policies.eligibility ||
             readRuntime(initial, eligibility).eligibility?.markets.length === initial.policies.eligibility.markets.length, 'unavailable')
+          requireCondition(!initial.policies.legal || readRuntime(initial, eligibility).legal !== undefined, 'unavailable')
         } else {
           requireCondition(adapter, 'unavailable')
           await adapter.activate(tx, plan.runtime)
@@ -577,7 +587,8 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         const validation = publication ? await publication.context(tx,
           state.runtime.policies.identity?.qualification, draftQualification(json),
           ...(state.runtime.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []),
-          ...draftEligibilityQualifications(json), privacyQualificationId)
+          ...draftEligibilityQualifications(json), privacyQualificationId,
+          state.runtime.policies.legal?.qualification, draftLegalQualification(json))
           : state.runtimeValidation
         const result = validateDraft(json, { base: state.runtime, runtime: validation, allowedSections: sections })
         if (result.status !== 'valid') return result
@@ -606,7 +617,8 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         const validation = await publication.context(tx, state.runtime.policies.identity?.qualification,
           draftQualification(json),
           ...(state.runtime.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []),
-          ...draftEligibilityQualifications(json), privacyQualificationId)
+          ...draftEligibilityQualifications(json), privacyQualificationId,
+          state.runtime.policies.legal?.qualification, draftLegalQualification(json))
         const result = validateDraft(json, { base: state.runtime, runtime: validation, allowedSections: sections })
         requireCondition(result.status === 'valid', result.status === 'stale' ? 'conflict' :
           result.status === 'unavailable' ? 'unavailable' : 'invalid_request')
@@ -639,9 +651,15 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
           requireCondition(previous.requestDigest === digest, 'conflict')
           return { auditId: previous.id, targetId: previous.targetId }
         }
-        const sections = settingsSections.filter((section) => section === 'eligibility'
-          ? !sameEligibilityPolicyContent(next.policies.eligibility, state.runtime.policies.eligibility)
-          : canonicalJSON(next.policies[section]) !== canonicalJSON(state.runtime.policies[section]))
+        const sections = settingsSections.filter((section) => {
+          if (section === 'eligibility') {
+            return !sameEligibilityPolicyContent(next.policies.eligibility, state.runtime.policies.eligibility)
+          }
+          if (section === 'legal') {
+            return !sameLegalPolicyContent(next.policies.legal, state.runtime.policies.legal)
+          }
+          return canonicalJSON(next.policies[section]) !== canonicalJSON(state.runtime.policies[section])
+        })
         if (sections.length) assertSettingsScope(state, action, sections)
         requireCondition(canonicalJSON(baseReference(state.runtime)) === canonicalJSON(expectedActivePublication), 'conflict')
         requireCondition(sections.length, 'invalid_request')
@@ -649,7 +667,9 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
           next.policies.identity?.qualification,
           ...(state.runtime.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []),
           ...(next.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []),
-          privacyQualificationId)
+          privacyQualificationId,
+          state.runtime.policies.legal?.qualification,
+          next.policies.legal?.qualification)
         let policies = next.policies
         if (sections.includes('privacy') && next.policies.privacy) {
           if (!readRuntime(next, validation).privacy) throw new GovernanceError('unavailable')
@@ -680,8 +700,31 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
           const { eligibility: _removed, ...rest } = policies
           policies = rest
         }
+        if (sections.includes('legal')) {
+          if (next.policies.legal && !readRuntime(next, validation).legal) {
+            throw new GovernanceError('unavailable')
+          }
+          const reVersionedLegal = rollbackLegalPolicy(
+            next.policies.legal,
+            state.runtime.policies.legal,
+            randomUUID(),
+            () => randomUUID(),
+          )
+          if (reVersionedLegal) {
+            policies = { ...policies, legal: reVersionedLegal }
+          } else {
+            const { legal: _removed, ...rest } = policies
+            policies = rest
+          }
+        } else if (state.runtime.policies.legal) {
+          policies = { ...policies, legal: state.runtime.policies.legal }
+        } else if (policies.legal) {
+          const { legal: _removed, ...rest } = policies
+          policies = rest
+        }
         const freshSettings = (sections.includes('privacy') && next.policies.privacy !== undefined) ||
-          canonicalJSON(policies.eligibility) !== canonicalJSON(next.policies.eligibility)
+          canonicalJSON(policies.eligibility) !== canonicalJSON(next.policies.eligibility) ||
+          canonicalJSON(policies.legal) !== canonicalJSON(next.policies.legal)
         return commitSettings(tx, actor, action, { requestId, reason, digest }, sections, state.published,
           newPublication(state.published, policies, next, freshSettings), validation)
       })

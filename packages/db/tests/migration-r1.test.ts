@@ -26,7 +26,7 @@ async function verifySchemaInvariants(databaseUrl: string) {
     const { rows: migRows } = await conn.db.execute<{ count: number }>(
       sql`select count(*)::int as count from drizzle.__drizzle_migrations`,
     )
-    assert.equal(migRows[0].count, 8)
+    assert.equal(migRows[0].count, 9)
 
     const { rows: idxRows } = await conn.db.execute<{ indexname: string }>(sql`
       select indexname from pg_indexes
@@ -42,10 +42,10 @@ async function verifySchemaInvariants(databaseUrl: string) {
         p.proconfig
       from pg_proc p
       join pg_namespace n on n.oid = p.pronamespace
-      where n.nspname in ('identity_access', 'governance_access', 'privacy_access', 'eligibility_access')
+      where n.nspname in ('identity_access', 'governance_access', 'privacy_access', 'eligibility_access', 'policy_access')
       order by 1, 2
     `)
-    assert.ok(fnRows.length >= 23)
+    assert.ok(fnRows.length >= 30)
     for (const fn of fnRows) {
       assert.equal(fn.public_exec, false, `PUBLIC execute must be revoked on ${fn.nspname}.${fn.proname}`)
       assert.ok(
@@ -56,9 +56,11 @@ async function verifySchemaInvariants(databaseUrl: string) {
 
     const { rows: rlsRows } = await conn.db.execute<{ tablename: string; rowsecurity: boolean }>(sql`
       select tablename, rowsecurity from pg_tables
-      where schemaname = 'public' and tablename in ('accounts', 'auth_identities', 'consent_events', 'eligibility_events')
+      where schemaname = 'public' and tablename in (
+        'accounts', 'auth_identities', 'consent_events', 'eligibility_events', 'policy_acceptance_events'
+      )
     `)
-    assert.equal(rlsRows.length, 4)
+    assert.equal(rlsRows.length, 5)
     assert.ok(rlsRows.every((r) => r.rowsecurity))
   } finally {
     await conn.close()

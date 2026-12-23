@@ -1,14 +1,15 @@
 import { and, desc, eq, isNull, sql } from 'drizzle-orm'
 import {
-  decodeRuntime, decodeRuntimeForRead, localEligibilityQualification, localIdentityQualification, localPrivacyQualification,
-  privacyQualificationId, readRuntime,
+  decodeRuntime, decodeRuntimeForRead, localEligibilityQualification, localIdentityQualification, localLegalQualification,
+  localPrivacyQualification, privacyQualificationId, readRuntime,
 } from '@resume-studio/config/runtime'
 import type { PublicationReference, RuntimeContext, RuntimePolicies, RuntimeSnapshot } from '@resume-studio/config/runtime'
 import type { connectDatabase } from './client.ts'
 import type { IdentityTransaction as Tx } from './identity.ts'
 import {
   activeConfigPublications as active, bootstrapApprovals as approvals, catalogVersions as catalogs,
-  configPublications as publications, operatorActions as actions, outboxEvents as outbox, settingsVersions as settings,
+  configPublications as publications, operatorActions as actions, outboxEvents as outbox,
+  policyBundleSnapshots, settingsVersions as settings,
 } from './schema.ts'
 
 type Database = ReturnType<typeof connectDatabase>['db']
@@ -78,6 +79,7 @@ export function createPublicationStore(db: Database, { environment, deploymentId
     const qualifications = []
     const privacyQualifications = []
     const eligibilityQualifications = []
+    const legalQualifications = []
     for (const id of ids) {
       const { rows } = await tx.execute<{ evidence: unknown }>(sql`
         select governance_access.lock_identity_qualification(${environment}, ${deploymentId}, ${id}) as evidence
@@ -95,13 +97,24 @@ export function createPublicationStore(db: Database, { environment, deploymentId
         const parsed = localEligibilityQualification.safeParse(evidence)
         if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
         eligibilityQualifications.push(parsed.data)
+      } else if (kind === 'legal-policy-acceptance') {
+        const parsed = localLegalQualification.safeParse(evidence)
+        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
+        legalQualifications.push(parsed.data)
       } else if (kind === 'identity-verification') {
         const parsed = localIdentityQualification.safeParse(evidence)
         if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
         qualifications.push(parsed.data)
       }
     }
-    return { ...runtimeContext, qualifications, privacyQualifications, eligibilityQualifications, nowMs: undefined }
+    return {
+      ...runtimeContext,
+      qualifications,
+      privacyQualifications,
+      eligibilityQualifications,
+      legalQualifications,
+      nowMs: undefined,
+    }
   }
 
   function candidate(policies: RuntimePolicies, versions: PublishedSnapshot['source']): PublishedSnapshot {
@@ -118,6 +131,7 @@ export function createPublicationStore(db: Database, { environment, deploymentId
         const snapshot = await current(tx, true)
         return readRuntime(snapshot, await context(tx, snapshot.policies.identity?.qualification,
           snapshot.policies.privacy ? privacyQualificationId : undefined,
+          snapshot.policies.legal?.qualification,
           ...(snapshot.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? [])))
       }, { isolationLevel: 'repeatable read' })
     },
@@ -204,6 +218,21 @@ export function createPublicationStore(db: Database, { environment, deploymentId
       }
       await tx.insert(publications).values({ ...publication, environment, settingsId: settingsVersion.id, catalogId: catalog.id,
         priorId: previous?.source.publication.id, auditId })
+      if (next.policies.legal) {
+        const legal = next.policies.legal
+        await tx.insert(policyBundleSnapshots).values({
+          publicationId: publication.id,
+          environment,
+          catalogId: catalog.id,
+          sectionVersion: legal.version,
+          contractualVersion: legal.contractual.version,
+          materialVersion: legal.contractual.materialVersion,
+          bundleDigestSha256: legal.contractual.bundleDigestSha256,
+          noticeVersion: legal.notice.version,
+          noticeDigestSha256: legal.notice.digestSha256,
+          legalPolicy: legal,
+        })
+      }
       if (previous === null) {
         const [inserted] = await tx.insert(active).values({ environment, publicationId: publication.id })
           .returning({ id: active.publicationId })

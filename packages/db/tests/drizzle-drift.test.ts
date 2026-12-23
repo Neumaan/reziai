@@ -45,10 +45,13 @@ test('drizzle-kit check passes and unchanged schema generation is a clean no-op'
     const nextFiles = (await readdir(join(tempDir, 'migrations'))).filter((name) => name.endsWith('.sql')).sort()
     assert.equal(nextFiles.length, beforeFiles.length + 1)
     const generatedName = nextFiles.find((name) => !beforeFiles.includes(name))!
-    assert.match(generatedName, /^0008_incremental_probe\.sql$/)
+    assert.match(generatedName, /^0009_incremental_probe\.sql$/)
     const generatedSql = await readFile(join(tempDir, 'migrations', generatedName), 'utf8')
     assert.match(generatedSql, /CREATE TABLE "audit_drift_probe"/)
-    assert.doesNotMatch(generatedSql, /CREATE TABLE "(consent_events|eligibility_events|accounts)"/)
+    assert.doesNotMatch(
+      generatedSql,
+      /CREATE TABLE "(consent_events|eligibility_events|policy_acceptance_events|policy_bundle_snapshots|accounts)"/,
+    )
   } finally {
     await rm(tempDir, { recursive: true, force: true })
   }

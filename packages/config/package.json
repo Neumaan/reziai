@@ -16,7 +16,8 @@
     "./privacy-policy": "./src/privacy-policy.ts",
     "./privacy": "./src/privacy.ts",
     "./eligibility-policy": "./src/eligibility-policy.ts",
-    "./legal-policy": "./src/legal-policy.ts"
+    "./legal-policy": "./src/legal-policy.ts",
+    "./versions": "./src/versions.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
