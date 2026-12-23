@@ -250,7 +250,7 @@ Hosted C6 remains open. Qualification requires the verified private remote and i
 
 ### Local policy versioning and acceptance controls evidence (Topic 3.2)
 
-The product owner approved [RS-004 Topic 3.2](../specs/commercial/part-a/03/3.2.md) (`#35`) on **22 December 2026** across sequential checkpoints `3.2.1`–`3.2.5` (`#199`–`#203`).
+The product owner approved [RS-004 Topic 3.2](../specs/commercial/part-a/03/3.2.md) (`#35`) on **22 December 2026** across sequential checkpoints `3.2.1`–`3.2.5` (`#199`–`#203`). All 5 checkpoints are implemented and locally verified (**23 December 2026**) using synthetic fixtures with `F-04` `'test' | 'development'` + `'local-publication'` locks preserved (`0` production admissions); external legal copy, market notification proof, hosted qualification, and `RS-005` (`#5`) settlement remain closed/pending.
 
 | Check | Passing local evidence |
 | --- | --- |
@@ -258,21 +258,38 @@ The product owner approved [RS-004 Topic 3.2](../specs/commercial/part-a/03/3.2.
 | 3.2.2 · Immutable policy snapshots, append-only ledger & admission seam ([#200](https://github.com/Neumaan/reziai/issues/200)) | Forward migration `0008_policy_acceptance_ledger.sql` (`policy_bundle_snapshots`, `policy_acceptance_events`), restricted `resume_policy_runtime` role, `policy_access` functions incl. single-tx `verify_purchase_admission`, RLS, append-only & monotonicity triggers, `policy.ts` (`createPolicyStore`, `transactPolicy`, `withPurchaseAdmission`), dual outbox refresh caches (`refresh.ts`), and `./versions` config export. Verified via `pnpm check`, `boundaries.test.mjs`, `dependency-overrides.test.mjs`, and PG16 `test:postgres` (`45/45` pass, incl. `drizzle-drift.test.ts`, `migration-r1.test.ts`, and `policy.test.ts` `6/6` covering `0007->0008` populated upgrade/replay, RLS/role/trigger isolation, clarification vs material updates, non-reviving rollback, `transactPolicy` domain-error/deferred-FK rollback, and `withPurchaseAdmission` lock-wait expiry rollback). |
 | 3.2.3 · Protected Policy API, gateway forwarding, guard & runtime wiring ([#201](https://github.com/Neumaan/reziai/issues/201)) | `POLICY_DATABASE_URL` pool & distinct-role validation (`deployment.ts`, `F-04` lock intact), `@resume-studio/api-contract/policy`, `gateway.ts`, `authIngress.policy`, `routes.ts` (`isAuthApiPath`), `GET /api/legal`, `GET /api/policy`, `POST /api/policy/acceptance`, `purchaseAdmissionGuard` commit buffering, redacted telemetry (`auth.ts`), query param allowlisting (`auth-gateway.ts`), and 5-pool wiring in `runtime-server.ts`. Verified via `pnpm check`, `deployment-r3.test.ts`, `contracts.test.ts`, `auth-gateway.test.ts`, `apps/api/tests/policy.test.ts`, and PG16 5-pool `server-composition-r3.test.ts` (`test:postgres` `45/45`). |
 | 3.2.4 · SSR `/terms` & `/privacy`, Worker `/app/legal` & accessible Workspace UI ([#202](https://github.com/Neumaan/reziai/issues/202)) | Added SSR [`terms.astro`](../../apps/marketing/src/pages/terms.astro) & [`privacy.astro`](../../apps/marketing/src/pages/privacy.astro), fail-closed [`legal.ts`](../../apps/marketing/src/legal.ts), Workspace Worker `/app/legal` monotonic projection cache & `/app/settings/policy` SPA shell ([`worker.ts`](../../apps/web/worker.ts)), accessible [`PolicyAcceptanceGate` & `PolicyChangeBanner`](../../apps/web/src/policy.tsx) with literal plain-text rendering, browser-local non-material notice dismissal, un-prechecked checkbox & session-change cancel ([`auth.tsx`](../../apps/web/src/auth.tsx)), and boundary allowlist update. Verified via `pnpm check`, `legal-ssr.test.ts`, `worker.test.ts`, `worker-r3.test.ts`, `boundaries.test.mjs`, and `pnpm verify:browser` (`30/30` `PASS` across desktop `1440×900` & mobile `390×844` with `0` `axe-core` and `0` console errors). |
+| 3.2.5 · Seven-scenario E2E matrix, RS-005 admission races & benchmarks ([#203](https://github.com/Neumaan/reziai/issues/203)) | Added [`policy-e2e.test.ts`](../../packages/db/tests/policy-e2e.test.ts) and [`policy-benchmarks.test.ts`](../../packages/db/tests/policy-benchmarks.test.ts). Verified all 7 Topic 3.2 scenarios, `RS-005` Gate 1/Gate 2 pinning simulation, both transaction commit orders (`withPurchaseAdmission` vs `eligibility.revoke` & `accept` vs `publish`), mid-transaction `expiresAtMs` lock-wait expiry rollback, 5-pool `runtime-server.ts` + Worker + Marketing SSR + Gateway E2E, and 6-way boundary independence (contractual, informational notice, `optional-analytics`, hosted AI, adult eligibility, payment/pass). Uncached `pnpm turbo run typecheck test build --force` (`10/10` typecheck, `4/4` builds, `83` workspace tests across 9 packages + `4/4` boundary/override checks = `87/87`), `pnpm verify:browser` (`30/30` `PASS`), `TEST_DATABASE_URL` PG16 `test:postgres` (`47/47` pass, `65,661.48 ms`), `packages/config/bench/legal-policy.ts` (`8/8`), and `pnpm audit --prod --json` & full `pnpm audit --json` (`0` vulnerabilities across `579`/`745` deps) passed cleanly. |
 
-#### Legal policy configuration CPU benchmarks (`3.2.1`)
+#### Legal policy configuration CPU benchmarks (`3.2.5` uncached run)
 
 Run `node --disable-warning=ExperimentalWarning packages/config/bench/legal-policy.ts`. Hardware: `11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz` (`8` CPUs, `x86_64`), Node `v22.24.0`, `2,000` warmups, `10,000` samples per case (`0` errors). Threshold-free local in-memory CPU measurements only.
 
 | Local operation | p50 (µs) | p95 (µs) | p99 (µs) |
 | --- | ---: | ---: | ---: |
-| `legalPolicySchema.parse` | 90.24 | 137.88 | 283.84 |
-| `assessLegalRead` qualified snapshot | 126.51 | 170.96 | 311.58 |
-| `readRuntime` with qualified legal section | 109.44 | 147.22 | 278.01 |
-| `validateDraft` notice-only legal update | 322.36 | 516.03 | 650.52 |
-| `validateDraft` reject extra-field legal draft | 142.98 | 224.37 | 375.55 |
-| `versionLegalPolicy` notice-only update | 14.30 | 22.28 | 32.12 |
-| `rollbackLegalPolicy` contractual non-revival | 14.54 | 19.73 | 29.07 |
-| `publicLegalProjection` + cache admission | 119.63 | 207.54 | 361.91 |
+| `legalPolicySchema.parse` | 93.71 | 140.29 | 268.81 |
+| `assessLegalRead` qualified snapshot | 139.94 | 221.51 | 355.50 |
+| `readRuntime` with qualified legal section | 122.82 | 171.38 | 300.91 |
+| `validateDraft` notice-only legal update | 316.18 | 543.96 | 774.72 |
+| `validateDraft` reject extra-field legal draft | 123.70 | 238.75 | 402.03 |
+| `versionLegalPolicy` notice-only update | 12.53 | 18.70 | 41.81 |
+| `rollbackLegalPolicy` contractual non-revival | 12.70 | 19.76 | 28.42 |
+| `publicLegalProjection` + cache admission | 106.57 | 171.10 | 306.19 |
+
+#### Legal policy PostgreSQL 16, Fastify & 5-pool contention benchmarks (`3.2.5`)
+
+Measured on `11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz` (`8` CPUs, `x86_64`), Node `v22.24.0`, local PostgreSQL `16.16` via [`policy-benchmarks.test.ts`](../../packages/db/tests/policy-benchmarks.test.ts) inside `TEST_DATABASE_URL="postgresql://oem@127.0.0.1:54329/resume_test" pnpm --filter @resume-studio/db test:postgres` (`47/47` pass, `65,661.48 ms`). Threshold-free local observations only.
+
+| Local operation | Samples | In flight | p50 (ms) | p95 (ms) | p99 (ms) | max (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `PostgreSQL policyStore.read` | 100 | 1 | 8.09 | 10.76 | 18.36 | 21.48 |
+| `PostgreSQL policyStore.accept` | 40 | 1 | 6.82 | 9.34 | 16.79 | 16.79 |
+| `PostgreSQL single-tx withPurchaseAdmission` | 50 | 1 | 9.74 | 17.66 | 27.75 | 27.75 |
+| `Topic 3.2 5-pool /readyz` | 50 | 8 | 15.44 | 33.83 | 34.37 | 34.37 |
+| `Fastify loopback GET /api/legal` | 50 | 1 | 0.57 | 1.06 | 6.25 | 6.25 |
+| `Fastify loopback GET /api/policy` | 50 | 1 | 26.11 | 34.21 | 36.33 | 36.33 |
+| `Fastify loopback POST /api/policy/acceptance` | 30 | 1 | 25.91 | 28.42 | 37.68 | 37.68 |
+| `Fastify loopback purchaseAdmissionGuard` | 40 | 1 | 29.27 | 35.63 | 57.46 | 57.46 |
+| `Topic 3.2 5-pool mixed /api/policy, /api/legal & purchaseAdmissionGuard contention` | 64 | 16 | 74.75 | 125.29 | 142.31 | 142.31 |
 
 <a id="local-privacy-controls-evidence"></a>
 ### Local privacy controls evidence
