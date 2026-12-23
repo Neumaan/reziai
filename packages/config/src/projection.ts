@@ -1,7 +1,10 @@
 import { z } from 'zod'
+import type { LegalPolicy } from './legal-policy.ts'
 import { foundationPresentation, presentationSchema } from './presentation.ts'
 import type { Presentation } from './presentation.ts'
 import type { RuntimeEnvironment } from './runtime.ts'
+import { canonicalJson, canonicalMarketCode, canonicalSha256, plainTextSchema, sha256HexSchema, utcIsoTimestamp } from './sha256.ts'
+import { componentVersion } from './versions.ts'
 
 export const publicationVersionSchema = z.int().nonnegative().max(2_147_483_647)
 
@@ -23,15 +26,7 @@ export function presentationProjection(publicationVersion: number, presentation:
   return presentationProjectionSchema.parse({ schemaVersion: 1, publicationVersion, presentation })
 }
 
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`
-  if (value && typeof value === 'object') {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
-    return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonical(entry)}`).join(',')}}`
-  }
-  return JSON.stringify(value)
-}
+const canonical = canonicalJson
 
 export type ProjectionAdmission =
   | {
@@ -179,4 +174,258 @@ export function safePresentationProjection(snapshot: ProjectionSnapshot | undefi
   }
   const parsed = presentationProjectionSchema.safeParse(snapshot.projection)
   return parsed.success ? parsed.data : seedProjectionSnapshot(environment).projection
+}
+
+const publicTitle = plainTextSchema(256, 'Public legal document title')
+const publicSummary = plainTextSchema(1024, 'Public legal document summary')
+const publicBody = plainTextSchema(32 * 1024, 'Public legal document body')
+const publicChangeSummary = plainTextSchema(2048, 'Public change notice summary')
+const publicMarketCode = canonicalMarketCode
+const publicUtcIsoTimestamp = utcIsoTimestamp
+
+export const publicLegalDocumentProjectionSchema = z.strictObject({
+  version: componentVersion,
+  title: publicTitle,
+  summary: publicSummary,
+  bodyPlainText: publicBody,
+  digestSha256: sha256HexSchema,
+})
+
+export const publicLegalNoticeProjectionSchema = z.strictObject({
+  version: componentVersion,
+  documentVersion: componentVersion,
+  title: publicTitle,
+  summary: publicSummary,
+  bodyPlainText: publicBody,
+  digestSha256: sha256HexSchema,
+  changeNotice: z.strictObject({
+    kind: z.enum(['initial', 'clarification', 'material']),
+    summaryPlainText: publicChangeSummary,
+    announcedAt: publicUtcIsoTimestamp,
+    effectiveAt: publicUtcIsoTimestamp,
+    supersedesVersion: componentVersion.nullable(),
+  }),
+})
+
+export const publicLegalContractualProjectionSchema = z.strictObject({
+  version: componentVersion,
+  materialVersion: componentVersion,
+  bundleDigestSha256: sha256HexSchema,
+  acceptanceScope: z.strictObject({
+    marketScope: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('all-qualified') }),
+      z.strictObject({ kind: z.literal('explicit'), markets: z.array(publicMarketCode).min(1).max(64) }),
+    ]),
+    offerScope: z.discriminatedUnion('kind', [
+      z.strictObject({ kind: z.literal('all-active') }),
+      z.strictObject({ kind: z.literal('explicit'), offerIds: z.array(componentVersion).min(1).max(64) }),
+    ]),
+  }),
+  linkedPrivacyNotice: z.strictObject({
+    requiredNoticeDocumentVersion: componentVersion,
+    requiredNoticeDigestSha256: sha256HexSchema,
+  }).nullable(),
+  documents: z.strictObject({
+    'terms-of-service': publicLegalDocumentProjectionSchema,
+    'refund-pass-terms': publicLegalDocumentProjectionSchema,
+  }),
+  changeNotice: z.strictObject({
+    kind: z.enum(['initial', 'clarification', 'material']),
+    summaryPlainText: publicChangeSummary,
+    announcedAt: publicUtcIsoTimestamp,
+    effectiveAt: publicUtcIsoTimestamp,
+    supersedesVersion: componentVersion.nullable(),
+    reacceptanceRequired: z.boolean(),
+  }),
+})
+
+// Public allowlisted legal projection only. Zero qualification secrets or candidate evidence.
+export const legalProjectionSchema = z.discriminatedUnion('status', [
+  z.strictObject({
+    schemaVersion: z.literal(1),
+    status: z.literal('unavailable'),
+    publicationVersion: publicationVersionSchema,
+  }),
+  z.strictObject({
+    schemaVersion: z.literal(1),
+    status: z.literal('available'),
+    publicationVersion: publicationVersionSchema,
+    policyVersion: componentVersion,
+    notice: publicLegalNoticeProjectionSchema,
+    contractual: publicLegalContractualProjectionSchema,
+  }),
+])
+export type LegalProjection = z.output<typeof legalProjectionSchema>
+
+export const seedLegalProjection: LegalProjection = Object.freeze({
+  schemaVersion: 1,
+  status: 'unavailable',
+  publicationVersion: 0,
+})
+
+export const legalProjectionSnapshotSchema = z.strictObject({
+  environment: z.enum(['development', 'test', 'staging', 'production']),
+  scope: z.literal('public.legal'),
+  publicationVersion: publicationVersionSchema,
+  componentVersion: componentVersion.nullable(),
+  projection: legalProjectionSchema,
+}).refine((value) => (
+  value.publicationVersion === value.projection.publicationVersion &&
+  (value.projection.status === 'unavailable'
+    ? value.componentVersion === null
+    : value.componentVersion === value.projection.policyVersion)
+))
+export type LegalProjectionSnapshot = z.output<typeof legalProjectionSnapshotSchema>
+
+export function legalProjectionSnapshot(
+  environment: RuntimeEnvironment,
+  projection: LegalProjection,
+): LegalProjectionSnapshot {
+  const checked = legalProjectionSchema.parse(projection)
+  return Object.freeze({
+    environment,
+    scope: 'public.legal' as const,
+    publicationVersion: checked.publicationVersion,
+    componentVersion: checked.status === 'available' ? checked.policyVersion : null,
+    projection: checked,
+  })
+}
+
+export function seedLegalProjectionSnapshot(environment: RuntimeEnvironment): LegalProjectionSnapshot {
+  return legalProjectionSnapshot(environment, seedLegalProjection)
+}
+
+export type LegalCacheAdmission =
+  | { status: 'admitted'; changed: boolean; current: LegalProjection }
+  | { status: 'duplicate' | 'stale' | 'conflict' | 'environment_mismatch' | 'scope_mismatch'; current: LegalProjection }
+
+export function createLegalProjectionCache(
+  environment: RuntimeEnvironment,
+  initial: LegalProjectionSnapshot = seedLegalProjectionSnapshot(environment),
+) {
+  if (initial.environment !== environment || initial.scope !== 'public.legal' ||
+      initial.publicationVersion !== initial.projection.publicationVersion) {
+    throw new Error('Invalid legal projection cache seed')
+  }
+  let current = initial
+  const versions = new Map<string, string>()
+  if (initial.projection.status === 'available') {
+    versions.set(initial.projection.policyVersion, canonicalSha256({
+      notice: initial.projection.notice,
+      contractual: initial.projection.contractual,
+    }))
+  }
+
+  function admit(candidate: LegalProjectionSnapshot): LegalCacheAdmission {
+    if (candidate.environment !== environment) return { status: 'environment_mismatch', current: current.projection }
+    if (candidate.scope !== 'public.legal') return { status: 'scope_mismatch', current: current.projection }
+    const checked = legalProjectionSnapshotSchema.safeParse(candidate)
+    if (!checked.success) return { status: 'conflict', current: current.projection }
+    const next = checked.data.projection
+    const prev = current.projection
+    const samePayload = canonical(prev) === canonical(next)
+    if (next.publicationVersion === prev.publicationVersion) {
+      return samePayload ? { status: 'duplicate', current: prev } : { status: 'conflict', current: prev }
+    }
+    if (next.publicationVersion < prev.publicationVersion) return { status: 'stale', current: prev }
+    if (next.status === 'available') {
+      const digest = canonicalSha256({ notice: next.notice, contractual: next.contractual })
+      const priorDigest = versions.get(next.policyVersion)
+      if (priorDigest !== undefined && priorDigest !== digest) {
+        return { status: 'conflict', current: prev }
+      }
+      versions.set(next.policyVersion, digest)
+    }
+    const changed = canonical(
+      prev.status === 'available' ? { notice: prev.notice, contractual: prev.contractual, policyVersion: prev.policyVersion } : null,
+    ) !== canonical(
+      next.status === 'available' ? { notice: next.notice, contractual: next.contractual, policyVersion: next.policyVersion } : null,
+    )
+    current = Object.freeze(checked.data)
+    return { status: 'admitted', changed, current: next }
+  }
+
+  return {
+    environment,
+    scope: 'public.legal' as const,
+    read: () => current,
+    projection: () => current.projection,
+    safeFallback: () => safeLegalProjection(current, environment),
+    admit,
+  }
+}
+
+export async function fetchLegalProjectionSnapshot(
+  sourceOrigin: string,
+  environment: RuntimeEnvironment,
+  timeoutMs: number,
+  transport: typeof fetch = fetch,
+  path = '/api/legal',
+): Promise<LegalProjectionSnapshot | undefined> {
+  try {
+    const response = await transport(new URL(path, sourceOrigin), {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'error',
+      cache: 'no-store',
+    })
+    if (!response.ok) return undefined
+    const parsed = legalProjectionSnapshotSchema.safeParse(await response.json())
+    if (!parsed.success || parsed.data.environment !== environment) return undefined
+    return Object.freeze(parsed.data)
+  } catch {
+    return undefined
+  }
+}
+
+export function safeLegalProjection(
+  snapshot: LegalProjectionSnapshot | undefined,
+  environment: RuntimeEnvironment,
+): LegalProjection {
+  if (!snapshot || snapshot.environment !== environment || snapshot.scope !== 'public.legal') {
+    return seedLegalProjection
+  }
+  const parsed = legalProjectionSchema.safeParse(snapshot.projection)
+  return parsed.success ? parsed.data : seedLegalProjection
+}
+
+export function publicLegalProjection(
+  publicationVersion: number,
+  legal?: LegalPolicy,
+): LegalProjection {
+  if (!legal) {
+    return legalProjectionSchema.parse({
+      schemaVersion: 1,
+      status: 'unavailable',
+      publicationVersion,
+    })
+  }
+  return legalProjectionSchema.parse({
+    schemaVersion: 1,
+    status: 'available',
+    publicationVersion,
+    policyVersion: legal.version,
+    notice: {
+      version: legal.notice.version,
+      documentVersion: legal.notice.documentVersion,
+      title: legal.notice.title,
+      summary: legal.notice.summary,
+      bodyPlainText: legal.notice.bodyPlainText,
+      digestSha256: legal.notice.digestSha256,
+      changeNotice: legal.notice.changeNotice,
+    },
+    contractual: {
+      version: legal.contractual.version,
+      materialVersion: legal.contractual.materialVersion,
+      bundleDigestSha256: legal.contractual.bundleDigestSha256,
+      acceptanceScope: legal.contractual.acceptanceScope,
+      linkedPrivacyNotice: legal.contractual.linkedPrivacyNotice,
+      documents: {
+        'terms-of-service': legal.contractual.documents['terms-of-service'],
+        'refund-pass-terms': legal.contractual.documents['refund-pass-terms'],
+      },
+      changeNotice: legal.contractual.changeNotice,
+    },
+  })
 }

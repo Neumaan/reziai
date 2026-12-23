@@ -246,6 +246,32 @@ The local Intel Core i5-1135G7 harness measured the real PostgreSQL outbox, refr
 
 Hosted C6 remains open. Qualification requires the verified private remote and isolated bindings, a deployed distributed cache or equivalent invalidation consumer with environment, scope and publication-version fencing, Worker and database consumer wiring, and real duplicate, delay, reorder and cache-loss faults. Qualify seller transition, preserved purchase and grant terms, pause and consent state, in-flight work and downstream protected effects with the owning features. Public signup, checkout, seller cutover and release remain closed. [Hosted identity requirements](#hosted-identity-verification-pending) · [Open lifecycle checkpoints](IMPLEMENTATION-TICKETS.md#rs-003-topic-43) · [Release checklist](#release-checklist)
 
+<a id="local-policy-acceptance-evidence"></a>
+
+### Local policy versioning and acceptance controls evidence (Topic 3.2)
+
+The product owner approved [RS-004 Topic 3.2](../specs/commercial/part-a/03/3.2.md) (`#35`) on **22 December 2026** across sequential checkpoints `3.2.1`–`3.2.5` (`#199`–`#203`).
+
+| Check | Passing local evidence |
+| --- | --- |
+| 3.2.1 · Legal policy contract, independent digests, qualification & projection ([#199](https://github.com/Neumaan/reziai/issues/199)) | Added `legal` section (`legalPolicySchema`, `localLegalQualification` with `F-04` `'test' | 'development'` + `'local-publication'` lock), `policy.acceptance` capability, pure shared SHA-256/UTC helpers ([`sha256.ts`](../../packages/config/src/sha256.ts)), independent `contractual` vs `notice` versioning & canonical scope digests, clarification epoch (`materialVersion`) preservation vs non-reviving rollback, read-time runtime isolation (`decodeRuntimeForRead`, `assessLegalRead`), `PublicLegalProjection` + monotonic cache (`projection.ts`), and `legal` version summary support (`governance.ts`). Verified via `pnpm check` (`@resume-studio/config`: `35/35`, boundary & override guards: `4/4`, `4/4` builds) and `pnpm audit --prod --json` (`0` vulnerabilities). |
+
+#### Legal policy configuration CPU benchmarks (`3.2.1`)
+
+Run `node --disable-warning=ExperimentalWarning packages/config/bench/legal-policy.ts`. Hardware: `11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz` (`8` CPUs, `x86_64`), Node `v22.24.0`, `2,000` warmups, `10,000` samples per case (`0` errors). Threshold-free local in-memory CPU measurements only.
+
+| Local operation | p50 (µs) | p95 (µs) | p99 (µs) |
+| --- | ---: | ---: | ---: |
+| `legalPolicySchema.parse` | 90.24 | 137.88 | 283.84 |
+| `assessLegalRead` qualified snapshot | 126.51 | 170.96 | 311.58 |
+| `readRuntime` with qualified legal section | 109.44 | 147.22 | 278.01 |
+| `validateDraft` notice-only legal update | 322.36 | 516.03 | 650.52 |
+| `validateDraft` reject extra-field legal draft | 142.98 | 224.37 | 375.55 |
+| `versionLegalPolicy` notice-only update | 14.30 | 22.28 | 32.12 |
+| `rollbackLegalPolicy` contractual non-revival | 14.54 | 19.73 | 29.07 |
+| `publicLegalProjection` + cache admission | 119.63 | 207.54 | 361.91 |
+
+<a id="local-privacy-controls-evidence"></a>
 ### Local privacy controls evidence
 
 The product owner approved the bounded RS-004 Topic 15.1 slice on 20 December 2026. Checkpoints 15.1.1–15.1.5 passed locally on 20 December 2026 with Node 22.23.4, pnpm 10.33.4 and PostgreSQL 16.16, and the workspace was subsequently migrated to private GitHub remote `Neumaan/reziai` (`v1-development-handoff`) where remote GitHub Actions CI passed ([run 50626674366](https://github.com/Neumaan/reziai/actions/runs/50626674366), Node `22.24.0`, `pnpm 10.33.4`, `postgres:16.16`). The original Topic 15.1 107-file workspace manifest (application, package, script and workspace files excluding documentation, generated output and the isolated prototype) had SHA-256 digest `76032f84ef79e2cfb152e8d8d95bc4a7c10a53a2fae274010d00d98a2bf7cb7a`. Local verification ran in the `test` environment using schema version `1`, synthetic privacy policy `privacy.1` (`synthetic-notice.1`), `privacy-controls.1` qualification evidence (`local-publication` source on published rows), and the existing `identity-verification.1` and `governance.1` fixtures. The browser UI check used an out-of-repository headless Chromium harness with mocked `/api/privacy*` responses while the Worker shell was served from the built `apps/web/dist` output; the live Clerk-to-Fastify browser journey remains due under hosted Topic 8.1 qualification. [Approved slice and acceptance](../specs/commercial/part-g/15/15.1.md#acceptance-and-configuration-compliance-tests) · [Topic 15.1 ticket breakdown](IMPLEMENTATION-TICKETS.md#rs-004-topic-151)

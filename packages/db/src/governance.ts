@@ -58,6 +58,7 @@ function componentVersions(policies?: RuntimePolicies) {
     governance: policies?.governance?.version ?? null,
     privacy: policies?.privacy?.version ?? null,
     eligibility: policies?.eligibility?.version ?? null,
+    legal: policies?.legal?.version ?? null,
   }
 }
 

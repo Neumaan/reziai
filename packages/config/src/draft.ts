@@ -7,10 +7,15 @@ import {
   sameEligibilityPolicyContent, versionEligibilityPolicy,
 } from './eligibility-policy.ts'
 import { changeReason, governancePolicyDraft, operatorRequestBytes, settingsSections } from './governance.ts'
+import {
+  legalContractualBundleDigest, legalDocumentDigest, legalDraftValuesSchema, legalNoticeDigest, legalPolicySchema,
+  sameLegalContractualContent, sameLegalNoticeContent, sameLegalPolicyContent, versionLegalPolicy,
+} from './legal-policy.ts'
 import { brandSchema } from './presentation.ts'
 import { privacyDraftValuesSchema, privacyPolicySchema } from './privacy-policy.ts'
 import { assessCapabilities, baseReference, baseReferenceSchema, decodeRuntime, projectRuntime, publicationReference } from './runtime.ts'
 import type { BaseReference, RuntimeContext, RuntimePolicies } from './runtime.ts'
+import { canonicalJson } from './sha256.ts'
 import { componentVersion } from './versions.ts'
 
 export const proposalSchema = z.strictObject({
@@ -22,6 +27,7 @@ export const proposalSchema = z.strictObject({
     z.strictObject({ section: z.literal('identity'), values: z.unknown(), qualification: componentVersion.optional() }),
     z.strictObject({ section: z.literal('privacy'), values: z.unknown() }),
     z.strictObject({ section: z.literal('eligibility'), values: z.unknown() }),
+    z.strictObject({ section: z.literal('legal'), values: z.unknown() }),
   ]))),
 })
 
@@ -147,17 +153,6 @@ function reject(status: Exclude<DraftResult['status'], 'valid'>, findings: Findi
   return { status, findings: findings.slice(0, maxFindings), truncated: findings.length > maxFindings }
 }
 
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
-  if (value && typeof value === 'object') {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, entry]) => entry !== undefined)
-      .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
-    return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(',')}}`
-  }
-  return JSON.stringify(value)
-}
-
 function schemaFindings(issues: z.core.$ZodIssue[], prefix?: PolicySection) {
   // Paths come from the closed schemas. Preserve object keys and numeric array indices cleanly.
   return issues.map(({ code, path }) => {
@@ -218,6 +213,15 @@ export function draftEligibilityQualifications(json: string) {
   return [...new Set(ids)].sort()
 }
 
+export function draftLegalQualification(json: string) {
+  const { proposal } = parseDraft(json)
+  if (!proposal?.success) return undefined
+  const change = proposal.data.changes.find(({ section }) => section === 'legal')
+  if (!change || change.section !== 'legal' || !change.values || typeof change.values !== 'object') return undefined
+  const parsed = componentVersion.safeParse((change.values as { qualification?: unknown }).qualification)
+  return parsed.success ? parsed.data : undefined
+}
+
 export function validateDraft(json: string, context: DraftContext): DraftResult {
   const draft = parseDraft(json)
   if (!draft.proposal) return reject('invalid', [finding(draft.error, 'proposal')])
@@ -248,6 +252,7 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
   let identity = current?.policies.identity
   let privacy = current?.policies.privacy
   let eligibility = current?.policies.eligibility
+  let legal = current?.policies.legal
   const edited = new Set<PolicySection>()
   const issues: Finding[] = []
   for (const change of changes) {
@@ -299,7 +304,7 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
       }
       if (unchanged(privacy, parsed.data)) continue
       privacy = parsed.data
-    } else {
+    } else if (change.section === 'eligibility') {
       const authored = eligibilityDraftValuesSchema.safeParse(change.values)
       if (!authored.success) {
         issues.push(...schemaFindings(authored.error.issues, 'eligibility'))
@@ -330,6 +335,101 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
       }
       if (sameEligibilityPolicyContent(eligibility, parsed.data)) continue
       eligibility = parsed.data
+    } else {
+      const authored = legalDraftValuesSchema.safeParse(change.values)
+      if (!authored.success) {
+        issues.push(...schemaFindings(authored.error.issues, 'legal'))
+        continue
+      }
+      const noticeDigest = legalNoticeDigest(authored.data.notice)
+      const noticeCandidate = {
+        version: previewVersion,
+        documentVersion: authored.data.notice.documentVersion,
+        title: authored.data.notice.title,
+        summary: authored.data.notice.summary,
+        bodyPlainText: authored.data.notice.bodyPlainText,
+        digestSha256: noticeDigest,
+        changeNotice: {
+          ...authored.data.notice.changeNotice,
+          supersedesVersion: legal ? legal.notice.version : null,
+        },
+      }
+      const effectiveNotice = legal && sameLegalNoticeContent(legal.notice, noticeCandidate)
+        ? legal.notice
+        : noticeCandidate
+
+      if (legal && effectiveNotice.documentVersion === legal.notice.documentVersion &&
+          effectiveNotice.digestSha256 !== legal.notice.digestSha256) {
+        issues.push(finding('policy_conflict', 'legal.notice.documentVersion'))
+        continue
+      }
+
+      const tosDraft = authored.data.contractual.documents['terms-of-service']
+      const refundDraft = authored.data.contractual.documents['refund-pass-terms']
+      const docs = {
+        'terms-of-service': { ...tosDraft, digestSha256: legalDocumentDigest(tosDraft) },
+        'refund-pass-terms': { ...refundDraft, digestSha256: legalDocumentDigest(refundDraft) },
+      }
+      if (legal && tosDraft.version === legal.contractual.documents['terms-of-service'].version &&
+          docs['terms-of-service'].digestSha256 !== legal.contractual.documents['terms-of-service'].digestSha256) {
+        issues.push(finding('policy_conflict', 'legal.contractual.documents.terms-of-service.version'))
+        continue
+      }
+      if (legal && refundDraft.version === legal.contractual.documents['refund-pass-terms'].version &&
+          docs['refund-pass-terms'].digestSha256 !== legal.contractual.documents['refund-pass-terms'].digestSha256) {
+        issues.push(finding('policy_conflict', 'legal.contractual.documents.refund-pass-terms.version'))
+        continue
+      }
+      const linkedPrivacyNotice = authored.data.contractual.requiresPrivacyNoticeBinding ? {
+        requiredNoticeDocumentVersion: effectiveNotice.documentVersion,
+        requiredNoticeDigestSha256: effectiveNotice.digestSha256,
+      } : null
+      const bundleDigestSha256 = legalContractualBundleDigest({
+        documents: docs,
+        acceptanceScope: authored.data.contractual.acceptanceScope,
+        linkedPrivacyNotice,
+      })
+      if (authored.data.contractual.changeNotice.kind === 'clarification' &&
+          !authored.data.contractual.changeNotice.reacceptanceRequired) {
+        if (!legal?.contractual ||
+            canonicalJson(legal.contractual.acceptanceScope) !== canonicalJson(authored.data.contractual.acceptanceScope) ||
+            canonicalJson(legal.contractual.linkedPrivacyNotice) !== canonicalJson(linkedPrivacyNotice)) {
+          issues.push(finding('policy_conflict', 'legal.contractual.changeNotice.reacceptanceRequired'))
+          continue
+        }
+      }
+      const contractualCandidate = {
+        version: previewVersion,
+        materialVersion: !authored.data.contractual.changeNotice.reacceptanceRequired && legal?.contractual
+          ? legal.contractual.materialVersion
+          : previewVersion,
+        bundleDigestSha256,
+        acceptanceScope: authored.data.contractual.acceptanceScope,
+        linkedPrivacyNotice,
+        documents: docs,
+        changeNotice: {
+          ...authored.data.contractual.changeNotice,
+          supersedesVersion: legal ? legal.contractual.version : null,
+        },
+      }
+      const effectiveContractual = legal && sameLegalContractualContent(legal.contractual, contractualCandidate)
+        ? legal.contractual
+        : contractualCandidate
+
+      const parsed = legalPolicySchema.safeParse({
+        schemaVersion: 1,
+        version: previewVersion,
+        environment,
+        qualification: authored.data.qualification,
+        notice: effectiveNotice,
+        contractual: effectiveContractual,
+      })
+      if (!parsed.success) {
+        issues.push(...schemaFindings(parsed.error.issues, 'legal'))
+        continue
+      }
+      if (sameLegalPolicyContent(legal, parsed.data)) continue
+      legal = parsed.data
     }
     edited.add(change.section)
   }
@@ -344,6 +444,7 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
     ...(governance ? { governance } : {}),
     ...(privacy ? { privacy } : {}),
     ...(eligibility ? { eligibility } : {}),
+    ...(legal ? { legal } : {}),
   }
   const { available, findings } = assessCapabilities(candidate, context.runtime, current?.source.kind === 'fixture')
   if (findings.length) {
@@ -354,7 +455,7 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
   const projected = projectRuntime(candidate, available)
   if (!projected) return reject('invalid', [finding('projection_invalid', 'presentation')])
   const effects: Effect[] = []
-  for (const section of ['presentation', 'identity', 'privacy', 'eligibility'] as const) {
+  for (const section of ['presentation', 'identity', 'privacy', 'eligibility', 'legal'] as const) {
     if (!edited.has(section) || !projected[section]) continue
     const capabilities = capabilityIds.filter((id) => capabilityRegistry[id].policy === section &&
       (available.has(id) || (id === 'identity.restricted-enrollment' &&
@@ -372,12 +473,23 @@ function defaultMarketVersionAllocator(version: string) {
   }
 }
 
+function defaultLegalTrackAllocator(version: string) {
+  let count = 0
+  return () => {
+    count += 1
+    const suffix = `-t${count}`
+    const prefix = version.slice(0, Math.max(1, 64 - suffix.length))
+    return `${prefix}${suffix}`
+  }
+}
+
 export function versionDraftPolicies(
   candidate: RuntimePolicies,
   previous: RuntimePolicies,
   effects: readonly Effect[],
   version: string,
   nextMarketVersion: (marketCode: string) => string = defaultMarketVersionAllocator(version),
+  nextLegalTrackVersion: () => string = defaultLegalTrackAllocator(version),
 ): RuntimePolicies {
   return {
     ...candidate,
@@ -394,6 +506,10 @@ export function versionDraftPolicies(
     ...(candidate.eligibility && effects.some(({ section }) => section === 'eligibility') &&
       !sameEligibilityPolicyContent(previous.eligibility, candidate.eligibility) ? {
         eligibility: versionEligibilityPolicy(candidate.eligibility, previous.eligibility, version, nextMarketVersion),
+      } : {}),
+    ...(candidate.legal && effects.some(({ section }) => section === 'legal') &&
+      !sameLegalPolicyContent(previous.legal, candidate.legal) ? {
+        legal: versionLegalPolicy(candidate.legal, previous.legal, version, nextLegalTrackVersion),
       } : {}),
   }
 }

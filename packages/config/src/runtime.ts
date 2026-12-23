@@ -9,9 +9,14 @@ import {
 } from './eligibility-policy.ts'
 import type { EligibilityMarket, EligibilityPolicy, EligibilityQualification } from './eligibility-policy.ts'
 import { governancePolicySchema } from './governance.ts'
+import {
+  legalPolicySchema, legalQualificationSchema, localLegalQualification,
+} from './legal-policy.ts'
+import type { LegalPolicy, LegalQualification } from './legal-policy.ts'
 import { foundationPresentation, presentationSchema } from './presentation.ts'
 import { privacyPolicySchema } from './privacy-policy.ts'
 import type { PrivacyPolicy } from './privacy-policy.ts'
+import { canonicalJson } from './sha256.ts'
 import { componentVersion } from './versions.ts'
 
 const versionReference = z.strictObject({ id: z.uuid(), version: z.int().positive().max(2_147_483_647) })
@@ -27,6 +32,7 @@ const policiesSchema = z.strictObject({
   identity: z.strictObject({ policy: storedIdentityPolicySchema, qualification: componentVersion }).optional(),
   privacy: privacyPolicySchema.optional(),
   eligibility: eligibilityPolicySchema.optional(),
+  legal: legalPolicySchema.optional(),
 })
 export type RuntimePolicies = z.output<typeof policiesSchema>
 
@@ -50,6 +56,9 @@ const snapshotV1 = z.strictObject({
 ).refine(
   (snapshot) => !snapshot.policies.eligibility || snapshot.policies.eligibility.environment === snapshot.environment,
   { path: ['policies', 'eligibility'], message: 'Eligibility environment mismatch' },
+).refine(
+  (snapshot) => !snapshot.policies.legal || snapshot.policies.legal.environment === snapshot.environment,
+  { path: ['policies', 'legal'], message: 'Legal environment mismatch' },
 )
 export type RuntimeSnapshot = z.output<typeof snapshotV1>
 export type RuntimeEnvironment = RuntimeSnapshot['environment']
@@ -66,6 +75,7 @@ const readPoliciesSchema = z.strictObject({
   identity: z.strictObject({ policy: storedIdentityPolicySchema, qualification: componentVersion }).optional(),
   privacy: z.unknown().optional(),
   eligibility: z.unknown().optional(),
+  legal: z.unknown().optional(),
 })
 const readSnapshotV1 = z.strictObject({
   environment: deploymentEnvironment,
@@ -86,7 +96,7 @@ const readSnapshotV1 = z.strictObject({
 export function decodeRuntimeForRead(input: unknown) {
   const core = readSnapshotV1.safeParse(input)
   if (!core.success) return core
-  const { privacy: rawPrivacy, eligibility: rawEligibility, ...policies } = core.data.policies
+  const { privacy: rawPrivacy, eligibility: rawEligibility, legal: rawLegal, ...policies } = core.data.policies
   let privacy: PrivacyPolicy | undefined
   if (rawPrivacy !== undefined) {
     const parsed = privacyPolicySchema.safeParse(rawPrivacy)
@@ -97,9 +107,19 @@ export function decodeRuntimeForRead(input: unknown) {
     const parsed = eligibilityPolicySchema.safeParse(rawEligibility)
     if (parsed.success && parsed.data.environment === core.data.environment) eligibility = parsed.data
   }
+  let legal: LegalPolicy | undefined
+  if (rawLegal !== undefined) {
+    const parsed = legalPolicySchema.safeParse(rawLegal)
+    if (parsed.success && parsed.data.environment === core.data.environment) legal = parsed.data
+  }
   const data: RuntimeSnapshot = {
     ...core.data,
-    policies: { ...policies, ...(privacy ? { privacy } : {}), ...(eligibility ? { eligibility } : {}) },
+    policies: {
+      ...policies,
+      ...(privacy ? { privacy } : {}),
+      ...(eligibility ? { eligibility } : {}),
+      ...(legal ? { legal } : {}),
+    },
   }
   return { success: true as const, data }
 }
@@ -158,7 +178,7 @@ export const localPrivacyQualification = z.strictObject({
   source: z.literal('local-publication'),
 })
 
-export { eligibilityQualificationSchema, localEligibilityQualification }
+export { eligibilityQualificationSchema, localEligibilityQualification, legalQualificationSchema, localLegalQualification }
 export type RuntimeContext = {
   environment: RuntimeEnvironment
   supportedCapabilities: readonly CapabilityId[]
@@ -166,6 +186,7 @@ export type RuntimeContext = {
   qualifications?: readonly VerificationQualification[]
   privacyQualifications?: readonly PrivacyQualification[]
   eligibilityQualifications?: readonly EligibilityQualification[]
+  legalQualifications?: readonly LegalQualification[]
   nowMs?: number
 }
 
@@ -189,7 +210,8 @@ export function verificationRuntimeContext(deployment: VerificationDeployment): 
   return {
     environment,
     supportedCapabilities: [
-      'public.presentation', 'identity.session', 'identity.restricted-enrollment', 'privacy.controls', 'eligibility.adult-market',
+      'public.presentation', 'identity.session', 'identity.restricted-enrollment',
+      'privacy.controls', 'eligibility.adult-market', 'policy.acceptance',
     ],
     identityDeployment: { environment, issuer, providerMaxSessionAgeMs, providerActivityQualified, providerTokenLifetimeMs },
     qualifications: [{ environment, issuer, providerMaxSessionAgeMs, providerActivityQualified, providerTokenLifetimeMs,
@@ -321,6 +343,48 @@ function evaluateEligibilitySection(
   }
 }
 
+export type LegalReadResult =
+  | { status: 'absent' }
+  | { status: 'unavailable'; reason: EligibilityCode; sectionVersion?: string }
+  | { status: 'available'; policy: LegalPolicy; sectionVersion: string; qualification: LegalQualification }
+
+function legalPolicyEligibility(
+  legal: LegalPolicy,
+  context: RuntimeContext,
+  fixture: boolean,
+  identityAvailable: boolean,
+): { code: EligibilityCode; qualification?: never } | { code?: undefined; qualification: LegalQualification } {
+  if (!identityAvailable) return { code: 'dependency_unavailable' }
+  if (!context.supportedCapabilities.includes('policy.acceptance') ||
+      (context.environment !== 'test' && context.environment !== 'development') ||
+      legal.environment !== context.environment) {
+    return { code: 'deployment_mismatch' }
+  }
+  if (context.legalQualifications === undefined) return { code: 'current_context_unavailable' }
+  const evidence = context.legalQualifications.find(({ id }) => id === legal.qualification)
+  const parsed = legalQualificationSchema.safeParse(evidence)
+  if (!parsed.success || parsed.data.id !== legal.qualification ||
+      parsed.data.source !== (fixture ? undefined : 'local-publication')) {
+    return { code: 'qualification_missing' }
+  }
+  if (parsed.data.status !== 'current' ||
+      (parsed.data.expiresAtMs !== undefined && parsed.data.expiresAtMs <= (context.nowMs ?? Date.now()))) {
+    return { code: 'qualification_stale' }
+  }
+  if (parsed.data.environment !== context.environment ||
+      parsed.data.contractual.bundleDigestSha256 !== legal.contractual.bundleDigestSha256 ||
+      canonicalJson(parsed.data.contractual.marketScope) !== canonicalJson(legal.contractual.acceptanceScope.marketScope) ||
+      canonicalJson(parsed.data.contractual.offerScope) !== canonicalJson(legal.contractual.acceptanceScope.offerScope) ||
+      parsed.data.contractual.requiresPrivacyNoticeBinding !== (legal.contractual.linkedPrivacyNotice !== null) ||
+      parsed.data.notice.digestSha256 !== legal.notice.digestSha256 ||
+      (!legal.contractual.changeNotice.reacceptanceRequired &&
+        (legal.contractual.changeNotice.kind !== 'clarification' ||
+          !parsed.data.contractual.allowClarificationNoReacceptance))) {
+    return { code: 'deployment_mismatch' }
+  }
+  return { qualification: parsed.data }
+}
+
 export function assessCapabilities(policies: RuntimePolicies, context: RuntimeContext, fixture: boolean) {
   const available = new Set<CapabilityId>()
   const findings: EligibilityFinding[] = []
@@ -330,6 +394,7 @@ export function assessCapabilities(policies: RuntimePolicies, context: RuntimeCo
     'identity.restricted-enrollment': policies.identity?.policy.enrollment === 'restricted-verification',
     'privacy.controls': Boolean(policies.privacy),
     'eligibility.adult-market': Boolean(policies.eligibility),
+    'policy.acceptance': Boolean(policies.legal),
   }
   for (const capability of deployedCapabilities) {
     if (!requested[capability]) continue
@@ -360,6 +425,8 @@ export function assessCapabilities(policies: RuntimePolicies, context: RuntimeCo
       code = identityEligibility(policies.identity, context, fixture)
     } else if (capability === 'privacy.controls' && policies.privacy) {
       code = privacyEligibility(context, fixture)
+    } else if (capability === 'policy.acceptance' && policies.legal) {
+      code = legalPolicyEligibility(policies.legal, context, fixture, available.has('identity.session')).code
     }
     if (code) findings.push({ code, capability, path: entry.policy })
     else available.add(capability)
@@ -373,10 +440,12 @@ export function projectRuntime(policies: RuntimePolicies, available: ReadonlySet
   identity?: { policy: NonNullable<RuntimePolicies['identity']>['policy']; restrictedEnrollment: boolean }
   privacy?: PrivacyPolicy
   eligibility?: EligibilityPolicy
+  legal?: LegalPolicy
 } | undefined {
   const presentation = presentationSchema.safeParse(policies.presentation)
   if (!presentation.success) return undefined
   const eligibility = policies.eligibility && available.has('eligibility.adult-market') ? policies.eligibility : undefined
+  const legal = policies.legal && available.has('policy.acceptance') ? policies.legal : undefined
   return {
     presentation: presentation.data,
     ...(policies.governance ? { governance: policies.governance } : {}),
@@ -386,6 +455,7 @@ export function projectRuntime(policies: RuntimePolicies, available: ReadonlySet
     } : undefined,
     privacy: policies.privacy && available.has('privacy.controls') ? policies.privacy : undefined,
     ...(eligibility ? { eligibility } : {}),
+    ...(legal ? { legal } : {}),
   }
 }
 
@@ -399,12 +469,46 @@ export function assessEligibilityRead(input: unknown, context: RuntimeContext): 
   if (!decoded.success) return { status: 'unavailable', reason: 'current_context_unavailable', unavailableMarkets: [] }
   const { policies, source } = decoded.data
   const { available, findings } = assessCapabilities(policies, context, source.kind === 'fixture')
-  if (findings.some(({ capability }) => capability !== 'privacy.controls' && capability !== 'eligibility.adult-market')) {
+  if (findings.some(({ capability }) =>
+    capability !== 'privacy.controls' && capability !== 'eligibility.adult-market' && capability !== 'policy.acceptance')) {
     return { status: 'unavailable', reason: 'dependency_unavailable', unavailableMarkets: [] }
   }
   if (core.data.policies.eligibility === undefined) return { status: 'absent' }
   if (!policies.eligibility) return { status: 'unavailable', reason: 'deployment_mismatch', unavailableMarkets: [] }
   return evaluateEligibilitySection(policies.eligibility, context, source.kind === 'fixture', available.has('identity.session'))
+}
+
+export function assessLegalRead(input: unknown, context: RuntimeContext): LegalReadResult {
+  const core = readSnapshotV1.safeParse(input)
+  if (!core.success || core.data.environment !== context.environment ||
+      (core.data.source.kind === 'fixture' && context.environment === 'production')) {
+    return { status: 'unavailable', reason: 'current_context_unavailable' }
+  }
+  const decoded = decodeRuntimeForRead(input)
+  if (!decoded.success) return { status: 'unavailable', reason: 'current_context_unavailable' }
+  const { policies, source } = decoded.data
+  const { available, findings } = assessCapabilities(policies, context, source.kind === 'fixture')
+  if (findings.some(({ capability }) =>
+    capability !== 'privacy.controls' && capability !== 'eligibility.adult-market' && capability !== 'policy.acceptance')) {
+    return { status: 'unavailable', reason: 'dependency_unavailable' }
+  }
+  if (core.data.policies.legal === undefined) return { status: 'absent' }
+  if (!policies.legal) return { status: 'unavailable', reason: 'deployment_mismatch' }
+  const evaluation = legalPolicyEligibility(
+    policies.legal,
+    context,
+    source.kind === 'fixture',
+    available.has('identity.session'),
+  )
+  if (evaluation.code) {
+    return { status: 'unavailable', reason: evaluation.code, sectionVersion: policies.legal.version }
+  }
+  return {
+    status: 'available',
+    policy: policies.legal,
+    sectionVersion: policies.legal.version,
+    qualification: evaluation.qualification,
+  }
 }
 
 export function readRuntime(input: unknown, context: RuntimeContext) {
@@ -415,9 +519,10 @@ export function readRuntime(input: unknown, context: RuntimeContext) {
   }
   const { policies, source } = decoded.data
   const { available, findings } = assessCapabilities(policies, context, source.kind === 'fixture')
-  // Privacy and eligibility failures are isolated to their own projections so core identity,
-  // governance, presentation and consent/eligibility revocations stay available.
-  if (findings.some(({ capability }) => capability !== 'privacy.controls' && capability !== 'eligibility.adult-market')) {
+  // Privacy, eligibility and legal policy failures are isolated to their own projections so core identity,
+  // governance, presentation and independent revocations/withdrawals stay available.
+  if (findings.some(({ capability }) =>
+    capability !== 'privacy.controls' && capability !== 'eligibility.adult-market' && capability !== 'policy.acceptance')) {
     throw new Error('Runtime configuration unavailable')
   }
   const projected = projectRuntime(policies, available)
@@ -430,7 +535,7 @@ export function readRuntime(input: unknown, context: RuntimeContext) {
       available.has('identity.session'),
     )
     if (eligibilityEvaluation.status === 'available') {
-      return { ...projected, eligibility: eligibilityEvaluation.policy }
+      projected.eligibility = eligibilityEvaluation.policy
     }
   }
   return projected
