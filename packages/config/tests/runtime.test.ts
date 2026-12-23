@@ -70,6 +70,37 @@ test('continues to read a stored version 1 presentation and refuses unsupported 
   { ...context, environment: 'production' }), /configuration unavailable/)
 })
 
+test('fails closed on invalid nowMs and missing or mismatched identityDeployment metadata', () => {
+  const published = {
+    ...fixture,
+    source: {
+      kind: 'published' as const,
+      publication: { id: '50299c6c-357c-46ef-812e-cdc1ff2a2a19', version: 1 },
+      settings: { id: '4e31bc75-fd19-49fd-a6cb-a4ebf9ca61d8', version: 1 },
+      catalog: { id: '10685fa0-dfe2-4e03-884b-121c717aa3b4', version: 1 },
+    },
+  }
+  const evidence = { ...context.qualifications![0], source: 'local-publication' as const, expiresAtMs: 1000 }
+  const local = { ...context, qualifications: [evidence] }
+  assert.equal(readRuntime(published, { ...local, nowMs: 0 }).identity?.policy.version, 'identity-verification.1')
+  assert.equal(readRuntime(published, { ...local, nowMs: 999 }).identity?.policy.version, 'identity-verification.1')
+  assert.throws(() => readRuntime(published, { ...local, nowMs: 1000 }), /configuration unavailable/)
+  for (const invalidNowMs of [Number.NaN, -1, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => readRuntime(published, { ...local, nowMs: invalidNowMs }), /configuration unavailable/)
+  }
+  assert.throws(() => readRuntime(published, {
+    ...local,
+    nowMs: 0,
+    identityDeployment: { ...deployment, providerMaxSessionAgeMs: fixture.policies.identity.policy.maxSessionAgeMs - 1 },
+    qualifications: [{ ...evidence, providerMaxSessionAgeMs: fixture.policies.identity.policy.maxSessionAgeMs - 1 }],
+  }), /configuration unavailable/)
+  assert.throws(() => readRuntime(published, {
+    ...local,
+    nowMs: 0,
+    identityDeployment: undefined,
+  }), /configuration unavailable/)
+})
+
 test('requires publication-scoped qualification and keeps hosted identity policy gated', () => {
   const published = {
     ...fixture,

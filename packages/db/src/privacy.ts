@@ -6,7 +6,7 @@ import { admitOptionalAnalytics } from '@resume-studio/config/privacy'
 import type { AdmissionConsent, AdmissionState, OptionalAnalyticsAdmission } from '@resume-studio/config/privacy'
 import type { PrivacyPolicy } from '@resume-studio/config/privacy-policy'
 import type { connectDatabase } from './client.ts'
-import { isInfrastructureFailure, ProtectedDomainError, scopeTransaction } from './identity.ts'
+import { assertBoundIdentityDeployment, isInfrastructureFailure, ProtectedDomainError, scopeTransaction } from './identity.ts'
 import type { Identity, IdentityContext, IdentityTransaction as Tx } from './identity.ts'
 export { ProtectedDomainError } from './identity.ts'
 
@@ -116,7 +116,7 @@ function parsePayload(raw: unknown): ActivePayload | undefined {
   }
 }
 
-function projectPrivacy(payload: ActivePayload, runtimeContext: RuntimeContext): PrivacyPolicy | undefined {
+function projectPrivacy(payload: ActivePayload, runtimeContext: RuntimeContext, nowMs: number): PrivacyPolicy | undefined {
   const decoded = decodeRuntime(payload.snapshot)
   if (!decoded.success) return undefined
   const identity = localIdentityQualification.safeParse(payload.identityQualification)
@@ -133,7 +133,7 @@ function projectPrivacy(payload: ActivePayload, runtimeContext: RuntimeContext):
     ...runtimeContext,
     qualifications,
     privacyQualifications,
-    nowMs: undefined,
+    nowMs,
   }
   try {
     return readRuntime(decoded.data, context).privacy
@@ -209,10 +209,12 @@ export async function transactPrivacy<T>(
 
 export function createPrivacyStore(db: Database, deployment: LocalPrivacy) {
   const { environment, issuer, deploymentId, runtimeContext } = deployment
-  if ((environment !== 'test' && environment !== 'development') ||
-      runtimeContext.environment !== environment || runtimeContext.identityDeployment?.issuer !== issuer) {
-    throw new Error('Privacy deployment mismatch')
-  }
+  const boundIdentityDeployment = assertBoundIdentityDeployment(
+    runtimeContext,
+    environment,
+    issuer,
+    'Privacy deployment mismatch',
+  )
 
   function transact<T>(
     context: IdentityContext,
@@ -238,6 +240,11 @@ export function createPrivacyStore(db: Database, deployment: LocalPrivacy) {
   }
 
   async function load(tx: Tx, actor: PrivacyActor) {
+    const { rows: timeRows } = await tx.execute<{ now_ms: string }>(sql`
+      select floor(extract(epoch from clock_timestamp()) * 1000)::bigint::text as now_ms
+    `)
+    const nowMs = timeRows[0]?.now_ms ? Number(timeRows[0].now_ms) : NaN
+    if (!Number.isFinite(nowMs) || nowMs < 0) throw new PrivacyError('unavailable')
     const { rows: payloadRows } = await tx.execute<{ payload: unknown }>(sql`
       select privacy_access.active_privacy_snapshot(${environment}, ${deploymentId}) as payload
     `)
@@ -253,7 +260,7 @@ export function createPrivacyStore(db: Database, deployment: LocalPrivacy) {
       policyVersion: row.policy_version,
       occurredAt: new Date(row.occurred_at),
     } : null
-    return { payload, latest }
+    return { payload, latest, nowMs }
   }
 
   async function append(actor: PrivacyActor, kind: 'granted' | 'withdrawn', input: GrantConsentInput | WithdrawConsentInput,
@@ -267,7 +274,11 @@ export function createPrivacyStore(db: Database, deployment: LocalPrivacy) {
       }>(sql`
         select status, event_id, decision, policy_version, account_revision, occurred_at
         from privacy_access.append_consent(
-          ${environment}, ${deploymentId}, ${actor.identity.issuer}, ${actor.identity.subject},
+          ${environment}, ${deploymentId}, ${actor.identity.issuer},
+          ${boundIdentityDeployment.providerMaxSessionAgeMs}::bigint,
+          ${boundIdentityDeployment.providerActivityQualified},
+          ${boundIdentityDeployment.providerTokenLifetimeMs}::bigint,
+          ${actor.identity.subject},
           ${input.purpose}, ${kind}, ${policyVersion}, ${input.requestId}, ${digest}
         )
       `)
@@ -335,9 +346,9 @@ export function createPrivacyStore(db: Database, deployment: LocalPrivacy) {
     read(actor: PrivacyActor, context: IdentityContext): Promise<PrivacyView> {
       return transact(context, async (tx) => {
         await scope(tx, actor, false)
-        const { payload, latest } = await load(tx, actor)
+        const { payload, latest, nowMs } = await load(tx, actor)
         if (!payload) return { status: 'unavailable' as const }
-        const policy = projectPrivacy(payload, runtimeContext)
+        const policy = projectPrivacy(payload, runtimeContext, nowMs)
         if (!policy) return { status: 'unavailable' as const }
         return {
           status: 'available' as const,
@@ -359,9 +370,9 @@ export function createPrivacyStore(db: Database, deployment: LocalPrivacy) {
       try {
         return await transact(context, async (tx) => {
           await scope(tx, actor, false)
-          const { payload, latest } = await load(tx, actor)
+          const { payload, latest, nowMs } = await load(tx, actor)
           if (!payload) return { admitted: false as const, reason: 'policy_unavailable' as const }
-          const policy = projectPrivacy(payload, runtimeContext)
+          const policy = projectPrivacy(payload, runtimeContext, nowMs)
           if (!policy) return { admitted: false as const, reason: 'policy_unavailable' as const }
           const state: AdmissionState = {
             policyAvailable: true,

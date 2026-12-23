@@ -64,6 +64,13 @@
       "when": 1798021587531,
       "tag": "0008_policy_acceptance_ledger",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1798054809218,
+      "tag": "0009_policy_admission_identity_remediation",
+      "breakpoints": true
     }
   ]
 }

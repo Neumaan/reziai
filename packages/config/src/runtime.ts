@@ -223,19 +223,26 @@ type EligibilityCode = 'dependency_unavailable' | 'deployment_mismatch' | 'quali
   'qualification_stale' | 'current_context_unavailable'
 export type EligibilityFinding = { path: PolicySection; capability: CapabilityId; code: EligibilityCode }
 
+function resolveNowMs(context: RuntimeContext): number | undefined {
+  const value = context.nowMs ?? Date.now()
+  return Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
 function identityEligibility(identity: NonNullable<RuntimePolicies['identity']>, context: RuntimeContext, fixture: boolean) {
   const { identityDeployment: deployment, qualifications } = context
   if (context.environment === 'production' || (!fixture && context.environment === 'staging') || !deployment ||
       deployment.environment !== context.environment || !identityPolicyMatchesDeployment(identity.policy, deployment)) {
     return 'deployment_mismatch'
   }
+  const nowMs = resolveNowMs(context)
+  if (nowMs === undefined) return 'current_context_unavailable'
   if (!qualifications) return 'current_context_unavailable'
   const evidence = qualifications.find(({ id }) => id === identity.qualification)
   const evidenceSource = fixture ? undefined : 'local-publication'
   if (!evidence || evidence.kind !== 'identity-verification' || evidence.source !== evidenceSource) {
     return 'qualification_missing'
   }
-  if (evidence.status !== 'current' || (evidence.expiresAtMs !== undefined && evidence.expiresAtMs <= (context.nowMs ?? Date.now()))) {
+  if (evidence.status !== 'current' || (evidence.expiresAtMs !== undefined && evidence.expiresAtMs <= nowMs)) {
     return 'qualification_stale'
   }
   if (evidence.environment !== deployment.environment || evidence.issuer !== deployment.issuer ||
@@ -248,6 +255,8 @@ function identityEligibility(identity: NonNullable<RuntimePolicies['identity']>,
 
 function privacyEligibility(context: RuntimeContext, fixture: boolean): EligibilityCode | undefined {
   if (context.environment !== 'test' && context.environment !== 'development') return 'deployment_mismatch'
+  const nowMs = resolveNowMs(context)
+  if (nowMs === undefined) return 'current_context_unavailable'
   const evidence = context.privacyQualifications?.find(({ id }) => id === privacyQualificationId)
   const parsed = privacyQualificationSchema.safeParse(evidence)
   if (!parsed.success || parsed.data.id !== privacyQualificationId) return 'qualification_missing'
@@ -255,7 +264,7 @@ function privacyEligibility(context: RuntimeContext, fixture: boolean): Eligibil
   if (source !== (fixture ? undefined : 'local-publication')) return 'qualification_missing'
   if (parsed.data.environment !== context.environment) return 'deployment_mismatch'
   if (parsed.data.status !== 'current' ||
-      (parsed.data.expiresAtMs !== undefined && parsed.data.expiresAtMs <= (context.nowMs ?? Date.now()))) {
+      (parsed.data.expiresAtMs !== undefined && parsed.data.expiresAtMs <= nowMs)) {
     return 'qualification_stale'
   }
 }
@@ -266,6 +275,8 @@ function assessEligibilityMarket(
   context: RuntimeContext,
   fixture: boolean,
 ): EligibilityCode | undefined {
+  const nowMs = resolveNowMs(context)
+  if (nowMs === undefined) return 'current_context_unavailable'
   const evidence = context.eligibilityQualifications?.find(({ id }) => id === market.qualification)
   const parsed = eligibilityQualificationSchema.safeParse(evidence)
   if (!parsed.success || parsed.data.source !== (fixture ? undefined : 'local-publication')) {
@@ -274,7 +285,7 @@ function assessEligibilityMarket(
   const coverage = parsed.data.markets.find(({ code }) => code === market.code)
   if (!coverage) return 'qualification_missing'
   if (parsed.data.status !== 'current' ||
-      (parsed.data.expiresAtMs !== undefined && parsed.data.expiresAtMs <= (context.nowMs ?? Date.now()))) {
+      (parsed.data.expiresAtMs !== undefined && parsed.data.expiresAtMs <= nowMs)) {
     return 'qualification_stale'
   }
   if (parsed.data.environment !== context.environment ||
@@ -361,6 +372,8 @@ function legalPolicyEligibility(
     return { code: 'deployment_mismatch' }
   }
   if (context.legalQualifications === undefined) return { code: 'current_context_unavailable' }
+  const nowMs = resolveNowMs(context)
+  if (nowMs === undefined) return { code: 'current_context_unavailable' }
   const evidence = context.legalQualifications.find(({ id }) => id === legal.qualification)
   const parsed = legalQualificationSchema.safeParse(evidence)
   if (!parsed.success || parsed.data.id !== legal.qualification ||
@@ -368,7 +381,7 @@ function legalPolicyEligibility(
     return { code: 'qualification_missing' }
   }
   if (parsed.data.status !== 'current' ||
-      (parsed.data.expiresAtMs !== undefined && parsed.data.expiresAtMs <= (context.nowMs ?? Date.now()))) {
+      (parsed.data.expiresAtMs !== undefined && parsed.data.expiresAtMs <= nowMs)) {
     return { code: 'qualification_stale' }
   }
   if (parsed.data.environment !== context.environment ||

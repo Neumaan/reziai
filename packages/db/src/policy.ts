@@ -10,7 +10,7 @@ import {
 import type { RuntimeContext, RuntimeEnvironment } from '@resume-studio/config/runtime'
 import { componentVersion } from '@resume-studio/config/versions'
 import type { connectDatabase } from './client.ts'
-import { isInfrastructureFailure, ProtectedDomainError, scopeTransaction } from './identity.ts'
+import { assertBoundIdentityDeployment, isInfrastructureFailure, ProtectedDomainError, scopeTransaction } from './identity.ts'
 import type { Identity, IdentityContext, IdentityTransaction as Tx } from './identity.ts'
 export { ProtectedDomainError } from './identity.ts'
 
@@ -228,6 +228,17 @@ function offerScopeAllows(scope: unknown, offerId: string): boolean {
   return false
 }
 
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, entry]) => entry !== undefined)
+      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
 function bundleSnapshotMatches(
   bundle: Record<string, unknown> | null,
   environment: RuntimeEnvironment,
@@ -244,7 +255,8 @@ function bundleSnapshotMatches(
     bundle.materialVersion === legal.contractual.materialVersion &&
     bundle.bundleDigestSha256 === legal.contractual.bundleDigestSha256 &&
     bundle.noticeVersion === legal.notice.version &&
-    bundle.noticeDigestSha256 === legal.notice.digestSha256
+    bundle.noticeDigestSha256 === legal.notice.digestSha256 &&
+    canonicalJson(bundle.legalPolicy) === canonicalJson(legal)
 }
 
 function evaluatePolicyView(
@@ -414,10 +426,12 @@ const admissionErrorMap: Record<string, PolicyStatus> = {
 
 export function createPolicyStore(db: Database, deployment: LocalPolicy) {
   const { environment, issuer, deploymentId, runtimeContext } = deployment
-  if ((environment !== 'test' && environment !== 'development') ||
-      runtimeContext.environment !== environment || runtimeContext.identityDeployment?.issuer !== issuer) {
-    throw new Error('Policy deployment mismatch')
-  }
+  const boundIdentityDeployment = assertBoundIdentityDeployment(
+    runtimeContext,
+    environment,
+    issuer,
+    'Policy deployment mismatch',
+  )
 
   function transact<T>(
     context: IdentityContext,
@@ -511,7 +525,8 @@ export function createPolicyStore(db: Database, deployment: LocalPolicy) {
         const { rows: timeRows } = await tx.execute<{ now_ms: string }>(sql`
           select floor(extract(epoch from clock_timestamp()) * 1000)::bigint::text as now_ms
         `)
-        const nowMs = Number(timeRows[0]?.now_ms ?? Date.now())
+        const nowMs = timeRows[0]?.now_ms ? Number(timeRows[0].now_ms) : NaN
+        if (!Number.isFinite(nowMs) || nowMs < 0) throw new PolicyError('unavailable')
         const { rows: payloadRows } = await tx.execute<{ payload: unknown }>(sql`
           select policy_access.active_legal_snapshot(${environment}, ${deploymentId}) as payload
         `)
@@ -559,7 +574,11 @@ export function createPolicyStore(db: Database, deployment: LocalPolicy) {
             notice_document_version, notice_digest_sha256,
             accepted_market, accepted_offer_id, occurred_at
           from policy_access.append_acceptance(
-            ${environment}, ${deploymentId}, ${actor.identity.issuer}, ${actor.identity.subject},
+            ${environment}, ${deploymentId}, ${actor.identity.issuer},
+            ${boundIdentityDeployment.providerMaxSessionAgeMs}::bigint,
+            ${boundIdentityDeployment.providerActivityQualified},
+            ${boundIdentityDeployment.providerTokenLifetimeMs}::bigint,
+            ${actor.identity.subject},
             ${input.expectedContractualVersion}, ${input.expectedBundleDigest},
             ${input.market ?? null}, ${input.offerId ?? null}, ${input.sourceContext},
             ${input.requestId}, ${digest}
@@ -637,7 +656,11 @@ export function createPolicyStore(db: Database, deployment: LocalPolicy) {
             accepted_at: Date | string | null
           }>(sql`
             select * from policy_access.verify_purchase_admission(
-              ${environment}, ${deploymentId}, ${actor.identity.issuer}, ${actor.identity.subject},
+              ${environment}, ${deploymentId}, ${actor.identity.issuer},
+              ${boundIdentityDeployment.providerMaxSessionAgeMs}::bigint,
+              ${boundIdentityDeployment.providerActivityQualified},
+              ${boundIdentityDeployment.providerTokenLifetimeMs}::bigint,
+              ${actor.identity.subject},
               ${request.market}, ${request.offerId}
             )
           `)
@@ -647,7 +670,10 @@ export function createPolicyStore(db: Database, deployment: LocalPolicy) {
             throw new PolicyError(admissionErrorMap[row.outcome] ?? 'unavailable')
           }
           const documentVersions = parseDocumentVersions(row.document_versions)
-          if (row.account_id !== actor.accountId || !row.eligibility_event_id || !row.eligibility_publication_id ||
+          if (row.account_id !== actor.accountId) {
+            throw new PolicyError('access_denied')
+          }
+          if (!row.eligibility_event_id || !row.eligibility_publication_id ||
               !row.eligibility_policy_version || !row.eligibility_statement_version || !row.eligibility_qualification_id ||
               !row.acceptance_id || !row.policy_publication_id || !row.policy_catalog_id ||
               !row.contractual_version || !row.material_version || !row.bundle_digest_sha256 ||

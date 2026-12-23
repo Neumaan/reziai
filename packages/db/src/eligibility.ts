@@ -7,7 +7,7 @@ import {
 } from '@resume-studio/config/runtime'
 import type { RuntimeContext, RuntimeEnvironment } from '@resume-studio/config/runtime'
 import type { connectDatabase } from './client.ts'
-import { isInfrastructureFailure, ProtectedDomainError, scopeTransaction } from './identity.ts'
+import { assertBoundIdentityDeployment, isInfrastructureFailure, ProtectedDomainError, scopeTransaction } from './identity.ts'
 import type { Identity, IdentityContext, IdentityTransaction as Tx } from './identity.ts'
 export { ProtectedDomainError } from './identity.ts'
 
@@ -276,10 +276,12 @@ function evaluateAuthoritativeEligibility(
 
 export function createEligibilityStore(db: Database, deployment: LocalEligibility) {
   const { environment, issuer, deploymentId, runtimeContext } = deployment
-  if ((environment !== 'test' && environment !== 'development') ||
-      runtimeContext.environment !== environment || runtimeContext.identityDeployment?.issuer !== issuer) {
-    throw new Error('Eligibility deployment mismatch')
-  }
+  const boundIdentityDeployment = assertBoundIdentityDeployment(
+    runtimeContext,
+    environment,
+    issuer,
+    'Eligibility deployment mismatch',
+  )
 
   async function transact<T>(
     context: IdentityContext,
@@ -333,7 +335,8 @@ export function createEligibilityStore(db: Database, deployment: LocalEligibilit
     const { rows: timeRows } = await tx.execute<{ now_ms: string }>(sql`
       select floor(extract(epoch from clock_timestamp()) * 1000)::bigint::text as now_ms
     `)
-    const nowMs = Number(timeRows[0]?.now_ms ?? Date.now())
+    const nowMs = timeRows[0]?.now_ms ? Number(timeRows[0].now_ms) : NaN
+    if (!Number.isFinite(nowMs) || nowMs < 0) throw new EligibilityError('unavailable')
     const { rows: payloadRows } = await tx.execute<{ payload: unknown }>(sql`
       select eligibility_access.active_eligibility_snapshot(${environment}, ${deploymentId}) as payload
     `)
@@ -398,7 +401,11 @@ export function createEligibilityStore(db: Database, deployment: LocalEligibilit
         select status, event_id, decision, market, evidence_class, policy_version, publication_id,
           qualification_id, statement_version, account_revision, occurred_at
         from eligibility_access.append_eligibility(
-          ${environment}, ${deploymentId}, ${actor.identity.issuer}, ${actor.identity.subject},
+          ${environment}, ${deploymentId}, ${actor.identity.issuer},
+          ${boundIdentityDeployment.providerMaxSessionAgeMs}::bigint,
+          ${boundIdentityDeployment.providerActivityQualified},
+          ${boundIdentityDeployment.providerTokenLifetimeMs}::bigint,
+          ${actor.identity.subject},
           ${decision}, ${market}, ${expectedPolicyVersion}, ${expectedStatementVersion},
           ${input.requestId}, ${digest}
         )

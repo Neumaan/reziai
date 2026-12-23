@@ -9,6 +9,42 @@ export type IdentityResult =
   | { status: 'verified'; accountId: string }
   | { status: 'access_denied' | 'setup_required' }
 
+export type BoundIdentityDeployment = {
+  environment: string
+  issuer: string
+  providerMaxSessionAgeMs: number
+  providerActivityQualified: boolean
+  providerTokenLifetimeMs: number
+}
+
+const maxProviderSessionAgeMs = 86_400_000 * 365
+
+/** Validates that capability store deployment metadata carries finite bounded provider constraints. */
+export function assertBoundIdentityDeployment(
+  runtimeContext: { environment: string; identityDeployment?: BoundIdentityDeployment },
+  environment: string,
+  issuer: string,
+  errorMessage: string,
+): BoundIdentityDeployment {
+  const identityDeployment = runtimeContext.identityDeployment
+  if ((environment !== 'test' && environment !== 'development') ||
+      runtimeContext.environment !== environment ||
+      !identityDeployment ||
+      identityDeployment.environment !== environment ||
+      identityDeployment.issuer !== issuer ||
+      issuer.trim().length === 0 ||
+      !Number.isSafeInteger(identityDeployment.providerMaxSessionAgeMs) ||
+      identityDeployment.providerMaxSessionAgeMs <= 0 ||
+      identityDeployment.providerMaxSessionAgeMs > maxProviderSessionAgeMs ||
+      typeof identityDeployment.providerActivityQualified !== 'boolean' ||
+      !Number.isSafeInteger(identityDeployment.providerTokenLifetimeMs) ||
+      identityDeployment.providerTokenLifetimeMs < 1000 ||
+      identityDeployment.providerTokenLifetimeMs > 300_000) {
+    throw new Error(errorMessage)
+  }
+  return identityDeployment
+}
+
 type Row = { outcome: IdentityResult['status']; account_id: string | null }
 
 function fromRow(row: Row | undefined): IdentityResult {
