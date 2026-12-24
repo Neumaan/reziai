@@ -209,6 +209,14 @@ export type RuntimeContext = {
   nowMs?: number
 }
 
+// Attestation that the context's commerce qualifications were verified against the authoritative
+// route registry (the publication store's registryContext, backed by commerce_access.assert_registry_
+// route). Qualification evidence alone can stay 'current' after a merchant, seller or route version
+// left the registry, so readPublicOffers requires this attestation: an ordinary RuntimeContext must
+// never authorize public offer projection (Topic 12.1 §2.2–§2.3).
+export const commerceRegistryVerification: unique symbol = Symbol('commerceRegistryVerification')
+export type RegistryVerifiedRuntimeContext = RuntimeContext & { readonly [commerceRegistryVerification]: true }
+
 const verificationQualification = 'identity-verification-profile.1'
 export function verificationRuntimeFixture(environment: Exclude<RuntimeEnvironment, 'production'>) {
   return {
@@ -613,11 +621,12 @@ export function readRuntime(input: unknown, context: RuntimeContext) {
   return projected
 }
 
-// Projects the allowlisted public offers. The caller's context must carry commerce qualifications
-// verified against the authoritative route registry (the publication store's registryContext):
-// qualification evidence alone can stay 'current' after a merchant became inactive, so registry-
-// unverified contexts must not be used for public offer projection (Topic 12.1 §2.2–§2.3).
+// Projects the allowlisted public offers. The context must carry commerce qualifications verified
+// against the authoritative route registry (the registryContext attestation): qualification
+// evidence alone can stay 'current' after a merchant became inactive, so an ordinary
+// RuntimeContext must never authorize public offer projection (Topic 12.1 §2.2–§2.3).
 export function readPublicOffers(input: unknown, context: RuntimeContext) {
+  if (!(commerceRegistryVerification in context)) return undefined
   const { commerce, legal } = readRuntime(input, context)
   if (commerce?.offers && legal) return projectCommerceOffers(commerce.offers, commerce.routes, legal)
 }

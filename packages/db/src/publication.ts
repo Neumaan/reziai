@@ -1,10 +1,11 @@
 import { and, desc, eq, isNull, sql } from 'drizzle-orm'
 import { localCommerceRouteQualification } from '@resume-studio/config/commerce-route'
 import {
-  decodeRuntime, decodeRuntimeForRead, localEligibilityQualification, localIdentityQualification, localLegalQualification,
-  localPrivacyQualification, privacyQualificationId, readRuntime,
+  commerceRegistryVerification, decodeRuntime, decodeRuntimeForRead, localEligibilityQualification,
+  localIdentityQualification, localLegalQualification, localPrivacyQualification, privacyQualificationId,
+  readPublicOffers as projectPublicOffers, readRuntime,
 } from '@resume-studio/config/runtime'
-import type { PublicationReference, RuntimeContext, RuntimePolicies, RuntimeSnapshot } from '@resume-studio/config/runtime'
+import type { PublicationReference, RegistryVerifiedRuntimeContext, RuntimeContext, RuntimePolicies, RuntimeSnapshot } from '@resume-studio/config/runtime'
 import type { connectDatabase } from './client.ts'
 import type { IdentityTransaction as Tx } from './identity.ts'
 import {
@@ -128,10 +129,11 @@ export function createPublicationStore(db: Database, { environment, deploymentId
     return { environment, schemaVersion: 1, policies, source: versions }
   }
 
-  // Draft validation and public projections must qualify routes against the authoritative route
+  // Draft validation and commerce-facing projections qualify routes against the authoritative route
   // registry, not the qualification evidence alone: evidence can stay 'current' after a merchant,
-  // seller or route version left the registry (Topic 12.1 §2.2, including inactive merchants).
-  // Publication keeps the unfiltered context and asserts the registry at the commit seam instead.
+  // seller or route version left the registry (Topic 12.1 §2.2, including inactive merchants). The
+  // returned context carries the registry-verification attestation readPublicOffers requires;
+  // publication keeps asserting the registry at the commit seam (assertCommerceRoutes).
   async function registryContext(tx: Tx, ...qualificationIds: (string | undefined)[]) {
     const loaded = await context(tx, ...qualificationIds)
     if (!loaded.commerceQualifications.length) return loaded
@@ -156,7 +158,10 @@ export function createPublicationStore(db: Database, { environment, deploymentId
       `)
       if (rows[0]?.qualified === true) commerceQualifications.push(evidence)
     }
-    return { ...loaded, commerceQualifications }
+    const verified: RegistryVerifiedRuntimeContext = {
+      ...loaded, commerceQualifications, [commerceRegistryVerification]: true,
+    }
+    return verified
   }
 
   return {
@@ -166,14 +171,33 @@ export function createPublicationStore(db: Database, { environment, deploymentId
     candidate,
 
     async read() {
+      // The shared runtime read backs every authenticated request, so it must never take commerce
+      // registry row locks: the context loads qualification evidence only (Topic 12.1 §2.2), offers
+      // are projected exclusively by the registry-verified readPublicOffers path below.
       return db.transaction(async (tx) => {
         const snapshot = await current(tx, true)
-        return readRuntime(snapshot, await registryContext(tx, snapshot.policies.identity?.qualification,
+        return readRuntime(snapshot, await context(tx, snapshot.policies.identity?.qualification,
           snapshot.policies.privacy ? privacyQualificationId : undefined,
           snapshot.policies.legal?.qualification,
           ...(snapshot.policies.commerce?.routes.map(({ qualification }) => qualification) ?? []),
           ...(snapshot.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? [])))
       }, { isolationLevel: 'repeatable read' })
+    },
+
+    // The dedicated commerce verification path for public offer projection: the registry
+    // qualification (assert_registry_route's row locks) runs here, in its own short read-committed
+    // transaction, so concurrent merchant updates can neither block nor abort unrelated
+    // authentication reads (Topic 12.1 §2.2–§2.3).
+    async readPublicOffers() {
+      return db.transaction(async (tx) => {
+        const snapshot = await current(tx, true)
+        const verified = await registryContext(tx, snapshot.policies.identity?.qualification,
+          snapshot.policies.privacy ? privacyQualificationId : undefined,
+          snapshot.policies.legal?.qualification,
+          ...(snapshot.policies.commerce?.routes.map(({ qualification }) => qualification) ?? []),
+          ...(snapshot.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []))
+        return projectPublicOffers(snapshot, verified)
+      })
     },
 
     async byId(publicationId: string) {

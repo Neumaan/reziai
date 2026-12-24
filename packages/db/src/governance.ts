@@ -15,7 +15,7 @@ import {
   publishGovernanceInput, publishSettingsInput, rollbackSettingsInput, settingsHistoryInput, validateDraft,
   versionDraftPolicies,
 } from '@resume-studio/config/draft'
-import { baseReference, decodeRuntime, privacyQualificationId, readRuntime } from '@resume-studio/config/runtime'
+import { baseReference, decodeRuntime, decodeRuntimeForRead, privacyQualificationId, readRuntime } from '@resume-studio/config/runtime'
 import type { BaseReference, PublicationReference, RuntimeContext, RuntimePolicies, RuntimeSnapshot } from '@resume-studio/config/runtime'
 import type { connectDatabase } from './client.ts'
 import { scopeTransaction } from './identity.ts'
@@ -204,10 +204,15 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     return current
   }
 
-  async function operatorState(tx: Tx, actor: Actor, includeMembers = false, extra: readonly string[] = []) {
+  async function operatorState(tx: Tx, actor: Actor, includeMembers = false, extra: readonly string[] = [],
+    isolateOptionalPolicies = false) {
     requireCondition(actor.identity.issuer === issuer && actor.identity.provider === 'clerk', 'access_denied')
-    const published = await publication?.current(tx)
-    const decoded = decodeRuntime(publication ? published : await fixture?.currentRuntime(tx))
+    // Read-only history queries isolate optional feature policies (including malformed offers)
+    // from the unrelated records they project, while governance mutations keep the strict decode
+    // and fail closed (Topic 12.1 §2.3).
+    const published = await publication?.current(tx, isolateOptionalPolicies)
+    const decoded = (isolateOptionalPolicies ? decodeRuntimeForRead : decodeRuntime)(
+      publication ? published : await fixture?.currentRuntime(tx))
     requireCondition(decoded.success && decoded.data.source.kind === (publication ? 'published' : 'fixture'), 'unavailable')
     const runtime = decoded.data
     const runtimeValidation = publication ? await publication.context(tx, runtime.policies.identity?.qualification) : runtimeContext
@@ -700,6 +705,8 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         const previous = await replay(tx, actor.accountId, action, requestId, digest)
         if (previous) return previous
         const json = JSON.stringify(proposal)
+        // Publication keeps the unfiltered context here and asserts the authoritative route
+        // registry at the commit seam instead (assertCommerceRoutes; Topic 12.1 §2.2).
         const validation = await publication.context(tx, state.runtime.policies.identity?.qualification,
           draftQualification(json),
           ...(state.runtime.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []),
@@ -818,11 +825,15 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
           // Topic 12.1 §1.4.5: restoring an offer set requires a fresh catalog publication, never a
           // rollback target. A same-catalog rollback may restore seller routes, but it must never
           // change the offers policy in either direction (introducing, re-pricing or removing
-          // offers), so a target whose offers differ from the active publication denies fail-closed.
-          requireCondition(next.policies.commerce && state.runtime.policies.commerce &&
-            sameCommerceOffersContent(next.policies.commerce.offers, state.runtime.policies.commerce.offers),
-          'access_denied')
-          policies = { ...policies, commerce: versionCommercePolicy(next.policies.commerce, state.runtime.policies.commerce, randomUUID()) }
+          // offers). The offer content is compared independently of commerce-section presence, so
+          // route-only rollback — including to a target before commerce was configured — stays
+          // available whenever neither publication carries offers.
+          requireCondition(sameCommerceOffersContent(next.policies.commerce?.offers,
+            state.runtime.policies.commerce?.offers), 'access_denied')
+          policies = next.policies.commerce
+            ? { ...policies, commerce: versionCommercePolicy(next.policies.commerce,
+              state.runtime.policies.commerce, randomUUID()) }
+            : (() => { const { commerce: _removed, ...rest } = policies; return rest })()
         } else if (state.runtime.policies.commerce) {
           policies = { ...policies, commerce: state.runtime.policies.commerce }
         }
@@ -864,7 +875,9 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     publicationHistory(actor: Actor, input: unknown) {
       return transact(actor, false, async (tx) => {
         requireCondition(publication, 'unavailable')
-        const state = await operatorState(tx, actor)
+        // Settings history stays readable while a stored offers section is malformed: the isolated
+        // operator state keeps authorization, ownership and redaction unchanged (Topic 12.1 §2.3).
+        const state = await operatorState(tx, actor, false, [], true)
         const parsed = settingsHistoryInput.safeParse(input)
         requireCondition(parsed.success, 'invalid_request')
         assertSettingsScope(state, 'settings.history.read', parsed.data.sections)
