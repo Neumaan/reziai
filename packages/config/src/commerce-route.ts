@@ -1,11 +1,12 @@
 import { z } from 'zod'
+import { commerceCurrency } from './commerce-currency.ts'
+import { commerceOffersContent, commerceOffersDraftSchema, commerceOffersSchema, sameCommerceOffersContent } from './commerce-offers.ts'
 import { canonicalMarketCode, canonicalJson, canonicalSha256, plainTextSchema, sha256HexSchema } from './sha256.ts'
 import { componentVersion } from './versions.ts'
 
 const verificationEnvironment = z.enum(['development', 'test'])
 export const commerceProvider = z.enum(['dodo', 'paddle'])
-const currencies = new Set(Intl.supportedValuesOf('currency'))
-export const commerceCurrency = z.string().refine((value) => currencies.has(value), 'Expected a supported ISO 4217 currency')
+export { commerceCurrency } from './commerce-currency.ts'
 const markets = z.array(canonicalMarketCode).min(1).max(64)
   .refine((values) => new Set(values).size === values.length, 'Duplicate market')
   .transform((values) => [...values].sort())
@@ -73,11 +74,12 @@ function checkRoutes(policy: z.output<typeof commerceFields>, ctx: z.RefinementC
   }
 }
 
-export const commerceDraftSchema = commerceFields.superRefine(checkRoutes)
+export const commerceDraftSchema = commerceFields.extend({ offers: commerceOffersDraftSchema.optional() }).superRefine(checkRoutes)
 export const commercePolicySchema = commerceFields.extend({
   schemaVersion: z.literal(1),
   environment: verificationEnvironment,
   version: componentVersion,
+  offers: commerceOffersSchema.optional(),
 }).superRefine(checkRoutes).transform((policy) => ({
   ...policy,
   routes: [...policy.routes].sort((a, b) => a.routeKey < b.routeKey ? -1 : Number(a.routeKey > b.routeKey)),
@@ -96,7 +98,24 @@ export const localCommerceRouteQualification = routeBinding.extend({
 export type CommerceRouteQualification = z.output<typeof localCommerceRouteQualification>
 
 export function sameCommercePolicyContent(left: CommercePolicy | undefined, right: CommercePolicy | undefined) {
-  return canonicalJson(left && { ...left, version: undefined }) === canonicalJson(right && { ...right, version: undefined })
+  return canonicalJson(commercePolicyContent(left)) === canonicalJson(commercePolicyContent(right))
+}
+
+function commercePolicyContent(policy: CommercePolicy | undefined) {
+  return policy && { ...policy, version: undefined, offers: commerceOffersContent(policy.offers) }
+}
+
+export function versionCommercePolicy(policy: CommercePolicy, previous: CommercePolicy | undefined, version: string): CommercePolicy {
+  const offers = policy.offers
+  const previousOffers = previous?.offers
+  return {
+    ...policy,
+    version,
+    ...(offers ? { offers: {
+      ...offers,
+      version: previousOffers && sameCommerceOffersContent(offers, previousOffers) ? previousOffers.version : version,
+    } } : {}),
+  }
 }
 
 export function commerceRouteMatchesQualification(route: CommerceRoute, evidence: CommerceRouteQualification) {
@@ -134,6 +153,5 @@ export const commerceApprovalInput = z.strictObject({
 
 export function commerceTransitionDigest(previous: CommercePolicy | undefined, next: CommercePolicy | undefined,
   reconciliations: Record<string, string>) {
-  const content = (policy: CommercePolicy | undefined) => policy ? { ...policy, version: undefined } : null
-  return canonicalSha256({ previous: content(previous), next: content(next), reconciliations })
+  return canonicalSha256({ previous: commercePolicyContent(previous) ?? null, next: commercePolicyContent(next) ?? null, reconciliations })
 }

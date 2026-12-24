@@ -5,7 +5,8 @@ import {
   settingsSections, transferInput,
 } from '@resume-studio/config/governance'
 import type { GovernancePolicy, Permission, SettingsAction, SettingsSection } from '@resume-studio/config/governance'
-import { commerceApprovalInput, commerceTransitionDigest, sameCommercePolicyContent } from '@resume-studio/config/commerce-route'
+import { commerceApprovalInput, commerceTransitionDigest, sameCommercePolicyContent, versionCommercePolicy } from '@resume-studio/config/commerce-route'
+import { summarizeCommerceOffers } from '@resume-studio/config/commerce-offers'
 import type { readCommerceCredentials } from '@resume-studio/config/commerce-deployment'
 import { rollbackEligibilityPolicy, sameEligibilityPolicyContent } from '@resume-studio/config/eligibility-policy'
 import { rollbackLegalPolicy, sameLegalPolicyContent } from '@resume-studio/config/legal-policy'
@@ -71,7 +72,12 @@ function componentVersions(policies?: RuntimePolicies) {
 function summarize(sections: readonly (SettingsSection | 'governance')[], next: RuntimePolicies, previous?: RuntimePolicies) {
   const before = componentVersions(previous)
   const after = componentVersions(next)
-  const base = { sections, versions: sections.map((section) => ({ section, before: before[section], after: after[section] })) }
+  const offers = sections.includes('commerce') ? summarizeCommerceOffers(previous?.commerce?.offers, next.commerce?.offers) : undefined
+  const base = {
+    sections,
+    versions: sections.map((section) => ({ section, before: before[section], after: after[section] })),
+    ...(offers ? { offers } : {}),
+  }
   if (!sections.includes('eligibility')) return base
   const priorMarkets = new Map((previous?.eligibility?.markets ?? []).map((entry) => [entry.code, entry.policyVersion]))
   const nextMarkets = new Map((next.eligibility?.markets ?? []).map((entry) => [entry.code, entry.policyVersion]))
@@ -316,7 +322,8 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
 
   async function assertCommerceRoutes(tx: Tx, next: PublishedSnapshot, validation: RuntimeContext) {
     if (!next.policies.commerce) return
-    requireCondition(readRuntime(next, validation).commerce, 'unavailable')
+    const commerce = readRuntime(next, validation).commerce
+    requireCondition(commerce && (!next.policies.commerce.offers || commerce.offers), 'unavailable')
     for (const route of next.policies.commerce.routes) {
       const evidence = validation.commerceQualifications?.find(({ id }) => id === route.qualification)
       const { rows } = await tx.execute<{ qualified: boolean; api_credential_ref: string; webhook_secret_ref: string }>(sql`
@@ -805,7 +812,7 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
           policies = rest
         }
         if (next.policies.commerce && sections.includes('commerce')) {
-          policies = { ...policies, commerce: { ...next.policies.commerce, version: randomUUID() } }
+          policies = { ...policies, commerce: versionCommercePolicy(next.policies.commerce, state.runtime.policies.commerce, randomUUID()) }
         } else if (state.runtime.policies.commerce && !sections.includes('commerce')) {
           policies = { ...policies, commerce: state.runtime.policies.commerce }
         }
