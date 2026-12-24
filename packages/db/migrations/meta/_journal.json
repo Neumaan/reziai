@@ -71,6 +71,20 @@
       "when": 1798054809218,
       "tag": "0009_policy_admission_identity_remediation",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1798093217838,
+      "tag": "0010_policy_catalog_fk_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1798093563872,
+      "tag": "0011_commerce_sellers_routes",
+      "breakpoints": true
     }
   ]
 }

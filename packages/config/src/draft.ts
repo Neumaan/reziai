@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { identityDraftValuesSchema, storedIdentityPolicySchema } from './auth-policy.ts'
 import { capabilityIds, capabilityRegistry } from './capabilities.ts'
 import type { CapabilityId, PolicySection } from './capabilities.ts'
+import { commerceDraftSchema, commercePolicySchema, commerceTransitionSchema, sameCommercePolicyContent } from './commerce-route.ts'
 import {
   canonicalMarketCode, eligibilityDraftValuesSchema, eligibilityPolicySchema, sameEligibilityMarketContent,
   sameEligibilityPolicyContent, versionEligibilityPolicy,
@@ -28,12 +29,16 @@ export const proposalSchema = z.strictObject({
     z.strictObject({ section: z.literal('privacy'), values: z.unknown() }),
     z.strictObject({ section: z.literal('eligibility'), values: z.unknown() }),
     z.strictObject({ section: z.literal('legal'), values: z.unknown() }),
+    z.strictObject({ section: z.literal('commerce'), values: z.unknown() }),
   ]))),
 })
 
-export const publishSettingsInput = z.strictObject({ requestId: z.uuid(), proposal: proposalSchema })
+export const publishSettingsInput = z.strictObject({ requestId: z.uuid(), proposal: proposalSchema,
+  commerceTransition: commerceTransitionSchema.optional(),
+})
 export const rollbackSettingsInput = z.strictObject({
   requestId: z.uuid(), reason: changeReason, expectedActivePublication: publicationReference, target: publicationReference,
+  commerceTransition: commerceTransitionSchema.optional(),
 })
 export const publishGovernanceInput = z.strictObject({
   requestId: z.uuid(), reason: changeReason, expectedActivePublication: publicationReference, policy: governancePolicyDraft,
@@ -222,6 +227,13 @@ export function draftLegalQualification(json: string) {
   return parsed.success ? parsed.data : undefined
 }
 
+export function draftCommerceQualifications(json: string) {
+  const { proposal } = parseDraft(json)
+  if (!proposal?.success) return []
+  const parsed = commerceDraftSchema.safeParse(proposal.data.changes.find(({ section }) => section === 'commerce')?.values)
+  return parsed.success ? parsed.data.routes.map(({ qualification }) => qualification) : []
+}
+
 export function validateDraft(json: string, context: DraftContext): DraftResult {
   const draft = parseDraft(json)
   if (!draft.proposal) return reject('invalid', [finding(draft.error, 'proposal')])
@@ -253,6 +265,7 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
   let privacy = current?.policies.privacy
   let eligibility = current?.policies.eligibility
   let legal = current?.policies.legal
+  let commerce = current?.policies.commerce
   const edited = new Set<PolicySection>()
   const issues: Finding[] = []
   for (const change of changes) {
@@ -335,6 +348,19 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
       }
       if (sameEligibilityPolicyContent(eligibility, parsed.data)) continue
       eligibility = parsed.data
+    } else if (change.section === 'commerce') {
+      const authored = commerceDraftSchema.safeParse(change.values)
+      if (!authored.success) {
+        issues.push(...schemaFindings(authored.error.issues, 'commerce'))
+        continue
+      }
+      const parsed = commercePolicySchema.safeParse({ ...authored.data, schemaVersion: 1, version: previewVersion, environment })
+      if (!parsed.success) {
+        issues.push(...schemaFindings(parsed.error.issues, 'commerce'))
+        continue
+      }
+      if (sameCommercePolicyContent(commerce, parsed.data)) continue
+      commerce = parsed.data
     } else {
       const authored = legalDraftValuesSchema.safeParse(change.values)
       if (!authored.success) {
@@ -445,8 +471,10 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
     ...(privacy ? { privacy } : {}),
     ...(eligibility ? { eligibility } : {}),
     ...(legal ? { legal } : {}),
+    ...(commerce ? { commerce } : {}),
   }
-  const { available, findings } = assessCapabilities(candidate, context.runtime, current?.source.kind === 'fixture')
+  const { available, findings: assessedFindings } = assessCapabilities(candidate, context.runtime, current?.source.kind === 'fixture')
+  const findings = assessedFindings.filter(({ path }) => path !== 'commerce' || edited.has('commerce'))
   if (findings.length) {
     return reject(findings.some(({ code }) => code === 'current_context_unavailable') ? 'unavailable' : 'invalid',
       findings.map(({ code, path, capability }) => finding(code, path, capability)))
@@ -455,7 +483,7 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
   const projected = projectRuntime(candidate, available)
   if (!projected) return reject('invalid', [finding('projection_invalid', 'presentation')])
   const effects: Effect[] = []
-  for (const section of ['presentation', 'identity', 'privacy', 'eligibility', 'legal'] as const) {
+  for (const section of ['presentation', 'identity', 'privacy', 'eligibility', 'legal', 'commerce'] as const) {
     if (!edited.has(section) || !projected[section]) continue
     const capabilities = capabilityIds.filter((id) => capabilityRegistry[id].policy === section &&
       (available.has(id) || (id === 'identity.restricted-enrollment' &&
@@ -511,5 +539,8 @@ export function versionDraftPolicies(
       !sameLegalPolicyContent(previous.legal, candidate.legal) ? {
         legal: versionLegalPolicy(candidate.legal, previous.legal, version, nextLegalTrackVersion),
       } : {}),
+    ...(candidate.commerce && effects.some(({ section }) => section === 'commerce') ? {
+      commerce: { ...candidate.commerce, version },
+    } : {}),
   }
 }

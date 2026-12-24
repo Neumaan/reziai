@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./commerce": "./src/commerce.ts",
     ".": "./src/client.ts",
     "./migrate": "./src/migrate.ts",
     "./identity": "./src/identity.ts",

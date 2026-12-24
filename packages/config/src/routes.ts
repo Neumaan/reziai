@@ -18,6 +18,8 @@ export const routes = Object.freeze({
   terms: '/terms',
   privacyPage: '/privacy',
   apiPublicLegal: '/api/legal',
+  apiPublicCommerce: '/api/commerce/routes',
+  apiApproveCommerce: '/api/ops/commerce/approve',
   workspaceLegal: '/app/legal',
   policy: '/api/policy',
   policyAcceptance: '/api/policy/acceptance',

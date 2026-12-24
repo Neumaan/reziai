@@ -457,7 +457,7 @@ export function createEligibilityStore(db: Database, deployment: LocalEligibilit
           and not exists (
             select from pg_roles
             where rolname in ('resume_governance_runtime', 'resume_governance_bootstrap',
-              'resume_identity_runtime', 'resume_privacy_runtime')
+              'resume_identity_runtime', 'resume_privacy_runtime', 'resume_commerce_runtime')
               and pg_has_role(current_user, oid, 'MEMBER')
           )
           and exists (select from pg_roles where rolname = 'resume_eligibility_runtime' and not rolcanlogin)
@@ -485,7 +485,23 @@ export function createEligibilityStore(db: Database, deployment: LocalEligibilit
             'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
           and not has_table_privilege(current_user, 'public.outbox_events',
             'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+          and has_schema_privilege(current_user, 'eligibility_access', 'USAGE')
           and not has_schema_privilege(current_user, 'eligibility_access', 'CREATE')
+          and has_function_privilege(
+            current_user,
+            'eligibility_access.scope_eligibility_account(public.governance_environment, text, text, boolean, boolean)',
+            'EXECUTE'
+          )
+          and has_function_privilege(
+            current_user,
+            'eligibility_access.active_eligibility_snapshot(public.governance_environment, text)',
+            'EXECUTE'
+          )
+          and has_function_privilege(
+            current_user,
+            'eligibility_access.append_eligibility(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, text, text, uuid, text)',
+            'EXECUTE'
+          )
           as restricted
       `)
       if (!rows[0]?.restricted) throw new Error('Eligibility database role unavailable or overprivileged')

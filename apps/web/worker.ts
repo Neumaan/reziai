@@ -2,6 +2,7 @@ import {
   clerkAuthContentSecurityPolicy,
   readBrowserAuthDeployment,
   readPresentationSourceDeployment,
+  readPresentationSourceTimeoutMs,
   readSiteDeployment,
 } from '@resume-studio/config/deployment'
 import {
@@ -9,6 +10,7 @@ import {
   createPresentationCache,
   fetchLegalProjectionSnapshot,
   fetchPresentationSnapshot,
+  publicLegalProjection,
 } from '@resume-studio/config/projection'
 import { authPresentation } from '@resume-studio/config/auth-presentation'
 import { isAuthShellPath, isWorkspacePath, routes } from '@resume-studio/config/routes'
@@ -63,6 +65,7 @@ export function createWorkspaceWorker(transport: typeof fetch = fetch) {
       let site: ReturnType<typeof readSiteDeployment>
       let deployment: ReturnType<typeof readBrowserAuthDeployment>
       let presentationSource: ReturnType<typeof readPresentationSourceDeployment>
+      let presentationTimeoutMs: number
       try {
         site = readSiteDeployment(env)
         if (url.origin !== site.origin || !isWorkspacePath(url.pathname)) {
@@ -70,6 +73,7 @@ export function createWorkspaceWorker(transport: typeof fetch = fetch) {
         }
         deployment = readBrowserAuthDeployment(env)
         presentationSource = readPresentationSourceDeployment(env)
+        presentationTimeoutMs = presentationSource?.timeoutMs ?? readPresentationSourceTimeoutMs(env)
       } catch {
         return privateResponse('Workspace unavailable', 503)
       }
@@ -87,7 +91,7 @@ export function createWorkspaceWorker(transport: typeof fetch = fetch) {
           const snapshot = await fetchPresentationSnapshot(
             apiOrigin,
             site.environment,
-            presentationSource?.timeoutMs ?? 400,
+            presentationTimeoutMs,
             fetcher,
             routes.apiPresentation,
           )
@@ -102,6 +106,7 @@ export function createWorkspaceWorker(transport: typeof fetch = fetch) {
       if (url.pathname === routes.workspaceLegal) {
         const apiOrigin = presentationSource?.apiOrigin ?? (env.API ? 'http://api.internal' : undefined)
         const legalCache = legalCacheFor(site.environment, apiOrigin ?? 'seed')
+        let projection = publicLegalProjection(legalCache.read().publicationVersion)
         if (apiOrigin) {
           const fetcher: typeof fetch = env.API
             ? (input, init) => env.API!.fetch(new Request(input, init))
@@ -109,14 +114,19 @@ export function createWorkspaceWorker(transport: typeof fetch = fetch) {
           const snapshot = await fetchLegalProjectionSnapshot(
             apiOrigin,
             site.environment,
-            presentationSource?.timeoutMs ?? 400,
+            presentationTimeoutMs,
             fetcher,
             routes.apiPublicLegal,
           )
-          if (snapshot) legalCache.admit(snapshot)
+          if (snapshot) {
+            const admission = legalCache.admit(snapshot)
+            if (admission.status === 'admitted' || admission.status === 'duplicate') {
+              projection = admission.current
+            }
+          }
         }
         return privateResponse(
-          request.method === 'HEAD' ? null : JSON.stringify(legalCache.safeFallback()),
+          request.method === 'HEAD' ? null : JSON.stringify(projection),
           200,
           new Headers({ 'content-type': 'application/json' }),
         )

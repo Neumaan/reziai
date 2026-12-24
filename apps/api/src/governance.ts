@@ -50,7 +50,7 @@ export function registerGovernanceRoutes(app: FastifyInstance, auth: AuthDepende
   app.get(history['~orpc'].route.path!, { exposeHeadRoute: false }, wrap(async (_request, reply, actor) =>
     reply.send(governanceAudit.parse(await auditProjection(governance, actor)))))
   if (governance.readPublishedRuntime) {
-    const { publish, rollback, settingsHistory: publicationHistory, publishGovernance } = governanceContract
+    const { publish, rollback, settingsHistory: publicationHistory, publishGovernance, approveCommerce } = governanceContract
     app.post(publish['~orpc'].route.path!, post, wrap(async (request, reply, actor) =>
       reply.send(operatorReceipt.parse(await governance.publishSettings(actor, request.body)))))
     app.post(rollback['~orpc'].route.path!, post, wrap(async (request, reply, actor) =>
@@ -59,6 +59,8 @@ export function registerGovernanceRoutes(app: FastifyInstance, auth: AuthDepende
       reply.send(settingsHistory.parse(await governance.publicationHistory(actor, request.body)))))
     app.post(publishGovernance['~orpc'].route.path!, post, wrap(async (request, reply, actor) =>
       reply.send(operatorReceipt.parse(await governance.publishGovernance(actor, request.body)))))
+    app.post(approveCommerce['~orpc'].route.path!, post, wrap(async (request, reply, actor) =>
+      reply.send(operatorReceipt.parse(await governance.approveCommerce(actor, request.body)))))
   }
 }
 

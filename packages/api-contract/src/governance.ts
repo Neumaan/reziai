@@ -1,5 +1,6 @@
 import { oc } from '@orpc/contract'
 import { z } from 'zod'
+import { commerceApprovalInput } from '@resume-studio/config/commerce-route'
 import { grantInput, revokeInput, transferInput } from '@resume-studio/config/governance'
 import {
   draftValidationResultSchema, proposalSchema, publicationDiff, publishGovernanceInput, publishSettingsInput,
@@ -45,5 +46,6 @@ export const governanceContract = {
   rollback: oc.route({ method: 'POST', path: `${prefix}/settings/rollback` }).input(rollbackSettingsInput).output(operatorReceipt),
   settingsHistory: oc.route({ method: 'POST', path: `${prefix}/settings/history` }).input(settingsHistoryInput).output(settingsHistory),
   publishGovernance: oc.route({ method: 'POST', path: `${prefix}/access/policy` }).input(publishGovernanceInput).output(operatorReceipt),
+  approveCommerce: oc.route({ method: 'POST', path: routes.apiApproveCommerce }).input(commerceApprovalInput).output(operatorReceipt),
 }
 export const governanceStatus = z.enum(['invalid_request', 'access_denied', 'not_found', 'conflict', 'unavailable'])

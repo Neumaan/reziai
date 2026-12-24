@@ -1,10 +1,13 @@
-import { eq } from 'drizzle-orm'
+import { eq, sql } from 'drizzle-orm'
 import {
   createLegalProjectionCache, createPresentationCache, legalProjectionSnapshot, projectionSnapshot, publicLegalProjection,
+  seedLegalProjectionSnapshot,
 } from '@resume-studio/config/projection'
+import type { LegalProjectionSnapshot } from '@resume-studio/config/projection'
 import { assessLegalRead } from '@resume-studio/config/runtime'
 import type { RuntimeContext } from '@resume-studio/config/runtime'
 import type { connectDatabase } from './client.ts'
+import type { IdentityTransaction } from './identity.ts'
 import { OutboxHandlerError } from './outbox.ts'
 import type { OutboxEvent } from './outbox.ts'
 import { createPublicationStore } from './publication.ts'
@@ -24,37 +27,41 @@ export function createPublicationPresentationRefresh(db: Database, deployment: P
   const cache = createPresentationCache(deployment.environment)
   const legalCache = createLegalProjectionCache(deployment.environment)
 
-  async function resolveLegalSnapshot(snapshot: PublishedSnapshot) {
+  async function evaluateLegalSnapshot(
+    snapshot: PublishedSnapshot,
+    tx: IdentityTransaction,
+  ): Promise<LegalProjectionSnapshot> {
     const pubVersion = snapshot.source.publication.version
     if (!snapshot.policies.legal) {
       return legalProjectionSnapshot(deployment.environment, publicLegalProjection(pubVersion, undefined))
     }
-    try {
-      const ctx = await db.transaction(
-        (tx) => store.context(tx, snapshot.policies.identity?.qualification, snapshot.policies.legal?.qualification),
-        { isolationLevel: 'repeatable read' },
-      )
-      const assessed = assessLegalRead(snapshot, ctx)
-      return legalProjectionSnapshot(
-        deployment.environment,
-        publicLegalProjection(pubVersion, assessed.status === 'available' ? assessed.policy : undefined),
-      )
-    } catch {
-      return legalProjectionSnapshot(deployment.environment, publicLegalProjection(pubVersion, undefined))
-    }
+    const ctx = await store.context(tx, snapshot.policies.identity?.qualification, snapshot.policies.legal.qualification)
+    const { rows } = await tx.execute<{ now_ms: string }>(sql`
+      select floor(extract(epoch from clock_timestamp()) * 1000)::bigint::text as now_ms
+    `)
+    const nowMs = rows[0]?.now_ms ? Number(rows[0].now_ms) : NaN
+    if (!Number.isFinite(nowMs) || nowMs < 0) throw new OutboxHandlerError('publication_unavailable')
+    const assessed = assessLegalRead(snapshot, { ...ctx, nowMs })
+    return legalProjectionSnapshot(
+      deployment.environment,
+      publicLegalProjection(pubVersion, assessed.status === 'available' ? assessed.policy : undefined),
+    )
   }
 
   async function refresh(event: Pick<OutboxEvent, 'environment' | 'eventKind' | 'aggregateId'>) {
     if (event.environment !== deployment.environment || event.eventKind !== 'configuration.published') {
       throw new OutboxHandlerError('publication_unavailable')
     }
-    let snapshot: Awaited<ReturnType<typeof store.byId>>
+    let snapshot: PublishedSnapshot
+    let legalCandidate: LegalProjectionSnapshot
     try {
-      snapshot = await store.byId(event.aggregateId)
+      const published = await store.byId(event.aggregateId)
+      if (!published) throw new OutboxHandlerError('publication_unavailable')
+      snapshot = published
+      legalCandidate = await db.transaction((tx) => evaluateLegalSnapshot(published, tx), { isolationLevel: 'repeatable read' })
     } catch {
       throw new OutboxHandlerError('publication_unavailable')
     }
-    if (!snapshot) throw new OutboxHandlerError('publication_unavailable')
     let candidate: ReturnType<typeof projectionSnapshot>
     try {
       candidate = projectionSnapshot(deployment.environment, snapshot.source.publication.version,
@@ -67,7 +74,6 @@ export function createPublicationPresentationRefresh(db: Database, deployment: P
         admission.status === 'conflict') {
       throw new OutboxHandlerError('publication_unavailable')
     }
-    const legalCandidate = await resolveLegalSnapshot(snapshot)
     const legalAdmission = legalCache.admit(legalCandidate)
     if (legalAdmission.status === 'environment_mismatch' || legalAdmission.status === 'scope_mismatch' ||
         legalAdmission.status === 'conflict') {
@@ -87,12 +93,50 @@ export function createPublicationPresentationRefresh(db: Database, deployment: P
       const candidate = projectionSnapshot(deployment.environment, snapshot.source.publication.version,
         snapshot.policies.presentation)
       cache.admit(candidate)
-      legalCache.admit(await resolveLegalSnapshot(snapshot))
+      // Do not admit a fallback 'unavailable' into legalCache if the qualification read throws transiently.
+      try {
+        legalCache.admit(await db.transaction((tx) => evaluateLegalSnapshot(snapshot, tx), { isolationLevel: 'repeatable read' }))
+      } catch {
+        // Leave legalCache at prior version so subsequent outbox delivery can admit cleanly without conflict.
+      }
       return snapshot
     } catch {
       return undefined
     }
   }
 
-  return { store, cache, legalCache, refresh, hydrate }
+  function unavailableLegalAt(publicationVersion: number): LegalProjectionSnapshot {
+    return legalProjectionSnapshot(
+      deployment.environment,
+      publicLegalProjection(publicationVersion, undefined),
+    )
+  }
+
+  async function readLiveLegalSnapshot(): Promise<LegalProjectionSnapshot> {
+    try {
+      const snapshot = await db.transaction(async (tx) => {
+        const [active] = await tx.select({ publicationId: activeConfigPublications.publicationId })
+          .from(activeConfigPublications)
+          .where(eq(activeConfigPublications.environment, deployment.environment))
+        if (!active) {
+          return seedLegalProjectionSnapshot(deployment.environment)
+        }
+        return evaluateLegalSnapshot(await store.current(tx, true), tx)
+      }, { isolationLevel: 'repeatable read' })
+      const cached = legalCache.read()
+      if (snapshot.publicationVersion < cached.publicationVersion) {
+        return unavailableLegalAt(cached.publicationVersion)
+      }
+      const admission = legalCache.admit(snapshot)
+      if (admission.status === 'environment_mismatch' || admission.status === 'scope_mismatch' ||
+          admission.status === 'conflict') {
+        return unavailableLegalAt(Math.max(cached.publicationVersion, snapshot.publicationVersion))
+      }
+      return legalCache.read()
+    } catch {
+      return unavailableLegalAt(legalCache.read().publicationVersion)
+    }
+  }
+
+  return { store, cache, legalCache, refresh, hydrate, readLiveLegalSnapshot }
 }

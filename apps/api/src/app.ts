@@ -16,12 +16,14 @@ import { registerEligibilityRoutes } from './eligibility.ts'
 import type { EligibilityStoreApi } from './eligibility.ts'
 import { registerPolicyRoutes } from './policy.ts'
 import type { PolicyStoreApi } from './policy.ts'
+import type { createCommerceStore } from '@resume-studio/db/commerce'
 
 export type ApiCompositionOptions = {
   publishedRuntime?: PublishedRuntimeReader
   readPresentationSnapshot?: () => ProjectionSnapshot | undefined
-  readLegalSnapshot?: () => LegalProjectionSnapshot | undefined
+  readLegalSnapshot?: () => LegalProjectionSnapshot | Promise<LegalProjectionSnapshot | undefined> | undefined
   policy?: Pick<PolicyStoreApi, 'environment' | 'issuer' | 'checkReadiness' | 'read' | 'accept'>
+  commerce?: Pick<ReturnType<typeof createCommerceStore>, 'readPublicRoutes'>
 }
 
 export function createApi(bindings: unknown, checkReadiness: () => Promise<void>, auth?: AuthDependencies,
@@ -92,11 +94,20 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
   if (options?.readLegalSnapshot) {
     app.get(routes.apiPublicLegal, async (_request, reply) => {
       reply.header('cache-control', 'no-store')
-      const snapshot = options.readLegalSnapshot!()
+      const snapshot = await options.readLegalSnapshot!()
       const projection = safeLegalProjection(snapshot, deployment.environment)
       return reply.send(legalProjectionSnapshot(deployment.environment, projection))
     })
   }
+
+  app.get(routes.apiPublicCommerce, async (_request, reply) => {
+    reply.header('cache-control', 'no-store')
+    try {
+      return await options?.commerce?.readPublicRoutes() ?? { status: 'unavailable' }
+    } catch {
+      return { status: 'unavailable' }
+    }
+  })
 
   if (auth) {
     app.register(async (identityApi) => {

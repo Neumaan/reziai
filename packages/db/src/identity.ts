@@ -113,7 +113,7 @@ export function createIdentityStore(db: Database) {
         select pg_has_role(current_user, 'resume_identity_runtime', 'USAGE')
           and not exists (
             select from pg_roles
-            where (rolsuper or rolbypassrls or rolcreaterole or rolcreatedb or rolreplication)
+            where (rolsuper or rolbypassrls or rolcreaterole or rolcreatedb or rolreplication or rolname = 'resume_commerce_runtime')
             and pg_has_role(current_user, oid, 'MEMBER')
           )
           and exists (select from pg_roles where rolname = 'resume_identity_runtime' and not rolcanlogin)

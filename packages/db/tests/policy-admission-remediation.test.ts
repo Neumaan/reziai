@@ -121,7 +121,7 @@ function buildGovernancePolicy() {
   }
 }
 
-test('RS-004 P1 remediation reproduces 0008 missing-qualification bypass and enforces affirmative identity qualification across SQL, store and API barriers', async (t) => {
+test('RS-004 P1 remediation enforces affirmative identity qualification across the migration, SQL, store and API barriers', async (t) => {
   await migrateDatabase(settings)
   const setup = connectDatabase(settings)
   const suffix = randomUUID().replaceAll('-', '').slice(0, 12)
@@ -223,7 +223,7 @@ test('RS-004 P1 remediation reproduces 0008 missing-qualification bypass and enf
     }
   })
 
-  await t.test('reproduces 0008 SQL NULL missing-qualification bypass and verifies 0008 -> 0009 upgrade closes it fail-closed', async () => {
+  await t.test('upgrades a populated 0008 database and rejects missing qualification after migration', async () => {
     const postgresAdmin = adminConnection('postgres')
     try {
       await postgresAdmin.db.execute(sql`create database ${sql.identifier(reproDbName)}`)
@@ -311,7 +311,7 @@ test('RS-004 P1 remediation reproduces 0008 missing-qualification bypass and enf
         deploymentId,
         expectedActivePublication: null,
         requestId: randomUUID(),
-        reason: 'Repro 0008 missing qualification defect',
+        reason: 'Prepare populated policy migration fixture',
         ownerId: ownerAcct!.id,
         runtime: {
           ...baseFixture,
@@ -380,27 +380,9 @@ test('RS-004 P1 remediation reproduces 0008 missing-qualification bypass and enf
         ...context(),
       }
 
-      // Remove current identity-verification qualification row to reproduce 0008 defect
+      // Preserve a missing qualification in the populated upgrade fixture.
       await reproAdmin.db.execute(sql`delete from identity_qualifications
         where environment = 'test' and deployment_id = ${deploymentId} and id = ${baseFixture.policies.identity.qualification}`)
-
-      // On 0008, direct SQL is_identity_qualified(test, snapshot, NULL, 1000) returned SQL NULL (not false) and admitted purchase!
-      const { rows: preFixQualRows } = await reproAdmin.db.execute<{ res: boolean | null }>(sql`
-        select policy_access.is_identity_qualified(
-          'test'::public.governance_environment,
-          (select policy_access.active_legal_snapshot('test', ${deploymentId})->'snapshot'),
-          NULL::jsonb,
-          1000::bigint
-        ) as res
-      `)
-      assert.equal(preFixQualRows[0]?.res, null)
-
-      const { rows: preFixAdmitRows } = await reproPol.db.execute<{ outcome: string }>(sql`
-        select outcome from policy_access.verify_purchase_admission(
-          'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer}, ${candSub}, ${syntheticMarketA}, 'offer-pass-30d'
-        )
-      `)
-      assert.equal(preFixAdmitRows[0]?.outcome, 'admitted')
 
       // Close role pools before applying forward migration 0009 and replaying idempotently
       await reproPol.close()

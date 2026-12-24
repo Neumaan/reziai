@@ -1,6 +1,6 @@
 import { routes } from './routes.ts'
 
-export const settingsSections = ['identity', 'presentation', 'privacy', 'eligibility', 'legal'] as const
+export const settingsSections = ['identity', 'presentation', 'privacy', 'eligibility', 'legal', 'commerce'] as const
 export type PolicySection = typeof settingsSections[number]
 
 export const capabilityRegistry = {
@@ -33,6 +33,11 @@ export const capabilityRegistry = {
     owner: 'RS-004', policy: 'legal', scope: 'server', dependencies: ['identity.session'],
     entryPoints: [routes.terms, routes.privacyPage, routes.policy, routes.policyAcceptance],
     deployment: 'legal-policy-acceptance', qualification: 'legal-policy-acceptance',
+  },
+  'commerce.seller-routes': {
+    owner: 'RS-005', policy: 'commerce', scope: 'server',
+    dependencies: ['identity.session', 'eligibility.adult-market', 'policy.acceptance'],
+    entryPoints: [routes.apiPublicCommerce], deployment: 'commerce-routes', qualification: 'commerce-seller-route',
   },
 } as const satisfies Record<string, {
   owner: string

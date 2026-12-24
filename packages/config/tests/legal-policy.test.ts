@@ -402,5 +402,19 @@ test('RS-004 3.2.1 isolates legal policy failures from core runtime and validate
   assert.equal(cache.admit(seedLegalProjectionSnapshot('test')).status, 'stale')
   // Duplicate exact publicationVersion returns duplicate, conflicting same publicationVersion returns conflict
   assert.equal(cache.admit(legalProjectionSnapshot('test', pub1)).status, 'duplicate')
-  assert.equal(cache.admit(legalProjectionSnapshot('test', publicLegalProjection(2))).status, 'conflict')
+  // Same-version unavailable transitions reflect expiry/revocation and transient lookup recovery
+  const unavailable2 = legalProjectionSnapshot('test', publicLegalProjection(2, undefined))
+  assert.equal(cache.admit(unavailable2).status, 'admitted')
+  assert.equal(cache.projection().status, 'unavailable')
+  assert.equal(cache.admit(legalProjectionSnapshot('test', pub1)).status, 'admitted')
+  assert.equal(cache.projection().status, 'available')
+  assert.equal(cache.admit(unavailable2).status, 'admitted')
+
+  // Differing available content for an already-seen publication or policy version still conflicts
+  const v1Changed = legalPolicyFixture('test', { noticeText: 'Changed same-version legal notice.' })
+  assert.equal(cache.admit(legalProjectionSnapshot('test', publicLegalProjection(2, v1Changed))).status, 'conflict')
+  assert.equal(cache.admit(legalProjectionSnapshot('test', publicLegalProjection(3, v1Changed))).status, 'conflict')
+  assert.equal(cache.admit(unavailable2).status, 'duplicate')
+  assert.equal(cache.admit(legalProjectionSnapshot('test', publicLegalProjection(4, v1))).status, 'admitted')
+  assert.equal(cache.admit(unavailable2).status, 'stale')
 })

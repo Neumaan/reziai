@@ -472,7 +472,7 @@ export function createPolicyStore(db: Database, deployment: LocalPolicy) {
           and not exists (
             select from pg_roles
             where rolname in ('resume_governance_runtime', 'resume_governance_bootstrap',
-              'resume_identity_runtime', 'resume_privacy_runtime', 'resume_eligibility_runtime')
+              'resume_identity_runtime', 'resume_privacy_runtime', 'resume_eligibility_runtime', 'resume_commerce_runtime')
               and pg_has_role(current_user, oid, 'MEMBER')
           )
           and exists (select from pg_roles where rolname = 'resume_policy_runtime' and not rolcanlogin)
@@ -507,7 +507,28 @@ export function createPolicyStore(db: Database, deployment: LocalPolicy) {
             'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
           and not has_table_privilege(current_user, 'public.outbox_events',
             'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+          and has_schema_privilege(current_user, 'policy_access', 'USAGE')
           and not has_schema_privilege(current_user, 'policy_access', 'CREATE')
+          and has_function_privilege(
+            current_user,
+            'policy_access.scope_policy_account(public.governance_environment, text, text, boolean, boolean)',
+            'EXECUTE'
+          )
+          and has_function_privilege(
+            current_user,
+            'policy_access.active_legal_snapshot(public.governance_environment, text)',
+            'EXECUTE'
+          )
+          and has_function_privilege(
+            current_user,
+            'policy_access.append_acceptance(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, text, text, text, uuid, text)',
+            'EXECUTE'
+          )
+          and has_function_privilege(
+            current_user,
+            'policy_access.verify_purchase_admission(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text)',
+            'EXECUTE'
+          )
           as restricted
       `)
       if (!rows[0]?.restricted) throw new Error('Policy database role unavailable or overprivileged')

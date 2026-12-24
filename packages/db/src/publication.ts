@@ -1,4 +1,5 @@
 import { and, desc, eq, isNull, sql } from 'drizzle-orm'
+import { localCommerceRouteQualification } from '@resume-studio/config/commerce-route'
 import {
   decodeRuntime, decodeRuntimeForRead, localEligibilityQualification, localIdentityQualification, localLegalQualification,
   localPrivacyQualification, privacyQualificationId, readRuntime,
@@ -80,6 +81,7 @@ export function createPublicationStore(db: Database, { environment, deploymentId
     const privacyQualifications = []
     const eligibilityQualifications = []
     const legalQualifications = []
+    const commerceQualifications = []
     for (const id of ids) {
       const { rows } = await tx.execute<{ evidence: unknown }>(sql`
         select governance_access.lock_identity_qualification(${environment}, ${deploymentId}, ${id}) as evidence
@@ -105,6 +107,10 @@ export function createPublicationStore(db: Database, { environment, deploymentId
         const parsed = localIdentityQualification.safeParse(evidence)
         if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
         qualifications.push(parsed.data)
+      } else if (kind === 'commerce-seller-route') {
+        const parsed = localCommerceRouteQualification.safeParse(evidence)
+        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
+        commerceQualifications.push(parsed.data)
       }
     }
     return {
@@ -113,6 +119,7 @@ export function createPublicationStore(db: Database, { environment, deploymentId
       privacyQualifications,
       eligibilityQualifications,
       legalQualifications,
+      commerceQualifications,
       nowMs: undefined,
     }
   }
@@ -132,6 +139,7 @@ export function createPublicationStore(db: Database, { environment, deploymentId
         return readRuntime(snapshot, await context(tx, snapshot.policies.identity?.qualification,
           snapshot.policies.privacy ? privacyQualificationId : undefined,
           snapshot.policies.legal?.qualification,
+          ...(snapshot.policies.commerce?.routes.map(({ qualification }) => qualification) ?? []),
           ...(snapshot.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? [])))
       }, { isolationLevel: 'repeatable read' })
     },

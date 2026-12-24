@@ -4,9 +4,11 @@ import {
   readServerDatabaseDeployments,
 } from '@resume-studio/config/deployment'
 import { readIdentityPolicy } from '@resume-studio/config/auth-policy'
+import { readCommerceCredentials } from '@resume-studio/config/commerce-deployment'
 import { seedLegalProjectionSnapshot, seedProjectionSnapshot } from '@resume-studio/config/projection'
 import { readRuntime, verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { connectDatabase } from '@resume-studio/db'
+import { createCommerceStore } from '@resume-studio/db/commerce'
 import { createEligibilityStore } from '@resume-studio/db/eligibility'
 import { createPublicationGovernance } from '@resume-studio/db/governance'
 import { createIdentityStore } from '@resume-studio/db/identity'
@@ -33,10 +35,11 @@ export type ServerStartOptions = {
 export async function createConfiguredApiServer(bindings: unknown, options: ServerStartOptions = {}) {
   const databases = readServerDatabaseDeployments(bindings)
   const identityDeployment = readServerAuthDeployment(bindings)
-  const hasCapabilityDb = Boolean(databases.governance || databases.privacy || databases.eligibility || databases.policy)
+  const hasCapabilityDb = Boolean(databases.governance || databases.privacy || databases.eligibility || databases.policy || databases.commerce)
   if (hasCapabilityDb && !identityDeployment) {
     throw new DeploymentConfigError(['AUTH_MODE'])
   }
+  const commerceCredentials = databases.commerce ? readCommerceCredentials(bindings) : undefined
 
   const pools: ReturnType<typeof connectDatabase>[] = []
   const identityPool = connectDatabase(databases.identity)
@@ -49,6 +52,8 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
   if (eligibilityPool) pools.push(eligibilityPool)
   const policyPool = databases.policy ? connectDatabase(databases.policy) : undefined
   if (policyPool) pools.push(policyPool)
+  const commercePool = databases.commerce ? connectDatabase(databases.commerce) : undefined
+  if (commercePool) pools.push(commercePool)
 
   let outboxTimer: ReturnType<typeof setInterval> | undefined
   let inFlightDrain: Promise<void> | undefined
@@ -71,9 +76,12 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
     let privacy: ReturnType<typeof createPrivacyStore> | undefined
     let eligibility: ReturnType<typeof createEligibilityStore> | undefined
     let policyStore: ReturnType<typeof createPolicyStore> | undefined
+    let commerce: ReturnType<typeof createCommerceStore> | undefined
     let publishedRuntime: PublishedRuntimeReader | undefined
     let readPresentationSnapshot: (() => ReturnType<typeof seedProjectionSnapshot>) | undefined
-    let readLegalSnapshot: (() => ReturnType<typeof seedLegalProjectionSnapshot>) | undefined
+    let readLegalSnapshot:
+      | (() => ReturnType<typeof seedLegalProjectionSnapshot> | Promise<ReturnType<typeof seedLegalProjectionSnapshot>>)
+      | undefined
     let drainOutbox: (() => Promise<void>) | undefined
 
     if (identityDeployment) {
@@ -88,7 +96,11 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
           environment: env as 'development' | 'test',
           issuer: identityDeployment.issuer,
           deploymentId: databases.deploymentId!,
-          runtimeContext,
+          runtimeContext: commercePool ? {
+            ...runtimeContext,
+            supportedCapabilities: [...runtimeContext.supportedCapabilities, 'commerce.seller-routes' as const],
+          } : runtimeContext,
+          commerceCredentials,
         }
         const governanceStore = createPublicationGovernance(governancePool.db, publicationConfig)
         readinessChecks.push(governanceStore.checkReadiness)
@@ -128,7 +140,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
           await inFlightDrain
         }
         readPresentationSnapshot = () => presentation.cache.read()
-        readLegalSnapshot = () => presentation.legalCache.read()
+        readLegalSnapshot = () => presentation.readLiveLegalSnapshot()
         publishedRuntime = governanceStore.readPublishedRuntime
 
         if (privacyPool) {
@@ -142,6 +154,10 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
         if (policyPool) {
           policyStore = createPolicyStore(policyPool.db, publicationConfig)
           readinessChecks.push(policyStore.checkReadiness)
+        }
+        if (commercePool && commerceCredentials) {
+          commerce = createCommerceStore(commercePool.db, publicationConfig, commerceCredentials)
+          readinessChecks.push(commerce.checkReadiness)
         }
 
         await Promise.all(readinessChecks.map((check) => check()))
@@ -196,7 +212,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
       governance,
       privacy,
       eligibility,
-      { publishedRuntime, readPresentationSnapshot, readLegalSnapshot, policy: policyStore },
+      { publishedRuntime, readPresentationSnapshot, readLegalSnapshot, policy: policyStore, commerce },
     )
     app.addHook('onClose', async () => {
       await closeAll()

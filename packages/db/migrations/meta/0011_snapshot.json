@@ -1,0 +1,3643 @@
+{
+  "id": "64af4b5c-c50c-4553-8551-0ca0992767ab",
+  "prevId": "2d64c725-028d-482c-95d8-0e2ecf9c689b",
+  "version": "7",
+  "dialect": "postgresql",
+  "tables": {
+    "public.accounts": {
+      "name": "accounts",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "state": {
+          "name": "state",
+          "type": "account_state",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'active'"
+        },
+        "market": {
+          "name": "market",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "adult_attested_at": {
+          "name": "adult_attested_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "accounts_pending_deletion_idx": {
+          "name": "accounts_pending_deletion_idx",
+          "columns": [
+            {
+              "expression": "updated_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"accounts\".\"state\" = 'deletion_pending'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "accounts_deletion_state_check": {
+          "name": "accounts_deletion_state_check",
+          "value": "\n    (\"accounts\".\"deleted_at\" is null or \"accounts\".\"state\" in ('deletion_pending', 'erased')) and\n    (\"accounts\".\"state\" <> 'erased' or \"accounts\".\"deleted_at\" is not null)\n  "
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.active_config_publications": {
+      "name": "active_config_publications",
+      "schema": "",
+      "columns": {
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "publication_id": {
+          "name": "publication_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "active_publication": {
+          "name": "active_publication",
+          "tableFrom": "active_config_publications",
+          "tableTo": "config_publications",
+          "columnsFrom": [
+            "environment",
+            "publication_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.auth_identities": {
+      "name": "auth_identities",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "account_id": {
+          "name": "account_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "provider": {
+          "name": "provider",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "issuer": {
+          "name": "issuer",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject": {
+          "name": "subject",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "revoked_at": {
+          "name": "revoked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "auth_identities_account_idx": {
+          "name": "auth_identities_account_idx",
+          "columns": [
+            {
+              "expression": "account_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "auth_identities_account_id_accounts_id_fk": {
+          "name": "auth_identities_account_id_accounts_id_fk",
+          "tableFrom": "auth_identities",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "account_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "auth_identities_provider_issuer_subject_key": {
+          "name": "auth_identities_provider_issuer_subject_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "provider",
+            "issuer",
+            "subject"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.config_bootstrap_approvals": {
+      "name": "config_bootstrap_approvals",
+      "schema": "",
+      "columns": {
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "deployment_id": {
+          "name": "deployment_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "request_id": {
+          "name": "request_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "reference": {
+          "name": "reference",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "approver_id": {
+          "name": "approver_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "executor": {
+          "name": "executor",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "revoked_at": {
+          "name": "revoked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "plan": {
+          "name": "plan",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "consumed_audit_id": {
+          "name": "consumed_audit_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "config_bootstrap_approvals_approver_id_accounts_id_fk": {
+          "name": "config_bootstrap_approvals_approver_id_accounts_id_fk",
+          "tableFrom": "config_bootstrap_approvals",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "approver_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "bootstrap_approval_consumption": {
+          "name": "bootstrap_approval_consumption",
+          "tableFrom": "config_bootstrap_approvals",
+          "tableTo": "operator_actions",
+          "columnsFrom": [
+            "environment",
+            "consumed_audit_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "config_bootstrap_approvals_environment_deployment_id_request_id_pk": {
+          "name": "config_bootstrap_approvals_environment_deployment_id_request_id_pk",
+          "columns": [
+            "environment",
+            "deployment_id",
+            "request_id"
+          ]
+        }
+      },
+      "uniqueConstraints": {
+        "config_bootstrap_approvals_consumed_audit_id_unique": {
+          "name": "config_bootstrap_approvals_consumed_audit_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "consumed_audit_id"
+          ]
+        },
+        "bootstrap_approval_reference": {
+          "name": "bootstrap_approval_reference",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "deployment_id",
+            "reference"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "bootstrap_approval_local_only": {
+          "name": "bootstrap_approval_local_only",
+          "value": "\"config_bootstrap_approvals\".\"environment\" in ('test', 'development')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.catalog_versions": {
+      "name": "catalog_versions",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "version": {
+          "name": "version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_by": {
+          "name": "created_by",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "catalog_versions_created_by_accounts_id_fk": {
+          "name": "catalog_versions_created_by_accounts_id_fk",
+          "tableFrom": "catalog_versions",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "created_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "catalog_version_per_environment": {
+          "name": "catalog_version_per_environment",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "version"
+          ]
+        },
+        "catalog_id_per_environment": {
+          "name": "catalog_id_per_environment",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "catalog_positive_version": {
+          "name": "catalog_positive_version",
+          "value": "\"catalog_versions\".\"version\" > 0"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.config_publications": {
+      "name": "config_publications",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "version": {
+          "name": "version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "settings_id": {
+          "name": "settings_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "catalog_id": {
+          "name": "catalog_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "prior_id": {
+          "name": "prior_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "audit_id": {
+          "name": "audit_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "publication_settings": {
+          "name": "publication_settings",
+          "tableFrom": "config_publications",
+          "tableTo": "settings_versions",
+          "columnsFrom": [
+            "environment",
+            "settings_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "publication_catalog": {
+          "name": "publication_catalog",
+          "tableFrom": "config_publications",
+          "tableTo": "catalog_versions",
+          "columnsFrom": [
+            "environment",
+            "catalog_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "publication_prior": {
+          "name": "publication_prior",
+          "tableFrom": "config_publications",
+          "tableTo": "config_publications",
+          "columnsFrom": [
+            "environment",
+            "prior_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "publication_audit": {
+          "name": "publication_audit",
+          "tableFrom": "config_publications",
+          "tableTo": "operator_actions",
+          "columnsFrom": [
+            "environment",
+            "audit_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "config_publications_audit_id_unique": {
+          "name": "config_publications_audit_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "audit_id"
+          ]
+        },
+        "publication_version_per_environment": {
+          "name": "publication_version_per_environment",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "version"
+          ]
+        },
+        "publication_id_per_environment": {
+          "name": "publication_id_per_environment",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "publication_prior_required": {
+          "name": "publication_prior_required",
+          "value": "\"config_publications\".\"version\" > 0 and (\"config_publications\".\"version\" = 1) = (\"config_publications\".\"prior_id\" is null)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.consent_events": {
+      "name": "consent_events",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "account_id": {
+          "name": "account_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "purpose": {
+          "name": "purpose",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "decision": {
+          "name": "decision",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "policy_version": {
+          "name": "policy_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "request_id": {
+          "name": "request_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "request_digest": {
+          "name": "request_digest",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "account_revision": {
+          "name": "account_revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "prior_event_id": {
+          "name": "prior_event_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "occurred_at": {
+          "name": "occurred_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "consent_events_prior_idx": {
+          "name": "consent_events_prior_idx",
+          "columns": [
+            {
+              "expression": "account_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "purpose",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "prior_event_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "consent_events_account_fk": {
+          "name": "consent_events_account_fk",
+          "tableFrom": "consent_events",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "account_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "consent_events_prior_fk": {
+          "name": "consent_events_prior_fk",
+          "tableFrom": "consent_events",
+          "tableTo": "consent_events",
+          "columnsFrom": [
+            "account_id",
+            "purpose",
+            "prior_event_id"
+          ],
+          "columnsTo": [
+            "account_id",
+            "purpose",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "consent_events_request_unique": {
+          "name": "consent_events_request_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "account_id",
+            "purpose",
+            "request_id"
+          ]
+        },
+        "consent_events_revision_unique": {
+          "name": "consent_events_revision_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "account_id",
+            "purpose",
+            "account_revision"
+          ]
+        },
+        "consent_events_chain_unique": {
+          "name": "consent_events_chain_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "account_id",
+            "purpose",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "consent_events_purpose_check": {
+          "name": "consent_events_purpose_check",
+          "value": "\"consent_events\".\"purpose\" = 'optional-analytics'"
+        },
+        "consent_events_decision_check": {
+          "name": "consent_events_decision_check",
+          "value": "\"consent_events\".\"decision\" in ('granted', 'withdrawn')"
+        },
+        "consent_events_policy_version_shape": {
+          "name": "consent_events_policy_version_shape",
+          "value": "(\"consent_events\".\"decision\" = 'granted' AND \"consent_events\".\"policy_version\" IS NOT NULL AND \"consent_events\".\"policy_version\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$') OR (\"consent_events\".\"decision\" = 'withdrawn' AND \"consent_events\".\"policy_version\" IS NULL)"
+        },
+        "consent_events_request_digest_shape": {
+          "name": "consent_events_request_digest_shape",
+          "value": "\"consent_events\".\"request_digest\" ~ '^[0-9a-f]{64}$'"
+        },
+        "consent_events_account_revision_positive": {
+          "name": "consent_events_account_revision_positive",
+          "value": "\"consent_events\".\"account_revision\" > 0"
+        },
+        "consent_events_prior_shape": {
+          "name": "consent_events_prior_shape",
+          "value": "(\"consent_events\".\"account_revision\" = 1) = (\"consent_events\".\"prior_event_id\" IS NULL)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.eligibility_events": {
+      "name": "eligibility_events",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "account_id": {
+          "name": "account_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "decision": {
+          "name": "decision",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "market": {
+          "name": "market",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "evidence_class": {
+          "name": "evidence_class",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "policy_version": {
+          "name": "policy_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "publication_id": {
+          "name": "publication_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "qualification_id": {
+          "name": "qualification_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "statement_version": {
+          "name": "statement_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "origin": {
+          "name": "origin",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "request_id": {
+          "name": "request_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "request_digest": {
+          "name": "request_digest",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "account_revision": {
+          "name": "account_revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "prior_event_id": {
+          "name": "prior_event_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "occurred_at": {
+          "name": "occurred_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "eligibility_events_request_unique": {
+          "name": "eligibility_events_request_unique",
+          "columns": [
+            {
+              "expression": "account_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "request_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"eligibility_events\".\"request_id\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "eligibility_events_prior_idx": {
+          "name": "eligibility_events_prior_idx",
+          "columns": [
+            {
+              "expression": "account_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "prior_event_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "eligibility_events_publication_idx": {
+          "name": "eligibility_events_publication_idx",
+          "columns": [
+            {
+              "expression": "publication_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "eligibility_events_account_fk": {
+          "name": "eligibility_events_account_fk",
+          "tableFrom": "eligibility_events",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "account_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "eligibility_events_publication_fk": {
+          "name": "eligibility_events_publication_fk",
+          "tableFrom": "eligibility_events",
+          "tableTo": "config_publications",
+          "columnsFrom": [
+            "publication_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "eligibility_events_prior_fk": {
+          "name": "eligibility_events_prior_fk",
+          "tableFrom": "eligibility_events",
+          "tableTo": "eligibility_events",
+          "columnsFrom": [
+            "account_id",
+            "prior_event_id"
+          ],
+          "columnsTo": [
+            "account_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "eligibility_events_revision_unique": {
+          "name": "eligibility_events_revision_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "account_id",
+            "account_revision"
+          ]
+        },
+        "eligibility_events_chain_unique": {
+          "name": "eligibility_events_chain_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "account_id",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "eligibility_events_decision_check": {
+          "name": "eligibility_events_decision_check",
+          "value": "\"eligibility_events\".\"decision\" in ('attested', 'revoked')"
+        },
+        "eligibility_events_origin_check": {
+          "name": "eligibility_events_origin_check",
+          "value": "\"eligibility_events\".\"origin\" in ('candidate', 'account-state')"
+        },
+        "eligibility_events_shape_check": {
+          "name": "eligibility_events_shape_check",
+          "value": "(\n    \"eligibility_events\".\"decision\" = 'attested'\n    AND \"eligibility_events\".\"origin\" = 'candidate'\n    AND \"eligibility_events\".\"market\" IS NOT NULL AND char_length(\"eligibility_events\".\"market\") BETWEEN 2 AND 32\n    AND \"eligibility_events\".\"market\" ~ '^[A-Z0-9]{2,16}(?:-[A-Z0-9]{1,16})*$'\n    AND \"eligibility_events\".\"evidence_class\" = 'self-attestation'\n    AND \"eligibility_events\".\"policy_version\" IS NOT NULL AND \"eligibility_events\".\"policy_version\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$'\n    AND \"eligibility_events\".\"publication_id\" IS NOT NULL\n    AND \"eligibility_events\".\"qualification_id\" IS NOT NULL AND \"eligibility_events\".\"qualification_id\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$'\n    AND \"eligibility_events\".\"statement_version\" IS NOT NULL AND \"eligibility_events\".\"statement_version\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$'\n    AND \"eligibility_events\".\"request_id\" IS NOT NULL\n    AND \"eligibility_events\".\"request_digest\" IS NOT NULL AND \"eligibility_events\".\"request_digest\" ~ '^[0-9a-f]{64}$'\n  ) OR (\n    \"eligibility_events\".\"decision\" = 'revoked'\n    AND \"eligibility_events\".\"origin\" = 'candidate'\n    AND \"eligibility_events\".\"market\" IS NULL\n    AND \"eligibility_events\".\"evidence_class\" IS NULL\n    AND \"eligibility_events\".\"policy_version\" IS NULL\n    AND \"eligibility_events\".\"publication_id\" IS NULL\n    AND \"eligibility_events\".\"qualification_id\" IS NULL\n    AND \"eligibility_events\".\"statement_version\" IS NULL\n    AND \"eligibility_events\".\"request_id\" IS NOT NULL\n    AND \"eligibility_events\".\"request_digest\" IS NOT NULL AND \"eligibility_events\".\"request_digest\" ~ '^[0-9a-f]{64}$'\n  ) OR (\n    \"eligibility_events\".\"decision\" = 'revoked'\n    AND \"eligibility_events\".\"origin\" = 'account-state'\n    AND \"eligibility_events\".\"market\" IS NULL\n    AND \"eligibility_events\".\"evidence_class\" IS NULL\n    AND \"eligibility_events\".\"policy_version\" IS NULL\n    AND \"eligibility_events\".\"publication_id\" IS NULL\n    AND \"eligibility_events\".\"qualification_id\" IS NULL\n    AND \"eligibility_events\".\"statement_version\" IS NULL\n    AND \"eligibility_events\".\"request_id\" IS NULL\n    AND \"eligibility_events\".\"request_digest\" IS NULL\n  )"
+        },
+        "eligibility_events_account_revision_positive": {
+          "name": "eligibility_events_account_revision_positive",
+          "value": "\"eligibility_events\".\"account_revision\" > 0"
+        },
+        "eligibility_events_prior_shape": {
+          "name": "eligibility_events_prior_shape",
+          "value": "(\"eligibility_events\".\"account_revision\" = 1) = (\"eligibility_events\".\"prior_event_id\" IS NULL)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.governance_founder_eligibility": {
+      "name": "governance_founder_eligibility",
+      "schema": "",
+      "columns": {
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "deployment_id": {
+          "name": "deployment_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "account_id": {
+          "name": "account_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "reference": {
+          "name": "reference",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "expires_at": {
+          "name": "expires_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "revoked_at": {
+          "name": "revoked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "governance_founder_eligibility_account_id_accounts_id_fk": {
+          "name": "governance_founder_eligibility_account_id_accounts_id_fk",
+          "tableFrom": "governance_founder_eligibility",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "account_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "governance_founder_eligibility_environment_deployment_id_account_id_pk": {
+          "name": "governance_founder_eligibility_environment_deployment_id_account_id_pk",
+          "columns": [
+            "environment",
+            "deployment_id",
+            "account_id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "founder_eligibility_local_only": {
+          "name": "founder_eligibility_local_only",
+          "value": "\"governance_founder_eligibility\".\"environment\" in ('test', 'development')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.identity_qualifications": {
+      "name": "identity_qualifications",
+      "schema": "",
+      "columns": {
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "deployment_id": {
+          "name": "deployment_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "evidence": {
+          "name": "evidence",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {
+        "identity_qualifications_environment_deployment_id_id_pk": {
+          "name": "identity_qualifications_environment_deployment_id_id_pk",
+          "columns": [
+            "environment",
+            "deployment_id",
+            "id"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "identity_qualification_local_only": {
+          "name": "identity_qualification_local_only",
+          "value": "\"identity_qualifications\".\"environment\" in ('test', 'development')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.operator_actions": {
+      "name": "operator_actions",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "actor_id": {
+          "name": "actor_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "action_kind": {
+          "name": "action_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "target_id": {
+          "name": "target_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "request_id": {
+          "name": "request_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "request_digest": {
+          "name": "request_digest",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "reason": {
+          "name": "reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "change_summary": {
+          "name": "change_summary",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "result_code": {
+          "name": "result_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "occurred_at": {
+          "name": "occurred_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "operator_actions_single_bootstrap": {
+          "name": "operator_actions_single_bootstrap",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"operator_actions\".\"action_kind\" = 'bootstrap'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "operator_actions_history": {
+          "name": "operator_actions_history",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "occurred_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "operator_actions_actor_idx": {
+          "name": "operator_actions_actor_idx",
+          "columns": [
+            {
+              "expression": "actor_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "operator_actions_actor_id_accounts_id_fk": {
+          "name": "operator_actions_actor_id_accounts_id_fk",
+          "tableFrom": "operator_actions",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "actor_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "operator_action_id_per_environment": {
+          "name": "operator_action_id_per_environment",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "id"
+          ]
+        },
+        "operator_actions_request": {
+          "name": "operator_actions_request",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "actor_id",
+            "action_kind",
+            "request_id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.outbox_events": {
+      "name": "outbox_events",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "event_kind": {
+          "name": "event_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "aggregate_id": {
+          "name": "aggregate_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "dedupe_key": {
+          "name": "dedupe_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'pending'"
+        },
+        "available_at": {
+          "name": "available_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "lease_until": {
+          "name": "lease_until",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "attempts": {
+          "name": "attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "failure_code": {
+          "name": "failure_code",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "delivered_at": {
+          "name": "delivered_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "outbox_available": {
+          "name": "outbox_available",
+          "columns": [
+            {
+              "expression": "state",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "available_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "outbox_leases": {
+          "name": "outbox_leases",
+          "columns": [
+            {
+              "expression": "state",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "lease_until",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "outbox_publication": {
+          "name": "outbox_publication",
+          "tableFrom": "outbox_events",
+          "tableTo": "config_publications",
+          "columnsFrom": [
+            "environment",
+            "aggregate_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "outbox_events_dedupe_key_unique": {
+          "name": "outbox_events_dedupe_key_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "dedupe_key"
+          ]
+        },
+        "outbox_publication_event": {
+          "name": "outbox_publication_event",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "event_kind",
+            "aggregate_id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "outbox_publication_kind": {
+          "name": "outbox_publication_kind",
+          "value": "\"outbox_events\".\"event_kind\" = 'configuration.published'"
+        },
+        "outbox_delivery_state": {
+          "name": "outbox_delivery_state",
+          "value": "\"outbox_events\".\"state\" in ('pending', 'leased', 'delivered', 'dead')"
+        },
+        "outbox_attempt_bounds": {
+          "name": "outbox_attempt_bounds",
+          "value": "\"outbox_events\".\"attempts\" >= 0 and \"outbox_events\".\"attempts\" <= 100"
+        },
+        "outbox_failure_code": {
+          "name": "outbox_failure_code",
+          "value": "\"outbox_events\".\"failure_code\" is null or \"outbox_events\".\"failure_code\" in ('delivery_failed', 'publication_unavailable')"
+        },
+        "outbox_state_shape": {
+          "name": "outbox_state_shape",
+          "value": "(\n    (\"outbox_events\".\"state\" = 'leased' and \"outbox_events\".\"lease_until\" is not null and \"outbox_events\".\"delivered_at\" is null and \"outbox_events\".\"failure_code\" is null) or\n    (\"outbox_events\".\"state\" = 'delivered' and \"outbox_events\".\"lease_until\" is null and \"outbox_events\".\"delivered_at\" is not null and \"outbox_events\".\"failure_code\" is null) or\n    (\"outbox_events\".\"state\" = 'pending' and \"outbox_events\".\"lease_until\" is null and \"outbox_events\".\"delivered_at\" is null) or\n    (\"outbox_events\".\"state\" = 'dead' and \"outbox_events\".\"lease_until\" is null and \"outbox_events\".\"delivered_at\" is null and \"outbox_events\".\"failure_code\" is not null)\n  )"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.payment_merchant_accounts": {
+      "name": "payment_merchant_accounts",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "seller_id": {
+          "name": "seller_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "provider": {
+          "name": "provider",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "provider_merchant_ref": {
+          "name": "provider_merchant_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "api_credential_ref": {
+          "name": "api_credential_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "webhook_secret_ref": {
+          "name": "webhook_secret_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "payment_merchant_accounts_seller_idx": {
+          "name": "payment_merchant_accounts_seller_idx",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "seller_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "payment_merchant_accounts_seller_fk": {
+          "name": "payment_merchant_accounts_seller_fk",
+          "tableFrom": "payment_merchant_accounts",
+          "tableTo": "seller_profiles",
+          "columnsFrom": [
+            "environment",
+            "seller_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "payment_merchant_accounts_environment_id_unique": {
+          "name": "payment_merchant_accounts_environment_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "id"
+          ]
+        },
+        "payment_merchant_accounts_seller_binding_unique": {
+          "name": "payment_merchant_accounts_seller_binding_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "id",
+            "seller_id"
+          ]
+        },
+        "payment_merchant_accounts_provider_ref_unique": {
+          "name": "payment_merchant_accounts_provider_ref_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "provider",
+            "provider_merchant_ref"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "payment_merchant_accounts_provider": {
+          "name": "payment_merchant_accounts_provider",
+          "value": "\"payment_merchant_accounts\".\"provider\" in ('dodo', 'paddle')"
+        },
+        "payment_merchant_accounts_state": {
+          "name": "payment_merchant_accounts_state",
+          "value": "\"payment_merchant_accounts\".\"state\" in ('active', 'drain_only', 'retired')"
+        },
+        "payment_merchant_accounts_refs": {
+          "name": "payment_merchant_accounts_refs",
+          "value": "\n    \"payment_merchant_accounts\".\"provider_merchant_ref\" ~ '^[A-Za-z0-9._-]{1,128}$'\n    and \"payment_merchant_accounts\".\"api_credential_ref\" ~ '^[a-z][a-z0-9.-]{0,63}$'\n    and \"payment_merchant_accounts\".\"webhook_secret_ref\" ~ '^[a-z][a-z0-9.-]{0,63}$'"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.policy_acceptance_events": {
+      "name": "policy_acceptance_events",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "account_id": {
+          "name": "account_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "decision": {
+          "name": "decision",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "origin": {
+          "name": "origin",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source_context": {
+          "name": "source_context",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "section_version": {
+          "name": "section_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "contractual_version": {
+          "name": "contractual_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "material_version": {
+          "name": "material_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "bundle_digest_sha256": {
+          "name": "bundle_digest_sha256",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "document_versions": {
+          "name": "document_versions",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "notice_document_version": {
+          "name": "notice_document_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "notice_digest_sha256": {
+          "name": "notice_digest_sha256",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "market_scope": {
+          "name": "market_scope",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "offer_scope": {
+          "name": "offer_scope",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "accepted_market": {
+          "name": "accepted_market",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "accepted_offer_id": {
+          "name": "accepted_offer_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "publication_id": {
+          "name": "publication_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "catalog_id": {
+          "name": "catalog_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "qualification_id": {
+          "name": "qualification_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "request_id": {
+          "name": "request_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "request_digest": {
+          "name": "request_digest",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "account_revision": {
+          "name": "account_revision",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "prior_event_id": {
+          "name": "prior_event_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "occurred_at": {
+          "name": "occurred_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "policy_acceptance_events_request_unique": {
+          "name": "policy_acceptance_events_request_unique",
+          "columns": [
+            {
+              "expression": "account_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "request_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"policy_acceptance_events\".\"request_id\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "policy_acceptance_events_prior_idx": {
+          "name": "policy_acceptance_events_prior_idx",
+          "columns": [
+            {
+              "expression": "account_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "prior_event_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "policy_acceptance_events_publication_idx": {
+          "name": "policy_acceptance_events_publication_idx",
+          "columns": [
+            {
+              "expression": "publication_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "policy_acceptance_events_catalog_idx": {
+          "name": "policy_acceptance_events_catalog_idx",
+          "columns": [
+            {
+              "expression": "catalog_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "policy_acceptance_events_account_fk": {
+          "name": "policy_acceptance_events_account_fk",
+          "tableFrom": "policy_acceptance_events",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "account_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "policy_acceptance_events_publication_fk": {
+          "name": "policy_acceptance_events_publication_fk",
+          "tableFrom": "policy_acceptance_events",
+          "tableTo": "config_publications",
+          "columnsFrom": [
+            "publication_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "policy_acceptance_events_snapshot_fk": {
+          "name": "policy_acceptance_events_snapshot_fk",
+          "tableFrom": "policy_acceptance_events",
+          "tableTo": "policy_bundle_snapshots",
+          "columnsFrom": [
+            "publication_id"
+          ],
+          "columnsTo": [
+            "publication_id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "policy_acceptance_events_catalog_fk": {
+          "name": "policy_acceptance_events_catalog_fk",
+          "tableFrom": "policy_acceptance_events",
+          "tableTo": "catalog_versions",
+          "columnsFrom": [
+            "catalog_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "policy_acceptance_events_prior_fk": {
+          "name": "policy_acceptance_events_prior_fk",
+          "tableFrom": "policy_acceptance_events",
+          "tableTo": "policy_acceptance_events",
+          "columnsFrom": [
+            "account_id",
+            "prior_event_id"
+          ],
+          "columnsTo": [
+            "account_id",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "policy_acceptance_events_revision_unique": {
+          "name": "policy_acceptance_events_revision_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "account_id",
+            "account_revision"
+          ]
+        },
+        "policy_acceptance_events_chain_unique": {
+          "name": "policy_acceptance_events_chain_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "account_id",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "policy_acceptance_events_decision_check": {
+          "name": "policy_acceptance_events_decision_check",
+          "value": "\"policy_acceptance_events\".\"decision\" in ('accepted', 'invalidated')"
+        },
+        "policy_acceptance_events_origin_check": {
+          "name": "policy_acceptance_events_origin_check",
+          "value": "\"policy_acceptance_events\".\"origin\" in ('candidate', 'account-state')"
+        },
+        "policy_acceptance_events_shape_check": {
+          "name": "policy_acceptance_events_shape_check",
+          "value": "(\n    \"policy_acceptance_events\".\"decision\" = 'accepted'\n    AND \"policy_acceptance_events\".\"origin\" = 'candidate'\n    AND \"policy_acceptance_events\".\"source_context\" in ('checkout_gate', 'settings', 'reacceptance_notice')\n    AND \"policy_acceptance_events\".\"section_version\" IS NOT NULL AND \"policy_acceptance_events\".\"section_version\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$'\n    AND \"policy_acceptance_events\".\"contractual_version\" IS NOT NULL AND \"policy_acceptance_events\".\"contractual_version\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$'\n    AND \"policy_acceptance_events\".\"material_version\" IS NOT NULL AND \"policy_acceptance_events\".\"material_version\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$'\n    AND \"policy_acceptance_events\".\"bundle_digest_sha256\" IS NOT NULL AND \"policy_acceptance_events\".\"bundle_digest_sha256\" ~ '^[0-9a-f]{64}$'\n    AND \"policy_acceptance_events\".\"document_versions\" IS NOT NULL AND jsonb_typeof(\"policy_acceptance_events\".\"document_versions\") = 'object'\n    AND (\"policy_acceptance_events\".\"document_versions\" ?& ARRAY['terms-of-service', 'refund-pass-terms'])\n    AND (\"policy_acceptance_events\".\"notice_document_version\" IS NULL) = (\"policy_acceptance_events\".\"notice_digest_sha256\" IS NULL)\n    AND (\"policy_acceptance_events\".\"notice_document_version\" IS NULL OR \"policy_acceptance_events\".\"notice_document_version\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$')\n    AND (\"policy_acceptance_events\".\"notice_digest_sha256\" IS NULL OR \"policy_acceptance_events\".\"notice_digest_sha256\" ~ '^[0-9a-f]{64}$')\n    AND \"policy_acceptance_events\".\"market_scope\" IS NOT NULL AND jsonb_typeof(\"policy_acceptance_events\".\"market_scope\") = 'object'\n    AND \"policy_acceptance_events\".\"offer_scope\" IS NOT NULL AND jsonb_typeof(\"policy_acceptance_events\".\"offer_scope\") = 'object'\n    AND (\"policy_acceptance_events\".\"accepted_market\" IS NULL OR (char_length(\"policy_acceptance_events\".\"accepted_market\") BETWEEN 2 AND 32 AND \"policy_acceptance_events\".\"accepted_market\" ~ '^[A-Z0-9]{2,16}(?:-[A-Z0-9]{1,16})*$'))\n    AND (\"policy_acceptance_events\".\"accepted_offer_id\" IS NULL OR \"policy_acceptance_events\".\"accepted_offer_id\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$')\n    AND \"policy_acceptance_events\".\"publication_id\" IS NOT NULL\n    AND \"policy_acceptance_events\".\"catalog_id\" IS NOT NULL\n    AND \"policy_acceptance_events\".\"qualification_id\" IS NOT NULL AND \"policy_acceptance_events\".\"qualification_id\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$'\n    AND \"policy_acceptance_events\".\"request_id\" IS NOT NULL\n    AND \"policy_acceptance_events\".\"request_digest\" IS NOT NULL AND \"policy_acceptance_events\".\"request_digest\" ~ '^[0-9a-f]{64}$'\n  ) OR (\n    \"policy_acceptance_events\".\"decision\" = 'invalidated'\n    AND \"policy_acceptance_events\".\"origin\" = 'account-state'\n    AND \"policy_acceptance_events\".\"source_context\" IS NULL\n    AND \"policy_acceptance_events\".\"section_version\" IS NULL\n    AND \"policy_acceptance_events\".\"contractual_version\" IS NULL\n    AND \"policy_acceptance_events\".\"material_version\" IS NULL\n    AND \"policy_acceptance_events\".\"bundle_digest_sha256\" IS NULL\n    AND \"policy_acceptance_events\".\"document_versions\" IS NULL\n    AND \"policy_acceptance_events\".\"notice_document_version\" IS NULL\n    AND \"policy_acceptance_events\".\"notice_digest_sha256\" IS NULL\n    AND \"policy_acceptance_events\".\"market_scope\" IS NULL\n    AND \"policy_acceptance_events\".\"offer_scope\" IS NULL\n    AND \"policy_acceptance_events\".\"accepted_market\" IS NULL\n    AND \"policy_acceptance_events\".\"accepted_offer_id\" IS NULL\n    AND \"policy_acceptance_events\".\"publication_id\" IS NULL\n    AND \"policy_acceptance_events\".\"catalog_id\" IS NULL\n    AND \"policy_acceptance_events\".\"qualification_id\" IS NULL\n    AND \"policy_acceptance_events\".\"request_id\" IS NULL\n    AND \"policy_acceptance_events\".\"request_digest\" IS NULL\n  )"
+        },
+        "policy_acceptance_events_account_revision_positive": {
+          "name": "policy_acceptance_events_account_revision_positive",
+          "value": "\"policy_acceptance_events\".\"account_revision\" > 0"
+        },
+        "policy_acceptance_events_prior_shape": {
+          "name": "policy_acceptance_events_prior_shape",
+          "value": "(\"policy_acceptance_events\".\"account_revision\" = 1) = (\"policy_acceptance_events\".\"prior_event_id\" IS NULL)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.policy_bundle_snapshots": {
+      "name": "policy_bundle_snapshots",
+      "schema": "",
+      "columns": {
+        "publication_id": {
+          "name": "publication_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "catalog_id": {
+          "name": "catalog_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "section_version": {
+          "name": "section_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "contractual_version": {
+          "name": "contractual_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "material_version": {
+          "name": "material_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "bundle_digest_sha256": {
+          "name": "bundle_digest_sha256",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "notice_version": {
+          "name": "notice_version",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "notice_digest_sha256": {
+          "name": "notice_digest_sha256",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "legal_policy": {
+          "name": "legal_policy",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "policy_bundle_snapshots_contractual_idx": {
+          "name": "policy_bundle_snapshots_contractual_idx",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "contractual_version",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "policy_bundle_snapshots_catalog_idx": {
+          "name": "policy_bundle_snapshots_catalog_idx",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "catalog_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "policy_bundle_snapshots_pub_fk": {
+          "name": "policy_bundle_snapshots_pub_fk",
+          "tableFrom": "policy_bundle_snapshots",
+          "tableTo": "config_publications",
+          "columnsFrom": [
+            "environment",
+            "publication_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "policy_bundle_snapshots_catalog_fk": {
+          "name": "policy_bundle_snapshots_catalog_fk",
+          "tableFrom": "policy_bundle_snapshots",
+          "tableTo": "catalog_versions",
+          "columnsFrom": [
+            "environment",
+            "catalog_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "policy_bundle_snapshots_local_only": {
+          "name": "policy_bundle_snapshots_local_only",
+          "value": "\"policy_bundle_snapshots\".\"environment\" in ('test', 'development')"
+        },
+        "policy_bundle_snapshots_shape_check": {
+          "name": "policy_bundle_snapshots_shape_check",
+          "value": "\n    \"policy_bundle_snapshots\".\"section_version\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$'\n    AND \"policy_bundle_snapshots\".\"contractual_version\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$'\n    AND \"policy_bundle_snapshots\".\"material_version\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$'\n    AND \"policy_bundle_snapshots\".\"bundle_digest_sha256\" ~ '^[0-9a-f]{64}$'\n    AND \"policy_bundle_snapshots\".\"notice_version\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$'\n    AND \"policy_bundle_snapshots\".\"notice_digest_sha256\" ~ '^[0-9a-f]{64}$'\n    AND jsonb_typeof(\"policy_bundle_snapshots\".\"legal_policy\") = 'object'\n  "
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.privileged_role_assignments": {
+      "name": "privileged_role_assignments",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "account_id": {
+          "name": "account_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "role_id": {
+          "name": "role_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "role_kind": {
+          "name": "role_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "granted_by": {
+          "name": "granted_by",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "granted_at": {
+          "name": "granted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "revoked_by": {
+          "name": "revoked_by",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "revoked_at": {
+          "name": "revoked_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "privileged_roles_one_active": {
+          "name": "privileged_roles_one_active",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "account_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "role_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"privileged_role_assignments\".\"revoked_at\" is null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "privileged_roles_environment_history": {
+          "name": "privileged_roles_environment_history",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "role_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "privileged_roles_account_idx": {
+          "name": "privileged_roles_account_idx",
+          "columns": [
+            {
+              "expression": "account_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "privileged_role_assignments_account_id_accounts_id_fk": {
+          "name": "privileged_role_assignments_account_id_accounts_id_fk",
+          "tableFrom": "privileged_role_assignments",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "account_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "privileged_role_assignments_granted_by_accounts_id_fk": {
+          "name": "privileged_role_assignments_granted_by_accounts_id_fk",
+          "tableFrom": "privileged_role_assignments",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "granted_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "privileged_role_assignments_revoked_by_accounts_id_fk": {
+          "name": "privileged_role_assignments_revoked_by_accounts_id_fk",
+          "tableFrom": "privileged_role_assignments",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "revoked_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "privileged_roles_known_kind": {
+          "name": "privileged_roles_known_kind",
+          "value": "\"privileged_role_assignments\".\"role_kind\" in ('founder', 'operator')"
+        },
+        "privileged_roles_revocation_pair": {
+          "name": "privileged_roles_revocation_pair",
+          "value": "(\"privileged_role_assignments\".\"revoked_at\" is null) = (\"privileged_role_assignments\".\"revoked_by\" is null)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.release_approvals": {
+      "name": "release_approvals",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "deployment_id": {
+          "name": "deployment_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "signer_account_id": {
+          "name": "signer_account_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "designation_version": {
+          "name": "designation_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "publication_id": {
+          "name": "publication_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "catalog_id": {
+          "name": "catalog_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "purpose": {
+          "name": "purpose",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "target_evidence_digest": {
+          "name": "target_evidence_digest",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "approved_at": {
+          "name": "approved_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "release_approvals_signer_idx": {
+          "name": "release_approvals_signer_idx",
+          "columns": [
+            {
+              "expression": "signer_account_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "release_approvals_publication_idx": {
+          "name": "release_approvals_publication_idx",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "publication_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "release_approvals_catalog_idx": {
+          "name": "release_approvals_catalog_idx",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "catalog_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "release_approvals_signer_account_id_accounts_id_fk": {
+          "name": "release_approvals_signer_account_id_accounts_id_fk",
+          "tableFrom": "release_approvals",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "signer_account_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "release_approvals_publication_fk": {
+          "name": "release_approvals_publication_fk",
+          "tableFrom": "release_approvals",
+          "tableTo": "config_publications",
+          "columnsFrom": [
+            "environment",
+            "publication_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "release_approvals_catalog_fk": {
+          "name": "release_approvals_catalog_fk",
+          "tableFrom": "release_approvals",
+          "tableTo": "catalog_versions",
+          "columnsFrom": [
+            "environment",
+            "catalog_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "release_approvals_environment_id_unique": {
+          "name": "release_approvals_environment_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "release_approvals_local_only": {
+          "name": "release_approvals_local_only",
+          "value": "\"release_approvals\".\"environment\" in ('test', 'development')"
+        },
+        "release_approvals_shape": {
+          "name": "release_approvals_shape",
+          "value": "\"release_approvals\".\"designation_version\" > 0\n    and \"release_approvals\".\"target_evidence_digest\" ~ '^[0-9a-f]{64}$'\n    and \"release_approvals\".\"purpose\" in ('commerce-route', 'commerce-transition')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.release_owner_designations": {
+      "name": "release_owner_designations",
+      "schema": "",
+      "columns": {
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "account_id": {
+          "name": "account_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "version": {
+          "name": "version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "assigned_at": {
+          "name": "assigned_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "release_owner_designations_account_id_accounts_id_fk": {
+          "name": "release_owner_designations_account_id_accounts_id_fk",
+          "tableFrom": "release_owner_designations",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "account_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "release_owner_positive_version": {
+          "name": "release_owner_positive_version",
+          "value": "\"release_owner_designations\".\"version\" > 0"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.seller_profiles": {
+      "name": "seller_profiles",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "founder_account_id": {
+          "name": "founder_account_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "support_contact_ref": {
+          "name": "support_contact_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_by": {
+          "name": "created_by",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "seller_profiles_founder_idx": {
+          "name": "seller_profiles_founder_idx",
+          "columns": [
+            {
+              "expression": "founder_account_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "seller_profiles_creator_idx": {
+          "name": "seller_profiles_creator_idx",
+          "columns": [
+            {
+              "expression": "created_by",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "seller_profiles_founder_account_id_accounts_id_fk": {
+          "name": "seller_profiles_founder_account_id_accounts_id_fk",
+          "tableFrom": "seller_profiles",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "founder_account_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "seller_profiles_created_by_accounts_id_fk": {
+          "name": "seller_profiles_created_by_accounts_id_fk",
+          "tableFrom": "seller_profiles",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "created_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "seller_profiles_environment_id_unique": {
+          "name": "seller_profiles_environment_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "seller_profiles_local_only": {
+          "name": "seller_profiles_local_only",
+          "value": "\"seller_profiles\".\"environment\" in ('test', 'development')"
+        },
+        "seller_profiles_state": {
+          "name": "seller_profiles_state",
+          "value": "\"seller_profiles\".\"state\" in ('active', 'retired')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.seller_transitions": {
+      "name": "seller_transitions",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source_route_version_id": {
+          "name": "source_route_version_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "target_route_version_id": {
+          "name": "target_route_version_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "expected_publication_id": {
+          "name": "expected_publication_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "outgoing_reconciliation_id": {
+          "name": "outgoing_reconciliation_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "release_approval_id": {
+          "name": "release_approval_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "request_id": {
+          "name": "request_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "actor_id": {
+          "name": "actor_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "reason": {
+          "name": "reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "cutover_publication_id": {
+          "name": "cutover_publication_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "seller_transitions_source_idx": {
+          "name": "seller_transitions_source_idx",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "source_route_version_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "seller_transitions_target_idx": {
+          "name": "seller_transitions_target_idx",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "target_route_version_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "seller_transitions_expected_pub_idx": {
+          "name": "seller_transitions_expected_pub_idx",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "expected_publication_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "seller_transitions_cutover_pub_idx": {
+          "name": "seller_transitions_cutover_pub_idx",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "cutover_publication_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "seller_transitions_reconciliation_idx": {
+          "name": "seller_transitions_reconciliation_idx",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "outgoing_reconciliation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "seller_transitions_approval_idx": {
+          "name": "seller_transitions_approval_idx",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "release_approval_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "seller_transitions_actor_idx": {
+          "name": "seller_transitions_actor_idx",
+          "columns": [
+            {
+              "expression": "actor_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "seller_transitions_actor_id_accounts_id_fk": {
+          "name": "seller_transitions_actor_id_accounts_id_fk",
+          "tableFrom": "seller_transitions",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "actor_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "seller_transitions_source_fk": {
+          "name": "seller_transitions_source_fk",
+          "tableFrom": "seller_transitions",
+          "tableTo": "settlement_route_versions",
+          "columnsFrom": [
+            "environment",
+            "source_route_version_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "seller_transitions_target_fk": {
+          "name": "seller_transitions_target_fk",
+          "tableFrom": "seller_transitions",
+          "tableTo": "settlement_route_versions",
+          "columnsFrom": [
+            "environment",
+            "target_route_version_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "seller_transitions_expected_pub_fk": {
+          "name": "seller_transitions_expected_pub_fk",
+          "tableFrom": "seller_transitions",
+          "tableTo": "config_publications",
+          "columnsFrom": [
+            "environment",
+            "expected_publication_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "seller_transitions_cutover_pub_fk": {
+          "name": "seller_transitions_cutover_pub_fk",
+          "tableFrom": "seller_transitions",
+          "tableTo": "config_publications",
+          "columnsFrom": [
+            "environment",
+            "cutover_publication_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "seller_transitions_reconciliation_fk": {
+          "name": "seller_transitions_reconciliation_fk",
+          "tableFrom": "seller_transitions",
+          "tableTo": "settlement_reconciliations",
+          "columnsFrom": [
+            "environment",
+            "outgoing_reconciliation_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "seller_transitions_approval_fk": {
+          "name": "seller_transitions_approval_fk",
+          "tableFrom": "seller_transitions",
+          "tableTo": "release_approvals",
+          "columnsFrom": [
+            "environment",
+            "release_approval_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "seller_transitions_route_request_unique": {
+          "name": "seller_transitions_route_request_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "request_id",
+            "target_route_version_id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "seller_transitions_route_change": {
+          "name": "seller_transitions_route_change",
+          "value": "\"seller_transitions\".\"source_route_version_id\" is distinct from \"seller_transitions\".\"target_route_version_id\"\n    and (\"seller_transitions\".\"source_route_version_id\" is null) = (\"seller_transitions\".\"outgoing_reconciliation_id\" is null)"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.settings_versions": {
+      "name": "settings_versions",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "version": {
+          "name": "version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "schema_version": {
+          "name": "schema_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "settings": {
+          "name": "settings",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_by": {
+          "name": "created_by",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "supersedes_id": {
+          "name": "supersedes_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "settings_versions_created_by_accounts_id_fk": {
+          "name": "settings_versions_created_by_accounts_id_fk",
+          "tableFrom": "settings_versions",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "created_by"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "settings_supersedes": {
+          "name": "settings_supersedes",
+          "tableFrom": "settings_versions",
+          "tableTo": "settings_versions",
+          "columnsFrom": [
+            "environment",
+            "supersedes_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "settings_version_per_environment": {
+          "name": "settings_version_per_environment",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "version"
+          ]
+        },
+        "settings_id_per_environment": {
+          "name": "settings_id_per_environment",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "settings_positive_versions": {
+          "name": "settings_positive_versions",
+          "value": "\"settings_versions\".\"version\" > 0 and \"settings_versions\".\"schema_version\" > 0"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.settlement_reconciliations": {
+      "name": "settlement_reconciliations",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "merchant_account_id": {
+          "name": "merchant_account_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "route_version_id": {
+          "name": "route_version_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "coverage_ref": {
+          "name": "coverage_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "balances": {
+          "name": "balances",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "open_obligations_disposition": {
+          "name": "open_obligations_disposition",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "verifier_account_id": {
+          "name": "verifier_account_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "evidence_ref": {
+          "name": "evidence_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "verified_at": {
+          "name": "verified_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "settlement_reconciliations_route_idx": {
+          "name": "settlement_reconciliations_route_idx",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "route_version_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "merchant_account_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "settlement_reconciliations_verifier_idx": {
+          "name": "settlement_reconciliations_verifier_idx",
+          "columns": [
+            {
+              "expression": "verifier_account_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "settlement_reconciliations_verifier_account_id_accounts_id_fk": {
+          "name": "settlement_reconciliations_verifier_account_id_accounts_id_fk",
+          "tableFrom": "settlement_reconciliations",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "verifier_account_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "settlement_reconciliations_route_fk": {
+          "name": "settlement_reconciliations_route_fk",
+          "tableFrom": "settlement_reconciliations",
+          "tableTo": "settlement_route_versions",
+          "columnsFrom": [
+            "environment",
+            "route_version_id",
+            "merchant_account_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id",
+            "merchant_account_id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "settlement_reconciliations_environment_id_unique": {
+          "name": "settlement_reconciliations_environment_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "settlement_reconciliations_state": {
+          "name": "settlement_reconciliations_state",
+          "value": "\"settlement_reconciliations\".\"state\" in ('verified', 'pending', 'failed')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.settlement_route_versions": {
+      "name": "settlement_route_versions",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "seller_id": {
+          "name": "seller_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "merchant_account_id": {
+          "name": "merchant_account_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "route_key": {
+          "name": "route_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "version": {
+          "name": "version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "supported_markets": {
+          "name": "supported_markets",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "charge_currency": {
+          "name": "charge_currency",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "remittance_currency": {
+          "name": "remittance_currency",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "bank_credit_currency": {
+          "name": "bank_credit_currency",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "seller_disclosure_ref": {
+          "name": "seller_disclosure_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "seller_disclosure_label": {
+          "name": "seller_disclosure_label",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "settlement_account_ref": {
+          "name": "settlement_account_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "evidence_ref": {
+          "name": "evidence_ref",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "release_approval_id": {
+          "name": "release_approval_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "digest_sha256": {
+          "name": "digest_sha256",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "settlement_route_versions_merchant_idx": {
+          "name": "settlement_route_versions_merchant_idx",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "merchant_account_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "seller_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "settlement_route_versions_approval_idx": {
+          "name": "settlement_route_versions_approval_idx",
+          "columns": [
+            {
+              "expression": "environment",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "release_approval_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "settlement_route_versions_merchant_fk": {
+          "name": "settlement_route_versions_merchant_fk",
+          "tableFrom": "settlement_route_versions",
+          "tableTo": "payment_merchant_accounts",
+          "columnsFrom": [
+            "environment",
+            "merchant_account_id",
+            "seller_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id",
+            "seller_id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "settlement_route_versions_approval_fk": {
+          "name": "settlement_route_versions_approval_fk",
+          "tableFrom": "settlement_route_versions",
+          "tableTo": "release_approvals",
+          "columnsFrom": [
+            "environment",
+            "release_approval_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "settlement_route_versions_environment_id_unique": {
+          "name": "settlement_route_versions_environment_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "id"
+          ]
+        },
+        "settlement_route_versions_merchant_binding_unique": {
+          "name": "settlement_route_versions_merchant_binding_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "id",
+            "merchant_account_id"
+          ]
+        },
+        "settlement_route_versions_key_unique": {
+          "name": "settlement_route_versions_key_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "environment",
+            "route_key",
+            "version"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "settlement_route_versions_shape": {
+          "name": "settlement_route_versions_shape",
+          "value": "\"settlement_route_versions\".\"version\" > 0\n    and jsonb_typeof(\"settlement_route_versions\".\"supported_markets\") = 'array'\n    and \"settlement_route_versions\".\"route_key\" ~ '^[a-z0-9][a-z0-9.-]{0,63}$'\n    and \"settlement_route_versions\".\"charge_currency\" ~ '^[A-Z]{3}$'\n    and \"settlement_route_versions\".\"remittance_currency\" ~ '^[A-Z]{3}$'\n    and \"settlement_route_versions\".\"bank_credit_currency\" ~ '^[A-Z]{3}$'\n    and \"settlement_route_versions\".\"digest_sha256\" ~ '^[0-9a-f]{64}$'"
+        }
+      },
+      "isRLSEnabled": false
+    }
+  },
+  "enums": {
+    "public.account_state": {
+      "name": "account_state",
+      "schema": "public",
+      "values": [
+        "active",
+        "blocked",
+        "deletion_pending",
+        "erased"
+      ]
+    },
+    "public.governance_environment": {
+      "name": "governance_environment",
+      "schema": "public",
+      "values": [
+        "development",
+        "test",
+        "staging",
+        "production"
+      ]
+    }
+  },
+  "schemas": {},
+  "sequences": {},
+  "roles": {},
+  "policies": {},
+  "views": {},
+  "_meta": {
+    "columns": {},
+    "schemas": {},
+    "tables": {}
+  }
+}

@@ -34,7 +34,7 @@ const policyErrorStatuses = {
   access_denied: 403,
   eligibility_required: 403,
   market_unavailable: 403,
-  scope_unavailable: 422,
+  scope_unavailable: 403,
   stale_policy: 409,
   idempotency_conflict: 409,
   scope_mismatch: 409,

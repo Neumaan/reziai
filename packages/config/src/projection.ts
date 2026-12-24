@@ -309,11 +309,18 @@ export function createLegalProjectionCache(
   }
   let current = initial
   const versions = new Map<string, string>()
+  const availableByPublication = new Map<number, string>()
+  const availableDigest = (projection: Extract<LegalProjection, { status: 'available' }>) => canonicalSha256({
+    policyVersion: projection.policyVersion,
+    notice: projection.notice,
+    contractual: projection.contractual,
+  })
   if (initial.projection.status === 'available') {
     versions.set(initial.projection.policyVersion, canonicalSha256({
       notice: initial.projection.notice,
       contractual: initial.projection.contractual,
     }))
+    availableByPublication.set(initial.publicationVersion, availableDigest(initial.projection))
   }
 
   function admit(candidate: LegalProjectionSnapshot): LegalCacheAdmission {
@@ -324,17 +331,29 @@ export function createLegalProjectionCache(
     const next = checked.data.projection
     const prev = current.projection
     const samePayload = canonical(prev) === canonical(next)
-    if (next.publicationVersion === prev.publicationVersion) {
-      return samePayload ? { status: 'duplicate', current: prev } : { status: 'conflict', current: prev }
-    }
     if (next.publicationVersion < prev.publicationVersion) return { status: 'stale', current: prev }
+    if (next.publicationVersion === prev.publicationVersion) {
+      if (samePayload) return { status: 'duplicate', current: prev }
+      // Qualification expiry/revocation can change availability without a new publication version,
+      // and transient outages can recover back to the same verified publication. Available content
+      // itself must remain identical for the same publication version; differing available content conflicts.
+      if (prev.status === 'available' && next.status === 'available') {
+        return { status: 'conflict', current: prev }
+      }
+    }
     if (next.status === 'available') {
+      const fullDigest = availableDigest(next)
+      const priorPublicationDigest = availableByPublication.get(next.publicationVersion)
+      if (priorPublicationDigest !== undefined && priorPublicationDigest !== fullDigest) {
+        return { status: 'conflict', current: prev }
+      }
       const digest = canonicalSha256({ notice: next.notice, contractual: next.contractual })
       const priorDigest = versions.get(next.policyVersion)
       if (priorDigest !== undefined && priorDigest !== digest) {
         return { status: 'conflict', current: prev }
       }
       versions.set(next.policyVersion, digest)
+      availableByPublication.set(next.publicationVersion, fullDigest)
     }
     const changed = canonical(
       prev.status === 'available' ? { notice: prev.notice, contractual: prev.contractual, policyVersion: prev.policyVersion } : null,

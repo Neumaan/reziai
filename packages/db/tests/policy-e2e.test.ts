@@ -766,7 +766,7 @@ test('executes all seven RS-004 Topic 3.2 lifecycle/recovery scenarios, commit o
   assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 200)
 
   // Scenario 7: Concurrent accept vs publish commit orders, withPurchaseAdmission lock-wait races & 6-way boundary independence
-  const expMs = Date.now() + 300
+  const expMs = Date.now() + 1_000
   const draftExp: LegalDraftValues = {
     ...draftV3Material,
     qualification: 'legal-policy-e2e.exp',
@@ -793,6 +793,8 @@ test('executes all seven RS-004 Topic 3.2 lifecycle/recovery scenarios, commit o
       changes: [{ section: 'legal', values: draftExp }],
     },
   })).status, 200)
+  const publicBeforeExpiry = await loadMarketingLegal(marketingSourceEnv)
+  assert.equal(publicBeforeExpiry.status, 'available')
   const expView = await (await gw(alice, `${routes.policy}?market=${syntheticMarketA}&offerId=offer-pass-30d`)).json()
   assert.equal((await gw(alice, routes.policyAcceptance, {
     method: 'POST',
@@ -817,6 +819,11 @@ test('executes all seven RS-004 Topic 3.2 lifecycle/recovery scenarios, commit o
     sql`select count(*)::text as count from ${sql.identifier(probeTable)} where account_id = ${alice.accountId}`,
   )).rows[0]!.count)
   assert.equal(afterExpCount, beforeExpCount)
+  const publicAfterExpiry = await loadMarketingLegal(marketingSourceEnv)
+  assert.equal(publicAfterExpiry.status, 'unavailable')
+  assert.equal(publicAfterExpiry.publicationVersion, publicBeforeExpiry.publicationVersion)
+  const workspaceAfterExpiry = await worker.fetch(new Request(`${gatewayOrigin}${routes.workspaceLegal}`), workerEnv)
+  assert.deepEqual(await workspaceAfterExpiry.json(), publicAfterExpiry)
 
   // Publish non-expiring legal-policy-e2e.4 and verify withPurchaseAdmission commit-boundary race vs publish & vs eligibility.revoke
   const draftV4: LegalDraftValues = {
@@ -840,6 +847,9 @@ test('executes all seven RS-004 Topic 3.2 lifecycle/recovery scenarios, commit o
       changes: [{ section: 'legal', values: draftV4 }],
     },
   })).status, 200)
+  const publicAfterReplacement = await loadMarketingLegal(marketingSourceEnv)
+  assert.equal(publicAfterReplacement.status, 'available')
+  assert.ok(publicAfterReplacement.publicationVersion > publicAfterExpiry.publicationVersion)
   const v4View = await (await gw(bob, `${routes.policy}?market=${syntheticMarketA}&offerId=offer-pass-30d`)).json()
   await gw(bob, routes.eligibilityAttestation, {
     method: 'POST',

@@ -82,14 +82,20 @@ export function PolicyChangeBanner({
   sessionId?: string
   includeSettingsLink?: boolean
 }) {
-  const [fetched, setFetched] = useState<AvailablePolicyView | null>(null)
+  const [fetched, setFetched] = useState<
+    | { kind: 'idle' }
+    | { kind: 'hidden'; sessionId?: string }
+    | { kind: 'unavailable'; sessionId?: string }
+    | { kind: 'available'; sessionId?: string; view: AvailablePolicyView }
+  >({ kind: 'idle' })
   const [dismissedKey, setDismissedKey] = useState<string | null>(null)
   const controllerRef = useRef<AbortController | null>(null)
-  const activeView = view ?? fetched
+  const current = fetched.kind !== 'idle' && fetched.sessionId === sessionId ? fetched : null
+  const activeView = view ?? (current?.kind === 'available' ? current.view : null)
 
   useEffect(() => {
     if (view) {
-      setFetched(null)
+      setFetched({ kind: 'idle' })
       return
     }
     controllerRef.current?.abort()
@@ -97,21 +103,112 @@ export function PolicyChangeBanner({
     controllerRef.current = controller
     fetch(routes.policy, { credentials: 'same-origin', cache: 'no-store', signal: controller.signal })
       .then(async (response) => {
-        if (controller.signal.aborted || !response.ok) return
-        const parsed = policyView.safeParse(await response.json().catch(() => undefined))
-        if (!controller.signal.aborted && parsed.success && parsed.data.status === 'available') {
-          setFetched(parsed.data)
+        if (controller.signal.aborted) return
+        if (!response.ok) {
+          const failure = policyError.safeParse(await response.json().catch(() => undefined))
+          if (controller.signal.aborted) return
+          const status = failure.success ? failure.data.status : undefined
+          if (response.status === 401 || status === 'sign_in_required' || status === 'session_expired' ||
+              status === 'access_denied' || status === 'enrollment_closed') {
+            setFetched({ kind: 'hidden', sessionId })
+            return
+          }
+          setFetched({ kind: 'unavailable', sessionId })
+          return
         }
+        const parsed = policyView.safeParse(await response.json().catch(() => undefined))
+        if (controller.signal.aborted) return
+        if (!parsed.success) {
+          setFetched({ kind: 'unavailable', sessionId })
+          return
+        }
+        if (parsed.data.status === 'unavailable') {
+          setFetched({ kind: 'unavailable', sessionId })
+          return
+        }
+        setFetched({ kind: 'available', sessionId, view: parsed.data })
       })
-      .catch(() => {})
+      .catch(() => {
+        if (!controller.signal.aborted) setFetched({ kind: 'unavailable', sessionId })
+      })
     return () => {
       controller.abort()
     }
   }, [view, sessionId])
 
+  if (!view && current?.kind === 'unavailable') {
+    return (
+      <section
+        aria-label="Legal policy unavailable"
+        data-policy-banner-kind="policy-unavailable"
+        className="mb-5 rounded-lg border border-amber-400 bg-amber-50 p-4 text-sm text-ink"
+      >
+        <p className="font-semibold">
+          Contractual terms and checkout readiness are temporarily unavailable
+        </p>
+        <p className="mt-1">
+          New purchases and checkout remain closed while existing purchased pass terms stay preserved.
+        </p>
+        <div className="mt-2 flex flex-wrap gap-4">
+          <a href={routes.terms} className={accountLink}>Terms</a>
+          <a href={routes.privacyPage} className={accountLink}>Privacy Notice</a>
+          {includeSettingsLink && (
+            <a href={routes.policySettings} className={accountLink}>Policy &amp; terms</a>
+          )}
+        </div>
+      </section>
+    )
+  }
+
   if (!activeView) return null
 
   const { contractual, notice } = activeView.policy
+  if (activeView.acceptanceStatus === 'acceptance_required') {
+    return (
+      <section
+        aria-label="Contractual terms acceptance required"
+        data-policy-banner-kind="acceptance-required"
+        className="mb-5 rounded-lg border border-amber-400 bg-amber-50 p-4 text-sm text-ink"
+      >
+        <p className="font-semibold">
+          Accept current contractual terms before purchase ({contractual.version})
+        </p>
+        <p className="mt-1">
+          Review and accept the published terms of service and pass rules before starting checkout. {formatScope(contractual.acceptanceScope)}
+        </p>
+        <div className="mt-2 flex flex-wrap gap-4">
+          <a href={routes.terms} className={accountLink}>Terms</a>
+          <a href={routes.privacyPage} className={accountLink}>Privacy Notice</a>
+          {includeSettingsLink && (
+            <a href={routes.policySettings} className={accountLink}>Review and accept terms</a>
+          )}
+        </div>
+      </section>
+    )
+  }
+
+  if (activeView.acceptanceStatus === 'scope_mismatch') {
+    return (
+      <section
+        aria-label="Policy scope acceptance update required"
+        data-policy-banner-kind="scope-mismatch"
+        className="mb-5 rounded-lg border border-amber-400 bg-amber-50 p-4 text-sm text-ink"
+      >
+        <p className="font-semibold">
+          Additional scope confirmation needed for {contractual.version}
+        </p>
+        <p className="mt-1">
+          Your prior acceptance does not cover this market or offer scope. Confirm updated scope before checkout. {formatScope(contractual.acceptanceScope)}
+        </p>
+        {includeSettingsLink && (
+          <p className="mt-2">
+            <a href={routes.policySettings} className={accountLink}>Review and confirm scope</a>
+          </p>
+        )}
+      </section>
+    )
+  }
+
   if (activeView.acceptanceStatus === 'stale_version') {
     return (
       <section
@@ -353,7 +450,7 @@ export function PolicyAcceptanceGate({
         await load(gen)
         return
       }
-      if (response.status === 409 || response.status === 422) {
+      if (response.status === 409 || response.status === 422 || status === 'scope_unavailable') {
         requestIdRef.current = null
         setConfirmed(false)
         setMessage(

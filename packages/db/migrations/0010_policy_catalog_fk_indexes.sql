@@ -1,0 +1,2 @@
+CREATE INDEX "policy_acceptance_events_catalog_idx" ON "policy_acceptance_events" USING btree ("catalog_id");--> statement-breakpoint
+CREATE INDEX "policy_bundle_snapshots_catalog_idx" ON "policy_bundle_snapshots" USING btree ("environment","catalog_id");

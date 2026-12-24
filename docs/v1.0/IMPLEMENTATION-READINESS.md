@@ -368,3 +368,17 @@ Keep evidence for the exact deployment, effective configuration, catalog and qua
 - [ ] Verify monitoring, safety pauses, rollback, staged capacity and no-charge waitlist. The current release owner signs the exact production revision, configuration, offer and staffing evidence before activating checkout. Reconcile pilot measurements with authoritative records.
 
 Provider eligibility, the live seller and settlement account, the production owner designation, benchmarks and staffed rollout dates are release evidence. Record them in the appropriate protected systems as they are verified.
+
+## Local commerce route evidence
+
+The product owner approved [RS-005 Topic 2.2](../specs/commercial/part-a/02/2.2.md) and selected standard Dodo Merchant of Record. The eligible founder is the supplier and payout recipient. The exact buyer-facing Dodo legal entity, qualified merchant account and payout beneficiary require external evidence before release. The implementation uses local synthetic supplier, route and market fixtures only. [Dodo Merchant of Record](https://docs.dodopayments.com/introduction) · [Account verification](https://docs.dodopayments.com/miscellaneous/verification-process) · [Payout structure](https://docs.dodopayments.com/features/payouts/payout-structure)
+
+| Verification | Evidence |
+| --- | --- |
+| Uncached workspace, build and architecture | `pnpm turbo run typecheck test build --force` passed 22 of 22 tasks, with four passing boundary and dependency-override checks. |
+| Local PostgreSQL 16.16 and standalone API | `test:postgres` passed 52 of 52 tests and covers fresh `0000`–`0011` and populated `0006`–`0010`–`0011` replay, Drizzle no-op and incremental generation, restricted roles, exact route approval, separate-founder cutover, rollback, lookup and publication in both commit orders, revocation in both commit orders, and expiry after a merchant lock wait. The test uses a real local HTTP approval endpoint and separate restricted database roles. |
+| Browser and Worker | Desktop and mobile Chromium exercise 34 scenarios, including the workspace home policy banners against fixture API responses and the compiled Astro legal templates in their unavailable state through Wrangler. Separately, a real PostgreSQL integration exercises the Marketing loader, Workspace Worker and API for qualified and unavailable policies. |
+| Dependencies | Full and production-only dependency audits reported zero advisories. |
+| Local performance | The 25-sample PostgreSQL-backed public commerce request measured p50 4.46 ms, p95 6.54 ms, and maximum 9.52 ms. The authoritative legal read measured p50 6.12 ms and p95 9.42 ms. The earlier cached legal read measured p50 0.54 ms and p95 1.38 ms. The new per-request database check accounts for the additional work. The separate legal CPU benchmark recorded p95 332.93 µs for public projection and cache admission. These are local measurements without a release threshold. |
+
+[Commerce integration](../../packages/db/tests/commerce.test.ts) · [Legal E2E](../../packages/db/tests/policy-e2e.test.ts) · [Browser harness](../../scripts/verify-browser.mjs) · [Findings 2–7 and commerce review](AUDIT-REMEDIATION.md#8-topic-22-and-findings-27-focused-review) · [GitHub tracking](https://github.com/Neumaan/reziai/issues/30)

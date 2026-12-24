@@ -4,6 +4,7 @@ import {
   DeploymentConfigError,
   readDatabaseDeployment,
   readPresentationSourceDeployment,
+  readPresentationSourceTimeoutMs,
   readServerDatabaseDeployments,
 } from '../src/deployment.ts'
 import { fetchPresentationSnapshot, projectionSnapshot, seedProjectionSnapshot } from '../src/projection.ts'
@@ -88,6 +89,17 @@ test('R-3 readServerDatabaseDeployments validates per-role pools, distinct login
 
 test('R-3 presentation source deployment and live snapshot fetching fail closed cleanly', async () => {
   assert.equal(readPresentationSourceDeployment({ APP_ENVIRONMENT: 'development', PUBLIC_ORIGIN: 'http://localhost:8787' }), undefined)
+  assert.equal(readPresentationSourceTimeoutMs({ APP_ENVIRONMENT: 'development', PUBLIC_ORIGIN: 'http://localhost:8787' }), 400)
+  assert.equal(readPresentationSourceTimeoutMs({
+    APP_ENVIRONMENT: 'development',
+    PUBLIC_ORIGIN: 'http://localhost:8787',
+    PRESENTATION_TIMEOUT_MS: '1250',
+  }), 1250)
+  assert.throws(() => readPresentationSourceTimeoutMs({
+    APP_ENVIRONMENT: 'development',
+    PUBLIC_ORIGIN: 'http://localhost:8787',
+    PRESENTATION_TIMEOUT_MS: '50',
+  }), DeploymentConfigError)
   assert.throws(() => readPresentationSourceDeployment({
     APP_ENVIRONMENT: 'staging',
     PUBLIC_ORIGIN: 'https://app.example.test',

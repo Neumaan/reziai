@@ -18,6 +18,8 @@ const requiredR1Indexes = [
   'eligibility_events_publication_idx',
   'operator_actions_actor_idx',
   'privileged_roles_account_idx',
+  'policy_acceptance_events_catalog_idx',
+  'policy_bundle_snapshots_catalog_idx',
 ] as const
 
 async function verifySchemaInvariants(databaseUrl: string) {
@@ -26,7 +28,7 @@ async function verifySchemaInvariants(databaseUrl: string) {
     const { rows: migRows } = await conn.db.execute<{ count: number }>(
       sql`select count(*)::int as count from drizzle.__drizzle_migrations`,
     )
-    assert.equal(migRows[0].count, 10)
+    assert.equal(migRows[0].count, 12)
 
     const { rows: idxRows } = await conn.db.execute<{ indexname: string }>(sql`
       select indexname from pg_indexes
@@ -42,7 +44,7 @@ async function verifySchemaInvariants(databaseUrl: string) {
         p.proconfig
       from pg_proc p
       join pg_namespace n on n.oid = p.pronamespace
-      where n.nspname in ('identity_access', 'governance_access', 'privacy_access', 'eligibility_access', 'policy_access')
+      where n.nspname in ('identity_access', 'governance_access', 'privacy_access', 'eligibility_access', 'policy_access', 'commerce_access')
       order by 1, 2
     `)
     assert.ok(fnRows.length >= 30)
@@ -67,7 +69,7 @@ async function verifySchemaInvariants(databaseUrl: string) {
   }
 }
 
-test('fresh 0000..0007 installation and upgrade from 0006 preserve data, triggers, RLS, indexes and function hardening', async () => {
+test('fresh 0000..0011 installation and populated upgrades preserve data, triggers, RLS, indexes and function hardening', async () => {
   const setup = connectDatabase(settings)
   const suffix = randomUUID().replaceAll('-', '').slice(0, 12)
   const freshDb = `resume_r1_fresh_${suffix}`
@@ -94,11 +96,12 @@ test('fresh 0000..0007 installation and upgrade from 0006 preserve data, trigger
     const journal = JSON.parse(await readFile(join(sourceMigrations, 'meta', '_journal.json'), 'utf8')) as {
       version: string; dialect: string; entries: Array<{ idx: number; tag: string }>
     }
-    const upTo0006 = journal.entries.filter((e) => e.idx <= 6)
-    for (const entry of upTo0006) {
+    for (const entry of journal.entries.filter((entry) => entry.idx <= 10)) {
       await cp(join(sourceMigrations, `${entry.tag}.sql`), join(tempMigrations, `${entry.tag}.sql`))
     }
-    await writeFile(join(tempMigrations, 'meta', '_journal.json'), JSON.stringify({ ...journal, entries: upTo0006 }, null, 2))
+    const selectMigrations = (lastMigration: number) => writeFile(join(tempMigrations, 'meta', '_journal.json'),
+      JSON.stringify({ ...journal, entries: journal.entries.filter((entry) => entry.idx <= lastMigration) }, null, 2))
+    await selectMigrations(6)
 
     const upgradeSettings = urlFor(upgradeDb)
     const pre = connectDatabase(upgradeSettings)
@@ -121,10 +124,17 @@ test('fresh 0000..0007 installation and upgrade from 0006 preserve data, trigger
         insert into eligibility_events (account_id, decision, origin, request_id, request_digest, account_revision)
         values (${accountId}, 'revoked', 'candidate', ${reqElig}, ${digest}, 1)
       `)
+      await selectMigrations(10)
+      await migrate(pre.db, { migrationsFolder: tempMigrations })
+      const { rows } = await pre.db.execute<{ count: number }>(sql`
+        select count(*)::int as count from drizzle.__drizzle_migrations
+      `)
+      assert.equal(rows[0].count, 11)
     } finally {
       await pre.close()
     }
 
+    await migrateDatabase(upgradeSettings)
     await migrateDatabase(upgradeSettings)
     await verifySchemaInvariants(upgradeSettings.connectionUrl)
 

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { extname, join, normalize } from 'node:path'
+import { extname, join, normalize, resolve } from 'node:path'
 
 const require = createRequire(import.meta.url)
 const axe = require('axe-core')
@@ -528,74 +528,6 @@ function startStaticServers() {
 </html>`)
       return
     }
-    if (url.pathname === '/terms') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
-      res.end(`<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Terms &amp; Pass Rules — Resume Studio</title>
-    <link rel="stylesheet" href="/_astro/${marketingCss}" />
-  </head>
-  <body style="--rs-brand-canvas:#FFFEFB;--rs-brand-primary:#002350;--rs-brand-accent:#DE3546;--rs-brand-highlight:#FFDF94;--rs-text-muted:#5C687A"
-    class="min-h-dvh bg-canvas text-ink">
-    <div class="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-12">
-      <header class="border-b border-slate-200 pb-4">
-        <nav aria-label="Primary legal navigation" class="flex flex-wrap items-center gap-4 text-sm">
-          <a href="/" class="font-semibold text-primary underline underline-offset-4">Resume Studio</a>
-          <a href="/terms" aria-current="page" class="font-semibold text-primary underline underline-offset-4">Terms</a>
-          <a href="/privacy" class="font-semibold text-primary underline underline-offset-4">Privacy Notice</a>
-          <a href="/app/settings/policy" class="font-semibold text-primary underline underline-offset-4">Policy Settings</a>
-        </nav>
-      </header>
-      <main class="mt-8 space-y-6">
-        <h1 class="font-editorial text-3xl text-ink sm:text-4xl">Terms &amp; Pass Rules</h1>
-        <p class="text-sm text-ink">Contractual version ${policyV1.contractual.version} · Bundle SHA-256 <span class="break-all font-mono text-xs">${policyV1.contractual.bundleDigestSha256}</span></p>
-        <article class="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
-          <h2 class="font-editorial text-2xl text-ink">${policyV1.contractual.documents['terms-of-service'].title}</h2>
-          <div class="mt-3 whitespace-pre-wrap rounded-md border border-slate-200 bg-slate-50 p-4 text-sm text-ink">SYNTHETIC TERMS [plain-text-only] &amp; v1.</div>
-        </article>
-      </main>
-    </div>
-  </body>
-</html>`)
-      return
-    }
-    if (url.pathname === '/privacy') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
-      res.end(`<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Privacy Notice — Resume Studio</title>
-    <link rel="stylesheet" href="/_astro/${marketingCss}" />
-  </head>
-  <body style="--rs-brand-canvas:#FFFEFB;--rs-brand-primary:#002350;--rs-brand-accent:#DE3546;--rs-brand-highlight:#FFDF94;--rs-text-muted:#5C687A"
-    class="min-h-dvh bg-canvas text-ink">
-    <div class="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-12">
-      <header class="border-b border-slate-200 pb-4">
-        <nav aria-label="Primary legal navigation" class="flex flex-wrap items-center gap-4 text-sm">
-          <a href="/" class="font-semibold text-primary underline underline-offset-4">Resume Studio</a>
-          <a href="/terms" class="font-semibold text-primary underline underline-offset-4">Terms</a>
-          <a href="/privacy" aria-current="page" class="font-semibold text-primary underline underline-offset-4">Privacy Notice</a>
-          <a href="/app/settings/privacy" class="font-semibold text-primary underline underline-offset-4">Privacy Controls</a>
-        </nav>
-      </header>
-      <main class="mt-8 space-y-6">
-        <h1 class="font-editorial text-3xl text-ink sm:text-4xl">Informational Privacy Notice</h1>
-        <p class="text-sm text-ink">Notice ${policyV1.notice.version} · Document ${policyV1.notice.documentVersion}</p>
-        <article class="rounded-lg border border-slate-200 bg-white p-5 shadow-sm">
-          <h2 class="font-editorial text-2xl text-ink">${policyV1.notice.title}</h2>
-          <div class="mt-3 whitespace-pre-wrap rounded-md border border-slate-200 bg-slate-50 p-4 text-sm text-ink">${policyV1.notice.bodyPlainText}</div>
-        </article>
-      </main>
-    </div>
-  </body>
-</html>`)
-      return
-    }
     if (url.pathname.startsWith('/_astro/')) {
       const target = safeStaticPath(marketingClient, url.pathname)
       if (target && existsSync(target)) {
@@ -654,6 +586,59 @@ function startStaticServers() {
       })
     })
   })
+}
+
+async function startMarketingWorker() {
+  const probe = http.createServer()
+  await new Promise((done, reject) => probe.once('error', reject).listen(0, '127.0.0.1', done))
+  const { port } = probe.address()
+  await new Promise((done) => probe.close(done))
+  const origin = `http://127.0.0.1:${port}`
+  const builtServer = resolve('apps/marketing/dist/server')
+  const generated = JSON.parse(readFileSync(join(builtServer, 'wrangler.json'), 'utf8'))
+  const directory = mkdtempSync(join(tmpdir(), 'rezi-marketing-worker-'))
+  const config = join(directory, 'wrangler.json')
+  writeFileSync(config, JSON.stringify({
+    name: generated.name,
+    main: resolve(builtServer, generated.main),
+    compatibility_date: generated.compatibility_date,
+    compatibility_flags: generated.compatibility_flags,
+    assets: { ...generated.assets, directory: resolve(builtServer, generated.assets.directory) },
+    rules: generated.rules,
+    no_bundle: true,
+    vars: { APP_ENVIRONMENT: 'development', PUBLIC_ORIGIN: origin },
+  }))
+  const child = spawn(resolve('apps/marketing/node_modules/.bin/wrangler'), [
+    'dev', '--local', '--config', config, '--ip', '127.0.0.1', '--port', String(port),
+  ], {
+    env: { ...process.env, WRANGLER_SEND_METRICS: 'false' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let output = ''
+  child.stdout.on('data', (chunk) => { output = (output + chunk).slice(-4000) })
+  child.stderr.on('data', (chunk) => { output = (output + chunk).slice(-4000) })
+  const closed = new Promise((done) => child.once('close', done))
+  async function close() {
+    if (child.exitCode === null) child.kill()
+    await closed
+    rmSync(directory, { recursive: true, force: true })
+  }
+  try {
+    const deadline = Date.now() + 20000
+    while (Date.now() < deadline && child.exitCode === null) {
+      const response = await fetch(`${origin}/terms`, { signal: AbortSignal.timeout(1000) }).catch(() => undefined)
+      if (response) {
+        assert.equal(response.status, 200, output)
+        assert.match(await response.text(), /data-legal-status="unavailable"/, output)
+        return { origin, close }
+      }
+      await new Promise((done) => setTimeout(done, 100))
+    }
+    throw new Error(`Compiled Marketing Worker did not start: ${output}`)
+  } catch (error) {
+    await close()
+    throw error
+  }
 }
 
 async function launchBrowser() {
@@ -1017,11 +1002,14 @@ async function checkPageAccessibility(browser, label, heading, consoleErrors, ex
 
 async function run() {
   const servers = await startStaticServers()
-  const browser = await launchBrowser()
+  let marketing
+  let browser
   const consoleErrors = []
   const exceptions = []
 
   try {
+    marketing = await startMarketingWorker()
+    browser = await launchBrowser()
     await browser.send('Page.enable')
     await browser.send('Runtime.enable')
     await browser.send('Log.enable')
@@ -1038,8 +1026,8 @@ async function run() {
 
     const targets = [
       { label: 'marketing-ssr', url: `${servers.webOrigin}/marketing` },
-      { label: 'terms-ssr', url: `${servers.webOrigin}/terms` },
-      { label: 'privacy-ssr', url: `${servers.webOrigin}/privacy` },
+      { label: 'terms-ssr', url: `${marketing.origin}/terms` },
+      { label: 'privacy-ssr', url: `${marketing.origin}/privacy` },
       { label: 'web-app', url: `${servers.webOrigin}/app`, checkWebProjection: true },
       { label: 'web-privacy-route', url: `${servers.webOrigin}/app/settings/privacy`, checkWebProjection: true },
       { label: 'web-policy-route', url: `${servers.webOrigin}/app/settings/policy`, checkWebProjection: true },
@@ -1145,7 +1133,10 @@ async function run() {
           `${target.label} (${viewport.name}) WCAG 2a/2aa axe violations: ${JSON.stringify(violations)}`,
         )
 
-        assert.deepEqual(consoleErrors, [], `${target.label} (${viewport.name}) console errors: ${consoleErrors.join('; ')}`)
+        const pageErrors = target.url.startsWith(marketing.origin)
+          ? consumeExpectedNetworkErrors(consoleErrors, [{ status: 404, suffix: '/favicon.ico', count: 0 }])
+          : consoleErrors
+        assert.deepEqual(pageErrors, [], `${target.label} (${viewport.name}) console errors: ${pageErrors.join('; ')}`)
         assert.deepEqual(exceptions, [], `${target.label} (${viewport.name}) uncaught exceptions: ${exceptions.join('; ')}`)
         console.log(`PASS ${target.label} [${viewport.name}] h1="${ready}" axe_violations=0 console_errors=0`)
       }
@@ -1254,6 +1245,36 @@ async function run() {
           ])
         }
         await checkPageAccessibility(browser, label, scenario.finalHeading, unexpectedConsoleErrors, exceptions)
+      }
+    }
+
+    for (const viewport of viewports) {
+      await browser.send('Emulation.setDeviceMetricsOverride', {
+        width: viewport.width,
+        height: viewport.height,
+        deviceScaleFactor: viewport.mobile ? 2 : 1,
+        mobile: viewport.mobile,
+      })
+      for (const scenario of [
+        { name: 'initial-accept', kind: 'acceptance-required', text: 'Accept current contractual terms before purchase' },
+        { name: 'policy-unavailable', kind: 'policy-unavailable', text: 'Contractual terms and checkout readiness are temporarily unavailable' },
+      ]) {
+        const label = `workspace-${scenario.kind} [${viewport.name}]`
+        consoleErrors.length = 0
+        exceptions.length = 0
+        servers.resetEligibilityScenario('revocation')
+        servers.resetPolicyScenario(scenario.name)
+        const loaded = browser.once('Page.loadEventFired')
+        await browser.send('Page.navigate', { url: `${servers.webOrigin}/app` })
+        await loaded
+        await waitForBodyText(browser, scenario.text, label)
+        assert.equal(await browser.evalJs(
+          `Boolean(document.querySelector('[data-policy-banner-kind="${scenario.kind}"] a[href="/app/settings/policy"]'))`,
+        ), true, `${label} policy settings link`)
+        const errors = scenario.name === 'policy-unavailable'
+          ? consumeExpectedNetworkErrors(consoleErrors, [{ status: 503, suffix: '/api/policy', count: 1 }])
+          : consoleErrors
+        await checkPageAccessibility(browser, label, 'Workspace ready', errors, exceptions)
       }
     }
 
@@ -1403,7 +1424,8 @@ async function run() {
       }
     }
   } finally {
-    await browser.close()
+    await browser?.close()
+    await marketing?.close()
     await servers.close()
   }
 }

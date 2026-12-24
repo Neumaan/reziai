@@ -315,7 +315,7 @@ export function createPrivacyStore(db: Database, deployment: LocalPrivacy) {
           )
           and not exists (
             select from pg_roles
-            where rolname in ('resume_governance_runtime', 'resume_governance_bootstrap', 'resume_identity_runtime')
+            where rolname in ('resume_governance_runtime', 'resume_governance_bootstrap', 'resume_identity_runtime', 'resume_commerce_runtime')
               and pg_has_role(current_user, oid, 'MEMBER')
           )
           and exists (select from pg_roles where rolname = 'resume_privacy_runtime' and not rolcanlogin)
@@ -337,7 +337,23 @@ export function createPrivacyStore(db: Database, deployment: LocalPrivacy) {
             'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
           and not has_table_privilege(current_user, 'public.outbox_events',
             'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+          and has_schema_privilege(current_user, 'privacy_access', 'USAGE')
           and not has_schema_privilege(current_user, 'privacy_access', 'CREATE')
+          and has_function_privilege(
+            current_user,
+            'privacy_access.scope_consent_account(public.governance_environment, text, text, boolean)',
+            'EXECUTE'
+          )
+          and has_function_privilege(
+            current_user,
+            'privacy_access.active_privacy_snapshot(public.governance_environment, text)',
+            'EXECUTE'
+          )
+          and has_function_privilege(
+            current_user,
+            'privacy_access.append_consent(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, text, uuid, text)',
+            'EXECUTE'
+          )
           as restricted
       `)
       if (!rows[0]?.restricted) throw new Error('Privacy database role unavailable or overprivileged')

@@ -337,7 +337,7 @@ test('enforces policy API security, query validation, acceptance lifecycle, purc
     method: 'POST', url: routes.policyAcceptance, headers: policyHeaders,
     payload: JSON.stringify({ ...acceptBody, requestId: randomUUID(), market: 'SYNTH-XX' }),
   })
-  assert.equal(scopeBad.statusCode, 422)
+  assert.equal(scopeBad.statusCode, 403)
   assert.equal(scopeBad.json().status, 'scope_unavailable')
 
   const staleRes = await app.inject({

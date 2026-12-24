@@ -71,7 +71,7 @@ test('R-3 workspace worker serves live validated presentation projection and fai
   })
   assert.equal(misconfigured.status, 503)
 
-  // 5. /app/legal serves monotonic legal projection and ignores downgrades/outages
+  // 5. /app/legal keeps the last verified version and requires a fresh available response
   let legalPayload: unknown = undefined
   let legalUpstreamOk = true
   const legalWorker = createWorkspaceWorker(async () => {
@@ -88,20 +88,59 @@ test('R-3 workspace worker serves live validated presentation projection and fai
   assert.equal(legalJson4.status, 'available')
   assert.equal(legalJson4.publicationVersion, 4)
 
-  // Regressing publicationVersion 2 < 4 or API outage retains v4 in monotonic cache
   legalPayload = legalProjectionSnapshot('development', publicLegalProjection(2, lp4))
-  assert.equal((await (await legalWorker.fetch(legalReq(), env)).json()).publicationVersion, 4)
+  assert.deepEqual(await (await legalWorker.fetch(legalReq(), env)).json(), publicLegalProjection(4))
   legalUpstreamOk = false
-  assert.equal((await (await legalWorker.fetch(legalReq(), env)).json()).publicationVersion, 4)
+  assert.deepEqual(await (await legalWorker.fetch(legalReq(), env)).json(), publicLegalProjection(4))
+  legalUpstreamOk = true
+  legalPayload = legalProjectionSnapshot('development', publicLegalProjection(4, lp4))
+  assert.deepEqual(await (await legalWorker.fetch(legalReq(), env)).json(), publicLegalProjection(4, lp4))
 
-  // Service binding env.API works for /app/legal without PRESENTATION_API_ORIGIN
+  // Service binding env.API works for /app/legal without PRESENTATION_API_ORIGIN, uses PRESENTATION_TIMEOUT_MS,
+  // and clears stale available cache immediately on live same-version unavailable responses
   const lp5 = { ...lp4, version: 'legal.5' }
   const legalV5 = legalProjectionSnapshot('development', publicLegalProjection(5, lp5))
-  const boundLegal = await createWorkspaceWorker().fetch(legalReq(), {
+  const boundWorker = createWorkspaceWorker()
+  const boundLegal = await boundWorker.fetch(legalReq(), {
     APP_ENVIRONMENT: 'development',
     PUBLIC_ORIGIN: 'http://localhost:8787',
-    API: { fetch: async () => Response.json(legalV5) },
+    PRESENTATION_TIMEOUT_MS: '900',
+    API: { fetch: async (req) => {
+      assert.ok(req.signal)
+      return Response.json(legalV5)
+    } },
     ASSETS: env.ASSETS,
   })
   assert.equal((await boundLegal.json()).publicationVersion, 5)
+
+  const legalV5Unavailable = legalProjectionSnapshot('development', publicLegalProjection(5, undefined))
+  const expiredOrRevoked = await boundWorker.fetch(legalReq(), {
+    APP_ENVIRONMENT: 'development',
+    PUBLIC_ORIGIN: 'http://localhost:8787',
+    PRESENTATION_TIMEOUT_MS: '900',
+    API: { fetch: async () => Response.json(legalV5Unavailable) },
+    ASSETS: env.ASSETS,
+  })
+  const expiredBody = await expiredOrRevoked.json()
+  assert.equal(expiredBody.status, 'unavailable')
+  assert.equal(expiredBody.publicationVersion, 5)
+
+  // Subsequent 503 after an authoritative unavailable stays unavailable instead of reviving stale v5
+  const afterRevokeOutage = await boundWorker.fetch(legalReq(), {
+    APP_ENVIRONMENT: 'development',
+    PUBLIC_ORIGIN: 'http://localhost:8787',
+    API: { fetch: async () => new Response('down', { status: 503 }) },
+    ASSETS: env.ASSETS,
+  })
+  assert.equal((await afterRevokeOutage.json()).status, 'unavailable')
+
+  // Invalid PRESENTATION_TIMEOUT_MS without PRESENTATION_API_ORIGIN fails closed at Worker boundary
+  const badTimeout = await boundWorker.fetch(legalReq(), {
+    APP_ENVIRONMENT: 'development',
+    PUBLIC_ORIGIN: 'http://localhost:8787',
+    PRESENTATION_TIMEOUT_MS: '10',
+    API: { fetch: async () => Response.json(legalV5) },
+    ASSETS: env.ASSETS,
+  })
+  assert.equal(badTimeout.status, 503)
 })

@@ -412,6 +412,22 @@ test('R-3 boots standalone multi-pool API server, Worker, and Gateway against is
   await setup.db.execute(sql`grant resume_policy_runtime to ${sql.identifier(policyRole)}`)
   assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 200)
 
+  await setup.db.execute(sql`revoke usage on schema policy_access from resume_policy_runtime`)
+  try {
+    assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 503)
+  } finally {
+    await setup.db.execute(sql`grant usage on schema policy_access to resume_policy_runtime`)
+  }
+  assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 200)
+
+  await setup.db.execute(sql`revoke execute on function policy_access.active_legal_snapshot(public.governance_environment, text) from resume_policy_runtime`)
+  try {
+    assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 503)
+  } finally {
+    await setup.db.execute(sql`grant execute on function policy_access.active_legal_snapshot(public.governance_environment, text) to resume_policy_runtime`)
+  }
+  assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 200)
+
   // Public /api/legal and protected /api/policy fail closed when no legal section is published yet
   const legalSeedRes = await fetch(`${apiOrigin}${routes.apiPublicLegal}`)
   assert.equal(legalSeedRes.status, 200)

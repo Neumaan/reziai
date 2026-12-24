@@ -1,0 +1,139 @@
+import { z } from 'zod'
+import { canonicalMarketCode, canonicalJson, canonicalSha256, plainTextSchema, sha256HexSchema } from './sha256.ts'
+import { componentVersion } from './versions.ts'
+
+const verificationEnvironment = z.enum(['development', 'test'])
+export const commerceProvider = z.enum(['dodo', 'paddle'])
+const currencies = new Set(Intl.supportedValuesOf('currency'))
+export const commerceCurrency = z.string().refine((value) => currencies.has(value), 'Expected a supported ISO 4217 currency')
+const markets = z.array(canonicalMarketCode).min(1).max(64)
+  .refine((values) => new Set(values).size === values.length, 'Duplicate market')
+  .transform((values) => [...values].sort())
+export const commerceSellerDisclosure = z.strictObject({
+  reference: componentVersion,
+  label: plainTextSchema(160, 'Seller disclosure label'),
+})
+const routeBinding = z.strictObject({
+  routeKey: componentVersion,
+  sellerProfileId: z.uuid(),
+  merchantAccountId: z.uuid(),
+  routeVersionId: z.uuid(),
+  provider: commerceProvider,
+  sellerOfRecord: commerceSellerDisclosure,
+  supportedMarkets: markets,
+  chargeCurrency: commerceCurrency,
+  remittanceCurrency: commerceCurrency,
+  bankCreditCurrency: commerceCurrency,
+})
+export const commerceRouteSchema = routeBinding.extend({ qualification: componentVersion })
+export type CommerceRoute = z.output<typeof commerceRouteSchema>
+
+export function commerceRouteApprovalDigest(route: CommerceRoute, registry: {
+  environment: 'development' | 'test'
+  deploymentId: string
+  version: number
+  founderAccountId: string
+  supportContactRef: string
+  providerMerchantRef: string
+  apiCredentialRef: string
+  webhookSecretRef: string
+  settlementAccountRef: string
+  evidenceRef: string
+}) {
+  // Keep this manifest in the same order as the registry approval check in migration 0011.
+  return canonicalSha256([
+    'commerce-route.1', registry.environment, registry.deploymentId, route.routeVersionId, route.routeKey,
+    String(registry.version), route.sellerProfileId, registry.founderAccountId, registry.supportContactRef,
+    route.merchantAccountId, route.provider, registry.providerMerchantRef, registry.apiCredentialRef, registry.webhookSecretRef,
+    route.sellerOfRecord.reference, route.sellerOfRecord.label, route.supportedMarkets.join(','),
+    route.chargeCurrency, route.remittanceCurrency, route.bankCreditCurrency, registry.settlementAccountRef, registry.evidenceRef,
+  ])
+}
+
+const commerceFields = z.strictObject({
+  activeSellerProfileId: z.uuid(),
+  routes: z.array(commerceRouteSchema).min(1).max(64),
+})
+
+function checkRoutes(policy: z.output<typeof commerceFields>, ctx: z.RefinementCtx) {
+  const routeKeys = new Set<string>()
+  const destinations = new Set<string>()
+  for (const [index, route] of policy.routes.entries()) {
+    if (route.sellerProfileId !== policy.activeSellerProfileId || routeKeys.has(route.routeKey)) {
+      ctx.addIssue({ code: 'custom', path: ['routes', index], message: 'Require unique routes for the active supplier' })
+    }
+    routeKeys.add(route.routeKey)
+    for (const market of route.supportedMarkets) {
+      const destination = `${market}:${route.chargeCurrency}`
+      if (destinations.has(destination)) {
+        ctx.addIssue({ code: 'custom', path: ['routes', index, 'supportedMarkets'], message: 'Ambiguous market and currency' })
+      }
+      destinations.add(destination)
+    }
+  }
+}
+
+export const commerceDraftSchema = commerceFields.superRefine(checkRoutes)
+export const commercePolicySchema = commerceFields.extend({
+  schemaVersion: z.literal(1),
+  environment: verificationEnvironment,
+  version: componentVersion,
+}).superRefine(checkRoutes).transform((policy) => ({
+  ...policy,
+  routes: [...policy.routes].sort((a, b) => a.routeKey < b.routeKey ? -1 : Number(a.routeKey > b.routeKey)),
+}))
+export type CommercePolicy = z.output<typeof commercePolicySchema>
+
+export const localCommerceRouteQualification = routeBinding.extend({
+  kind: z.literal('commerce-seller-route'),
+  id: componentVersion,
+  environment: verificationEnvironment,
+  source: z.literal('local-publication'),
+  status: z.enum(['current', 'revoked', 'superseded']),
+  expiresAtMs: z.int().positive().optional(),
+  releaseOwnerApprovalDigest: sha256HexSchema,
+})
+export type CommerceRouteQualification = z.output<typeof localCommerceRouteQualification>
+
+export function sameCommercePolicyContent(left: CommercePolicy | undefined, right: CommercePolicy | undefined) {
+  return canonicalJson(left && { ...left, version: undefined }) === canonicalJson(right && { ...right, version: undefined })
+}
+
+export function commerceRouteMatchesQualification(route: CommerceRoute, evidence: CommerceRouteQualification) {
+  const { qualification, ...binding } = route
+  const { kind, id, environment, source, status, expiresAtMs, releaseOwnerApprovalDigest, ...qualified } = evidence
+  return qualification === id && canonicalJson(binding) === canonicalJson(qualified)
+}
+
+export const publicCommerceRouteSchema = z.strictObject({
+  sellerOfRecord: commerceSellerDisclosure,
+  supportedMarkets: markets,
+  chargeCurrency: commerceCurrency,
+})
+
+export function publicCommerceRoute(route: CommerceRoute) {
+  return publicCommerceRouteSchema.parse({
+    sellerOfRecord: route.sellerOfRecord,
+    supportedMarkets: route.supportedMarkets,
+    chargeCurrency: route.chargeCurrency,
+  })
+}
+
+export const commerceTransitionSchema = z.strictObject({
+  approvalId: z.uuid(),
+  reconciliations: z.record(z.uuid(), z.uuid()).refine((entries) => Object.keys(entries).length <= 64),
+})
+export const commerceApprovalInput = z.strictObject({
+  requestId: z.uuid(),
+  expectedPublicationId: z.uuid(),
+  expectedDesignation: z.int().positive(),
+  purpose: z.enum(['commerce-route', 'commerce-transition']),
+  targetEvidenceDigest: sha256HexSchema,
+  reason: z.string().trim().min(1).max(500),
+})
+
+export function commerceTransitionDigest(previous: CommercePolicy | undefined, next: CommercePolicy | undefined,
+  reconciliations: Record<string, string>) {
+  const content = (policy: CommercePolicy | undefined) => policy ? { ...policy, version: undefined } : null
+  return canonicalSha256({ previous: content(previous), next: content(next), reconciliations })
+}

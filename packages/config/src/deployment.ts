@@ -29,6 +29,7 @@ const serverDatabaseBindings = databaseBindings.extend({
   PRIVACY_DATABASE_URL: z.url().optional(),
   ELIGIBILITY_DATABASE_URL: z.url().optional(),
   POLICY_DATABASE_URL: z.url().optional(),
+  COMMERCE_DATABASE_URL: z.url().optional(),
   DEPLOYMENT_ID: z.string().regex(/^[a-z0-9][a-z0-9.-]{1,63}$/).optional(),
   OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().min(100).max(60_000).default(1000),
   OUTBOX_BATCH_SIZE: z.coerce.number().int().min(1).max(100).default(25),
@@ -136,11 +137,15 @@ export function readServerDatabaseDeployments(bindings: unknown) {
       ? [['POLICY_DATABASE_URL', validateDatabaseUrl(inputs.POLICY_DATABASE_URL, inputs.APP_ENVIRONMENT,
         inputs.DATABASE_TIMEOUT_MS, inputs.DATABASE_POOL_MAX, 'POLICY_DATABASE_URL')] as const]
       : []),
+    ...(inputs.COMMERCE_DATABASE_URL
+      ? [['COMMERCE_DATABASE_URL', validateDatabaseUrl(inputs.COMMERCE_DATABASE_URL, inputs.APP_ENVIRONMENT,
+        inputs.DATABASE_TIMEOUT_MS, inputs.DATABASE_POOL_MAX, 'COMMERCE_DATABASE_URL')] as const]
+      : []),
   ] as const
 
   const hasCapabilityStore = Boolean(
     inputs.GOVERNANCE_DATABASE_URL || inputs.PRIVACY_DATABASE_URL ||
-    inputs.ELIGIBILITY_DATABASE_URL || inputs.POLICY_DATABASE_URL,
+    inputs.ELIGIBILITY_DATABASE_URL || inputs.POLICY_DATABASE_URL || inputs.COMMERCE_DATABASE_URL,
   )
   if (hasCapabilityStore) {
     if (inputs.APP_ENVIRONMENT === 'staging' || inputs.APP_ENVIRONMENT === 'production') {
@@ -174,6 +179,7 @@ export function readServerDatabaseDeployments(bindings: unknown) {
     privacy: roleEntries.find(([field]) => field === 'PRIVACY_DATABASE_URL')?.[1],
     eligibility: roleEntries.find(([field]) => field === 'ELIGIBILITY_DATABASE_URL')?.[1],
     policy: roleEntries.find(([field]) => field === 'POLICY_DATABASE_URL')?.[1],
+    commerce: roleEntries.find(([field]) => field === 'COMMERCE_DATABASE_URL')?.[1],
   })
 }
 
@@ -192,6 +198,11 @@ export function readPresentationSourceDeployment(bindings: unknown) {
     apiOrigin: inputs.PRESENTATION_API_ORIGIN,
     timeoutMs: inputs.PRESENTATION_TIMEOUT_MS,
   })
+}
+
+export function readPresentationSourceTimeoutMs(bindings: unknown): number {
+  readSiteDeployment(bindings)
+  return validate(presentationSourceBindings, bindings).PRESENTATION_TIMEOUT_MS
 }
 
 export type PresentationSourceDeployment = NonNullable<ReturnType<typeof readPresentationSourceDeployment>>

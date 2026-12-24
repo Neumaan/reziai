@@ -339,6 +339,7 @@ export const policyBundleSnapshots = pgTable('policy_bundle_snapshots', {
     foreignColumns: [catalogVersions.environment, catalogVersions.id],
   }),
   index('policy_bundle_snapshots_contractual_idx').on(table.environment, table.contractualVersion),
+  index('policy_bundle_snapshots_catalog_idx').on(table.environment, table.catalogId),
   check('policy_bundle_snapshots_local_only', sql`${table.environment} in ('test', 'development')`),
   check('policy_bundle_snapshots_shape_check', sql`
     ${table.sectionVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
@@ -450,4 +451,168 @@ export const policyAcceptanceEvents = pgTable('policy_acceptance_events', {
   uniqueIndex('policy_acceptance_events_request_unique').on(table.accountId, table.requestId).where(sql`${table.requestId} is not null`),
   index('policy_acceptance_events_prior_idx').on(table.accountId, table.priorEventId),
   index('policy_acceptance_events_publication_idx').on(table.publicationId),
+  index('policy_acceptance_events_catalog_idx').on(table.catalogId),
+])
+
+export const releaseApprovals = pgTable('release_approvals', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  environment: governanceEnvironment('environment').notNull(),
+  deploymentId: text('deployment_id').notNull(),
+  signerAccountId: uuid('signer_account_id').notNull().references(() => accounts.id),
+  designationVersion: integer('designation_version').notNull(),
+  publicationId: uuid('publication_id').notNull(),
+  catalogId: uuid('catalog_id').notNull(),
+  purpose: text('purpose').notNull(),
+  targetEvidenceDigest: text('target_evidence_digest').notNull(),
+  approvedAt: timestamp('approved_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique('release_approvals_environment_id_unique').on(table.environment, table.id),
+  foreignKey({ name: 'release_approvals_publication_fk', columns: [table.environment, table.publicationId],
+    foreignColumns: [configPublications.environment, configPublications.id] }),
+  foreignKey({ name: 'release_approvals_catalog_fk', columns: [table.environment, table.catalogId],
+    foreignColumns: [catalogVersions.environment, catalogVersions.id] }),
+  index('release_approvals_signer_idx').on(table.signerAccountId),
+  index('release_approvals_publication_idx').on(table.environment, table.publicationId),
+  index('release_approvals_catalog_idx').on(table.environment, table.catalogId),
+  check('release_approvals_local_only', sql`${table.environment} in ('test', 'development')`),
+  check('release_approvals_shape', sql`${table.designationVersion} > 0
+    and ${table.targetEvidenceDigest} ~ '^[0-9a-f]{64}$'
+    and ${table.purpose} in ('commerce-route', 'commerce-transition')`),
+])
+
+export const sellerProfiles = pgTable('seller_profiles', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  environment: governanceEnvironment('environment').notNull(),
+  founderAccountId: uuid('founder_account_id').notNull().references(() => accounts.id),
+  supportContactRef: text('support_contact_ref').notNull(),
+  state: text('state').notNull(),
+  createdBy: uuid('created_by').notNull().references(() => accounts.id),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique('seller_profiles_environment_id_unique').on(table.environment, table.id),
+  index('seller_profiles_founder_idx').on(table.founderAccountId),
+  index('seller_profiles_creator_idx').on(table.createdBy),
+  check('seller_profiles_local_only', sql`${table.environment} in ('test', 'development')`),
+  check('seller_profiles_state', sql`${table.state} in ('active', 'retired')`),
+])
+
+export const paymentMerchantAccounts = pgTable('payment_merchant_accounts', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  environment: governanceEnvironment('environment').notNull(),
+  sellerId: uuid('seller_id').notNull(),
+  provider: text('provider').notNull(),
+  providerMerchantRef: text('provider_merchant_ref').notNull(),
+  apiCredentialRef: text('api_credential_ref').notNull(),
+  webhookSecretRef: text('webhook_secret_ref').notNull(),
+  state: text('state').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique('payment_merchant_accounts_environment_id_unique').on(table.environment, table.id),
+  unique('payment_merchant_accounts_seller_binding_unique').on(table.environment, table.id, table.sellerId),
+  unique('payment_merchant_accounts_provider_ref_unique').on(table.environment, table.provider, table.providerMerchantRef),
+  foreignKey({ name: 'payment_merchant_accounts_seller_fk', columns: [table.environment, table.sellerId],
+    foreignColumns: [sellerProfiles.environment, sellerProfiles.id] }),
+  index('payment_merchant_accounts_seller_idx').on(table.environment, table.sellerId),
+  check('payment_merchant_accounts_provider', sql`${table.provider} in ('dodo', 'paddle')`),
+  check('payment_merchant_accounts_state', sql`${table.state} in ('active', 'drain_only', 'retired')`),
+  check('payment_merchant_accounts_refs', sql`
+    ${table.providerMerchantRef} ~ '^[A-Za-z0-9._-]{1,128}$'
+    and ${table.apiCredentialRef} ~ '^[a-z][a-z0-9.-]{0,63}$'
+    and ${table.webhookSecretRef} ~ '^[a-z][a-z0-9.-]{0,63}$'`),
+])
+
+export const settlementRouteVersions = pgTable('settlement_route_versions', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  environment: governanceEnvironment('environment').notNull(),
+  sellerId: uuid('seller_id').notNull(),
+  merchantAccountId: uuid('merchant_account_id').notNull(),
+  routeKey: text('route_key').notNull(),
+  version: integer('version').notNull(),
+  supportedMarkets: jsonb('supported_markets').$type<string[]>().notNull(),
+  chargeCurrency: text('charge_currency').notNull(),
+  remittanceCurrency: text('remittance_currency').notNull(),
+  bankCreditCurrency: text('bank_credit_currency').notNull(),
+  sellerDisclosureRef: text('seller_disclosure_ref').notNull(),
+  sellerDisclosureLabel: text('seller_disclosure_label').notNull(),
+  settlementAccountRef: text('settlement_account_ref').notNull(),
+  evidenceRef: text('evidence_ref').notNull(),
+  releaseApprovalId: uuid('release_approval_id').notNull(),
+  digestSha256: text('digest_sha256').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique('settlement_route_versions_environment_id_unique').on(table.environment, table.id),
+  unique('settlement_route_versions_merchant_binding_unique').on(table.environment, table.id, table.merchantAccountId),
+  unique('settlement_route_versions_key_unique').on(table.environment, table.routeKey, table.version),
+  foreignKey({ name: 'settlement_route_versions_merchant_fk', columns: [table.environment, table.merchantAccountId, table.sellerId],
+    foreignColumns: [paymentMerchantAccounts.environment, paymentMerchantAccounts.id, paymentMerchantAccounts.sellerId] }),
+  foreignKey({ name: 'settlement_route_versions_approval_fk', columns: [table.environment, table.releaseApprovalId],
+    foreignColumns: [releaseApprovals.environment, releaseApprovals.id] }),
+  index('settlement_route_versions_merchant_idx').on(table.environment, table.merchantAccountId, table.sellerId),
+  index('settlement_route_versions_approval_idx').on(table.environment, table.releaseApprovalId),
+  check('settlement_route_versions_shape', sql`${table.version} > 0
+    and jsonb_typeof(${table.supportedMarkets}) = 'array'
+    and ${table.routeKey} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    and ${table.chargeCurrency} ~ '^[A-Z]{3}$'
+    and ${table.remittanceCurrency} ~ '^[A-Z]{3}$'
+    and ${table.bankCreditCurrency} ~ '^[A-Z]{3}$'
+    and ${table.digestSha256} ~ '^[0-9a-f]{64}$'`),
+])
+
+export const settlementReconciliations = pgTable('settlement_reconciliations', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  environment: governanceEnvironment('environment').notNull(),
+  merchantAccountId: uuid('merchant_account_id').notNull(),
+  routeVersionId: uuid('route_version_id').notNull(),
+  coverageRef: text('coverage_ref').notNull(),
+  balances: jsonb('balances').notNull(),
+  openObligationsDisposition: text('open_obligations_disposition').notNull(),
+  state: text('state').notNull(),
+  verifierAccountId: uuid('verifier_account_id').notNull().references(() => accounts.id),
+  evidenceRef: text('evidence_ref').notNull(),
+  verifiedAt: timestamp('verified_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique('settlement_reconciliations_environment_id_unique').on(table.environment, table.id),
+  foreignKey({ name: 'settlement_reconciliations_route_fk', columns: [table.environment, table.routeVersionId, table.merchantAccountId],
+    foreignColumns: [settlementRouteVersions.environment, settlementRouteVersions.id, settlementRouteVersions.merchantAccountId] }),
+  index('settlement_reconciliations_route_idx').on(table.environment, table.routeVersionId, table.merchantAccountId),
+  index('settlement_reconciliations_verifier_idx').on(table.verifierAccountId),
+  check('settlement_reconciliations_state', sql`${table.state} in ('verified', 'pending', 'failed')`),
+])
+
+export const sellerTransitions = pgTable('seller_transitions', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  environment: governanceEnvironment('environment').notNull(),
+  sourceRouteVersionId: uuid('source_route_version_id'),
+  targetRouteVersionId: uuid('target_route_version_id'),
+  expectedPublicationId: uuid('expected_publication_id').notNull(),
+  outgoingReconciliationId: uuid('outgoing_reconciliation_id'),
+  releaseApprovalId: uuid('release_approval_id').notNull(),
+  requestId: uuid('request_id').notNull(),
+  actorId: uuid('actor_id').notNull().references(() => accounts.id),
+  reason: text('reason').notNull(),
+  cutoverPublicationId: uuid('cutover_publication_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique('seller_transitions_route_request_unique').on(table.environment, table.requestId, table.targetRouteVersionId),
+  foreignKey({ name: 'seller_transitions_source_fk', columns: [table.environment, table.sourceRouteVersionId],
+    foreignColumns: [settlementRouteVersions.environment, settlementRouteVersions.id] }),
+  foreignKey({ name: 'seller_transitions_target_fk', columns: [table.environment, table.targetRouteVersionId],
+    foreignColumns: [settlementRouteVersions.environment, settlementRouteVersions.id] }),
+  foreignKey({ name: 'seller_transitions_expected_pub_fk', columns: [table.environment, table.expectedPublicationId],
+    foreignColumns: [configPublications.environment, configPublications.id] }),
+  foreignKey({ name: 'seller_transitions_cutover_pub_fk', columns: [table.environment, table.cutoverPublicationId],
+    foreignColumns: [configPublications.environment, configPublications.id] }),
+  foreignKey({ name: 'seller_transitions_reconciliation_fk', columns: [table.environment, table.outgoingReconciliationId],
+    foreignColumns: [settlementReconciliations.environment, settlementReconciliations.id] }),
+  foreignKey({ name: 'seller_transitions_approval_fk', columns: [table.environment, table.releaseApprovalId],
+    foreignColumns: [releaseApprovals.environment, releaseApprovals.id] }),
+  index('seller_transitions_source_idx').on(table.environment, table.sourceRouteVersionId),
+  index('seller_transitions_target_idx').on(table.environment, table.targetRouteVersionId),
+  index('seller_transitions_expected_pub_idx').on(table.environment, table.expectedPublicationId),
+  index('seller_transitions_cutover_pub_idx').on(table.environment, table.cutoverPublicationId),
+  index('seller_transitions_reconciliation_idx').on(table.environment, table.outgoingReconciliationId),
+  index('seller_transitions_approval_idx').on(table.environment, table.releaseApprovalId),
+  index('seller_transitions_actor_idx').on(table.actorId),
+  check('seller_transitions_route_change', sql`${table.sourceRouteVersionId} is distinct from ${table.targetRouteVersionId}
+    and (${table.sourceRouteVersionId} is null) = (${table.outgoingReconciliationId} is null)`),
 ])
