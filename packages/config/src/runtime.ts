@@ -613,6 +613,10 @@ export function readRuntime(input: unknown, context: RuntimeContext) {
   return projected
 }
 
+// Projects the allowlisted public offers. The caller's context must carry commerce qualifications
+// verified against the authoritative route registry (the publication store's registryContext):
+// qualification evidence alone can stay 'current' after a merchant became inactive, so registry-
+// unverified contexts must not be used for public offer projection (Topic 12.1 §2.2–§2.3).
 export function readPublicOffers(input: unknown, context: RuntimeContext) {
   const { commerce, legal } = readRuntime(input, context)
   if (commerce?.offers && legal) return projectCommerceOffers(commerce.offers, commerce.routes, legal)

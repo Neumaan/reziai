@@ -6,7 +6,7 @@ import {
 } from '@resume-studio/config/governance'
 import type { GovernancePolicy, Permission, SettingsAction, SettingsSection } from '@resume-studio/config/governance'
 import { commerceApprovalInput, commerceTransitionDigest, sameCommercePolicyContent, versionCommercePolicy } from '@resume-studio/config/commerce-route'
-import { summarizeCommerceOffers } from '@resume-studio/config/commerce-offers'
+import { sameCommerceOffersContent, summarizeCommerceOffers } from '@resume-studio/config/commerce-offers'
 import type { readCommerceCredentials } from '@resume-studio/config/commerce-deployment'
 import { rollbackEligibilityPolicy, sameEligibilityPolicyContent } from '@resume-studio/config/eligibility-policy'
 import { rollbackLegalPolicy, sameLegalPolicyContent } from '@resume-studio/config/legal-policy'
@@ -666,7 +666,10 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         const sections = draftSections(json)
         requireCondition(sections, 'invalid_request')
         assertSettingsScope(state, action, sections)
-        const validation = publication ? await publication.context(tx,
+        // Draft validation qualifies commerce routes against the authoritative route registry, so an
+        // inactive merchant or superseded route version is reported here instead of only at commit
+        // (Topic 12.1 §2.2; publication keeps asserting the registry in assertCommerceRoutes).
+        const validation = publication ? await publication.registryContext(tx,
           state.runtime.policies.identity?.qualification, draftQualification(json),
           ...(state.runtime.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []),
           ...draftEligibilityQualifications(json), privacyQualificationId,
@@ -811,9 +814,16 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
           const { legal: _removed, ...rest } = policies
           policies = rest
         }
-        if (next.policies.commerce && sections.includes('commerce')) {
+        if (sections.includes('commerce')) {
+          // Topic 12.1 §1.4.5: restoring an offer set requires a fresh catalog publication, never a
+          // rollback target. A same-catalog rollback may restore seller routes, but it must never
+          // change the offers policy in either direction (introducing, re-pricing or removing
+          // offers), so a target whose offers differ from the active publication denies fail-closed.
+          requireCondition(next.policies.commerce && state.runtime.policies.commerce &&
+            sameCommerceOffersContent(next.policies.commerce.offers, state.runtime.policies.commerce.offers),
+          'access_denied')
           policies = { ...policies, commerce: versionCommercePolicy(next.policies.commerce, state.runtime.policies.commerce, randomUUID()) }
-        } else if (state.runtime.policies.commerce && !sections.includes('commerce')) {
+        } else if (state.runtime.policies.commerce) {
           policies = { ...policies, commerce: state.runtime.policies.commerce }
         }
         const freshSettings = (sections.includes('privacy') && next.policies.privacy !== undefined) ||

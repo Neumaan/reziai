@@ -161,3 +161,15 @@ test('fails closed on unmatched route, legal terms and production fixtures while
   assert.equal(decodeRuntime(production).success, false)
   assert.equal(readPublicOffers(production, { ...runtime, environment: 'production' }), undefined)
 })
+
+test('readPublicOffers fails closed when the authoritative route registry withdraws a qualification', () => {
+  // The publication store's registryContext drops qualifications whose registry rows became
+  // unqualified (e.g. an inactive merchant) before any projection runs; the projection must fail
+  // closed on that withdrawn evidence while unrelated reads stay available.
+  const withdrawn: RuntimeContext = { ...runtime, commerceQualifications: [] }
+  assert.ok(readPublicOffers(withOffers(), runtime))
+  assert.equal(readPublicOffers(withOffers(), withdrawn), undefined)
+  assert.equal(readRuntime(withOffers(), withdrawn).commerce, undefined)
+  assert.equal(assessLegalRead(withOffers(), withdrawn).status, 'available')
+  assert.equal(assessEligibilityRead(withOffers(), withdrawn).status, 'available')
+})

@@ -128,15 +128,47 @@ export function createPublicationStore(db: Database, { environment, deploymentId
     return { environment, schemaVersion: 1, policies, source: versions }
   }
 
+  // Draft validation and public projections must qualify routes against the authoritative route
+  // registry, not the qualification evidence alone: evidence can stay 'current' after a merchant,
+  // seller or route version left the registry (Topic 12.1 §2.2, including inactive merchants).
+  // Publication keeps the unfiltered context and asserts the registry at the commit seam instead.
+  async function registryContext(tx: Tx, ...qualificationIds: (string | undefined)[]) {
+    const loaded = await context(tx, ...qualificationIds)
+    if (!loaded.commerceQualifications.length) return loaded
+    const commerceQualifications = []
+    for (const evidence of loaded.commerceQualifications) {
+      const route = {
+        routeKey: evidence.routeKey,
+        sellerProfileId: evidence.sellerProfileId,
+        merchantAccountId: evidence.merchantAccountId,
+        routeVersionId: evidence.routeVersionId,
+        provider: evidence.provider,
+        sellerOfRecord: evidence.sellerOfRecord,
+        supportedMarkets: evidence.supportedMarkets,
+        chargeCurrency: evidence.chargeCurrency,
+        remittanceCurrency: evidence.remittanceCurrency,
+        bankCreditCurrency: evidence.bankCreditCurrency,
+        qualification: evidence.id,
+      }
+      const { rows } = await tx.execute<{ qualified: boolean }>(sql`
+        select commerce_access.assert_registry_route(${environment}, ${deploymentId},
+          ${JSON.stringify(route)}::jsonb, ${JSON.stringify(evidence)}::jsonb) as qualified
+      `)
+      if (rows[0]?.qualified === true) commerceQualifications.push(evidence)
+    }
+    return { ...loaded, commerceQualifications }
+  }
+
   return {
     current,
     context,
+    registryContext,
     candidate,
 
     async read() {
       return db.transaction(async (tx) => {
         const snapshot = await current(tx, true)
-        return readRuntime(snapshot, await context(tx, snapshot.policies.identity?.qualification,
+        return readRuntime(snapshot, await registryContext(tx, snapshot.policies.identity?.qualification,
           snapshot.policies.privacy ? privacyQualificationId : undefined,
           snapshot.policies.legal?.qualification,
           ...(snapshot.policies.commerce?.routes.map(({ qualification }) => qualification) ?? []),
@@ -147,7 +179,9 @@ export function createPublicationStore(db: Database, { environment, deploymentId
     async byId(publicationId: string) {
       const [row] = await publicationQuery(db).where(and(eq(publications.environment, environment),
         eq(publications.id, publicationId)))
-      return row ? decode(row) : undefined
+      // Presentation and legal-page refresh read paths keep malformed offers isolated from the
+      // unrelated sections they project (Topic 12.1 §2.3).
+      return row ? decode(row, true) : undefined
     },
 
     async load(tx: Tx, reference: PublicationReference) {
@@ -202,12 +236,14 @@ export function createPublicationStore(db: Database, { environment, deploymentId
       // Apply scope before limiting, so hidden rows cannot displace visible history.
       return tx.select({ id: publications.id, version: publications.version,
         action: actions.actionKind, occurredAt: actions.occurredAt,
-        changes: sql<unknown>`case when ${actions.changeSummary} ? 'markets'
-          then jsonb_build_object('sections', ${actions.changeSummary}->'sections',
-            'versions', ${actions.changeSummary}->'versions', 'markets', ${actions.changeSummary}->'markets')
-          else jsonb_build_object('sections', ${actions.changeSummary}->'sections',
-            'versions', ${actions.changeSummary}->'versions')
-        end` })
+        // Offer versions are part of the redacted governance record: expose them alongside markets
+        // whenever the audit summary carries them, so settings history reports offer transitions.
+        changes: sql<unknown>`jsonb_build_object('sections', ${actions.changeSummary}->'sections',
+          'versions', ${actions.changeSummary}->'versions')
+          || case when ${actions.changeSummary} ? 'markets'
+            then jsonb_build_object('markets', ${actions.changeSummary}->'markets') else '{}'::jsonb end
+          || case when ${actions.changeSummary} ? 'offers'
+            then jsonb_build_object('offers', ${actions.changeSummary}->'offers') else '{}'::jsonb end` })
         .from(publications).innerJoin(actions, and(eq(actions.environment, environment), eq(actions.id, publications.auditId)))
         .where(and(eq(publications.environment, environment),
           sql`jsonb_typeof(${actions.changeSummary}->'sections') = 'array' and
