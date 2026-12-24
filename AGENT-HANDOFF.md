@@ -110,6 +110,7 @@ Hardware: `11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz` (`8` CPUs, `x86_64`),
 - **High-risk modules:** Dedicated deep audit (identity, purchase admission, payment webhooks/settlement, AI/fact integrity, erasure).
 - **Major milestones and pre-launch:** Comprehensive audit across full stack, security, recovery, and release gates.
 - **Continuity invariant:** Preserve all previous audit guarantees (`F-01`–`F-08` and `0009`), reuse valid passing evidence without inventing stale numbers, and block downstream work on any unresolved P0/P1 or material blocker.
+- **Review-gated Git workflow (permanent, recorded 24 December 2026):** GLM performs approved specification drafting, implementation, tests and remediation on dedicated feature branches with pull requests targeting `v1-development-handoff`. Never push directly to the development branch. GPT-6.2 Solution performs independent specification and code reviews through T3 Code. No merge without passing required verification, independent review and explicit product-owner approval, and GLM never merges its own pull request. Apply review corrections to the same feature branch. Keep development sequential — no simultaneous implementation by multiple agents. Follow the approval boundaries above, reuse valid evidence, and focus reviews on changed code and affected dependencies.
 
 ---
 
