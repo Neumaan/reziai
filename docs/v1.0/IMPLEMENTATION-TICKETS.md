@@ -144,7 +144,7 @@ RS-004 owns this bounded phase 2 slice. The product owner approved the bounded s
 
 ### RS-005 Topic 12.1 ticket breakdown
 
-[Topic 12.1](../specs/commercial/part-e/12/12.1.md) · [#117](https://github.com/Neumaan/reziai/issues/117) · Specification drafted; all first-review findings (4 P1, 3 P2, 1 P3 — migration ownership, catalog rollback, dispute recovery, audit ledger, versioned allowances, full-quota margin, exact expiry semantics, enforcement point) resolved per its section 9 traceability. Awaiting independent re-review and product-owner approval; no checkpoint sub-issues created yet.
+[Topic 12.1](../specs/commercial/part-e/12/12.1.md) · [#117](https://github.com/Neumaan/reziai/issues/117) · Specification drafted; all review findings (Reviews 1–5) resolved per its section 9 traceability. Awaiting independent re-review and product-owner approval; no checkpoint sub-issues created yet.
 
 | Checkpoint | Delivered (defined in the specification) | Acceptance evidence |
 | --- | --- | --- |
@@ -152,4 +152,4 @@ RS-004 owns this bounded phase 2 slice. The product owner approved the bounded s
 | 12.1.2 | Forward migration `0012` (`catalog_prices`, structural `checkouts`/`payments`, `access_grants`, append-only `access_grant_events` ledger), restricted `commerce_access` functions incl. `revoke_pass`/`restore_pass`, immutability and evidence-atomic transition triggers, `btree_gist` one-active-pass exclusion constraint, extended catalog-rollback guard predicate. | Pending approval. |
 | 12.1.3 | Offer resolution with active-pass/pending-checkout blocking, idempotent account-locked activation, evidence-atomic revocation/restoration and `effective_pass` seams on the sixth pool; api-contract shapes. | Pending approval. |
 | 12.1.4 | Allowlisted public offers projection and account pass-status reads. | Pending approval. |
-| 12.1.5 | Lifecycle E2E incl. expiry-boundary exact semantics, revoke→restore on the original window, race matrix (incl. restore vs. new purchase), version-pinning across publication and blocked rollback, ledger evidence per transition, benchmarks, audits and CI. | Pending approval. |
+| 12.1.5 | Lifecycle E2E incl. expiry-boundary exact semantics, revocation with fail-closed restoration denial (successful restoration verified with the 12.5/13.1 authority integration, spec §6), race matrix (incl. restore vs. new purchase), version-pinning across publication and blocked rollback, ledger evidence per transition, benchmarks, audits and CI. | Pending approval. |
