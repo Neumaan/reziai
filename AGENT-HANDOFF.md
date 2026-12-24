@@ -1,9 +1,10 @@
 # Agent handoff
 
-**Current checkpoint.** RS-005 Topic 2.2 checkpoints `2.2.1`–`2.2.5` deliver the verification-only supplier, Merchant of Record, and settlement route foundation. Dodo is the buyer-facing legal seller and the eligible founder is supplier and payout recipient. Topic 3.2 Findings 2–7 were addressed alongside the commerce slice. [Local verification](docs/v1.0/IMPLEMENTATION-READINESS.md#local-commerce-route-evidence) · [Continuation #189](https://github.com/Neumaan/reziai/issues/189)
+**Current checkpoint.** RS-005 Topic 2.2 checkpoints `2.2.1`–`2.2.5` are complete in verification environments. The next action is to await explicit approval to draft the Topic 12.1 specification. [Continuation #189](https://github.com/Neumaan/reziai/issues/189) · [Next action](#8-next-approval-and-continuation)
 
 - **Date:** 24 December 2026 (`2026-12-24`)
 - **Workspace:** `v1-development-handoff` (`https://github.com/Neumaan/reziai.git`)
+- **Verified application baseline:** `d64fbd34815b92da6d8778db55999ec4d736ad895a6ecae8bf57fe0ac8b75d9b`. Local and remote branches matched at this commit before this documentation update. The index and working tree were clean, with no uncommitted changes to carry forward. [GitHub Actions run 51529272711](https://github.com/Neumaan/reziai/actions/runs/51529272711)
 - **Continuation Tracking Issue (handoff entrypoint):** [`#189`](https://github.com/Neumaan/reziai/issues/189)
 - **Prior Verified Baseline:** `0dbfe90aca8030e6473f30a831f370a3c4164eac840c36f2c414e271826a5848` (Pre–Topic 3.2 audit remediation `R-1`–`R-4` closure + Chromium hardening, CI run [`51183265161`](https://github.com/Neumaan/reziai/actions/runs/51183265161) passed)
 - **Verified Topic 3.2 Commit Chain on `v1-development-handoff` (`RS-004 Topic 3.2`, `#35`, `#199`–`#203`):**
@@ -15,6 +16,16 @@
   - `b1211b3` — Checkpoint `3.2.5` (`#203` closed) · Seven-scenario E2E and race matrix (`policy-e2e.test.ts`), PG16 and Fastify benchmarks (`policy-benchmarks.test.ts`), uncached verification and closeout evidence
 
 This document enables a fresh coding session to resume Resume Studio V1.0 development without repeating completed work or making unsupported assumptions. Follow [AGENTS.md](AGENTS.md), [RS-003](docs/specs/v1.0/RS-003.md), [V1.0.md](V1.0.md), and the [definition of done](EXECUTION-PLAN.md#definition-of-done) before planning or modifying any V1.0 feature.
+
+### Topic 2.2 closeout
+
+| Area | Handoff |
+| --- | --- |
+| Approved decision | Dodo is the buyer-facing legal seller under the standard Merchant of Record route. The eligible founder is the supplier and payout recipient. Keep the approved seller disclosure, supplier, merchant and settlement route identities distinct. Charge, remittance and bank-credit currencies are independently qualified. [Topic 2.2](docs/specs/commercial/part-a/02/2.2.md) |
+| Completed checkpoints | `2.2.1` shared configuration and qualification, `2.2.2` forward migration `0011` and immutable registry, `2.2.3` restricted commerce pool and approved cutover/rollback, `2.2.4` allowlisted public route projection, and `2.2.5` verification and audit. Outgoing reconciliation and the originating merchant are preserved during cutover. [Tickets](docs/v1.0/IMPLEMENTATION-TICKETS.md#rs-005-topic-22) · [Configuration coverage](docs/v1.0/CONFIGURATION-COVERAGE.md#rs-005) |
+| Audit | Gate 1 uses the affirmative qualification guard from `0009`. The focused review found no open P0/P1 blockers in this local slice. Findings 2–7 are addressed for verification environments through legal freshness/recovery, readiness ACLs, catalog FK indexes in `0010`, workspace policy banners and compiled Astro fallback coverage, `403 scope_unavailable`, and the typed Worker binding timeout. Gate 2 purchase evidence remains pinned. [Audit closeout](docs/v1.0/AUDIT-REMEDIATION.md#8-topic-22-and-findings-27-focused-review) |
+| Verification | The application baseline passed 22 uncached workspace tasks, four boundary/override checks, 52 local PostgreSQL 16.16 tests, and 34 desktop/mobile browser checks. Full and production dependency audits reported zero advisories. PostgreSQL evidence includes fresh and populated migration replay, Drizzle generation, restricted roles, concurrency and lock-wait expiry. Browser checks used API fixtures and compiled Astro fallback pages. Separate PostgreSQL integration exercised the standalone Fastify API, Worker and legal loader. GitHub Actions passed for the same application commit. [Local evidence and benchmarks](docs/v1.0/IMPLEMENTATION-READINESS.md#local-commerce-route-evidence) · [CI](https://github.com/Neumaan/reziai/actions/runs/51529272711) |
+| Open gates | Production checkout and market activation remain gated. Confirm the exact buyer-facing Dodo entity, eligible founder and payout beneficiary KYC/KYB, merchant and bank settlement evidence, and market, legal and release approvals. Topic 2.2's implementation is complete and [#30](https://github.com/Neumaan/reziai/issues/30) stays open for these qualifications. [#5](https://github.com/Neumaan/reziai/issues/5) tracks the remaining RS-005 work. [#35](https://github.com/Neumaan/reziai/issues/35) tracks the remaining hosted legal gates. |
 
 ---
 
@@ -69,7 +80,7 @@ This document enables a fresh coding session to resume Resume Studio V1.0 develo
 
 ---
 
-## 5. Final Verification Results (Post-`0009` Remediation Uncached Suite & Benchmarks, 24 Dec 2026)
+## 5. Historical verification for the `0009` remediation (24 Dec 2026)
 
 Hardware: `11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz` (`8` CPUs, `x86_64`), Node `v22.24.0`, `pnpm 10.33.4`, local PostgreSQL `16.16`, Brave Chromium + `axe-core` `4.14.1`:
 
@@ -104,4 +115,6 @@ Hardware: `11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz` (`8` CPUs, `x86_64`),
 
 ## 8. Next approval and continuation
 
-Await explicit product-owner approval to begin the [Topic 12.1 · Offers and pass lifecycle](docs/specs/commercial/part-e/12/12.1.md) specification. Use the route-version and disclosure references from Topic 2.2 and the purchase-admission and protected settlement boundaries from Topic 3.2. All release and production qualification gates in [Topic 2.2](docs/specs/commercial/part-a/02/2.2.md#5-mandatory-external-qualification-gates-before-live-checkout) remain binding.
+1. Await explicit product-owner approval to draft [Topic 12.1 · Offers and pass lifecycle](docs/specs/commercial/part-e/12/12.1.md) ([#117](https://github.com/Neumaan/reziai/issues/117)). The current record is a skeleton.
+2. Once drafting is approved, read [RS-003](docs/specs/v1.0/RS-003.md), [RS-005](docs/specs/v1.0/RS-005.md) and the [RS-005 configuration row](docs/v1.0/CONFIGURATION-COVERAGE.md#rs-005). Draft the detailed contract, sequential checkpoints and acceptance criteria in the Topic 12.1 document. Carry forward the Topic 2.2 route-version and seller disclosure references, and the Topic 3.2 Gate 1 admission and Gate 2 settlement boundaries.
+3. Stop at the specification review boundary for explicit implementation approval. Checkout, payment/provider events and production activation remain subject to their own specifications and the [Topic 2.2 release gates](docs/specs/commercial/part-a/02/2.2.md#5-mandatory-external-qualification-gates-before-live-checkout).
