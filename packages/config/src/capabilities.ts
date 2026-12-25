@@ -39,6 +39,11 @@ export const capabilityRegistry = {
     dependencies: ['identity.session', 'eligibility.adult-market', 'policy.acceptance'],
     entryPoints: [routes.apiPublicCommerce], deployment: 'commerce-routes', qualification: 'commerce-seller-route',
   },
+  'commerce.offers': {
+    owner: 'RS-005', policy: 'commerce', scope: 'server',
+    dependencies: ['identity.session', 'eligibility.adult-market', 'policy.acceptance', 'commerce.seller-routes'],
+    entryPoints: [], deployment: 'commerce-offers', qualification: 'commerce-seller-route',
+  },
 } as const satisfies Record<string, {
   owner: string
   policy: PolicySection

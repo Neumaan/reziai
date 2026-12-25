@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { identityDraftValuesSchema, storedIdentityPolicySchema } from './auth-policy.ts'
 import { capabilityIds, capabilityRegistry } from './capabilities.ts'
 import type { CapabilityId, PolicySection } from './capabilities.ts'
-import { commerceDraftSchema, commercePolicySchema, commerceTransitionSchema, sameCommercePolicyContent } from './commerce-route.ts'
+import { commerceDraftSchema, commercePolicySchema, commerceTransitionSchema, sameCommercePolicyContent, versionCommercePolicy } from './commerce-route.ts'
 import {
   canonicalMarketCode, eligibilityDraftValuesSchema, eligibilityPolicySchema, sameEligibilityMarketContent,
   sameEligibilityPolicyContent, versionEligibilityPolicy,
@@ -56,6 +56,7 @@ export const publicationDiff = z.strictObject({
   markets: z.array(z.strictObject({
     code: canonicalMarketCode, before: componentVersion.nullable(), after: componentVersion.nullable(),
   })).optional(),
+  offers: z.strictObject({ before: componentVersion.nullable(), after: componentVersion.nullable() }).optional(),
 })
 
 const maxFindings = 100
@@ -354,7 +355,12 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
         issues.push(...schemaFindings(authored.error.issues, 'commerce'))
         continue
       }
-      const parsed = commercePolicySchema.safeParse({ ...authored.data, schemaVersion: 1, version: previewVersion, environment })
+      const { offers, ...routes } = authored.data
+      const offerPolicy = offers ? { ...offers, version: previewVersion } : commerce?.offers
+      const parsed = commercePolicySchema.safeParse({
+        ...routes, schemaVersion: 1, version: previewVersion, environment,
+        ...(offerPolicy ? { offers: offerPolicy } : {}),
+      })
       if (!parsed.success) {
         issues.push(...schemaFindings(parsed.error.issues, 'commerce'))
         continue
@@ -540,7 +546,7 @@ export function versionDraftPolicies(
         legal: versionLegalPolicy(candidate.legal, previous.legal, version, nextLegalTrackVersion),
       } : {}),
     ...(candidate.commerce && effects.some(({ section }) => section === 'commerce') ? {
-      commerce: { ...candidate.commerce, version },
+      commerce: versionCommercePolicy(candidate.commerce, previous.commerce, version),
     } : {}),
   }
 }

@@ -3,6 +3,7 @@ import { identityVerificationFixture } from './auth-fixture.ts'
 import { identityPolicyMatchesDeployment, storedIdentityPolicySchema } from './auth-policy.ts'
 import { capabilityRegistry, orderCapabilities } from './capabilities.ts'
 import type { CapabilityId, PolicySection } from './capabilities.ts'
+import { commerceOffersSchema, resolveCommerceOfferBindings } from './commerce-offers.ts'
 import { commercePolicySchema, commerceRouteMatchesQualification, localCommerceRouteQualification } from './commerce-route.ts'
 import type { CommercePolicy, CommerceRouteQualification } from './commerce-route.ts'
 import { deploymentEnvironment } from './deployment.ts'
@@ -73,8 +74,8 @@ export function decodeRuntime(input: unknown) {
   return snapshotV1.safeParse(input)
 }
 
-// Read-only decoding isolates optional privacy and eligibility sections so missing or malformed policy
-// can never prevent identity verification, session reads, consent withdrawal or eligibility revocation.
+// Read-only decoding isolates optional feature policies from the core snapshot and
+// isolates malformed offers from the seller routes they depend on.
 const readPoliciesSchema = z.strictObject({
   governance: governancePolicySchema.optional(),
   presentation: presentationSchema,
@@ -119,7 +120,15 @@ export function decodeRuntimeForRead(input: unknown) {
     const parsed = legalPolicySchema.safeParse(rawLegal)
     if (parsed.success && parsed.data.environment === core.data.environment) legal = parsed.data
   }
-  const commerce = commercePolicySchema.safeParse(rawCommerce)
+  let commerce: CommercePolicy | undefined
+  if (rawCommerce && typeof rawCommerce === 'object' && !Array.isArray(rawCommerce)) {
+    const { offers, ...routePolicy } = rawCommerce as Record<string, unknown>
+    const routes = commercePolicySchema.safeParse(routePolicy)
+    if (routes.success && routes.data.environment === core.data.environment) {
+      const offerPolicy = commerceOffersSchema.safeParse(offers)
+      commerce = offerPolicy.success ? { ...routes.data, offers: offerPolicy.data } : routes.data
+    }
+  }
   const data: RuntimeSnapshot = {
     ...core.data,
     policies: {
@@ -127,7 +136,7 @@ export function decodeRuntimeForRead(input: unknown) {
       ...(privacy ? { privacy } : {}),
       ...(eligibility ? { eligibility } : {}),
       ...(legal ? { legal } : {}),
-      ...(commerce.success && commerce.data.environment === core.data.environment ? { commerce: commerce.data } : {}),
+      ...(commerce ? { commerce } : {}),
     },
   }
   return { success: true as const, data }
@@ -442,6 +451,7 @@ export function assessCapabilities(policies: RuntimePolicies, context: RuntimeCo
     'eligibility.adult-market': Boolean(policies.eligibility),
     'policy.acceptance': Boolean(policies.legal),
     'commerce.seller-routes': Boolean(policies.commerce),
+    'commerce.offers': Boolean(policies.commerce?.offers),
   }
   for (const capability of deployedCapabilities) {
     if (!requested[capability]) continue
@@ -476,6 +486,9 @@ export function assessCapabilities(policies: RuntimePolicies, context: RuntimeCo
       code = legalPolicyEligibility(policies.legal, context, fixture, available.has('identity.session')).code
     } else if (capability === 'commerce.seller-routes' && policies.commerce) {
       code = commerceEligibility(policies.commerce, policies, context, fixture)
+    } else if (capability === 'commerce.offers' && policies.commerce?.offers &&
+      (!policies.legal || resolveCommerceOfferBindings(policies.commerce.offers, policies.commerce.routes, policies.legal) === undefined)) {
+      code = 'dependency_unavailable'
     }
     if (code) findings.push({ code, capability, path: entry.policy })
     else available.add(capability)
@@ -496,6 +509,11 @@ export function projectRuntime(policies: RuntimePolicies, available: ReadonlySet
   if (!presentation.success) return undefined
   const eligibility = policies.eligibility && available.has('eligibility.adult-market') ? policies.eligibility : undefined
   const legal = policies.legal && available.has('policy.acceptance') ? policies.legal : undefined
+  let commerce: CommercePolicy | undefined
+  if (policies.commerce && available.has('commerce.seller-routes')) {
+    const { offers, ...routePolicy } = policies.commerce
+    commerce = offers && available.has('commerce.offers') ? policies.commerce : routePolicy
+  }
   return {
     presentation: presentation.data,
     ...(policies.governance ? { governance: policies.governance } : {}),
@@ -506,7 +524,7 @@ export function projectRuntime(policies: RuntimePolicies, available: ReadonlySet
     privacy: policies.privacy && available.has('privacy.controls') ? policies.privacy : undefined,
     ...(eligibility ? { eligibility } : {}),
     ...(legal ? { legal } : {}),
-    ...(policies.commerce && available.has('commerce.seller-routes') ? { commerce: policies.commerce } : {}),
+    ...(commerce ? { commerce } : {}),
   }
 }
 
@@ -522,7 +540,7 @@ export function assessEligibilityRead(input: unknown, context: RuntimeContext): 
   const { available, findings } = assessCapabilities(policies, context, source.kind === 'fixture')
   if (findings.some(({ capability }) =>
     capability !== 'privacy.controls' && capability !== 'eligibility.adult-market' && capability !== 'policy.acceptance' &&
-    capability !== 'commerce.seller-routes')) {
+    capability !== 'commerce.seller-routes' && capability !== 'commerce.offers')) {
     return { status: 'unavailable', reason: 'dependency_unavailable', unavailableMarkets: [] }
   }
   if (core.data.policies.eligibility === undefined) return { status: 'absent' }
@@ -542,7 +560,7 @@ export function assessLegalRead(input: unknown, context: RuntimeContext): LegalR
   const { available, findings } = assessCapabilities(policies, context, source.kind === 'fixture')
   if (findings.some(({ capability }) =>
     capability !== 'privacy.controls' && capability !== 'eligibility.adult-market' && capability !== 'policy.acceptance' &&
-    capability !== 'commerce.seller-routes')) {
+    capability !== 'commerce.seller-routes' && capability !== 'commerce.offers')) {
     return { status: 'unavailable', reason: 'dependency_unavailable' }
   }
   if (core.data.policies.legal === undefined) return { status: 'absent' }
@@ -576,7 +594,7 @@ export function readRuntime(input: unknown, context: RuntimeContext) {
   // governance, presentation and independent revocations/withdrawals stay available.
   if (findings.some(({ capability }) =>
     capability !== 'privacy.controls' && capability !== 'eligibility.adult-market' && capability !== 'policy.acceptance' &&
-    capability !== 'commerce.seller-routes')) {
+    capability !== 'commerce.seller-routes' && capability !== 'commerce.offers')) {
     throw new Error('Runtime configuration unavailable')
   }
   const projected = projectRuntime(policies, available)

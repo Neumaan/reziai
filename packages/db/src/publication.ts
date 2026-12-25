@@ -1,8 +1,10 @@
 import { and, desc, eq, isNull, sql } from 'drizzle-orm'
-import { localCommerceRouteQualification } from '@resume-studio/config/commerce-route'
+import { publicCommerceRoute, localCommerceRouteQualification } from '@resume-studio/config/commerce-route'
+import { publicOffersProjectionSchema, resolveCommerceOfferBindings } from '@resume-studio/config/commerce-offers'
+import type { PublicOffersProjection } from '@resume-studio/config/commerce-offers'
 import {
-  decodeRuntime, decodeRuntimeForRead, localEligibilityQualification, localIdentityQualification, localLegalQualification,
-  localPrivacyQualification, privacyQualificationId, readRuntime,
+  decodeRuntime, decodeRuntimeForRead, localEligibilityQualification,
+  localIdentityQualification, localLegalQualification, localPrivacyQualification, privacyQualificationId, readRuntime,
 } from '@resume-studio/config/runtime'
 import type { PublicationReference, RuntimeContext, RuntimePolicies, RuntimeSnapshot } from '@resume-studio/config/runtime'
 import type { connectDatabase } from './client.ts'
@@ -23,7 +25,111 @@ type LocalPublication = {
 export type PublishedSnapshot = RuntimeSnapshot & { source: Extract<RuntimeSnapshot['source'], { kind: 'published' }> }
 const eventKind = 'configuration.published'
 
+function createQualificationContexts({ environment, deploymentId, runtimeContext }: LocalPublication) {
+  async function context(tx: Tx, ...qualificationIds: (string | undefined)[]) {
+    // Canonical lock order even for a draft that moves between two qualifications.
+    const ids = [...new Set(qualificationIds.filter((id) => id !== undefined))].sort()
+    const qualifications = []
+    const privacyQualifications = []
+    const eligibilityQualifications = []
+    const legalQualifications = []
+    const commerceQualifications = []
+    for (const id of ids) {
+      const { rows } = await tx.execute<{ evidence: unknown }>(sql`
+        select governance_access.lock_identity_qualification(${environment}, ${deploymentId}, ${id}) as evidence
+      `)
+      const evidence = rows[0]?.evidence
+      if (evidence == null) continue
+      const kind = typeof evidence === 'object' && !Array.isArray(evidence)
+        ? (evidence as { kind?: unknown }).kind
+        : undefined
+      if (id === privacyQualificationId) {
+        const parsed = localPrivacyQualification.safeParse(evidence)
+        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
+        privacyQualifications.push(parsed.data)
+      } else if (kind === 'market-adult-eligibility') {
+        const parsed = localEligibilityQualification.safeParse(evidence)
+        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
+        eligibilityQualifications.push(parsed.data)
+      } else if (kind === 'legal-policy-acceptance') {
+        const parsed = localLegalQualification.safeParse(evidence)
+        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
+        legalQualifications.push(parsed.data)
+      } else if (kind === 'identity-verification') {
+        const parsed = localIdentityQualification.safeParse(evidence)
+        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
+        qualifications.push(parsed.data)
+      } else if (kind === 'commerce-seller-route') {
+        const parsed = localCommerceRouteQualification.safeParse(evidence)
+        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
+        commerceQualifications.push(parsed.data)
+      }
+    }
+    return {
+      ...runtimeContext,
+      qualifications,
+      privacyQualifications,
+      eligibilityQualifications,
+      legalQualifications,
+      commerceQualifications,
+      nowMs: undefined as number | undefined,
+    }
+  }
+
+  // Draft validation and the store's offers projector qualify routes against the authoritative
+  // route registry, not the qualification evidence alone: evidence can stay 'current' after a
+  // merchant, seller or route version left the registry (Topic 12.1 §2.2, including inactive
+  // merchants). Only affirmative registry assertions are retained; publication keeps asserting
+  // the registry at the commit seam (assertCommerceRoutes).
+  async function registryContext(tx: Tx, ...qualificationIds: (string | undefined)[]): Promise<RuntimeContext> {
+    const loaded = await context(tx, ...qualificationIds)
+    if (!loaded.commerceQualifications.length) return loaded
+    const commerceQualifications = []
+    // Canonical commerce lock order for the registry assertions (migration 0011 locks merchant
+    // and seller rows ordered by merchant, seller).
+    const ordered = [...loaded.commerceQualifications].sort((left, right) =>
+      compare(left.merchantAccountId, right.merchantAccountId) ||
+      compare(left.sellerProfileId, right.sellerProfileId) ||
+      compare(left.routeVersionId, right.routeVersionId))
+    for (const evidence of ordered) {
+      const route = {
+        routeKey: evidence.routeKey,
+        sellerProfileId: evidence.sellerProfileId,
+        merchantAccountId: evidence.merchantAccountId,
+        routeVersionId: evidence.routeVersionId,
+        provider: evidence.provider,
+        sellerOfRecord: evidence.sellerOfRecord,
+        supportedMarkets: evidence.supportedMarkets,
+        chargeCurrency: evidence.chargeCurrency,
+        remittanceCurrency: evidence.remittanceCurrency,
+        bankCreditCurrency: evidence.bankCreditCurrency,
+        qualification: evidence.id,
+      }
+      const { rows } = await tx.execute<{ qualified: boolean }>(sql`
+        select commerce_access.assert_registry_route(${environment}, ${deploymentId},
+          ${JSON.stringify(route)}::jsonb, ${JSON.stringify(evidence)}::jsonb) as qualified
+      `)
+      if (rows[0]?.qualified === true) commerceQualifications.push(evidence)
+    }
+    return { ...loaded, commerceQualifications }
+  }
+
+  return { context, registryContext }
+}
+
+function compare(left: string, right: string) {
+  return left < right ? -1 : left > right ? 1 : 0
+}
+
+// Internal to the DB package: governance draft validation shares the projector's registry
+// verification. It is deliberately not part of the publication store's surface.
+export function createRegistryContext(deployment: LocalPublication) {
+  return createQualificationContexts(deployment).registryContext
+}
+
 export function createPublicationStore(db: Database, { environment, deploymentId, runtimeContext }: LocalPublication) {
+  const { context, registryContext } = createQualificationContexts({ environment, deploymentId, runtimeContext })
+
   function publicationQuery(connection: PublicationConnection) {
     return connection.select({
       publication: { id: publications.id, version: publications.version },
@@ -74,56 +180,6 @@ export function createPublicationStore(db: Database, { environment, deploymentId
     return decode(row, isolatePrivacy)
   }
 
-  async function context(tx: Tx, ...qualificationIds: (string | undefined)[]) {
-    // Canonical lock order even for a draft that moves between two qualifications.
-    const ids = [...new Set(qualificationIds.filter((id) => id !== undefined))].sort()
-    const qualifications = []
-    const privacyQualifications = []
-    const eligibilityQualifications = []
-    const legalQualifications = []
-    const commerceQualifications = []
-    for (const id of ids) {
-      const { rows } = await tx.execute<{ evidence: unknown }>(sql`
-        select governance_access.lock_identity_qualification(${environment}, ${deploymentId}, ${id}) as evidence
-      `)
-      const evidence = rows[0]?.evidence
-      if (evidence == null) continue
-      const kind = typeof evidence === 'object' && !Array.isArray(evidence)
-        ? (evidence as { kind?: unknown }).kind
-        : undefined
-      if (id === privacyQualificationId) {
-        const parsed = localPrivacyQualification.safeParse(evidence)
-        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
-        privacyQualifications.push(parsed.data)
-      } else if (kind === 'market-adult-eligibility') {
-        const parsed = localEligibilityQualification.safeParse(evidence)
-        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
-        eligibilityQualifications.push(parsed.data)
-      } else if (kind === 'legal-policy-acceptance') {
-        const parsed = localLegalQualification.safeParse(evidence)
-        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
-        legalQualifications.push(parsed.data)
-      } else if (kind === 'identity-verification') {
-        const parsed = localIdentityQualification.safeParse(evidence)
-        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
-        qualifications.push(parsed.data)
-      } else if (kind === 'commerce-seller-route') {
-        const parsed = localCommerceRouteQualification.safeParse(evidence)
-        if (!parsed.success || parsed.data.id !== id || parsed.data.environment !== environment) continue
-        commerceQualifications.push(parsed.data)
-      }
-    }
-    return {
-      ...runtimeContext,
-      qualifications,
-      privacyQualifications,
-      eligibilityQualifications,
-      legalQualifications,
-      commerceQualifications,
-      nowMs: undefined,
-    }
-  }
-
   function candidate(policies: RuntimePolicies, versions: PublishedSnapshot['source']): PublishedSnapshot {
     return { environment, schemaVersion: 1, policies, source: versions }
   }
@@ -134,20 +190,71 @@ export function createPublicationStore(db: Database, { environment, deploymentId
     candidate,
 
     async read() {
+      // The shared runtime read backs every authenticated request, so it must neither load
+      // commerce evidence nor take the projection advisory lock or any registry row lock: the
+      // auth-facing result omits commerce, which is projected exclusively by readPublicOffers
+      // below (Topic 12.1 §2.2–§2.3).
       return db.transaction(async (tx) => {
         const snapshot = await current(tx, true)
         return readRuntime(snapshot, await context(tx, snapshot.policies.identity?.qualification,
           snapshot.policies.privacy ? privacyQualificationId : undefined,
           snapshot.policies.legal?.qualification,
-          ...(snapshot.policies.commerce?.routes.map(({ qualification }) => qualification) ?? []),
           ...(snapshot.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? [])))
       }, { isolationLevel: 'repeatable read' })
+    },
+
+    // The sole authoritative public-offers projection (Topic 12.1 §2.2–§2.3): it accepts no
+    // snapshot, context, evidence or attestation from its caller. The current publication pair,
+    // qualification evidence, the registry assertion and the fresh clock are all loaded inside
+    // one dedicated READ COMMITTED transaction; at checkpoint 12.1.1 only DB tests invoke it.
+    async readPublicOffers(): Promise<PublicOffersProjection | undefined> {
+      return db.transaction(async (tx) => {
+        // 1. Take the shared configuration lock before reading the current pair: governance
+        //    publish and rollback hold the same key exclusively, so a projection never
+        //    interleaves with a cutover commit.
+        await tx.execute(sql`select pg_advisory_xact_lock_shared(
+          hashtextextended(${'resume-studio:configuration:' + environment}, 0))`)
+        const snapshot = await current(tx, true)
+        // 2. Load the evidence for that snapshot with the existing context() locks in sorted
+        //    qualification-ID order, then assert the authoritative route registry in canonical
+        //    commerce order; only affirmative assertions are retained.
+        const verified = await registryContext(tx, snapshot.policies.identity?.qualification,
+          snapshot.policies.privacy ? privacyQualificationId : undefined,
+          snapshot.policies.legal?.qualification,
+          ...(snapshot.policies.commerce?.routes.map(({ qualification }) => qualification) ?? []),
+          ...(snapshot.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []))
+        // 3. Read the clock after the last lock wait so expiries are judged freshly, and
+        //    project only if dependencies and offers remain qualified.
+        const { rows } = await tx.execute<{ now_ms: string }>(sql`
+          select floor(extract(epoch from clock_timestamp()) * 1000)::bigint::text as now_ms
+        `)
+        const nowMs = Number(rows[0]?.now_ms)
+        if (!Number.isFinite(nowMs) || nowMs < 0) throw new Error('Published configuration unavailable')
+        const { commerce, legal } = readRuntime(snapshot, { ...verified, nowMs })
+        if (!commerce?.offers || !legal) return undefined
+        const bindings = resolveCommerceOfferBindings(commerce.offers, commerce.routes, legal)
+        if (!bindings) return undefined
+        const terms = legal.contractual.documents['refund-pass-terms']
+        const projected = publicOffersProjectionSchema.safeParse({
+          version: commerce.offers.version,
+          offers: bindings.map(({ offer, route }) => ({
+            offerId: offer.offerId, market: offer.market, currency: offer.currency, amountMinor: offer.amountMinor,
+            durationDays: offer.durationDays, refundTermsRef: offer.refundTermsRef,
+            expiryTermsSummary: terms.summary, sellerDisclosureLabel: publicCommerceRoute(route).sellerOfRecord.label,
+          })),
+        })
+        // A missing or invalid qualification projects nothing and a transaction error aborts
+        // without a fallback projection; locks are held through commit.
+        return projected.success ? projected.data : undefined
+      }, { isolationLevel: 'read committed' })
     },
 
     async byId(publicationId: string) {
       const [row] = await publicationQuery(db).where(and(eq(publications.environment, environment),
         eq(publications.id, publicationId)))
-      return row ? decode(row) : undefined
+      // Presentation and legal-page refresh read paths keep malformed offers isolated from the
+      // unrelated sections they project (Topic 12.1 §2.3).
+      return row ? decode(row, true) : undefined
     },
 
     async load(tx: Tx, reference: PublicationReference) {
@@ -202,12 +309,14 @@ export function createPublicationStore(db: Database, { environment, deploymentId
       // Apply scope before limiting, so hidden rows cannot displace visible history.
       return tx.select({ id: publications.id, version: publications.version,
         action: actions.actionKind, occurredAt: actions.occurredAt,
-        changes: sql<unknown>`case when ${actions.changeSummary} ? 'markets'
-          then jsonb_build_object('sections', ${actions.changeSummary}->'sections',
-            'versions', ${actions.changeSummary}->'versions', 'markets', ${actions.changeSummary}->'markets')
-          else jsonb_build_object('sections', ${actions.changeSummary}->'sections',
-            'versions', ${actions.changeSummary}->'versions')
-        end` })
+        // Offer versions are part of the redacted governance record: expose them alongside markets
+        // whenever the audit summary carries them, so settings history reports offer transitions.
+        changes: sql<unknown>`jsonb_build_object('sections', ${actions.changeSummary}->'sections',
+          'versions', ${actions.changeSummary}->'versions')
+          || case when ${actions.changeSummary} ? 'markets'
+            then jsonb_build_object('markets', ${actions.changeSummary}->'markets') else '{}'::jsonb end
+          || case when ${actions.changeSummary} ? 'offers'
+            then jsonb_build_object('offers', ${actions.changeSummary}->'offers') else '{}'::jsonb end` })
         .from(publications).innerJoin(actions, and(eq(actions.environment, environment), eq(actions.id, publications.auditId)))
         .where(and(eq(publications.environment, environment),
           sql`jsonb_typeof(${actions.changeSummary}->'sections') = 'array' and

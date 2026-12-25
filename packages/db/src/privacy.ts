@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import { sql } from 'drizzle-orm'
-import { decodeRuntime, localIdentityQualification, localPrivacyQualification, privacyQualificationId, readRuntime } from '@resume-studio/config/runtime'
+import {
+  decodeRuntimeForRead, localIdentityQualification, localPrivacyQualification, privacyQualificationId, readRuntime,
+} from '@resume-studio/config/runtime'
 import type { RuntimeContext, RuntimeEnvironment, RuntimeSnapshot } from '@resume-studio/config/runtime'
 import { admitOptionalAnalytics } from '@resume-studio/config/privacy'
 import type { AdmissionConsent, AdmissionState, OptionalAnalyticsAdmission } from '@resume-studio/config/privacy'
@@ -117,7 +119,9 @@ function parsePayload(raw: unknown): ActivePayload | undefined {
 }
 
 function projectPrivacy(payload: ActivePayload, runtimeContext: RuntimeContext, nowMs: number): PrivacyPolicy | undefined {
-  const decoded = decodeRuntime(payload.snapshot)
+  // Read-only decoding keeps malformed offers isolated from unrelated privacy reads: a corrupted
+  // commerce section must never deny consent views, grants or withdrawals (Topic 12.1 §2.3).
+  const decoded = decodeRuntimeForRead(payload.snapshot)
   if (!decoded.success) return undefined
   const identity = localIdentityQualification.safeParse(payload.identityQualification)
   const privacy = localPrivacyQualification.safeParse(payload.privacyQualification)

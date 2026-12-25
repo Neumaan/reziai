@@ -39,7 +39,8 @@ test('normalizes an authorized review deterministically, reports affected scopes
   assert.equal(result.candidate.identity?.policy.providerAttemptTimeoutMs, 1600)
   assert.equal(result.candidate.presentation.brand['--rs-brand-highlight'], '#F8CC70')
   assert.deepEqual(result.effects.map(({ section, scope }) => [section, scope]), [['presentation', 'public'], ['identity', 'server']])
-  assert.deepEqual(runtime.supportedCapabilities.slice().sort(), capabilityIds.filter((id) => id !== 'commerce.seller-routes').sort())
+  assert.deepEqual(runtime.supportedCapabilities.slice().sort(),
+    capabilityIds.filter((id) => id !== 'commerce.seller-routes' && id !== 'commerce.offers').sort())
   assert.equal(readRuntime(fixture, runtime).identity?.policy.providerAttemptTimeoutMs, 2000)
   assert.equal(readRuntime(fixture, runtime).presentation.version, 'presentation.1')
 })

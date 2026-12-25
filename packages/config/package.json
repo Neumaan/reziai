@@ -19,6 +19,7 @@
     "./eligibility-policy": "./src/eligibility-policy.ts",
     "./legal-policy": "./src/legal-policy.ts",
     "./commerce-route": "./src/commerce-route.ts",
+    "./commerce-offers": "./src/commerce-offers.ts",
     "./versions": "./src/versions.ts"
   },
   "scripts": {

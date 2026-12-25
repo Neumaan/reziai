@@ -144,11 +144,11 @@ RS-004 owns this bounded phase 2 slice. The product owner approved the bounded s
 
 ### RS-005 Topic 12.1 ticket breakdown
 
-[Topic 12.1](../specs/commercial/part-e/12/12.1.md) · [#117](https://github.com/Neumaan/reziai/issues/117) · Specification drafted; all review findings (Reviews 1–5) resolved per its section 9 traceability. Awaiting independent re-review and product-owner approval; no checkpoint sub-issues created yet.
+[Topic 12.1](../specs/commercial/part-e/12/12.1.md) · [#117](https://github.com/Neumaan/reziai/issues/117) · Specification approved and merged via [PR #204](https://github.com/Neumaan/reziai/pull/204).
 
 | Checkpoint | Delivered (defined in the specification) | Acceptance evidence |
 | --- | --- | --- |
-| 12.1.1 | Offers configuration contract: typed `commerce.offers` section, `'commerce.offers'` capability, offer/route coherence validation, `PublicOffersProjection`. | Approved — [#205](https://github.com/Neumaan/reziai/issues/205). |
+| 12.1.1 | Typed `commerce.offers` draft and runtime policy, qualified route and published pass terms, versioned allowance definitions, server-managed offer versions, governance summaries and allowlisted public projection. | Implemented on `glm/rs005-topic-12-1-1`, awaiting independent review. [#205](https://github.com/Neumaan/reziai/issues/205) · [Configuration tests](../../packages/config/tests/commerce-offers.test.ts). |
 | 12.1.2 | Forward migration `0012` (`catalog_prices`, structural `checkouts`/`payments`, `access_grants`, append-only `access_grant_events` ledger), restricted `commerce_access` functions incl. `revoke_pass`/`restore_pass`, immutability and evidence-atomic transition triggers, `btree_gist` one-active-pass exclusion constraint. | Approved — [#206](https://github.com/Neumaan/reziai/issues/206). |
 | 12.1.3 | Offer resolution with active-pass/pending-checkout blocking, idempotent account-locked activation, evidence-atomic revocation/restoration and `effective_pass` seams on the sixth pool; api-contract shapes. | Approved — [#207](https://github.com/Neumaan/reziai/issues/207). |
 | 12.1.4 | Allowlisted public offers projection and account pass-status reads. | Approved — [#208](https://github.com/Neumaan/reziai/issues/208). |

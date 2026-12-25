@@ -5,7 +5,8 @@ import {
   settingsSections, transferInput,
 } from '@resume-studio/config/governance'
 import type { GovernancePolicy, Permission, SettingsAction, SettingsSection } from '@resume-studio/config/governance'
-import { commerceApprovalInput, commerceTransitionDigest, sameCommercePolicyContent } from '@resume-studio/config/commerce-route'
+import { commerceApprovalInput, commerceTransitionDigest, sameCommercePolicyContent, versionCommercePolicy } from '@resume-studio/config/commerce-route'
+import { sameCommerceOffersContent, summarizeCommerceOffers } from '@resume-studio/config/commerce-offers'
 import type { readCommerceCredentials } from '@resume-studio/config/commerce-deployment'
 import { rollbackEligibilityPolicy, sameEligibilityPolicyContent } from '@resume-studio/config/eligibility-policy'
 import { rollbackLegalPolicy, sameLegalPolicyContent } from '@resume-studio/config/legal-policy'
@@ -14,13 +15,13 @@ import {
   publishGovernanceInput, publishSettingsInput, rollbackSettingsInput, settingsHistoryInput, validateDraft,
   versionDraftPolicies,
 } from '@resume-studio/config/draft'
-import { baseReference, decodeRuntime, privacyQualificationId, readRuntime } from '@resume-studio/config/runtime'
+import { baseReference, decodeRuntime, decodeRuntimeForRead, privacyQualificationId, readRuntime } from '@resume-studio/config/runtime'
 import type { BaseReference, PublicationReference, RuntimeContext, RuntimePolicies, RuntimeSnapshot } from '@resume-studio/config/runtime'
 import type { connectDatabase } from './client.ts'
 import { scopeTransaction } from './identity.ts'
 import type { Identity, IdentityContext, IdentityTransaction } from './identity.ts'
 import type { PublishedSnapshot } from './publication.ts'
-import { createPublicationStore } from './publication.ts'
+import { createPublicationStore, createRegistryContext } from './publication.ts'
 import { operatorActions, privilegedRoleAssignments as assignments, releaseApprovals, releaseOwnerDesignations as designations,
   sellerTransitions, settlementReconciliations } from './schema.ts'
 
@@ -71,7 +72,12 @@ function componentVersions(policies?: RuntimePolicies) {
 function summarize(sections: readonly (SettingsSection | 'governance')[], next: RuntimePolicies, previous?: RuntimePolicies) {
   const before = componentVersions(previous)
   const after = componentVersions(next)
-  const base = { sections, versions: sections.map((section) => ({ section, before: before[section], after: after[section] })) }
+  const offers = sections.includes('commerce') ? summarizeCommerceOffers(previous?.commerce?.offers, next.commerce?.offers) : undefined
+  const base = {
+    sections,
+    versions: sections.map((section) => ({ section, before: before[section], after: after[section] })),
+    ...(offers ? { offers } : {}),
+  }
   if (!sections.includes('eligibility')) return base
   const priorMarkets = new Map((previous?.eligibility?.markets ?? []).map((entry) => [entry.code, entry.policyVersion]))
   const nextMarkets = new Map((next.eligibility?.markets ?? []).map((entry) => [entry.code, entry.policyVersion]))
@@ -142,6 +148,10 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
   requireCondition((environment === 'test' || environment === 'development') &&
     environment === runtimeContext.environment && issuer === runtimeContext.identityDeployment?.issuer, 'unavailable')
   const currentFounderEvidence = publication ? publication.founderEvidence : fixture!.founderEvidence
+  // Registry verification internal to the DB package: governance draft validation shares the
+  // publication store projector's registryContext (assert_registry_route) instead of a store-
+  // exposed surface (Topic 12.1 §2.2).
+  const registryContext = publication ? createRegistryContext(deployment) : undefined
 
   function transact<T>(context: IdentityContext, write: boolean, run: (tx: Tx) => Promise<T>) {
     return scopeTransaction(db, context, async (tx) => {
@@ -198,10 +208,15 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     return current
   }
 
-  async function operatorState(tx: Tx, actor: Actor, includeMembers = false, extra: readonly string[] = []) {
+  async function operatorState(tx: Tx, actor: Actor, includeMembers = false, extra: readonly string[] = [],
+    isolateOptionalPolicies = false) {
     requireCondition(actor.identity.issuer === issuer && actor.identity.provider === 'clerk', 'access_denied')
-    const published = await publication?.current(tx)
-    const decoded = decodeRuntime(publication ? published : await fixture?.currentRuntime(tx))
+    // Read-only history queries isolate optional feature policies (including malformed offers)
+    // from the unrelated records they project, while governance mutations keep the strict decode
+    // and fail closed (Topic 12.1 §2.3).
+    const published = await publication?.current(tx, isolateOptionalPolicies)
+    const decoded = (isolateOptionalPolicies ? decodeRuntimeForRead : decodeRuntime)(
+      publication ? published : await fixture?.currentRuntime(tx))
     requireCondition(decoded.success && decoded.data.source.kind === (publication ? 'published' : 'fixture'), 'unavailable')
     const runtime = decoded.data
     const runtimeValidation = publication ? await publication.context(tx, runtime.policies.identity?.qualification) : runtimeContext
@@ -316,7 +331,8 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
 
   async function assertCommerceRoutes(tx: Tx, next: PublishedSnapshot, validation: RuntimeContext) {
     if (!next.policies.commerce) return
-    requireCondition(readRuntime(next, validation).commerce, 'unavailable')
+    const commerce = readRuntime(next, validation).commerce
+    requireCondition(commerce && (!next.policies.commerce.offers || commerce.offers), 'unavailable')
     for (const route of next.policies.commerce.routes) {
       const evidence = validation.commerceQualifications?.find(({ id }) => id === route.qualification)
       const { rows } = await tx.execute<{ qualified: boolean; api_credential_ref: string; webhook_secret_ref: string }>(sql`
@@ -659,7 +675,10 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         const sections = draftSections(json)
         requireCondition(sections, 'invalid_request')
         assertSettingsScope(state, action, sections)
-        const validation = publication ? await publication.context(tx,
+        // Draft validation qualifies commerce routes against the authoritative route registry, so an
+        // inactive merchant or superseded route version is reported here instead of only at commit
+        // (Topic 12.1 §2.2; publication keeps asserting the registry in assertCommerceRoutes).
+        const validation = publication && registryContext ? await registryContext(tx,
           state.runtime.policies.identity?.qualification, draftQualification(json),
           ...(state.runtime.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []),
           ...draftEligibilityQualifications(json), privacyQualificationId,
@@ -690,6 +709,8 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         const previous = await replay(tx, actor.accountId, action, requestId, digest)
         if (previous) return previous
         const json = JSON.stringify(proposal)
+        // Publication keeps the unfiltered context here and asserts the authoritative route
+        // registry at the commit seam instead (assertCommerceRoutes; Topic 12.1 §2.2).
         const validation = await publication.context(tx, state.runtime.policies.identity?.qualification,
           draftQualification(json),
           ...(state.runtime.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []),
@@ -804,9 +825,20 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
           const { legal: _removed, ...rest } = policies
           policies = rest
         }
-        if (next.policies.commerce && sections.includes('commerce')) {
-          policies = { ...policies, commerce: { ...next.policies.commerce, version: randomUUID() } }
-        } else if (state.runtime.policies.commerce && !sections.includes('commerce')) {
+        if (sections.includes('commerce')) {
+          // Topic 12.1 §1.4.5: restoring an offer set requires a fresh catalog publication, never a
+          // rollback target. A same-catalog rollback may restore seller routes, but it must never
+          // change the offers policy in either direction (introducing, re-pricing or removing
+          // offers). The offer content is compared independently of commerce-section presence, so
+          // route-only rollback — including to a target before commerce was configured — stays
+          // available whenever neither publication carries offers.
+          requireCondition(sameCommerceOffersContent(next.policies.commerce?.offers,
+            state.runtime.policies.commerce?.offers), 'access_denied')
+          policies = next.policies.commerce
+            ? { ...policies, commerce: versionCommercePolicy(next.policies.commerce,
+              state.runtime.policies.commerce, randomUUID()) }
+            : (() => { const { commerce: _removed, ...rest } = policies; return rest })()
+        } else if (state.runtime.policies.commerce) {
           policies = { ...policies, commerce: state.runtime.policies.commerce }
         }
         const freshSettings = (sections.includes('privacy') && next.policies.privacy !== undefined) ||
@@ -847,7 +879,9 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     publicationHistory(actor: Actor, input: unknown) {
       return transact(actor, false, async (tx) => {
         requireCondition(publication, 'unavailable')
-        const state = await operatorState(tx, actor)
+        // Settings history stays readable while a stored offers section is malformed: the isolated
+        // operator state keeps authorization, ownership and redaction unchanged (Topic 12.1 §2.3).
+        const state = await operatorState(tx, actor, false, [], true)
         const parsed = settingsHistoryInput.safeParse(input)
         requireCondition(parsed.success, 'invalid_request')
         assertSettingsScope(state, 'settings.history.read', parsed.data.sections)
