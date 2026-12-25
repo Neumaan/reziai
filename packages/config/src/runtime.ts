@@ -3,7 +3,7 @@ import { identityVerificationFixture } from './auth-fixture.ts'
 import { identityPolicyMatchesDeployment, storedIdentityPolicySchema } from './auth-policy.ts'
 import { capabilityRegistry, orderCapabilities } from './capabilities.ts'
 import type { CapabilityId, PolicySection } from './capabilities.ts'
-import { commerceOffersSchema, projectCommerceOffers } from './commerce-offers.ts'
+import { commerceOffersSchema, resolveCommerceOfferBindings } from './commerce-offers.ts'
 import { commercePolicySchema, commerceRouteMatchesQualification, localCommerceRouteQualification } from './commerce-route.ts'
 import type { CommercePolicy, CommerceRouteQualification } from './commerce-route.ts'
 import { deploymentEnvironment } from './deployment.ts'
@@ -208,14 +208,6 @@ export type RuntimeContext = {
   commerceQualifications?: readonly CommerceRouteQualification[]
   nowMs?: number
 }
-
-// Attestation that the context's commerce qualifications were verified against the authoritative
-// route registry (the publication store's registryContext, backed by commerce_access.assert_registry_
-// route). Qualification evidence alone can stay 'current' after a merchant, seller or route version
-// left the registry, so readPublicOffers requires this attestation: an ordinary RuntimeContext must
-// never authorize public offer projection (Topic 12.1 §2.2–§2.3).
-export const commerceRegistryVerification: unique symbol = Symbol('commerceRegistryVerification')
-export type RegistryVerifiedRuntimeContext = RuntimeContext & { readonly [commerceRegistryVerification]: true }
 
 const verificationQualification = 'identity-verification-profile.1'
 export function verificationRuntimeFixture(environment: Exclude<RuntimeEnvironment, 'production'>) {
@@ -495,7 +487,7 @@ export function assessCapabilities(policies: RuntimePolicies, context: RuntimeCo
     } else if (capability === 'commerce.seller-routes' && policies.commerce) {
       code = commerceEligibility(policies.commerce, policies, context, fixture)
     } else if (capability === 'commerce.offers' && policies.commerce?.offers &&
-      (!policies.legal || !projectCommerceOffers(policies.commerce.offers, policies.commerce.routes, policies.legal))) {
+      (!policies.legal || resolveCommerceOfferBindings(policies.commerce.offers, policies.commerce.routes, policies.legal) === undefined)) {
       code = 'dependency_unavailable'
     }
     if (code) findings.push({ code, capability, path: entry.policy })
@@ -619,14 +611,4 @@ export function readRuntime(input: unknown, context: RuntimeContext) {
     }
   }
   return projected
-}
-
-// Projects the allowlisted public offers. The context must carry commerce qualifications verified
-// against the authoritative route registry (the registryContext attestation): qualification
-// evidence alone can stay 'current' after a merchant became inactive, so an ordinary
-// RuntimeContext must never authorize public offer projection (Topic 12.1 §2.2–§2.3).
-export function readPublicOffers(input: unknown, context: RuntimeContext) {
-  if (!(commerceRegistryVerification in context)) return undefined
-  const { commerce, legal } = readRuntime(input, context)
-  if (commerce?.offers && legal) return projectCommerceOffers(commerce.offers, commerce.routes, legal)
 }

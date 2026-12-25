@@ -21,7 +21,7 @@ import type { connectDatabase } from './client.ts'
 import { scopeTransaction } from './identity.ts'
 import type { Identity, IdentityContext, IdentityTransaction } from './identity.ts'
 import type { PublishedSnapshot } from './publication.ts'
-import { createPublicationStore } from './publication.ts'
+import { createPublicationStore, createRegistryContext } from './publication.ts'
 import { operatorActions, privilegedRoleAssignments as assignments, releaseApprovals, releaseOwnerDesignations as designations,
   sellerTransitions, settlementReconciliations } from './schema.ts'
 
@@ -148,6 +148,10 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
   requireCondition((environment === 'test' || environment === 'development') &&
     environment === runtimeContext.environment && issuer === runtimeContext.identityDeployment?.issuer, 'unavailable')
   const currentFounderEvidence = publication ? publication.founderEvidence : fixture!.founderEvidence
+  // Registry verification internal to the DB package: governance draft validation shares the
+  // publication store projector's registryContext (assert_registry_route) instead of a store-
+  // exposed surface (Topic 12.1 §2.2).
+  const registryContext = publication ? createRegistryContext(deployment) : undefined
 
   function transact<T>(context: IdentityContext, write: boolean, run: (tx: Tx) => Promise<T>) {
     return scopeTransaction(db, context, async (tx) => {
@@ -674,7 +678,7 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         // Draft validation qualifies commerce routes against the authoritative route registry, so an
         // inactive merchant or superseded route version is reported here instead of only at commit
         // (Topic 12.1 §2.2; publication keeps asserting the registry in assertCommerceRoutes).
-        const validation = publication ? await publication.registryContext(tx,
+        const validation = publication && registryContext ? await registryContext(tx,
           state.runtime.policies.identity?.qualification, draftQualification(json),
           ...(state.runtime.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []),
           ...draftEligibilityQualifications(json), privacyQualificationId,

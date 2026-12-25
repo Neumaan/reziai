@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { sql } from 'drizzle-orm'
 import { commercePolicySchema, commerceRouteApprovalDigest, commerceRouteSchema, commerceTransitionDigest } from '@resume-studio/config/commerce-route'
-import type { CommercePolicy } from '@resume-studio/config/commerce-route'
+import type { CommercePolicy, CommerceRoute } from '@resume-studio/config/commerce-route'
 import { readCommerceCredentials } from '@resume-studio/config/commerce-deployment'
-import { readPublicOffers, verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
+import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { settingsHistory } from '../../api-contract/src/governance.ts'
 import { deployment } from '../../auth/tests/fixtures.ts'
 import { eligibilityPolicyFixture, eligibilityQualificationsFixture, syntheticMarketA } from '../../config/tests/eligibility-fixture.ts'
@@ -147,7 +147,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     `)
     return { kind: 'published' as const, publication: { id: rows[0].id, version } }
   }
-  async function registerRoute(version: number) {
+  async function registerRoute(version: number, disclosureLabel = 'Verification Merchant of Record') {
     const [supplier] = await admin.db.insert(sellerProfiles).values({
       environment: 'test', founderAccountId: owner.id, supportContactRef: 'support.1', state: 'active', createdBy: owner.id,
     }).returning()
@@ -158,7 +158,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     const id = randomUUID()
     const route = commerceRouteSchema.parse({
       routeKey: 'fixture-route', sellerProfileId: supplier.id, merchantAccountId: merchant.id,
-      routeVersionId: id, provider: 'dodo', sellerOfRecord: { reference: 'disclosure.1', label: 'Verification Merchant of Record' },
+      routeVersionId: id, provider: 'dodo', sellerOfRecord: { reference: 'disclosure.1', label: disclosureLabel },
       supportedMarkets: [syntheticMarketA], chargeCurrency: 'CAD', remittanceCurrency: 'USD', bankCreditCurrency: 'EUR',
       qualification: `route-evidence.${version}`,
     })
@@ -189,28 +189,29 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
   }
   const { route, merchant } = await registerRoute(1)
   const terms = legal.contractual.documents['refund-pass-terms']
-  const offerFor = (amountMinor: number) => ({
+  const offerFor = (amountMinor: number, routeVersionId: string = route.routeVersionId) => ({
     offerId: 'pass.synthetic', market: syntheticMarketA, currency: 'CAD', amountMinor, durationDays: 30,
     expiryTermsRef: terms.version, refundTermsRef: terms.version, providerPriceRef: 'fixture_price_1',
-    routeVersionId: route.routeVersionId,
+    routeVersionId,
     allowances: { allowancesSchemaVersion: 1, units: [
       { unit: 'ai.completions.budget', definitionVersion: 1, included: 4 },
       { unit: 'assessments.runs', definitionVersion: 1, included: 3 },
       { unit: 'exports.document.credits', definitionVersion: 1, included: 2 },
     ] },
   })
-  const commercePolicyFor = (offers?: { schemaVersion: 1; offers: unknown[] }): CommercePolicy => commercePolicySchema.parse({
-    schemaVersion: 1, environment: 'test', version: 'commerce.fixture', activeSellerProfileId: route.sellerProfileId,
-    routes: [route], ...(offers ? { offers: { ...offers, version: 'offers.fixture' } } : {}),
-  })
+  const commercePolicyFor = (offers?: { schemaVersion: 1; offers: unknown[] }, routeOf: CommerceRoute = route): CommercePolicy =>
+    commercePolicySchema.parse({
+      schemaVersion: 1, environment: 'test', version: 'commerce.fixture', activeSellerProfileId: routeOf.sellerProfileId,
+      routes: [routeOf], ...(offers ? { offers: { ...offers, version: 'offers.fixture' } } : {}),
+    })
 
-  async function publishCommerce(values: { activeSellerProfileId: string; routes: typeof route[]; offers?: { schemaVersion: 1; offers: unknown[] } },
+  async function publishCommerce(values: { activeSellerProfileId: string; routes: CommerceRoute[]; offers?: { schemaVersion: 1; offers: unknown[] } },
     previous?: CommercePolicy) {
-    const next = commercePolicyFor(values.offers)
     const active = await activeReference()
     const release = await governance.approveCommerce(actor(), {
       requestId: randomUUID(), expectedPublicationId: active.publication.id, expectedDesignation: 1,
-      purpose: 'commerce-transition', targetEvidenceDigest: commerceTransitionDigest(previous, next, {}),
+      purpose: 'commerce-transition', targetEvidenceDigest: commerceTransitionDigest(previous,
+        commercePolicyFor(values.offers, values.routes[0]), {}),
       reason: 'Approve synthetic commerce publication',
     })
     return governance.publishSettings(actor(), {
@@ -242,6 +243,60 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
       where p.environment = 'test' and p.settings_id = s.id
         and p.id = (select publication_id from active_config_publications where environment = 'test')
     `)
+  }
+  async function activeOffersVersion() {
+    const current = await store.current(governanceDb, true)
+    return current.policies.commerce?.offers?.version
+  }
+  const expectedProjection = (amountMinor: number, disclosureLabel: string, version: string) => ({
+    version,
+    offers: [{
+      offerId: 'pass.synthetic', market: syntheticMarketA, currency: 'CAD', amountMinor, durationDays: 30,
+      refundTermsRef: terms.version, expiryTermsSummary: terms.summary, sellerDisclosureLabel: disclosureLabel,
+    }],
+  })
+  // Bounded shared-runtime read: the authentication-facing read must stay available while the
+  // dedicated commerce paths contend on registry locks.
+  async function boundedSharedRead(limitMs = 5_000) {
+    return Promise.race([
+      store.read(),
+      new Promise<never>((_, reject) => {
+        const timer = setTimeout(() => reject(new Error('shared runtime read blocked on commerce contention')), limitMs)
+        timer.unref?.()
+      }),
+    ])
+  }
+  // Prove the blocker with pg_blocking_pids: find the session whose wait is caused by `blocker`
+  // and whose current statement matches `pattern`.
+  async function sessionBlockedBy(blocker: number, pattern: RegExp, limitMs = 5_000) {
+    const deadline = Date.now() + limitMs
+    for (;;) {
+      const { rows } = await admin.db.execute<{ pid: number; blockers: number[]; query: string }>(sql`
+        select pid, pg_blocking_pids(pid) as blockers, query from pg_stat_activity
+        where cardinality(pg_blocking_pids(pid)) > 0 and pid <> pg_backend_pid()`)
+      const hit = rows.find(({ blockers, query }) => blockers.includes(blocker) && pattern.test(query))
+      if (hit) return hit
+      if (Date.now() > deadline) throw new Error(`no session blocked by ${blocker} on /${pattern}/`)
+      await new Promise((done) => setTimeout(done, 25))
+    }
+  }
+  async function blockingPidsOf(pid: number) {
+    const { rows } = await admin.db.execute<{ blockers: number[] }>(sql`select pg_blocking_pids(${pid}) as blockers`)
+    return rows[0]?.blockers ?? []
+  }
+  type AdminTx = Parameters<Parameters<typeof admin.db.transaction>[0]>[0]
+  // Hold an uncommitted row lock in a dedicated session; `locked` resolves with the holder's
+  // backend pid once the lock is acquired, and `release` frees it (bounded by the test timeout).
+  function rowHold(execute: (tx: AdminTx) => Promise<unknown>) {
+    const locked = latch<number>()
+    const release = latch<void>()
+    const held = admin.db.transaction(async (tx) => {
+      const { rows } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
+      await execute(tx)
+      locked.resolve(rows[0]!.pid)
+      await release.promise
+    })
+    return { locked, release, held }
   }
 
   await publishRoutesOnly()
@@ -282,23 +337,12 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
   const firstReceipt = await publishOffers(firstOffers, commercePolicyFor())
 
   await t.test('malformed offers never break privacy consent reads, legal refresh or public projections', async () => {
+    const version = await activeOffersVersion()
+    // The authoritative projection runs exclusively through the restricted DB store.
     const projection = await publicOffersProjection()
     assert.ok(projection)
-    assert.deepEqual(projection.offers.map(({ offerId, amountMinor, expiryTermsSummary, sellerDisclosureLabel }) =>
-      ({ offerId, amountMinor, expiryTermsSummary, sellerDisclosureLabel })), [{
-      offerId: 'pass.synthetic', amountMinor: 1000, expiryTermsSummary: terms.summary,
-      sellerDisclosureLabel: route.sellerOfRecord.label,
-    }])
+    assert.deepEqual(projection, expectedProjection(1000, route.sellerOfRecord.label, version!))
     assert.equal((await readPrivacy()).status, 'available')
-
-    // The exported projection boundary refuses ordinary evidence-based contexts: only the
-    // registry-verified path (the publication store) may project public offers.
-    const snapshot = await store.current(governanceDb, true)
-    const ordinaryEvidence = await governanceDb.transaction((tx) => store.context(tx,
-      snapshot.policies.identity?.qualification,
-      ...(snapshot.policies.commerce?.routes.map(({ qualification }) => qualification) ?? [])))
-    assert.equal(readPublicOffers(snapshot, ordinaryEvidence), undefined)
-    assert.ok(await publicOffersProjection())
 
     // Corrupt only the stored offers; every unrelated read path stays available.
     await setActiveOffersAmount(0)
@@ -310,9 +354,11 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     assert.ok(await refresh.hydrate())
     assert.equal((await refresh.readLiveLegalSnapshot()).projection.status, 'available')
     assert.equal(await publicOffersProjection(), undefined)
+    // The shared authentication-facing read omits commerce entirely: it neither loads commerce
+    // evidence nor takes any registry lock, so malformed offers cannot hide qualified identity.
     const runtimeRead = await store.read()
-    assert.ok(runtimeRead.commerce)
-    assert.equal(runtimeRead.commerce.offers, undefined)
+    assert.ok(runtimeRead.identity)
+    assert.equal(runtimeRead.commerce, undefined)
 
     // Governance writes still fail closed on the corrupted publication.
     await assertGovernance(governance.validateSettings(actor(), JSON.stringify({
@@ -421,7 +467,10 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     assert.ok(await publicOffersProjection())
   })
 
-  await t.test('draft validation and public offers projection enforce the authoritative route registry', async () => {
+  await t.test('an uncommitted merchant update makes the projector wait, then fail closed after commit', async () => {
+    // The authoritative registry is enforced inside the projector's own transaction: an inactive
+    // merchant invalidates the still-'current' evidence (Topic 12.1 §2.2). The race starts from
+    // an active merchant, a valid draft and a successful offer read.
     const draft = JSON.stringify({
       schemaVersion: 1, expectedActivePublication: await activeReference(), reason: 'Reprice the synthetic offer',
       changes: [{ section: 'commerce', values: {
@@ -430,10 +479,32 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
       } }],
     })
     assert.equal((await governance.validateSettings(actor(), draft)).status, 'valid')
-    assert.ok(await publicOffersProjection())
-
-    // A registry state change (inactive merchant) invalidates the still-'current' evidence.
-    await admin.db.execute(sql`update payment_merchant_accounts set state = 'drain_only' where id = ${merchant.id}`)
+    const version = await activeOffersVersion()
+    assert.deepEqual(await publicOffersProjection(), expectedProjection(1250, route.sellerOfRecord.label, version!))
+    const hold = rowHold((tx) => tx.execute(
+      sql`update payment_merchant_accounts set state = 'drain_only' where id = ${merchant.id}`))
+    const merchantPid = await hold.locked.promise
+    try {
+      const projection = publicOffersProjection()
+      // The projector waits on the uncommitted exclusive merchant row lock.
+      const waiter = await sessionBlockedBy(merchantPid, /assert_registry_route/)
+      assert.ok(waiter.blockers.includes(merchantPid))
+      // While the projector waits, the shared authentication read returns qualified identity with
+      // commerce absent, and privacy consent reads and legal refresh stay available.
+      const shared = await boundedSharedRead()
+      assert.ok(shared.identity)
+      assert.equal(shared.commerce, undefined)
+      assert.equal((await readPrivacy()).status, 'available')
+      assert.equal((await refresh.readLiveLegalSnapshot()).projection.status, 'available')
+      // Committing the drain makes the projector fail closed on the withdrawn registry row.
+      hold.release.resolve()
+      assert.equal(await projection, undefined)
+    } finally {
+      hold.release.resolve()
+    }
+    await hold.held
+    // After the registry withdrawal, draft validation reports the withdrawn route while the
+    // shared read keeps serving authentication-adjacent traffic without any commerce lock.
     const denied = await governance.validateSettings(actor(), draft)
     assert.equal(denied.status, 'invalid')
     if (denied.status === 'invalid') {
@@ -441,41 +512,193 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
         code === 'qualification_missing' && capability === 'commerce.seller-routes'), JSON.stringify(denied.findings))
     }
     assert.equal(await publicOffersProjection(), undefined)
-    // The shared runtime read keeps serving authentication-adjacent traffic on the still-'current'
-    // evidence — it takes no commerce registry locks — while the public offer projection boundary
-    // alone enforces the registry-verified evidence.
-    const shared = await store.read()
-    assert.ok(shared.identity && shared.commerce)
+    const after = await store.read()
+    assert.ok(after.identity)
+    assert.equal(after.commerce, undefined)
     assert.equal((await readPrivacy()).status, 'available')
     assert.equal((await refresh.readLiveLegalSnapshot()).projection.status, 'available')
   })
 
-  await t.test('concurrent merchant updates never block or abort the shared runtime read', async () => {
-    assert.equal(await publicOffersProjection(), undefined)
-    const gate = latch<void>()
-    const merchantUpdate = admin.db.transaction(async (tx) => {
-      // A real merchant update holds the exclusive row lock the registry assertion's FOR SHARE
-      // would wait for; the registry already withdrew the route (drain_only above).
-      await tx.execute(sql`update payment_merchant_accounts set state = 'retired' where id = ${merchant.id}`)
-      await gate.promise
+  // Routes for the cutover and revocation races. Registry withdrawals are permanent, so each race
+  // that ends a route's eligibility stages a fresh eligible route first.
+  const second = await registerRoute(2, 'Second Route Merchant of Record')
+  const third = await registerRoute(3, 'Third Route Merchant of Record')
+  const fourth = await registerRoute(4, 'Fourth Route Merchant of Record')
+  const [reconciliationB] = await admin.db.insert(settlementReconciliations).values({
+    environment: 'test', merchantAccountId: second.merchant.id, routeVersionId: second.route.routeVersionId,
+    coverageRef: 'fixture-coverage.2', balances: [], openObligationsDisposition: 'originating-merchant',
+    state: 'verified', verifierAccountId: owner.id, evidenceRef: 'fixture-reconciliation.2',
+  }).returning()
+  const [reconciliationC] = await admin.db.insert(settlementReconciliations).values({
+    environment: 'test', merchantAccountId: third.merchant.id, routeVersionId: third.route.routeVersionId,
+    coverageRef: 'fixture-coverage.3', balances: [], openObligationsDisposition: 'originating-merchant',
+    state: 'verified', verifierAccountId: owner.id, evidenceRef: 'fixture-reconciliation.3',
+  }).returning()
+  // Approved publishSettings cutover with a valid outgoing reconciliation.
+  async function cutover(targetRoute: CommerceRoute,
+    targetOffers: { schemaVersion: 1; offers: unknown[] }, previous: CommercePolicy,
+    reconciliations: Record<string, string>) {
+    const active = await activeReference()
+    const release = await governance.approveCommerce(actor(), {
+      requestId: randomUUID(), expectedPublicationId: active.publication.id, expectedDesignation: 1,
+      purpose: 'commerce-transition',
+      targetEvidenceDigest: commerceTransitionDigest(previous, commercePolicyFor(targetOffers, targetRoute), reconciliations),
+      reason: 'Approve synthetic commerce cutover',
     })
-    // The shared runtime read — the one backing every authenticated request — runs while the
-    // merchant row is locked by the uncommitted update: it must neither wait nor abort.
-    await new Promise((done) => setTimeout(done, 150))
-    const inFlight = await Promise.race([
-      store.read(),
-      new Promise<never>((_, reject) => {
-        const timer = setTimeout(() => reject(new Error('shared runtime read blocked on commerce registry locks')), 5_000)
-        timer.unref?.()
-      }),
-    ])
-    assert.ok(inFlight.identity && inFlight.commerce)
-    gate.resolve()
-    await merchantUpdate
-    // The committed registry change still fails the dedicated offers path closed while the shared
-    // read stays available for unrelated authenticated traffic.
-    assert.equal(await publicOffersProjection(), undefined)
-    const after = await store.read()
-    assert.ok(after.identity && after.commerce)
+    return () => governance.publishSettings(actor(), {
+      requestId: randomUUID(),
+      proposal: {
+        schemaVersion: 1, reason: 'Publish synthetic commerce cutover', expectedActivePublication: active,
+        changes: [{ section: 'commerce', values: {
+          activeSellerProfileId: targetRoute.sellerProfileId, routes: [targetRoute], offers: targetOffers,
+        } }],
+      },
+      commerceTransition: { approvalId: release.targetId, reconciliations },
+    })
+  }
+
+  await t.test('reader-first cutover: the projector completes A while the writer queues, then publishes B', async () => {
+    // Stage eligible A: a fresh route (the first route's registry row was drained above).
+    const offersA = { schemaVersion: 1 as const, offers: [offerFor(1250)] }
+    const offersB = { schemaVersion: 1 as const, offers: [offerFor(1500, second.route.routeVersionId)] }
+    await (await cutover(second.route, offersB, commercePolicyFor(offersA),
+      { [route.routeVersionId]: reconciliation.id }))()
+    const versionA = await activeOffersVersion()
+    assert.deepEqual(await publicOffersProjection(), expectedProjection(1500, second.route.sellerOfRecord.label, versionA!))
+    // Eligible B: the third route, with distinct price, disclosure and offer version.
+    const offersC = { schemaVersion: 1 as const, offers: [offerFor(1750, third.route.routeVersionId)] }
+    const publish = await cutover(third.route, offersC, commercePolicyFor(offersB, second.route),
+      { [second.route.routeVersionId]: reconciliationB.id })
+    // Hold A's merchant row so the projector pauses holding the shared advisory lock.
+    const hold = rowHold((tx) => tx.execute(
+      sql`update payment_merchant_accounts set state = 'active' where id = ${second.merchant.id}`))
+    const merchantPid = await hold.locked.promise
+    try {
+      const projection = publicOffersProjection()
+      const projector = await sessionBlockedBy(merchantPid, /assert_registry_route/)
+      // The approved writer queues behind the projector's shared advisory lock.
+      const writer = publish()
+      const queued = await sessionBlockedBy(projector.pid, /pg_advisory_xact_lock/)
+      assert.ok(queued.blockers.includes(projector.pid))
+      // The shared authentication read is isolated from the qualification contention.
+      const shared = await boundedSharedRead()
+      assert.ok(shared.identity)
+      assert.equal(shared.commerce, undefined)
+      // Release A's merchant row: the projector completes A, then the writer commits B.
+      hold.release.resolve()
+      assert.deepEqual(await projection, expectedProjection(1500, second.route.sellerOfRecord.label, versionA!))
+      await writer
+      const versionB = await activeOffersVersion()
+      assert.notEqual(versionB, versionA)
+      assert.deepEqual(await publicOffersProjection(),
+        expectedProjection(1750, third.route.sellerOfRecord.label, versionB!))
+    } finally {
+      hold.release.resolve()
+    }
+    await hold.held
+  })
+
+  await t.test('writer-first cutover: the writer holds the advisory lock while the projector queues', async () => {
+    // Active publication is the third route; the cutover target is the eligible second route
+    // again, with a valid outgoing reconciliation for the third route.
+    const offersB = { schemaVersion: 1 as const, offers: [offerFor(1500, second.route.routeVersionId)] }
+    const offersC = { schemaVersion: 1 as const, offers: [offerFor(1750, third.route.routeVersionId)] }
+    const versionC = await activeOffersVersion()
+    assert.deepEqual(await publicOffersProjection(),
+      expectedProjection(1750, third.route.sellerOfRecord.label, versionC!))
+    const publish = await cutover(second.route, offersB, commercePolicyFor(offersC, third.route),
+      { [third.route.routeVersionId]: reconciliationC.id })
+    // Hold B's (the target's) evidence row so the writer pauses after taking the exclusive
+    // advisory lock, inside its qualification-evidence read.
+    const hold = rowHold((tx) => tx.execute(sql`update identity_qualifications set evidence = evidence
+      where environment = 'test' and deployment_id = ${deploymentId} and id = ${second.route.qualification}`))
+    const evidencePid = await hold.locked.promise
+    try {
+      const writer = publish()
+      const pausedWriter = await sessionBlockedBy(evidencePid, /lock_identity_qualification/)
+      // The projector queues on the writer's exclusive advisory lock.
+      const projection = publicOffersProjection()
+      const queued = await sessionBlockedBy(pausedWriter.pid, /pg_advisory_xact_lock_shared/)
+      assert.ok(queued.blockers.includes(pausedWriter.pid))
+      const shared = await boundedSharedRead()
+      assert.ok(shared.identity)
+      assert.equal(shared.commerce, undefined)
+      // Release the evidence row: the writer commits the cutover, and the projector's first
+      // return reflects the newly published route set.
+      hold.release.resolve()
+      await writer
+      assert.deepEqual(await projection,
+        expectedProjection(1500, second.route.sellerOfRecord.label, (await activeOffersVersion())!))
+    } finally {
+      hold.release.resolve()
+    }
+    await hold.held
+  })
+
+  await t.test('an uncommitted qualification revocation makes the projector wait, then fail closed after commit', async () => {
+    // Active merchant and a successful offer read open the race.
+    assert.ok(await publicOffersProjection())
+    const hold = rowHold((tx) => tx.execute(sql`update identity_qualifications
+      set evidence = jsonb_set(evidence, '{status}', '"revoked"')
+      where environment = 'test' and deployment_id = ${deploymentId} and id = ${second.route.qualification}`))
+    const revokerPid = await hold.locked.promise
+    try {
+      const projection = publicOffersProjection()
+      // The projector waits on the evidence row the revocation holds.
+      const waiter = await sessionBlockedBy(revokerPid, /lock_identity_qualification/)
+      assert.ok(waiter.blockers.includes(revokerPid))
+      const shared = await boundedSharedRead()
+      assert.ok(shared.identity)
+      assert.equal(shared.commerce, undefined)
+      hold.release.resolve()
+      assert.equal(await projection, undefined)
+    } finally {
+      hold.release.resolve()
+    }
+    await hold.held
+  })
+
+  await t.test('reader-first revocation queues behind the projector and denies only the next read', async () => {
+    // Stage an eligible route: the second route's qualification was revoked above, so cutover
+    // to a fourth route with a distinct price, disclosure and offer version.
+    const offersD = { schemaVersion: 1 as const, offers: [offerFor(2000, fourth.route.routeVersionId)] }
+    const offersB = { schemaVersion: 1 as const, offers: [offerFor(1500, second.route.routeVersionId)] }
+    await (await cutover(fourth.route, offersD, commercePolicyFor(offersB, second.route),
+      { [second.route.routeVersionId]: reconciliationB.id }))()
+    const versionD = await activeOffersVersion()
+    assert.deepEqual(await publicOffersProjection(),
+      expectedProjection(2000, fourth.route.sellerOfRecord.label, versionD!))
+    // Pause the projector on the active merchant row after it locks the evidence.
+    const hold = rowHold((tx) => tx.execute(
+      sql`update payment_merchant_accounts set state = 'active' where id = ${fourth.merchant.id}`))
+    const merchantPid = await hold.locked.promise
+    try {
+      const projection = publicOffersProjection()
+      const projector = await sessionBlockedBy(merchantPid, /assert_registry_route/)
+      // The revocation queues behind the projector's evidence lock.
+      const revocation = admin.db.transaction(async (tx) => {
+        await tx.execute(sql`update identity_qualifications
+          set evidence = jsonb_set(evidence, '{status}', '"revoked"')
+          where environment = 'test' and deployment_id = ${deploymentId} and id = ${fourth.route.qualification}`)
+      })
+      const queued = await sessionBlockedBy(projector.pid, /identity_qualifications/)
+      assert.ok(queued.blockers.includes(projector.pid))
+      assert.ok((await blockingPidsOf(queued.pid)).includes(projector.pid))
+      const shared = await boundedSharedRead()
+      assert.ok(shared.identity)
+      assert.equal(shared.commerce, undefined)
+      // Release the merchant row: the first projection still succeeds on the locked evidence...
+      hold.release.resolve()
+      assert.deepEqual(await projection, expectedProjection(2000, fourth.route.sellerOfRecord.label, versionD!))
+      // ...and only the next read, after the queued revocation commits, is denied.
+      await revocation
+      assert.equal(await publicOffersProjection(), undefined)
+    } finally {
+      hold.release.resolve()
+    }
+    await hold.held
+    const finalShared = await store.read()
+    assert.ok(finalShared.identity)
+    assert.equal(finalShared.commerce, undefined)
   })
 })

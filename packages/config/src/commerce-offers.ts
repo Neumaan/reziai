@@ -82,30 +82,32 @@ export const publicOffersProjectionSchema = z.strictObject({
 })
 export type PublicOffersProjection = z.output<typeof publicOffersProjectionSchema>
 
-// The caller supplies policies that passed the runtime's independent route and legal
-// qualification checks. The required terms resolve to the existing published legal document.
-export function projectCommerceOffers(
+// Pure coherence resolver shared by runtime validation and the DB projector (Topic 12.1 §2.2):
+// every offer must bind to exactly one configured route on route version, supported market,
+// charge currency and the published RS-004 pass/refund terms, and stay inside the legal offer
+// scope. Callers keep their own authorization; this function only decides route, currency,
+// market, terms and offer-scope coherence.
+export type CommerceOfferBinding = {
+  offer: CommerceOffersPolicy['offers'][number]
+  route: CommerceRoute
+}
+export function resolveCommerceOfferBindings(
   policy: CommerceOffersPolicy,
   routes: readonly CommerceRoute[],
   legal: LegalPolicy,
-): PublicOffersProjection | undefined {
+): readonly CommerceOfferBinding[] | undefined {
   const terms = legal.contractual.documents['refund-pass-terms']
   const scope = legal.contractual.acceptanceScope.offerScope
-  const offers: z.input<typeof publicOfferSchema>[] = []
+  const bindings: CommerceOfferBinding[] = []
   for (const offer of policy.offers) {
     const matching = routes.filter(({ routeVersionId }) => routeVersionId === offer.routeVersionId)
     const route = matching[0]
     if (matching.length !== 1 || !route.supportedMarkets.includes(offer.market) || route.chargeCurrency !== offer.currency ||
       offer.expiryTermsRef !== terms.version || offer.refundTermsRef !== terms.version ||
       (scope.kind === 'explicit' && !scope.offerIds.includes(offer.offerId))) return undefined
-    offers.push({
-      offerId: offer.offerId, market: offer.market, currency: offer.currency, amountMinor: offer.amountMinor,
-      durationDays: offer.durationDays, refundTermsRef: offer.refundTermsRef,
-      expiryTermsSummary: terms.summary, sellerDisclosureLabel: route.sellerOfRecord.label,
-    })
+    bindings.push({ offer, route })
   }
-  const projected = publicOffersProjectionSchema.safeParse({ version: policy.version, offers })
-  return projected.success ? projected.data : undefined
+  return bindings
 }
 
 export function commerceOffersContent(policy: CommerceOffersPolicy | undefined) {
