@@ -576,7 +576,11 @@ test('policy acceptance ledger enforces 0008 upgrade, role isolation, RLS, immut
       sql`update public.policy_bundle_snapshots set section_version = 'tampered.1'`,
       sql`delete from public.policy_bundle_snapshots`,
     ]) {
-      await assert.rejects(setup.db.execute(mutate), (err) => /append-only/i.test(pgMessage(err)))
+      // Migration 0012 pins accepted checkouts to their acceptance events (Topic 12.2 §3 item 2),
+      // so PostgreSQL now also rejects truncating the ledger through the referencing foreign key
+      // before the append-only trigger fires; both rejections preserve the ledger guarantee.
+      await assert.rejects(setup.db.execute(mutate),
+        (err) => /append-only|cannot truncate a table referenced in a foreign key constraint/i.test(pgMessage(err)))
     }
 
     await assert.rejects(setup.db.execute(sql`

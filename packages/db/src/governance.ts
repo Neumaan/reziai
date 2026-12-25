@@ -287,10 +287,19 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     freshSettings = false) {
     requireCondition(publication, 'unavailable')
     const version = current.source.publication.version + 1
+    // Topic 12.1 §2.2: an offers change publishes a fresh catalog version and freezes new
+    // catalog_prices rows for it; publications that keep the offer content re-use the active
+    // catalog, so its frozen price rows stay pinned (I4). Rollback targets always keep the
+    // same catalog through the unconditional F-08 guard, and the rollback guard itself
+    // forbids offers changes in either direction.
+    const offersChanged = !sameCommerceOffersContent(current.policies.commerce?.offers, policies.commerce?.offers)
+    const catalog = reuse?.source.catalog ?? (offersChanged
+      ? { id: randomUUID(), version: current.source.catalog.version + 1 }
+      : current.source.catalog)
     return publication.candidate(policies, {
       kind: 'published', publication: { id: randomUUID(), version },
       settings: freshSettings || !reuse ? { id: randomUUID(), version } : reuse.source.settings,
-      catalog: reuse?.source.catalog ?? current.source.catalog,
+      catalog,
     })
   }
 

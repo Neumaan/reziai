@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { and, desc, eq, isNull, sql } from 'drizzle-orm'
 import { publicCommerceRoute, localCommerceRouteQualification } from '@resume-studio/config/commerce-route'
 import { publicOffersProjectionSchema, resolveCommerceOfferBindings } from '@resume-studio/config/commerce-offers'
@@ -10,7 +11,7 @@ import type { PublicationReference, RuntimeContext, RuntimePolicies, RuntimeSnap
 import type { connectDatabase } from './client.ts'
 import type { IdentityTransaction as Tx } from './identity.ts'
 import {
-  activeConfigPublications as active, bootstrapApprovals as approvals, catalogVersions as catalogs,
+  activeConfigPublications as active, bootstrapApprovals as approvals, catalogPrices, catalogVersions as catalogs,
   configPublications as publications, operatorActions as actions, outboxEvents as outbox,
   policyBundleSnapshots, settingsVersions as settings,
 } from './schema.ts'
@@ -326,8 +327,37 @@ export function createPublicationStore(db: Database, { environment, deploymentId
 
     async write(tx: Tx, next: PublishedSnapshot, previous: PublishedSnapshot | null, actorId: string, auditId: string) {
       const { publication, settings: settingsVersion, catalog } = next.source
-      if (previous === null) {
+      const freshCatalog = previous === null || catalog.id !== previous.source.catalog.id
+      if (freshCatalog) {
+        // A new catalog version is created and activated together with the settings
+        // publication (Topic 12.1 §2.2): prior catalogs and their frozen rows are retained.
         await tx.insert(catalogs).values({ ...catalog, environment, createdBy: actorId })
+        const offers = next.policies.commerce?.offers
+        if (offers) {
+          const legal = next.policies.legal
+          if (!legal) throw new Error('Published offer set unavailable')
+          const bindings = resolveCommerceOfferBindings(offers, next.policies.commerce?.routes ?? [], legal)
+          if (!bindings) throw new Error('Published offer set unavailable')
+          // The frozen price rows carry the purchased terms by reference; they are never
+          // updated or deleted afterwards (append-only triggers, migration 0012).
+          await tx.execute(sql`select set_config('resume_studio.commerce_catalog_insert', 'on', true)`)
+          await tx.insert(catalogPrices).values(bindings.map(({ offer }) => ({
+            id: randomUUID(),
+            catalogVersionId: catalog.id,
+            routeVersionId: offer.routeVersionId,
+            sku: offer.offerId,
+            market: offer.market,
+            currency: offer.currency,
+            amountMinor: offer.amountMinor,
+            purchasedTerms: {
+              durationDays: offer.durationDays,
+              allowances: offer.allowances,
+              refundTermsRef: offer.refundTermsRef,
+              expiryTermsRef: offer.expiryTermsRef,
+            },
+            providerPriceRef: offer.providerPriceRef,
+          })))
+        }
       }
       if (settingsVersion.version === publication.version) {
         await tx.insert(settings).values({ ...settingsVersion, environment, schemaVersion: next.schemaVersion,

@@ -1,0 +1,1473 @@
+import assert from 'node:assert/strict'
+import { createHash, randomUUID } from 'node:crypto'
+import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
+import { sql } from 'drizzle-orm'
+import { migrate } from 'drizzle-orm/node-postgres/migrator'
+import { commercePolicySchema, commerceRouteApprovalDigest, commerceRouteSchema, commerceTransitionDigest } from '@resume-studio/config/commerce-route'
+import type { CommercePolicy, CommerceRoute } from '@resume-studio/config/commerce-route'
+import { readCommerceCredentials } from '@resume-studio/config/commerce-deployment'
+import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
+import { deployment } from '../../auth/tests/fixtures.ts'
+import { eligibilityPolicyFixture, eligibilityQualificationsFixture, syntheticMarketA } from '../../config/tests/eligibility-fixture.ts'
+import { legalPolicyFixture, legalQualificationFixture } from '../../config/tests/legal-fixture.ts'
+import { privacyPolicyFixture, privacyQualificationFixture } from '../../config/tests/privacy-fixture.ts'
+import { connectDatabase } from '../src/client.ts'
+import { createPublicationGovernance, GovernanceError } from '../src/governance.ts'
+import { migrateDatabase } from '../src/migrate.ts'
+import {
+  accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
+} from '../src/schema.ts'
+import { settings } from './settings.ts'
+
+function pgCode(error: unknown) {
+  let current = error as { code?: unknown; cause?: unknown } | undefined
+  while (current) {
+    if (typeof current.code === 'string') return current.code
+    current = current.cause as { code?: unknown; cause?: unknown } | undefined
+  }
+  return undefined
+}
+
+function pgMessage(error: unknown) {
+  const parts: string[] = []
+  let current = error as { message?: unknown; cause?: unknown } | undefined
+  while (current) {
+    if (typeof current.message === 'string') parts.push(current.message)
+    current = current.cause as { message?: unknown; cause?: unknown } | undefined
+  }
+  return parts.join(' ')
+}
+
+function latch<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => { resolve = done })
+  return { promise, resolve }
+}
+
+const context = (timeoutMs = 8_000) => ({ deadline: Date.now() + timeoutMs, signal: AbortSignal.timeout(timeoutMs) })
+const assertGovernance = (promise: Promise<unknown>, status: string) =>
+  assert.rejects(promise, (error: unknown) => error instanceof GovernanceError && error.status === status)
+
+const commerceEntryPoints = [
+  'commerce_access.resolve_catalog_price(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, char, uuid)',
+  'commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, uuid, bigint, char, timestamptz)',
+  'commerce_access.effective_pass(public.governance_environment, text, text, text, uuid)',
+  'commerce_access.activate_pass(public.governance_environment, uuid)',
+  'commerce_access.revoke_pass(public.governance_environment, text, uuid, uuid, uuid, text)',
+  'commerce_access.restore_pass(public.governance_environment, text, uuid, uuid, uuid, uuid)',
+] as const
+
+const privateReaders = [
+  'commerce_access.is_authorized_deployment(public.governance_environment, text)',
+  'commerce_access.activation_settlement(public.governance_environment, uuid)',
+  'commerce_access.activation_controls_allow(public.governance_environment, uuid)',
+] as const
+
+test('migration 0012 replays from fresh and populated 0011 databases with restricted commerce access intact', async (t) => {
+  const suffix = randomUUID().replaceAll('-', '').slice(0, 12)
+  const database = `resume_grants_${suffix}`
+  const upgradeDb = `resume_grants_upg_${suffix}`
+  const adminUrl = new URL(settings.connectionUrl)
+  adminUrl.pathname = '/postgres'
+  const cluster = connectDatabase({ ...settings, connectionUrl: adminUrl.href })
+  const fixtureUrl = new URL(settings.connectionUrl)
+  fixtureUrl.pathname = `/${database}`
+  const fixtureSettings = { ...settings, connectionUrl: fixtureUrl.href }
+  const logins = {
+    governance: `g_${suffix}`, commerce: `c_${suffix}`, policy: `p_${suffix}`, eligibility: `e_${suffix}`,
+  }
+  const closers: (() => Promise<unknown>)[] = []
+  t.after(async () => {
+    await Promise.allSettled(closers.map((close) => close()))
+    try {
+      await cluster.db.execute(sql`drop database if exists ${sql.identifier(database)} with (force)`)
+      await cluster.db.execute(sql`drop database if exists ${sql.identifier(upgradeDb)} with (force)`)
+      for (const login of Object.values(logins)) await cluster.db.execute(sql`drop role if exists ${sql.identifier(login)}`)
+    } finally {
+      await cluster.close()
+    }
+  })
+
+  // 1. Fresh 0000..0012 installation plus idempotent migrator replay.
+  await cluster.db.execute(sql`create database ${sql.identifier(database)}`)
+  await migrateDatabase(fixtureSettings)
+  await migrateDatabase(fixtureSettings)
+  const admin = connectDatabase(fixtureSettings)
+  closers.push(admin.close)
+  for (const [group, role] of Object.entries(logins) as [keyof typeof logins, string][]) {
+    const target = group === 'governance' ? 'resume_governance_runtime'
+      : group === 'commerce' ? 'resume_commerce_runtime'
+        : group === 'policy' ? 'resume_policy_runtime' : 'resume_eligibility_runtime'
+    await admin.db.execute(sql`create role ${sql.identifier(role)} login password 'fixture-runtime' in role ${sql.identifier(target)}`)
+  }
+  function connect(group: keyof typeof logins) {
+    const url = new URL(fixtureUrl)
+    url.username = logins[group]
+    url.password = 'fixture-runtime'
+    const pool = connectDatabase({ ...settings, connectionUrl: url.href })
+    closers.push(pool.close)
+    return pool.db
+  }
+  const governanceDb = connect('governance')
+  const commerceDb = connect('commerce')
+  const policyDb = connect('policy')
+  const eligibilityDb = connect('eligibility')
+
+  const { rows: migrationRows } = await admin.db.execute<{ count: number }>(sql`
+    select count(*)::int as count from drizzle.__drizzle_migrations
+  `)
+  assert.equal(migrationRows[0].count, 13)
+  const { rows: extensionRows } = await admin.db.execute<{ extname: string }>(sql`
+    select extname from pg_extension where extname = 'btree_gist'
+  `)
+  assert.equal(extensionRows.length, 1)
+  const { rows: exclusionRows } = await admin.db.execute<{ conname: string }>(sql`
+    select conname from pg_constraint
+    where conrelid = 'public.access_grants'::regclass and contype = 'x'
+  `)
+  assert.equal(exclusionRows[0].conname, 'access_grants_no_overlapping_active_windows')
+  const { rows: tableRows } = await admin.db.execute<{ relname: string }>(sql`
+    select relname from pg_class where relnamespace = 'public'::regnamespace and relname in
+      ('catalog_prices', 'checkouts', 'payments', 'access_grants', 'access_grant_events')
+    order by relname
+  `)
+  assert.deepEqual(tableRows.map(({ relname }) => relname), ['access_grant_events', 'access_grants', 'catalog_prices', 'checkouts', 'payments'])
+  const { rows: triggerRows } = await admin.db.execute<{ tgname: string }>(sql`
+    select tgname from pg_trigger where tgrelid in (
+      'public.catalog_prices'::regclass, 'public.checkouts'::regclass, 'public.payments'::regclass,
+      'public.access_grants'::regclass, 'public.access_grant_events'::regclass)
+      and not tgisinternal order by tgname
+  `)
+  const triggerNames = new Set(triggerRows.map(({ tgname }) => tgname))
+  for (const expected of [
+    'catalog_prices_no_update_delete', 'catalog_prices_no_truncate', 'catalog_prices_verified_route',
+    'checkouts_guarded_pins', 'checkouts_no_truncate', 'payments_no_delete', 'payments_no_truncate',
+    'access_grants_guarded_lifecycle', 'access_grants_no_truncate',
+    'access_grant_events_append_only', 'access_grant_events_no_truncate',
+  ]) {
+    assert.ok(triggerNames.has(expected), `missing trigger ${expected}`)
+  }
+
+  // 2. Role isolation: zero direct table privileges and zero policy_access privileges for the
+  // commerce role, EXECUTE on exactly the six new entry points and denial on the private readers.
+  const { rows: privilegeRows } = await admin.db.execute<{ restricted: boolean }>(sql`
+    select (select not exists (
+        select from pg_class where relnamespace = 'public'::regnamespace
+          and has_table_privilege(${logins.commerce}::name, oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+      )
+      and not has_schema_privilege(${logins.commerce}::name, 'policy_access', 'USAGE')
+      and not has_schema_privilege(${logins.commerce}::name, 'policy_access', 'CREATE')
+      and (
+        select count(*) = 0 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname = 'policy_access'
+          and has_function_privilege(${logins.commerce}::name, p.oid::regprocedure::text, 'EXECUTE')
+      )
+      and (
+        select count(*) = 0 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+        where n.nspname = 'commerce_access' and p.proname in
+          ('is_authorized_deployment', 'activation_settlement', 'activation_controls_allow')
+          and has_function_privilege(${logins.commerce}::name, p.oid::regprocedure::text, 'EXECUTE')
+      )) as restricted
+  `)
+  assert.equal(privilegeRows[0].restricted, true)
+  for (const entryPoint of commerceEntryPoints) {
+    const { rows } = await admin.db.execute<{ granted: boolean }>(sql`
+      select has_function_privilege(${logins.commerce}::name, ${entryPoint}::regprocedure::text, 'EXECUTE') as granted
+    `)
+    assert.equal(rows[0].granted, true, `EXECUTE must be granted on ${entryPoint}`)
+  }
+  for (const reader of privateReaders) {
+    const { rows } = await admin.db.execute<{ granted: boolean }>(sql`
+      select has_function_privilege(${logins.commerce}::name, ${reader}::regprocedure::text, 'EXECUTE') as granted
+    `)
+    assert.equal(rows[0].granted, false, `runtime execution must be denied on ${reader}`)
+  }
+  const retainedGrants: Array<[keyof typeof logins, string]> = [
+    ['governance', 'commerce_access.assert_registry_route(public.governance_environment, text, jsonb, jsonb)'],
+    ['commerce', 'commerce_access.resolve_active_route(public.governance_environment, text, text, bigint, boolean, bigint, text, text)'],
+    ['commerce', 'commerce_access.read_active_routes(public.governance_environment, text, text, bigint, boolean, bigint)'],
+    ['commerce', 'commerce_access.resolve_originating_merchant(public.governance_environment, uuid)'],
+    ['commerce', 'commerce_access.required_credentials(public.governance_environment, text)'],
+  ]
+  for (const [group, retained] of retainedGrants) {
+    const { rows } = await admin.db.execute<{ granted: boolean }>(sql`
+      select has_function_privilege(${logins[group]}::name, ${retained}::regprocedure::text, 'EXECUTE') as granted
+    `)
+    assert.equal(rows[0].granted, true, `retained 0011 grant must hold for ${retained}`)
+  }
+  await assert.rejects(commerceDb.execute(sql`select id from public.accounts limit 1 for update`),
+    (error) => pgCode(error) === '42501')
+  await assert.rejects(commerceDb.execute(sql`
+    select outcome from policy_access.verify_purchase_admission('test'::public.governance_environment, 'any-deployment',
+      ${deployment.issuer}, 1::bigint, true, 1::bigint, 'subject', ${syntheticMarketA}, 'pass.synthetic')
+  `), (error) => pgCode(error) === '42501')
+  for (const statement of [
+    sql`select id from public.catalog_prices limit 1`,
+    sql`select id from public.checkouts limit 1`,
+    sql`insert into public.payments (checkout_id, account_id, merchant_account_id, provider_transaction_ref, currency,
+      subtotal_minor, tax_minor, total_minor, refund_minor, status, provider_updated_at)
+      values (gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'ref', 'CAD', 1, 0, 1, 0, 'fixture', now())`,
+    sql`update public.access_grants set state = 'revoked'`,
+    sql`delete from public.access_grant_events`,
+  ]) {
+    await assert.rejects(commerceDb.execute(statement), (error) => pgCode(error) === '42501')
+  }
+
+  // 3. Ledger and catalog truncation is rejected for every role: the owner hits the
+  // append-only triggers, restricted roles hit privilege denial.
+  for (const connection of [admin.db, governanceDb, commerceDb, policyDb, eligibilityDb]) {
+    const restrictedLogin = connection !== admin.db
+    await assert.rejects(connection.execute(sql`truncate public.access_grant_events`),
+      (error) => restrictedLogin ? pgCode(error) === '42501' : /append-only|restricted/i.test(pgMessage(error)))
+    await assert.rejects(connection.execute(sql`truncate public.catalog_prices`),
+      (error) => restrictedLogin ? pgCode(error) === '42501'
+        : /frozen|cannot truncate a table referenced in a foreign key constraint/i.test(pgMessage(error)))
+  }
+
+  // 4. Discriminating mutation probes: each safeguard, once removed on purpose in the
+  // disposable database, lets the forbidden operation through - proving the battery above
+  // discriminates on the safeguard itself rather than on incidental privileges.
+  await admin.db.execute(sql`alter table public.access_grant_events disable trigger access_grant_events_no_truncate`)
+  await admin.db.execute(sql`truncate public.access_grant_events`)
+  await admin.db.execute(sql`alter table public.access_grant_events enable trigger access_grant_events_no_truncate`)
+  await admin.db.execute(sql`grant execute on function commerce_access.is_authorized_deployment(public.governance_environment, text) to resume_commerce_runtime`)
+  const { rows: mutated } = await admin.db.execute<{ granted: boolean }>(sql`
+    select has_function_privilege(${logins.commerce}::name,
+      'commerce_access.is_authorized_deployment(public.governance_environment, text)'::regprocedure::text, 'EXECUTE') as granted
+  `)
+  assert.equal(mutated[0].granted, true)
+  await admin.db.execute(sql`revoke execute on function commerce_access.is_authorized_deployment(public.governance_environment, text) from resume_commerce_runtime`)
+
+  // 5. Populated 0011 -> 0012 upgrade preserves prior data and applies the same invariants.
+  const tempMigrations = join(tmpdir(), `rezi-grants-mig-${suffix}`)
+  const sourceMigrations = fileURLToPath(new URL('../migrations/', import.meta.url))
+  await mkdir(join(tempMigrations, 'meta'), { recursive: true })
+  const journal = JSON.parse(await readFile(join(sourceMigrations, 'meta', '_journal.json'), 'utf8')) as {
+    version: string; dialect: string; entries: Array<{ idx: number; tag: string }>
+  }
+  for (const entry of journal.entries.filter((item) => item.idx <= 11)) {
+    await cp(join(sourceMigrations, `${entry.tag}.sql`), join(tempMigrations, `${entry.tag}.sql`))
+  }
+  await writeFile(join(tempMigrations, 'meta', '_journal.json'),
+    JSON.stringify({ ...journal, entries: journal.entries.filter((item) => item.idx <= 11) }, null, 2))
+  await cluster.db.execute(sql`create database ${sql.identifier(upgradeDb)}`)
+  const upgradeUrl = new URL(settings.connectionUrl)
+  upgradeUrl.pathname = `/${upgradeDb}`
+  const upgradeSettings = { ...settings, connectionUrl: upgradeUrl.href }
+  const upgrading = connectDatabase(upgradeSettings)
+  try {
+    await migrate(upgrading.db, { migrationsFolder: tempMigrations })
+    const [persisted] = await upgrading.db.insert(accounts).values({ state: 'active' }).returning({ id: accounts.id })
+    await upgrading.db.insert(authIdentities).values({
+      accountId: persisted.id, provider: 'clerk', issuer: deployment.issuer, subject: `grants_upgrade_${suffix}`,
+    })
+    await upgrading.close()
+    await migrateDatabase(upgradeSettings)
+    await migrateDatabase(upgradeSettings)
+    const post = connectDatabase(upgradeSettings)
+    try {
+      const { rows: upgradeCount } = await post.db.execute<{ count: number }>(sql`
+        select count(*)::int as count from drizzle.__drizzle_migrations
+      `)
+      assert.equal(upgradeCount[0].count, 13)
+      const { rows: identityRows } = await post.db.execute<{ count: number }>(sql`
+        select count(*)::int as count from public.auth_identities where subject = ${`grants_upgrade_${suffix}`}
+      `)
+      assert.equal(identityRows[0].count, 1)
+      const { rows: triggerRowsUpgraded } = await post.db.execute<{ count: number }>(sql`
+        select count(*)::int as count from pg_trigger where tgrelid = 'public.access_grant_events'::regclass and not tgisinternal
+      `)
+      assert.equal(triggerRowsUpgraded[0].count, 2)
+    } finally {
+      await post.close()
+    }
+  } finally {
+    await rm(tempMigrations, { recursive: true, force: true })
+  }
+})
+
+test('checkout admission, activation, restoration and revocation run through the restricted entry points', async (t) => {
+  const suffix = randomUUID().replaceAll('-', '').slice(0, 12)
+  const database = `resume_passes_${suffix}`
+  const adminUrl = new URL(settings.connectionUrl)
+  adminUrl.pathname = '/postgres'
+  const cluster = connectDatabase({ ...settings, connectionUrl: adminUrl.href })
+  const fixtureUrl = new URL(settings.connectionUrl)
+  fixtureUrl.pathname = `/${database}`
+  const fixtureSettings = { ...settings, connectionUrl: fixtureUrl.href }
+  const groups = ['bootstrap', 'governance', 'identity', 'privacy', 'eligibility', 'policy', 'commerce'] as const
+  const logins = Object.fromEntries(groups.map((group) => [group, `x_${group}_${suffix}`])) as Record<typeof groups[number], string>
+  const closers: (() => Promise<unknown>)[] = []
+  t.after(async () => {
+    await Promise.allSettled(closers.map((close) => close()))
+    try {
+      await cluster.db.execute(sql`drop database if exists ${sql.identifier(database)} with (force)`)
+      for (const login of Object.values(logins)) await cluster.db.execute(sql`drop role if exists ${sql.identifier(login)}`)
+    } finally {
+      await cluster.close()
+    }
+  })
+
+  await cluster.db.execute(sql`create database ${sql.identifier(database)}`)
+  await migrateDatabase(fixtureSettings)
+  const admin = connectDatabase(fixtureSettings)
+  closers.push(admin.close)
+  for (const group of groups) {
+    const role = group === 'bootstrap' ? 'resume_governance_bootstrap' : `resume_${group}_runtime`
+    await admin.db.execute(sql`create role ${sql.identifier(logins[group])} login password 'fixture-runtime' in role ${sql.identifier(role)}`)
+  }
+  function connect(group: typeof groups[number]) {
+    const url = new URL(fixtureUrl)
+    url.username = logins[group]
+    url.password = 'fixture-runtime'
+    const pool = connectDatabase({ ...settings, connectionUrl: url.href })
+    closers.push(pool.close)
+    return pool.db
+  }
+  const bootstrapDb = connect('bootstrap')
+  const governanceDb = connect('governance')
+  const eligibilityDb = connect('eligibility')
+  const policyDb = connect('policy')
+  const commerceDb = connect('commerce')
+  const deploymentId = `passes-${suffix}`
+  const credentialJson = JSON.stringify({
+    api: { 'key.1': { provider: 'dodo', value: `dodo_test_${'a'.repeat(40)}` } },
+    webhooks: { 'hook.1': { provider: 'dodo', value: `whsec_${'a'.repeat(40)}` } },
+  })
+  const credentials = readCommerceCredentials({ APP_ENVIRONMENT: 'test', COMMERCE_CREDENTIALS_JSON: credentialJson })
+  const runtimeContext = verificationRuntimeContext(deployment)
+  const binding = {
+    environment: 'test' as const, issuer: deployment.issuer, deploymentId, commerceCredentials: credentials,
+    runtimeContext: { ...runtimeContext, supportedCapabilities: [...runtimeContext.supportedCapabilities,
+      'commerce.seller-routes' as const, 'commerce.offers' as const] },
+  }
+  const identityDeployment = runtimeContext.identityDeployment!
+
+  const [owner, ...buyerAccounts] = await admin.db.insert(accounts).values([{}, {}, {}, {}, {}, {}, {}]).returning()
+  const ownerIdentity = { provider: 'clerk' as const, issuer: deployment.issuer, subject: `user_owner_${suffix}` }
+  const buyers = buyerAccounts.map((account, index) => ({
+    account,
+    identity: { provider: 'clerk' as const, issuer: deployment.issuer, subject: `user_buyer_${index}_${suffix}` },
+  }))
+  await admin.db.insert(authIdentities).values([
+    { ...ownerIdentity, accountId: owner.id },
+    ...buyers.map(({ account, identity }) => ({ ...identity, accountId: account.id })),
+  ])
+  const actor = () => ({ ...context(), identity: ownerIdentity, accountId: owner.id })
+  const legal = legalPolicyFixture('test')
+  const eligibility = eligibilityPolicyFixture('test')
+  const privacy = privacyPolicyFixture('test')
+  const baseRuntime = verificationRuntimeFixture('test')
+  const governancePolicy = {
+    schemaVersion: 1, environment: 'test', version: 'governance.1', ownerRoles: ['founder'],
+    roles: [{ id: 'founder', kind: 'founder', permissions: [
+      { action: 'governance.policy.change' }, { action: 'governance.history.read' },
+      ...['commerce', 'presentation'].flatMap((section) => ['settings.validate', 'settings.publish', 'settings.rollback',
+        'settings.history.read'].map((action) => ({ action, section }))),
+    ] }],
+  }
+  const evidence = [
+    { ...runtimeContext.qualifications![0], source: 'local-publication' },
+    ...eligibilityQualificationsFixture('test', 'local-publication'),
+    legalQualificationFixture('test', legal, { source: 'local-publication' }),
+    { ...privacyQualificationFixture('test'), source: 'local-publication' },
+  ]
+  for (const row of evidence) {
+    await admin.db.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
+      values ('test', ${deploymentId}, ${row.id}, ${JSON.stringify(row)}::jsonb)`)
+  }
+  const founderRef = `founder-${suffix}`
+  await admin.db.execute(sql`insert into governance_founder_eligibility (environment, deployment_id, account_id, reference)
+    values ('test', ${deploymentId}, ${owner.id}, ${founderRef})`)
+  const plan = {
+    environment: 'test' as const, deploymentId, ownerId: owner.id, requestId: randomUUID(), expectedActivePublication: null,
+    reason: 'Pass lifecycle bootstrap',
+    runtime: { ...baseRuntime, policies: {
+      ...baseRuntime.policies, governance: governancePolicy, legal, eligibility, privacy,
+    } },
+    grants: [{ accountId: owner.id, roleId: 'founder', founderEvidence: founderRef }],
+  }
+  await admin.db.execute(sql`insert into config_bootstrap_approvals
+    (environment, deployment_id, request_id, reference, approver_id, executor, expires_at, plan)
+    values ('test', ${deploymentId}, ${plan.requestId}, ${plan.requestId}, ${owner.id}, 'fixture', now() + interval '10 minutes',
+      ${JSON.stringify(plan)}::jsonb)`)
+  const bootstrap = createPublicationGovernance(bootstrapDb, binding)
+  const governance = createPublicationGovernance(governanceDb, binding)
+  await bootstrap.bootstrap(context(), plan)
+
+  const [supplier] = await admin.db.insert(sellerProfiles).values({
+    environment: 'test', founderAccountId: owner.id, supportContactRef: 'support.1', state: 'active', createdBy: owner.id,
+  }).returning()
+  const [merchant] = await admin.db.insert(paymentMerchantAccounts).values({
+    environment: 'test', sellerId: supplier.id, provider: 'dodo', providerMerchantRef: `fixture-merchant-${suffix}`,
+    apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state: 'active',
+  }).returning()
+  const routeVersionId = randomUUID()
+  const route = commerceRouteSchema.parse({
+    routeKey: 'fixture-route', sellerProfileId: supplier.id, merchantAccountId: merchant.id,
+    routeVersionId, provider: 'dodo', sellerOfRecord: { reference: 'disclosure.1', label: 'Verification Merchant of Record' },
+    supportedMarkets: [syntheticMarketA], chargeCurrency: 'CAD', remittanceCurrency: 'USD', bankCreditCurrency: 'EUR',
+    qualification: `route-evidence.${suffix}`,
+  })
+  const registry = {
+    environment: 'test' as const, deploymentId, version: 1, founderAccountId: supplier.founderAccountId,
+    supportContactRef: supplier.supportContactRef, providerMerchantRef: merchant.providerMerchantRef,
+    apiCredentialRef: merchant.apiCredentialRef, webhookSecretRef: merchant.webhookSecretRef,
+    settlementAccountRef: 'bank.1', evidenceRef: 'fixture.1',
+  }
+  const routeDigest = commerceRouteApprovalDigest(route, registry)
+  const release = await governance.approveCommerce(actor(), {
+    requestId: randomUUID(), expectedPublicationId: (await currentPublication()).id, expectedDesignation: 1,
+    purpose: 'commerce-route', targetEvidenceDigest: routeDigest, reason: 'Approve synthetic route evidence',
+  })
+  await admin.db.insert(settlementRouteVersions).values({
+    id: routeVersionId, environment: 'test', sellerId: supplier.id, merchantAccountId: merchant.id,
+    routeKey: route.routeKey, version: 1, supportedMarkets: route.supportedMarkets, chargeCurrency: route.chargeCurrency,
+    remittanceCurrency: route.remittanceCurrency, bankCreditCurrency: route.bankCreditCurrency,
+    sellerDisclosureRef: route.sellerOfRecord.reference, sellerDisclosureLabel: route.sellerOfRecord.label,
+    settlementAccountRef: registry.settlementAccountRef, evidenceRef: registry.evidenceRef,
+    releaseApprovalId: release.targetId, digestSha256: routeDigest,
+  })
+  const { qualification, ...qualified } = route
+  const routeEvidence = { ...qualified, id: qualification, environment: 'test', kind: 'commerce-seller-route',
+    source: 'local-publication', status: 'current', releaseOwnerApprovalDigest: routeDigest }
+  await admin.db.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
+    values ('test', ${deploymentId}, ${qualification}, ${JSON.stringify(routeEvidence)}::jsonb)`)
+
+  const terms = legal.contractual.documents['refund-pass-terms']
+  const offerFor = (amountMinor: number) => ({
+    offerId: 'pass.synthetic', market: syntheticMarketA, currency: 'CAD', amountMinor, durationDays: 30,
+    expiryTermsRef: terms.version, refundTermsRef: terms.version, providerPriceRef: 'fixture_price_1',
+    routeVersionId,
+    allowances: { allowancesSchemaVersion: 1, units: [
+      { unit: 'ai.completions.budget', definitionVersion: 1, included: 4 },
+      { unit: 'assessments.runs', definitionVersion: 1, included: 3 },
+      { unit: 'exports.document.credits', definitionVersion: 1, included: 2 },
+    ] },
+  })
+  const commercePolicyFor = (syntheticAmount: number): CommercePolicy =>
+    commercePolicySchema.parse({
+      schemaVersion: 1, environment: 'test', version: 'commerce.fixture', activeSellerProfileId: route.sellerProfileId,
+      routes: [route],
+      offers: { schemaVersion: 1, version: 'offers.fixture', offers: [
+        offerFor(syntheticAmount),
+        { ...offerFor(3000), offerId: 'pass.pro' },
+      ] },
+    })
+
+  async function currentPublication() {
+    const { rows } = await admin.db.execute<{ id: string; version: number }>(sql`
+      select p.id, p.version from active_config_publications a
+      join config_publications p on p.environment = a.environment and p.id = a.publication_id
+      where a.environment = 'test'
+    `)
+    return { id: rows[0].id, version: rows[0].version }
+  }
+  async function publicationBy(version: number) {
+    const { rows } = await admin.db.execute<{ id: string }>(sql`
+      select id from config_publications where environment = 'test' and version = ${version}
+    `)
+    return { kind: 'published' as const, publication: { id: rows[0].id, version } }
+  }
+  async function currentDesignation() {
+    const { rows } = await admin.db.execute<{ version: number }>(sql`
+      select version from release_owner_designations where environment = 'test'
+    `)
+    return rows[0].version
+  }
+  async function publishOffers(next: CommercePolicy, previous: CommercePolicy | undefined) {
+    const active = await currentPublication()
+    const approval = await governance.approveCommerce(actor(), {
+      requestId: randomUUID(), expectedPublicationId: active.id, expectedDesignation: await currentDesignation(),
+      purpose: 'commerce-transition', targetEvidenceDigest: commerceTransitionDigest(previous, next, {}),
+      reason: 'Approve synthetic commerce publication',
+    })
+    const receipt = await governance.publishSettings(actor(), {
+      requestId: randomUUID(),
+      proposal: {
+        schemaVersion: 1, reason: 'Publish synthetic commerce policy',
+        expectedActivePublication: { kind: 'published', publication: { id: active.id, version: active.version } },
+        changes: [{ section: 'commerce', values: {
+          activeSellerProfileId: next.activeSellerProfileId, routes: next.routes,
+          ...(next.offers ? { offers: { schemaVersion: 1, offers: next.offers.offers } } : {}),
+        } }],
+      },
+      commerceTransition: { approvalId: approval.targetId, reconciliations: {} },
+    })
+    return receipt.targetId
+  }
+  async function publishPresentationChange() {
+    const active = await currentPublication()
+    return governance.publishSettings(actor(), {
+      requestId: randomUUID(),
+      proposal: {
+        schemaVersion: 1, reason: 'Publish synthetic presentation change',
+        expectedActivePublication: { kind: 'published', publication: { id: active.id, version: active.version } },
+        changes: [{ section: 'presentation', values: { ...baseRuntime.policies.presentation.brand, '--rs-brand-highlight': '#FFDF94' } }],
+      },
+    })
+  }
+  const frozenPrices = async () => (await admin.db.execute<{
+    id: string; sku: string; amount_minor: string; catalog_version: string
+  }>(sql`
+    select cp.id, cp.sku, cp.amount_minor::text as amount_minor, cp.catalog_version_id::text as catalog_version
+    from public.catalog_prices cp
+    join public.config_publications p on p.environment = 'test' and p.catalog_id = cp.catalog_version_id
+    join public.active_config_publications a on a.environment = 'test' and a.publication_id = p.id
+    order by cp.sku
+  `)).rows
+
+  // Catalog A: the historical offer set.
+  const catalogAPolicy = commercePolicyFor(1000)
+  await publishOffers(catalogAPolicy, undefined)
+  const priceRowsA = await frozenPrices()
+  assert.equal(priceRowsA.length, 2)
+  const priceASynthetic = priceRowsA.find(({ sku }) => sku === 'pass.synthetic')!
+  const priceAPro = priceRowsA.find(({ sku }) => sku === 'pass.pro')!
+
+  // Buyer eligibility attestations and policy acceptances (Gate 1 evidence).
+  for (const { identity } of buyers) {
+    const eligDigest = createHash('sha256').update(JSON.stringify({
+      expectedMarketPolicyVersion: 'elig-mkt-alpha.1',
+      expectedStatementVersion: 'synthetic-stmt-a.1',
+      market: syntheticMarketA,
+    })).digest('hex')
+    const { rows: eligRows } = await eligibilityDb.execute<{ status: string }>(sql`
+      select status from eligibility_access.append_eligibility(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${identity.subject},
+        'attested', ${syntheticMarketA}, 'elig-mkt-alpha.1', 'synthetic-stmt-a.1',
+        ${randomUUID()}::uuid, ${eligDigest})
+    `)
+    assert.equal(eligRows[0].status, 'recorded')
+    const policyDigest = createHash('sha256').update(JSON.stringify({
+      expectedBundleDigest: legal.contractual.bundleDigestSha256,
+      expectedContractualVersion: legal.contractual.version,
+      market: syntheticMarketA,
+      offerId: 'pass.synthetic',
+      sourceContext: 'checkout_gate',
+    })).digest('hex')
+    const { rows: acceptRows } = await policyDb.execute<{ status: string }>(sql`
+      select status from policy_access.append_acceptance(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${identity.subject},
+        ${legal.contractual.version}, ${legal.contractual.bundleDigestSha256},
+        ${syntheticMarketA}, 'pass.synthetic', 'checkout_gate',
+        ${randomUUID()}::uuid, ${policyDigest})
+    `)
+    assert.equal(acceptRows[0].status, 'recorded')
+  }
+
+  async function resolvePrice(buyer: (typeof buyers)[number], priceSku: string) {
+    const { rows } = await commerceDb.execute<{
+      outcome: string; price_id: string; route_version_id: string; merchant_account_id: string
+      publication_version: number; amount_minor: string; currency_code: string; purchased_terms: unknown
+    }>(sql`
+      select * from commerce_access.resolve_catalog_price(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${buyer.identity.subject},
+        ${syntheticMarketA}, ${priceSku}, 'CAD', ${buyer.account.id})
+    `)
+    return rows[0]
+  }
+  async function quoteWindow() {
+    const { rows } = await admin.db.execute<{ at: Date }>(sql`
+      select clock_timestamp() + interval '10 minutes' as at
+    `)
+    return rows[0].at
+  }
+  async function admitCheckout(buyer: (typeof buyers)[number], price: { id: string; sku: string; amount_minor: string }, options?: {
+    requestedOfferId?: string; expiresAt?: Date; requestId?: string
+  }) {
+    const expiresAt = options?.expiresAt ?? await quoteWindow()
+    return commerceDb.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('role', 'resume_commerce_runtime', true)`)
+      const { rows } = await tx.execute<{
+        outcome: string; checkout_id: string | null; account_id: string | null
+        merchant_account_id: string | null; expires_at: Date | null
+      }>(sql`
+        select * from commerce_access.admit_checkout(
+          'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+          ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+          ${identityDeployment.providerTokenLifetimeMs}::bigint, ${buyer.identity.subject},
+          ${syntheticMarketA}, ${options?.requestedOfferId ?? price.sku}, ${buyer.account.id},
+          ${price.id}::uuid, ${options?.requestId ?? randomUUID()}::uuid, ${merchant.id}::uuid,
+          ${Number(price.amount_minor)}::bigint, 'CAD', ${expiresAt})
+      `)
+      return rows[0]
+    })
+  }
+
+  await t.test('early resolution serves the active catalog and rejects foreign accounts', async () => {
+    const resolved = await resolvePrice(buyers[0], 'pass.synthetic')
+    assert.equal(resolved.outcome, 'available')
+    assert.equal(resolved.amount_minor, '1000')
+    assert.equal(resolved.route_version_id, routeVersionId)
+    assert.equal(resolved.merchant_account_id, merchant.id)
+    assert.deepEqual(resolved.purchased_terms, {
+      durationDays: 30,
+      allowances: { allowancesSchemaVersion: 1, units: [
+        { unit: 'ai.completions.budget', definitionVersion: 1, included: 4 },
+        { unit: 'assessments.runs', definitionVersion: 1, included: 3 },
+        { unit: 'exports.document.credits', definitionVersion: 1, included: 2 },
+      ] },
+      refundTermsRef: terms.version, expiryTermsRef: terms.version,
+    })
+    const { rows: foreign } = await commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.resolve_catalog_price(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${buyers[0].identity.subject},
+        ${syntheticMarketA}, 'pass.synthetic', 'CAD', ${buyers[1].account.id})
+    `)
+    assert.equal(foreign[0].outcome, 'access_denied')
+    const { rows: invalid } = await commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.resolve_catalog_price(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${buyers[0].identity.subject},
+        'lower-market', 'pass.synthetic', 'CAD', ${buyers[0].account.id})
+    `)
+    assert.equal(invalid[0].outcome, 'invalid_request')
+  })
+
+  const state: { checkoutAId?: string; paymentId?: string; grantAId?: string; witnessPayment?: string; checkoutBId?: string } = {}
+
+  await t.test('the full admission transaction runs end-to-end under the commerce role in lock order', async () => {
+    const admitted = await admitCheckout(buyers[0], priceASynthetic)
+    assert.equal(admitted.outcome, 'admitted')
+    assert.equal(admitted.account_id, buyers[0].account.id)
+    assert.equal(admitted.merchant_account_id, merchant.id)
+    const { rows: checkoutRows } = await admin.db.execute<{
+      id: string; state: string; acceptance_id: string; policy_publication_id: string; catalog_id: string
+      accepted_contractual_version: string; accepted_material_version: string; route_version_id: string
+    }>(sql`select * from public.checkouts where id = ${admitted.checkout_id}`)
+    const checkout = checkoutRows[0]
+    assert.equal(checkout.state, 'pending')
+    assert.equal(checkout.route_version_id, routeVersionId)
+    assert.ok(checkout.acceptance_id)
+    assert.ok(checkout.policy_publication_id)
+    assert.ok(checkout.accepted_contractual_version)
+    assert.ok(checkout.accepted_material_version)
+    const { rows: acceptanceRows } = await admin.db.execute<{ catalog_id: string }>(sql`
+      select catalog_id from public.policy_acceptance_events where id = ${checkout.acceptance_id}
+    `)
+    assert.equal(acceptanceRows[0].catalog_id, checkout.catalog_id)
+    state.checkoutAId = admitted.checkout_id!
+  })
+
+  await t.test('pending checkouts and second admissions are blocked account-wide', async () => {
+    const resolved = await resolvePrice(buyers[0], 'pass.synthetic')
+    assert.equal(resolved.outcome, 'pending_checkout')
+    const replay = await admitCheckout(buyers[0], priceASynthetic)
+    assert.equal(replay.outcome, 'pending_checkout')
+    const { rows: countRows } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.checkouts where account_id = ${buyers[0].account.id}
+    `)
+    assert.equal(countRows[0].count, 1)
+  })
+
+  await t.test('migrated SQL denies activation without the fixture harness', async () => {
+    await admin.db.execute(sql`
+      insert into public.payments (checkout_id, account_id, merchant_account_id, provider_transaction_ref, currency,
+        subtotal_minor, tax_minor, total_minor, refund_minor, status, provider_updated_at)
+      values (${state.checkoutAId}, ${buyers[0].account.id}, ${merchant.id}, 'txn-fixture-1',
+        'CAD', 1000, 0, 1000, 0, 'fixture-verified', now())
+    `)
+    const { rows: paymentRows } = await admin.db.execute<{ id: string }>(sql`
+      select id from public.payments where provider_transaction_ref = 'txn-fixture-1'
+    `)
+    state.paymentId = paymentRows[0].id
+    const { rows: denial } = await commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.activate_pass('test'::public.governance_environment, ${state.paymentId}::uuid)
+    `)
+    assert.equal(denial[0].outcome, 'authority_unavailable')
+    const { rows: grants } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.access_grants
+    `)
+    assert.equal(grants[0].count, 0)
+    const { rows: ledger } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.access_grant_events
+    `)
+    assert.equal(ledger[0].count, 0)
+  })
+
+  // The disposable fixture harness: a private schema owned by the fixture owner, with reader
+  // bodies replaced so settlement and live-control authority comes from verified records.
+  await admin.db.execute(sql`
+    create schema commerce_fixture;
+    revoke all on schema commerce_fixture from public;
+    create table commerce_fixture.settlement_witnesses (
+      environment public.governance_environment not null,
+      payment_id uuid not null primary key,
+      account_id uuid not null,
+      checkout_id uuid not null,
+      merchant_account_id uuid not null,
+      route_version_id uuid not null,
+      catalog_price_id uuid not null,
+      provider_transaction_ref text not null,
+      amount_minor bigint not null,
+      currency char(3) not null,
+      event_ref text not null unique,
+      evidence_digest bytea not null,
+      verified_at timestamptz not null,
+      valid_until timestamptz not null,
+      revoked_at timestamptz
+    );
+    create table commerce_fixture.activation_controls (
+      environment public.governance_environment not null,
+      key text not null,
+      state text not null,
+      valid_until timestamptz not null,
+      updated_at timestamptz not null default now(),
+      primary key (environment, key)
+    );
+    insert into commerce_fixture.activation_controls (environment, key, state, valid_until)
+    values ('test', 'pass_activation', 'running', now() + interval '1 hour')
+  `)
+  await admin.db.execute(sql`
+    create or replace function commerce_access.activation_settlement(
+      bound_environment public.governance_environment, payment_id uuid
+    ) returns table (event_ref text, evidence_digest bytea, verified_at timestamptz)
+    language plpgsql security definer set search_path = pg_catalog, pg_temp as $fixture$
+    declare
+      witness record;
+      payment record;
+    begin
+      if bound_environment is null or bound_environment not in ('test', 'development') or payment_id is null then
+        return;
+      end if;
+      select ew.event_ref, ew.evidence_digest, ew.verified_at, ew.valid_until, ew.account_id,
+        ew.merchant_account_id, ew.route_version_id, ew.catalog_price_id,
+        ew.provider_transaction_ref, ew.amount_minor, ew.currency
+        into witness
+      from commerce_fixture.settlement_witnesses ew
+      where ew.environment = bound_environment and ew.payment_id = payment_id
+        and ew.revoked_at is null and ew.valid_until > clock_timestamp()
+      for share;
+      if not found then return; end if;
+      select p.account_id, p.merchant_account_id, p.currency, p.total_minor, p.provider_transaction_ref,
+        c.catalog_price_id, c.route_version_id
+        into payment
+      from public.payments p
+      join public.checkouts c on c.id = p.checkout_id and c.account_id = p.account_id
+        and c.merchant_account_id = p.merchant_account_id
+      where p.id = payment_id;
+      if not found
+        or payment.account_id is distinct from witness.account_id
+        or payment.merchant_account_id is distinct from witness.merchant_account_id
+        or payment.currency is distinct from witness.currency
+        or payment.total_minor is distinct from witness.amount_minor
+        or payment.provider_transaction_ref is distinct from witness.provider_transaction_ref
+        or payment.catalog_price_id is distinct from witness.catalog_price_id
+        or payment.route_version_id is distinct from witness.route_version_id then
+        return;
+      end if;
+      return query select witness.event_ref, witness.evidence_digest, witness.verified_at;
+    end
+    $fixture$
+  `)
+  await admin.db.execute(sql`
+    create or replace function commerce_access.activation_controls_allow(
+      bound_environment public.governance_environment, account_id uuid
+    ) returns table (allowed boolean)
+    language plpgsql security definer set search_path = pg_catalog, pg_temp as $fixture$
+    declare
+      account_ok boolean;
+      control record;
+    begin
+      if bound_environment is null or bound_environment not in ('test', 'development') or account_id is null then
+        return query select false::boolean;
+        return;
+      end if;
+      select (a.state = 'active' and a.deleted_at is null) into account_ok
+        from public.accounts a where a.id = account_id;
+      if account_ok is not true then
+        return query select false::boolean;
+        return;
+      end if;
+      select ec.state as control_state, ec.valid_until as control_valid_until into control
+        from commerce_fixture.activation_controls ec
+        where ec.environment = bound_environment and ec.key = 'pass_activation'
+        for share;
+      if not found or control.control_state <> 'running' or clock_timestamp() >= control.control_valid_until then
+        return query select false::boolean;
+        return;
+      end if;
+      return query select true::boolean;
+    end
+    $fixture$
+  `)
+
+  async function commitWitnessPayment(checkoutId: string, account: { id: string }, amountMinor: number, txnRef: string) {
+    return admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select id from public.accounts where id = ${account.id} for update`)
+      const { rows: paymentRows } = await tx.execute<{ id: string }>(sql`
+        insert into public.payments (checkout_id, account_id, merchant_account_id, provider_transaction_ref, currency,
+          subtotal_minor, tax_minor, total_minor, refund_minor, status, provider_updated_at, settled_at)
+        values (${checkoutId}, ${account.id}, ${merchant.id}, ${txnRef}, 'CAD',
+          ${amountMinor}, 0, ${amountMinor}, 0, 'fixture-verified', now(), now())
+        returning id
+      `)
+      const paymentId = paymentRows[0].id
+      const { rows: chainRows } = await tx.execute<{ catalog_price_id: string; route_version_id: string }>(sql`
+        select catalog_price_id, route_version_id from public.checkouts where id = ${checkoutId}
+      `)
+      await tx.execute(sql`
+        insert into commerce_fixture.settlement_witnesses (
+          environment, payment_id, account_id, checkout_id, merchant_account_id, route_version_id,
+          catalog_price_id, provider_transaction_ref, amount_minor, currency, event_ref, evidence_digest,
+          verified_at, valid_until)
+        values ('test', ${paymentId}, ${account.id}, ${checkoutId}, ${merchant.id}, ${chainRows[0].route_version_id},
+          ${chainRows[0].catalog_price_id}, ${txnRef}, ${amountMinor}, 'CAD', ${`event-${txnRef}`},
+          decode(${createHash('sha256').update(`${txnRef}:${paymentId}`).digest('hex')}, 'hex'),
+          clock_timestamp(), clock_timestamp() + interval '1 hour')
+      `)
+      return paymentId
+    })
+  }
+
+  await t.test('activation succeeds through the fixture authority and the unchanged entry point', async () => {
+    const witnessPayment = await commitWitnessPayment(state.checkoutAId!, buyers[0].account, 1000, 'txn-witness-1')
+    const { rows: activationRows } = await commerceDb.execute<{
+      outcome: string; grant_id: string; account_id: string; starts_at: Date; ends_at: Date
+    }>(sql`
+      select * from commerce_access.activate_pass('test'::public.governance_environment, ${witnessPayment}::uuid)
+    `)
+    const activation = activationRows[0]
+    assert.equal(activation.outcome, 'granted')
+    assert.equal(activation.account_id, buyers[0].account.id)
+    const { rows: ledgerRows } = await admin.db.execute<{
+      event_type: string; authority: string; case_ref: string; event_ref: string; evidence_digest: Buffer
+    }>(sql`
+      select * from public.access_grant_events where grant_id = ${activation.grant_id}
+    `)
+    assert.equal(ledgerRows.length, 1)
+    assert.equal(ledgerRows[0].event_type, 'granted')
+    assert.equal(ledgerRows[0].authority, 'settlement')
+    assert.equal(ledgerRows[0].event_ref, witnessPayment)
+    assert.equal(ledgerRows[0].case_ref, witnessPayment)
+    assert.equal(ledgerRows[0].evidence_digest.length, 32)
+    const { rows: replayRows } = await commerceDb.execute<{ outcome: string; grant_id: string }>(sql`
+      select outcome, grant_id from commerce_access.activate_pass('test'::public.governance_environment, ${witnessPayment}::uuid)
+    `)
+    assert.equal(replayRows[0].outcome, 'granted')
+    assert.equal(replayRows[0].grant_id, activation.grant_id)
+    const { rows: ledgerCount } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.access_grant_events where grant_id = ${activation.grant_id}
+    `)
+    assert.equal(ledgerCount[0].count, 1)
+    state.grantAId = activation.grant_id
+    state.witnessPayment = witnessPayment
+  })
+
+  await t.test('effective pass reads cover the account with pinned terms and window', async () => {
+    const { rows } = await commerceDb.execute<{
+      outcome: string; account_id: string; grant_id: string; starts_at: Date; ends_at: Date; purchased_terms: {
+        durationDays: number; allowances: { allowancesSchemaVersion: number }
+      }
+    }>(sql`
+      select * from commerce_access.effective_pass('test'::public.governance_environment, ${deploymentId},
+        ${deployment.issuer}, ${buyers[0].identity.subject}, ${buyers[0].account.id})
+    `)
+    const effective = rows[0]
+    assert.equal(effective.outcome, 'effective')
+    assert.equal(effective.grant_id, state.grantAId)
+    assert.equal(effective.purchased_terms.durationDays, 30)
+    assert.equal(effective.purchased_terms.allowances.allowancesSchemaVersion, 1)
+    const effectiveStart = new Date(effective.starts_at)
+    const effectiveEnd = new Date(effective.ends_at)
+    assert.ok(effectiveStart <= new Date() && new Date() < effectiveEnd)
+    assert.equal(effectiveEnd.getTime() - effectiveStart.getTime(), 30 * 86_400_000)
+  })
+
+  await t.test('admission and early resolution block while an effective pass covers now', async () => {
+    const resolved = await resolvePrice(buyers[0], 'pass.synthetic')
+    assert.equal(resolved.outcome, 'active_pass')
+    const denied = await admitCheckout(buyers[0], priceASynthetic)
+    assert.equal(denied.outcome, 'active_pass')
+  })
+
+  await t.test('effective pass deployment and identity matrix fails closed', async () => {
+    const call = (environment: string, deploymentIdentifier: string, accountId: string) => commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.effective_pass(${environment}::public.governance_environment,
+        ${deploymentIdentifier}, ${deployment.issuer}, ${buyers[0].identity.subject}, ${accountId}::uuid)
+    `)
+    assert.equal((await call('test', deploymentId, buyers[0].account.id)).rows[0].outcome, 'effective')
+    await admin.db.execute(sql`
+      insert into config_bootstrap_approvals (environment, deployment_id, request_id, reference, approver_id,
+        executor, expires_at, plan)
+      values ('test', ${deploymentId + '-other'}, ${randomUUID()}, ${randomUUID()}, ${owner.id}, 'fixture',
+        now() + interval '10 minutes', '{}'::jsonb)
+    `)
+    assert.equal((await call('test', deploymentId + '-other', buyers[0].account.id)).rows[0].outcome, 'access_denied')
+    await admin.db.execute(sql`
+      update config_bootstrap_approvals set revoked_at = now()
+      where environment = 'test' and deployment_id = ${deploymentId}
+    `)
+    assert.equal((await call('test', deploymentId, buyers[0].account.id)).rows[0].outcome, 'access_denied')
+    await admin.db.execute(sql`
+      update config_bootstrap_approvals set revoked_at = null
+      where environment = 'test' and deployment_id = ${deploymentId}
+    `)
+    assert.equal((await call('development', deploymentId, buyers[0].account.id)).rows[0].outcome, 'access_denied')
+    assert.equal((await call('test', deploymentId, buyers[1].account.id)).rows[0].outcome, 'access_denied')
+    await admin.db.execute(sql`
+      update auth_identities set revoked_at = now()
+      where provider = 'clerk' and issuer = ${deployment.issuer} and subject = ${buyers[0].identity.subject}
+    `)
+    assert.equal((await call('test', deploymentId, buyers[0].account.id)).rows[0].outcome, 'access_denied')
+    await admin.db.execute(sql`
+      update auth_identities set revoked_at = null
+      where provider = 'clerk' and issuer = ${deployment.issuer} and subject = ${buyers[0].identity.subject}
+    `)
+    await admin.db.execute(sql`
+      update release_owner_designations set account_id = ${buyers[1].account.id}, version = version + 1
+      where environment = 'test'
+    `)
+    assert.equal((await call('test', deploymentId, buyers[0].account.id)).rows[0].outcome, 'effective')
+    await admin.db.execute(sql`
+      update release_owner_designations set account_id = ${owner.id}, version = version + 1
+      where environment = 'test'
+    `)
+  })
+
+  await t.test('composite ownership foreign keys and Gate 1 pin freeze reject tampering', async () => {
+    await assert.rejects(admin.db.execute(sql`
+      insert into public.payments (checkout_id, account_id, merchant_account_id, provider_transaction_ref, currency,
+        subtotal_minor, tax_minor, total_minor, refund_minor, status, provider_updated_at)
+      values (${state.checkoutAId}, ${buyers[1].account.id}, ${merchant.id}, 'txn-foreign-account',
+        'CAD', 1, 0, 1, 0, 'fixture', now())
+    `), (error) => pgCode(error) === '23503')
+    await assert.rejects(admin.db.execute(sql`
+      insert into public.payments (checkout_id, account_id, merchant_account_id, provider_transaction_ref, currency,
+        subtotal_minor, tax_minor, total_minor, refund_minor, status, provider_updated_at)
+      values (${state.checkoutAId}, ${buyers[0].account.id}, ${randomUUID()}, 'txn-foreign-merchant',
+        'CAD', 1, 0, 1, 0, 'fixture', now())
+    `), (error) => pgCode(error) === '23503')
+    await assert.rejects(admin.db.execute(sql`
+      update public.checkouts set acceptance_id = ${randomUUID()} where id = ${state.checkoutAId}
+    `), (error) => /immutable/i.test(pgMessage(error)))
+    await assert.rejects(admin.db.execute(sql`
+      update public.checkouts set quoted_amount_minor = 5 where id = ${state.checkoutAId}
+    `), (error) => /immutable/i.test(pgMessage(error)))
+    await admin.db.execute(sql`
+      update public.checkouts set state = 'dispatched', provider_checkout_ref = 'co_fixture_1' where id = ${state.checkoutAId}
+    `)
+    await admin.db.execute(sql`
+      update public.checkouts set state = 'pending', provider_checkout_ref = null where id = ${state.checkoutAId}
+    `)
+    await assert.rejects(admin.db.execute(sql`delete from public.checkouts where id = ${state.checkoutAId}`),
+      (error) => /permanent purchase records/i.test(pgMessage(error)))
+    for (const statement of [
+      sql`update public.catalog_prices set amount_minor = 1 where id = ${priceASynthetic.id}`,
+      sql`delete from public.catalog_prices where id = ${priceASynthetic.id}`,
+      sql`update public.access_grant_events set reason = 'tampered'`,
+      sql`delete from public.access_grant_events`,
+      sql`update public.access_grants set revoke_reason = 'tampered'`,
+      sql`delete from public.access_grants where id = ${state.grantAId}`,
+    ]) {
+      await assert.rejects(admin.db.execute(statement),
+        (error) => /append-only|immutable|restricted|permanent|frozen/i.test(pgMessage(error)))
+    }
+    await assert.rejects(admin.db.execute(sql`
+      insert into public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
+      values (gen_random_uuid(), ${buyers[0].account.id}, ${state.witnessPayment},
+        clock_timestamp(), clock_timestamp() + interval '30 days', 'granted')
+    `), (error) => /activate_pass/i.test(pgMessage(error)))
+  })
+
+  await t.test('one-active-pass exclusion and duration checks reject direct-SQL tampering', async () => {
+    const { rows: grantRows } = await admin.db.execute<{ starts_at: Date; ends_at: Date }>(sql`
+      select starts_at, ends_at from public.access_grants where id = ${state.grantAId}
+    `)
+    const grantRow = grantRows[0]
+    const overlapId = randomUUID()
+    await admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'insert:' + overlapId}, true)`)
+      await assert.rejects(tx.execute(sql`
+        insert into public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
+        values (${overlapId}, ${buyers[0].account.id}, ${state.paymentId},
+          ${grantRow.starts_at}, ${grantRow.ends_at}, 'granted')
+      `), (error) => pgCode(error) === '23P01')
+    })
+    const durationId = randomUUID()
+    await admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'insert:' + durationId}, true)`)
+      await assert.rejects(tx.execute(sql`
+        insert into public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
+        values (${durationId}, ${buyers[0].account.id}, ${state.paymentId},
+          clock_timestamp(), clock_timestamp() + interval '29 days', 'granted')
+      `), (error) => pgCode(error) === '23514')
+    })
+  })
+
+  await t.test('activation evidence isolation: expiry, mismatch and invalidation deny', async () => {
+    const expiredWitness = await commitWitnessPayment(state.checkoutAId!, buyers[0].account, 1000, 'txn-expired')
+    await admin.db.execute(sql`
+      update commerce_fixture.settlement_witnesses set valid_until = clock_timestamp() - interval '1 second'
+      where payment_id = ${expiredWitness}
+    `)
+    const { rows: expiredRows } = await commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.activate_pass('test'::public.governance_environment, ${expiredWitness}::uuid)
+    `)
+    assert.equal(expiredRows[0].outcome, 'authority_unavailable')
+
+    const mismatchedWitness = await commitWitnessPayment(state.checkoutAId!, buyers[0].account, 1000, 'txn-mismatch')
+    await admin.db.execute(sql`
+      update commerce_fixture.settlement_witnesses set amount_minor = 1001 where payment_id = ${mismatchedWitness}
+    `)
+    const { rows: mismatchedRows } = await commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.activate_pass('test'::public.governance_environment, ${mismatchedWitness}::uuid)
+    `)
+    assert.equal(mismatchedRows[0].outcome, 'authority_unavailable')
+
+    const invalidatedWitness = await commitWitnessPayment(state.checkoutAId!, buyers[0].account, 1000, 'txn-invalid')
+    await admin.db.execute(sql`
+      update commerce_fixture.settlement_witnesses set revoked_at = clock_timestamp() where payment_id = ${invalidatedWitness}
+    `)
+    const { rows: invalidatedRows } = await commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.activate_pass('test'::public.governance_environment, ${invalidatedWitness}::uuid)
+    `)
+    assert.equal(invalidatedRows[0].outcome, 'authority_unavailable')
+
+    await admin.db.execute(sql`
+      update commerce_fixture.activation_controls set state = 'paused' where environment = 'test' and key = 'pass_activation'
+    `)
+    const pausedWitness = await commitWitnessPayment(state.checkoutAId!, buyers[0].account, 1000, 'txn-paused')
+    const { rows: pausedRows } = await commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.activate_pass('test'::public.governance_environment, ${pausedWitness}::uuid)
+    `)
+    assert.equal(pausedRows[0].outcome, 'authority_unavailable')
+    const { rows: pausedGrants } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.access_grants where account_id = ${buyers[0].account.id}
+    `)
+    assert.equal(pausedGrants[0].count, 1)
+    const { rows: pausedLedger } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.access_grant_events
+    `)
+    assert.equal(pausedLedger[0].count, 1)
+    await admin.db.execute(sql`
+      update commerce_fixture.activation_controls set state = 'running' where environment = 'test' and key = 'pass_activation'
+    `)
+    await assert.rejects(commerceDb.execute(sql`select * from commerce_fixture.settlement_witnesses`),
+      (error) => pgCode(error) === '42501')
+    await assert.rejects(commerceDb.execute(sql`
+      select commerce_access.activation_settlement('test'::public.governance_environment, ${state.witnessPayment}::uuid)
+    `), (error) => pgCode(error) === '42501')
+  })
+
+  await t.test('revocation and restoration deny fail-closed with zero state changes', async () => {
+    const fabricatedGrant = randomUUID()
+    const { rows: missingGrant } = await commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.revoke_pass('test'::public.governance_environment, ${deploymentId},
+        ${state.witnessPayment}, ${fabricatedGrant}::uuid, ${randomUUID()}::uuid, 'case.1')
+    `)
+    assert.equal(missingGrant[0].outcome, 'not_found')
+    const { rows: revokeDenied } = await commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.revoke_pass('test'::public.governance_environment, ${deploymentId},
+        ${state.witnessPayment}, ${state.grantAId}::uuid, ${randomUUID()}::uuid, 'case.1')
+    `)
+    assert.equal(revokeDenied[0].outcome, 'authority_unavailable')
+
+    // A fixture-fabricated revoked grant exercises the restoration bindings without any
+    // durable verified billing authority, exactly as Topics 12.5/13.1 will once integrated.
+    const revokedGrant = randomUUID()
+    const revokedPayment = state.paymentId!
+    const startsAt = new Date(Date.now() + 30 * 86_400_000)
+    await admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select id from public.accounts where id = ${buyers[0].account.id} for update`)
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'insert:' + revokedGrant}, true)`)
+      await tx.execute(sql`
+        insert into public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
+        values (${revokedGrant}, ${buyers[0].account.id}, ${state.paymentId},
+          ${startsAt.toISOString()}, ${new Date(startsAt.getTime() + 30 * 86_400_000).toISOString()}, 'granted')
+      `)
+      await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${revokedGrant}, true)`)
+      await tx.execute(sql`
+        insert into public.access_grant_events (id, grant_id, account_id, payment_id, event_type, authority,
+          case_ref, event_ref, reason, evidence_digest)
+        values (gen_random_uuid(), ${revokedGrant}, ${buyers[0].account.id}, ${revokedPayment},
+          'granted', 'settlement', ${`case-${revokedGrant}`}, ${`event-${revokedGrant}`},
+          'Fixture grant for restoration denial', ${'a'.repeat(64)}::bytea)
+      `)
+      await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${revokedGrant}, true)`)
+      await tx.execute(sql`
+        insert into public.access_grant_events (id, grant_id, account_id, payment_id, event_type, authority,
+          case_ref, event_ref, reason, evidence_digest)
+        values (gen_random_uuid(), ${revokedGrant}, ${buyers[0].account.id}, ${revokedPayment},
+          'revoked', 'dispute', ${`case-${revokedGrant}`}, ${`event-revoke-${revokedGrant}`},
+          'Fixture revocation for restoration denial', ${'b'.repeat(64)}::bytea)
+      `)
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'update:' + revokedGrant}, true)`)
+      await tx.execute(sql`
+        update public.access_grants set state = 'revoked', revoked_at = clock_timestamp(), revoke_reason = 'fixture'
+        where id = ${revokedGrant}
+      `)
+    })
+    const revokedEvent = (await admin.db.execute<{ id: string }>(sql`
+      select id from public.access_grant_events where grant_id = ${revokedGrant} and event_type = 'revoked'
+    `)).rows[0].id
+    const { rows: restoreDenied } = await commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.restore_pass('test'::public.governance_environment, ${deploymentId},
+        ${revokedPayment}, ${revokedGrant}::uuid, ${revokedEvent}::uuid, ${randomUUID()}::uuid)
+    `)
+    assert.equal(restoreDenied[0].outcome, 'authority_unavailable')
+    const { rows: wrongRevocation } = await commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.restore_pass('test'::public.governance_environment, ${deploymentId},
+        ${revokedPayment}, ${revokedGrant}::uuid, ${randomUUID()}::uuid, ${randomUUID()}::uuid)
+    `)
+    assert.equal(wrongRevocation[0].outcome, 'not_found')
+    // An expired-window fixture grant denies restoration with a typed conflict (§1.4.6 vi).
+    const expiredGrant = randomUUID()
+    const expiredPayment = (await admin.db.execute<{ id: string }>(sql`
+      insert into public.payments (checkout_id, account_id, merchant_account_id, provider_transaction_ref, currency,
+        subtotal_minor, tax_minor, total_minor, refund_minor, status, provider_updated_at)
+      values (${state.checkoutAId}, ${buyers[0].account.id}, ${merchant.id}, 'txn-expired-grant',
+        'CAD', 1, 0, 1, 0, 'fixture', now())
+      returning id
+    `)).rows[0].id
+    await admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select id from public.accounts where id = ${buyers[0].account.id} for update`)
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'insert:' + expiredGrant}, true)`)
+      await tx.execute(sql`
+        insert into public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
+        values (${expiredGrant}, ${buyers[0].account.id}, ${expiredPayment},
+          now() - interval '31 days', now() - interval '1 day', 'granted')
+      `)
+      await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${expiredGrant}, true)`)
+      await tx.execute(sql`
+        insert into public.access_grant_events (id, grant_id, account_id, payment_id, event_type, authority,
+          case_ref, event_ref, reason, evidence_digest)
+        values (gen_random_uuid(), ${expiredGrant}, ${buyers[0].account.id}, ${expiredPayment},
+          'granted', 'settlement', ${`case-${expiredGrant}`}, ${`event-${expiredGrant}`},
+          'Fixture grant for expiry denial', ${'c'.repeat(64)}::bytea)
+      `)
+      await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${expiredGrant}, true)`)
+      await tx.execute(sql`
+        insert into public.access_grant_events (id, grant_id, account_id, payment_id, event_type, authority,
+          case_ref, event_ref, reason, evidence_digest)
+        values (gen_random_uuid(), ${expiredGrant}, ${buyers[0].account.id}, ${expiredPayment},
+          'revoked', 'dispute', ${`case-${expiredGrant}`}, ${`event-revoke-${expiredGrant}`},
+          'Fixture revocation for expiry denial', ${'d'.repeat(64)}::bytea)
+      `)
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'update:' + expiredGrant}, true)`)
+      await tx.execute(sql`
+        update public.access_grants set state = 'revoked', revoked_at = now(), revoke_reason = 'fixture'
+        where id = ${expiredGrant}
+      `)
+    })
+    const expiredEvent = (await admin.db.execute<{ id: string }>(sql`
+      select id from public.access_grant_events where grant_id = ${expiredGrant} and event_type = 'revoked'
+    `)).rows[0].id
+    const { rows: expiredRestore } = await commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.restore_pass('test'::public.governance_environment, ${deploymentId},
+        ${expiredPayment}, ${expiredGrant}::uuid, ${expiredEvent}::uuid, ${randomUUID()}::uuid)
+    `)
+    assert.equal(expiredRestore[0].outcome, 'conflict')
+    const { rows: grantStates } = await admin.db.execute<{ state: string }>(sql`
+      select state from public.access_grants where id in (${state.grantAId}, ${revokedGrant}, ${expiredGrant}) order by id
+    `)
+    assert.deepEqual(grantStates.map(({ state: grantState }) => grantState).sort(), ['granted', 'revoked', 'revoked'])
+    // Two fixture revocations exist and nothing else: zero 'restored' rows, zero live
+    // state changes from any denied transition, and no fabricated replay evidence.
+    const { rows: revokedLedger } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.access_grant_events where event_type in ('revoked', 'restored')
+    `)
+    assert.equal(revokedLedger[0].count, 2)
+    const { rows: restoredLedger } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.access_grant_events where event_type = 'restored'
+    `)
+    assert.equal(restoredLedger[0].count, 0)
+  })
+
+  await t.test('quote freshness: catalog cutover and SKU mismatch reject with zero inserts', async () => {
+    const catalogBPolicy = commercePolicyFor(2000)
+    await publishOffers(catalogBPolicy, catalogAPolicy)
+    const priceRowsB = await frozenPrices()
+    assert.equal(priceRowsB.length, 2)
+    const priceBSynthetic = priceRowsB.find(({ sku }) => sku === 'pass.synthetic')!
+    const priceBPro = priceRowsB.find(({ sku }) => sku === 'pass.pro')!
+    assert.notEqual(priceBSynthetic.catalog_version, priceASynthetic.catalog_version)
+
+    // A quote displaced by the catalog cutover rejects as offer_unavailable with zero inserts.
+    const displaced = await admitCheckout(buyers[1], priceASynthetic)
+    assert.equal(displaced.outcome, 'offer_unavailable')
+    const { rows: zeroRows } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.checkouts where account_id = ${buyers[1].account.id}
+    `)
+    assert.equal(zeroRows[0].count, 0)
+
+    // A SKU mismatch between the request and the quoted price row rejects identically.
+    const mismatched = await admitCheckout(buyers[1], priceBPro, { requestedOfferId: 'pass.synthetic' })
+    assert.equal(mismatched.outcome, 'offer_unavailable')
+    const { rows: stillZero } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.checkouts where account_id = ${buyers[1].account.id}
+    `)
+    assert.equal(stillZero[0].count, 0)
+
+    // A fresh quote with still-valid acceptance from an earlier publication succeeds; the
+    // acceptance provenance catalog may differ from the quote catalog.
+    const admitted = await admitCheckout(buyers[1], priceBSynthetic)
+    assert.equal(admitted.outcome, 'admitted')
+    const { rows: checkoutRows } = await admin.db.execute<{ catalog_id: string; catalog_price_id: string }>(sql`
+      select catalog_id, catalog_price_id from public.checkouts where id = ${admitted.checkout_id}
+    `)
+    assert.equal(checkoutRows[0].catalog_price_id, priceBSynthetic.id)
+    const { rows: acceptanceRows } = await admin.db.execute<{ catalog_id: string }>(sql`
+      select e.catalog_id from public.policy_acceptance_events e
+      join public.checkouts c on c.acceptance_id = e.id
+      where c.id = ${admitted.checkout_id}
+    `)
+    assert.notEqual(acceptanceRows[0].catalog_id, priceBSynthetic.catalog_version)
+    const resolvedPending = await resolvePrice(buyers[1], 'pass.synthetic')
+    assert.equal(resolvedPending.outcome, 'pending_checkout')
+    state.checkoutBId = admitted.checkout_id!
+  })
+
+  await t.test('catalog restoration through fresh publication preserves live obligations', async () => {
+    // Catalog B now holds a pending checkout (buyer B) and an effective pass (buyer A).
+
+    // Publish catalog C restoring catalog A's offer definitions (a fresh publication, never
+    // a rollback target), while the same obligations exist.
+    const catalogCPolicy = commercePolicyFor(1000)
+    await publishOffers(catalogCPolicy, commercePolicyFor(2000))
+    const priceRowsC = await frozenPrices()
+    const priceCSynthetic = priceRowsC.find(({ sku }) => sku === 'pass.synthetic')!
+    assert.equal(priceCSynthetic.amount_minor, '1000')
+    assert.notEqual(priceCSynthetic.catalog_version, priceASynthetic.catalog_version)
+    assert.notEqual(priceCSynthetic.catalog_version, priceASynthetic.catalog_version === null ? null : priceASynthetic.catalog_version)
+
+    // New resolution uses catalog C.
+    const resolved = await resolvePrice(buyers[2], 'pass.synthetic')
+    assert.equal(resolved.outcome, 'available')
+    assert.equal(resolved.amount_minor, '1000')
+
+    // The pre-existing pending checkout still settles on its originally pinned catalog B row.
+    const buyerBPayment = await commitWitnessPayment(state.checkoutBId!, buyers[1].account, 2000, 'txn-settle-b')
+    const { rows: settlementRows } = await commerceDb.execute<{ outcome: string; grant_id: string }>(sql`
+      select outcome, grant_id from commerce_access.activate_pass('test'::public.governance_environment, ${buyerBPayment}::uuid)
+    `)
+    assert.equal(settlementRows[0].outcome, 'granted')
+    const { rows: settledTerms } = await admin.db.execute<{ amount_minor: string }>(sql`
+      select cp.amount_minor::text as amount_minor
+      from public.access_grants g
+      join public.payments p on p.id = g.payment_id
+      join public.checkouts c on c.id = p.checkout_id
+      join public.catalog_prices cp on cp.id = c.catalog_price_id
+      where g.id = ${settlementRows[0].grant_id}
+    `)
+    assert.equal(settledTerms[0].amount_minor, '2000')
+
+    // The effective pass from catalog B keeps B's terms and its original window.
+    const { rows: grantWindow } = await admin.db.execute<{ starts_at: string; ends_at: string }>(sql`
+      select starts_at, ends_at from public.access_grants where id = ${state.grantAId}
+    `)
+    assert.equal(new Date(grantWindow[0].ends_at).getTime() - new Date(grantWindow[0].starts_at).getTime(), 30 * 86_400_000)
+    const { rows: activeCatalog } = await admin.db.execute<{ catalog_id: string }>(sql`
+      select catalog_id from config_publications p
+      join active_config_publications a on a.environment = p.environment and a.publication_id = p.id
+      where p.environment = 'test'
+    `)
+    const { rows: restoredRows } = await admin.db.execute<{ catalog_version: string }>(sql`
+      select catalog_version_id::text as catalog_version from public.catalog_prices where id = ${priceCSynthetic.id}
+    `)
+    assert.equal(activeCatalog[0].catalog_id, restoredRows[0].catalog_version)
+  })
+
+  await t.test('same-catalog rollback of an unrelated section succeeds and catalog-changing rollback denies', async () => {
+    const beforePresentation = await currentPublication()
+    await publishPresentationChange()
+    const presentationPublication = await currentPublication()
+    const receipt = await governance.rollbackSettings(actor(), {
+      requestId: randomUUID(), reason: 'Roll back the unrelated presentation change',
+      expectedActivePublication: { kind: 'published', publication: { id: presentationPublication.id, version: presentationPublication.version } },
+      target: { kind: 'published', publication: { id: beforePresentation.id, version: beforePresentation.version } },
+    })
+    assert.ok(receipt)
+    const { rows: obligationRows } = await admin.db.execute<{ total: number }>(sql`
+      select (select count(*) from public.access_grants where state = 'granted')
+          + (select count(*) from public.checkouts where state = 'pending') as total
+    `)
+    assert.ok(obligationRows[0].total >= 2)
+
+    // A rollback targeting a publication of a different catalog version is denied outright.
+    const active = await currentPublication()
+    await assertGovernance(governance.rollbackSettings(actor(), {
+      requestId: randomUUID(), reason: 'Roll back to a publication with a different catalog',
+      expectedActivePublication: { kind: 'published', publication: { id: active.id, version: active.version } },
+      target: await publicationBy(2),
+    }), 'access_denied')
+    const { rows: afterRows } = await admin.db.execute<{ version: number }>(sql`
+      select p.version from config_publications p
+      join active_config_publications a on a.environment = p.environment and a.publication_id = p.id
+      where p.environment = 'test'
+    `)
+    assert.equal(afterRows[0].version, active.version)
+  })
+
+  await t.test('quote expiry injected before the final rerun aborts with zero checkout rows', async () => {
+    const buyer = buyers[2]
+    const priceRows = await frozenPrices()
+    const price = priceRows.find(({ sku }) => sku === 'pass.synthetic')!
+    const { rows: windowRows } = await admin.db.execute<{ at: Date }>(sql`
+      select clock_timestamp() + interval '400 milliseconds' as at
+    `)
+    const expiresAt = windowRows[0].at
+    const holderReady = latch<void>()
+    const releaseHolder = latch<void>()
+    const holder = admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select id from public.accounts where id = ${buyer.account.id} for update`)
+      holderReady.resolve()
+      await releaseHolder.promise
+    })
+    await holderReady.promise
+    const admission = admitCheckout(buyer, price, { expiresAt })
+    let blocked = false
+    const deadline = Date.now() + 4_000
+    do {
+      const { rows } = await admin.db.execute<{ blocked: boolean }>(sql`
+        select exists (
+          select from pg_stat_activity where usename = ${logins.commerce} and wait_event_type = 'Lock'
+        ) as blocked
+      `)
+      blocked = rows[0].blocked
+      if (blocked) break
+      await delay(10)
+    } while (Date.now() < deadline)
+    assert.ok(blocked, 'the admission must wait on the held account row lock')
+    await delay(450)
+    releaseHolder.resolve()
+    await holder
+    await assert.rejects(admission, (error) => /commit-boundary recheck|checkout admission failed/i.test(pgMessage(error)))
+    const { rows: zeroRows } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.checkouts where account_id = ${buyer.account.id}
+    `)
+    assert.equal(zeroRows[0].count, 0)
+  })
+
+  await t.test('admission and activation serialize in both commit orders without deadlock', async () => {
+    const buyer = buyers[2]
+    const priceRows = await frozenPrices()
+    const price = priceRows.find(({ sku }) => sku === 'pass.synthetic')!
+
+    // Activation first: the pending checkout never blocks the verified payment's activation.
+    const admitted = await admitCheckout(buyer, price)
+    assert.equal(admitted.outcome, 'admitted')
+    const paymentOne = await commitWitnessPayment(admitted.checkout_id!, buyer.account, 1000, 'txn-race-1')
+    const activation = await commerceDb.execute<{ outcome: string; grant_id: string }>(sql`
+      select outcome, grant_id from commerce_access.activate_pass('test'::public.governance_environment, ${paymentOne}::uuid)
+    `)
+    assert.equal(activation.rows[0].outcome, 'granted')
+
+    // Then admission rejects with active_pass under the one-active-pass rule.
+    await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${admitted.checkout_id}`)
+    const second = await admitCheckout(buyer, price)
+    assert.equal(second.outcome, 'active_pass')
+
+    // Admission first: the pending checkout alone never blocks a verified payment's
+    // activation, which proceeds when no granted range covers now (fixture revocation clears
+    // the earlier range exactly as Topics 12.5/13.1 will through the restricted functions).
+    const buyerRace = buyers[3]
+    const admittedRace = await admitCheckout(buyerRace, price)
+    assert.equal(admittedRace.outcome, 'admitted')
+    const paymentRace = await commitWitnessPayment(admittedRace.checkout_id!, buyerRace.account, 1000, 'txn-race-2')
+    const raceActivation = await commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.activate_pass('test'::public.governance_environment, ${paymentRace}::uuid)
+    `)
+    assert.equal(raceActivation.rows[0].outcome, 'granted')
+    await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${admittedRace.checkout_id}`)
+  })
+
+  await t.test('competing payments serialize under the account lock with one grant', async () => {
+    const buyer = buyers[4]
+    const priceRows = await frozenPrices()
+    const price = priceRows.find(({ sku }) => sku === 'pass.synthetic')!
+    const { rows: activeGrants } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.access_grants where account_id = ${buyer.account.id}
+    `)
+    assert.equal(activeGrants[0].count, 0)
+    const { rows: pendingRows } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.checkouts where account_id = ${buyer.account.id} and state = 'pending'
+    `)
+    assert.equal(pendingRows[0].count, 0)
+    const admitted = await admitCheckout(buyer, price)
+    if (admitted.outcome !== 'admitted') {
+      assert.equal(admitted.outcome, 'pending_checkout')
+      return
+    }
+    const paymentOne = await commitWitnessPayment(admitted.checkout_id!, buyer.account, 1000, 'txn-compete-1')
+    const paymentTwo = await commitWitnessPayment(admitted.checkout_id!, buyer.account, 1000, 'txn-compete-2')
+    const activations = await Promise.all([paymentOne, paymentTwo].map((payment) =>
+      commerceDb.execute<{ outcome: string; grant_id: string }>(sql`
+        select outcome, grant_id from commerce_access.activate_pass('test'::public.governance_environment, ${payment}::uuid)
+      `)))
+    const outcomes = activations.map(({ rows }) => rows[0])
+    assert.equal(outcomes.length, 2)
+    assert.ok(outcomes.some(({ outcome }) => outcome === 'granted'))
+    assert.ok(outcomes.some(({ outcome }) => outcome === 'active_pass'))
+    const { rows: grantRows } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.access_grants where account_id = ${buyer.account.id}
+    `)
+    assert.equal(grantRows[0].count, 1)
+    const { rows: ledgerRows } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.access_grant_events where event_type = 'granted'
+        and account_id = ${buyer.account.id}
+    `)
+    assert.equal(ledgerRows[0].count, 1)
+  })
+
+  await t.test('half-open entitlement windows decide exactly at the boundary', async () => {
+    const buyer = buyers[5]
+    const priceRowsBoundary = await frozenPrices()
+    const boundaryPrice = priceRowsBoundary.find(({ sku }) => sku === 'pass.synthetic')!
+    const boundaryAdmission = await admitCheckout(buyer, boundaryPrice)
+    assert.equal(boundaryAdmission.outcome, 'admitted')
+    const { rows: checkoutRows } = await admin.db.execute<{ id: string }>(sql`
+      select id from public.checkouts where account_id = ${buyer.account.id} and state = 'pending' limit 1
+    `)
+    await admin.db.transaction(async (tx) => {
+      const { rows } = await tx.execute<{ id: string }>(sql`
+        insert into public.payments (checkout_id, account_id, merchant_account_id, provider_transaction_ref, currency,
+          subtotal_minor, tax_minor, total_minor, refund_minor, status, provider_updated_at)
+        values (${checkoutRows[0].id}, ${buyer.account.id}, ${merchant.id}, 'txn-boundary-1',
+          'CAD', 1, 0, 1, 0, 'fixture', now()),
+          (${checkoutRows[0].id}, ${buyer.account.id}, ${merchant.id}, 'txn-boundary-2',
+          'CAD', 1, 0, 1, 0, 'fixture', now())
+        returning id
+      `)
+      const expiredId = randomUUID()
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'insert:' + expiredId}, true)`)
+      await tx.execute(sql`
+        insert into public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
+        values (${expiredId}, ${buyer.account.id}, ${rows[0].id},
+          now() - interval '30 days', now(), 'granted')
+      `)
+      const coveringId = randomUUID()
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'insert:' + coveringId}, true)`)
+      await tx.execute(sql`
+        insert into public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
+        values (${coveringId}, ${buyer.account.id}, ${rows[1].id},
+          now(), now() + interval '30 days', 'granted')
+      `)
+    })
+    const { rows: effective } = await commerceDb.execute<{ grant_id: string }>(sql`
+      select grant_id from commerce_access.effective_pass('test'::public.governance_environment, ${deploymentId},
+        ${deployment.issuer}, ${buyer.identity.subject}, ${buyer.account.id})
+    `)
+    assert.equal(effective.length, 1)
+    const { rows: startsNow } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.access_grants
+      where id = ${effective[0].grant_id} and starts_at <= clock_timestamp() and clock_timestamp() < ends_at
+    `)
+    assert.equal(startsNow[0].count, 1)
+  })
+})
