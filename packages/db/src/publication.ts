@@ -339,8 +339,10 @@ export function createPublicationStore(db: Database, { environment, deploymentId
           const bindings = resolveCommerceOfferBindings(offers, next.policies.commerce?.routes ?? [], legal)
           if (!bindings) throw new Error('Published offer set unavailable')
           // The frozen price rows carry the purchased terms by reference; they are never
-          // updated or deleted afterwards (append-only triggers, migration 0012).
-          await tx.execute(sql`select set_config('resume_studio.commerce_catalog_insert', 'on', true)`)
+          // updated or deleted afterwards. Authorization is structural in migration 0012:
+          // the publication transaction holds the environment's exclusive configuration
+          // advisory lock and inserts into a fresh, never-published catalog, so no
+          // caller-settable GUC marker is consulted or needed.
           await tx.insert(catalogPrices).values(bindings.map(({ offer }) => ({
             id: randomUUID(),
             catalogVersionId: catalog.id,

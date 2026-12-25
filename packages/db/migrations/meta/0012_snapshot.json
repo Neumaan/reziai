@@ -120,6 +120,22 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "access_grant_events_granted_once_unique": {
+          "name": "access_grant_events_granted_once_unique",
+          "columns": [
+            {
+              "expression": "grant_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"access_grant_events\".\"event_type\" = 'granted'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -128,10 +144,12 @@
           "tableFrom": "access_grant_events",
           "tableTo": "access_grants",
           "columnsFrom": [
-            "grant_id"
+            "grant_id",
+            "account_id"
           ],
           "columnsTo": [
-            "id"
+            "id",
+            "account_id"
           ],
           "onDelete": "no action",
           "onUpdate": "no action"
@@ -154,10 +172,12 @@
           "tableFrom": "access_grant_events",
           "tableTo": "payments",
           "columnsFrom": [
-            "payment_id"
+            "payment_id",
+            "account_id"
           ],
           "columnsTo": [
-            "id"
+            "id",
+            "account_id"
           ],
           "onDelete": "no action",
           "onUpdate": "no action"
@@ -310,6 +330,14 @@
           "columns": [
             "payment_id"
           ]
+        },
+        "access_grants_account_owner_unique": {
+          "name": "access_grants_account_owner_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "id",
+            "account_id"
+          ]
         }
       },
       "policies": {},
@@ -320,7 +348,7 @@
         },
         "access_grants_duration": {
           "name": "access_grants_duration",
-          "value": "\"access_grants\".\"ends_at\" = \"access_grants\".\"starts_at\" + interval '30 days'"
+          "value": "isfinite(\"access_grants\".\"starts_at\") and isfinite(\"access_grants\".\"ends_at\")\n    and \"access_grants\".\"ends_at\" = \"access_grants\".\"starts_at\" + interval '720 hours'"
         },
         "access_grants_revoked_at_consistency": {
           "name": "access_grants_revoked_at_consistency",
@@ -2708,6 +2736,13 @@
           "columns": [
             "merchant_account_id",
             "provider_transaction_ref"
+          ]
+        },
+        "payments_checkout_unique": {
+          "name": "payments_checkout_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "checkout_id"
           ]
         }
       },

@@ -734,6 +734,7 @@ export const payments = pgTable('payments', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
   unique('payments_account_owner_unique').on(table.id, table.accountId),
+  unique('payments_checkout_unique').on(table.checkoutId),
   unique('payments_merchant_transaction_unique').on(table.merchantAccountId, table.providerTransactionRef),
   foreignKey({ name: 'payments_checkout_account_fk', columns: [table.checkoutId, table.accountId],
     foreignColumns: [checkouts.id, checkouts.accountId] }),
@@ -765,12 +766,14 @@ export const accessGrants = pgTable('access_grants', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
   unique('access_grants_payment_unique').on(table.paymentId),
+  unique('access_grants_account_owner_unique').on(table.id, table.accountId),
   foreignKey({ name: 'access_grants_account_fk', columns: [table.accountId], foreignColumns: [accounts.id] }),
   foreignKey({ name: 'access_grants_payment_owner_fk', columns: [table.paymentId, table.accountId],
     foreignColumns: [payments.id, payments.accountId] }),
   index('access_grants_account_window_idx').on(table.accountId, table.startsAt, table.endsAt),
   check('access_grants_state', sql`${table.state} in ('granted', 'revoked')`),
-  check('access_grants_duration', sql`${table.endsAt} = ${table.startsAt} + interval '30 days'`),
+  check('access_grants_duration', sql`isfinite(${table.startsAt}) and isfinite(${table.endsAt})
+    and ${table.endsAt} = ${table.startsAt} + interval '720 hours'`),
   check('access_grants_revoked_at_consistency', sql`(${table.state} = 'revoked') = (${table.revokedAt} is not null)`),
   check('access_grants_revoke_reason_consistency', sql`${table.state} <> 'revoked' or ${table.revokeReason} is not null`),
 ])
@@ -788,12 +791,16 @@ export const accessGrantEvents = pgTable('access_grant_events', {
   evidenceDigest: bytea('evidence_digest').notNull(),
   occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
-  foreignKey({ name: 'access_grant_events_grant_fk', columns: [table.grantId], foreignColumns: [accessGrants.id] }),
+  foreignKey({ name: 'access_grant_events_grant_fk', columns: [table.grantId, table.accountId],
+    foreignColumns: [accessGrants.id, accessGrants.accountId] }),
   foreignKey({ name: 'access_grant_events_account_fk', columns: [table.accountId], foreignColumns: [accounts.id] }),
-  foreignKey({ name: 'access_grant_events_payment_fk', columns: [table.paymentId], foreignColumns: [payments.id] }),
+  foreignKey({ name: 'access_grant_events_payment_fk', columns: [table.paymentId, table.accountId],
+    foreignColumns: [payments.id, payments.accountId] }),
   index('access_grant_events_grant_type_idx').on(table.grantId, table.eventType),
   uniqueIndex('access_grant_events_restored_replay_unique').on(table.grantId, table.eventRef)
     .where(sql`${table.eventType} = 'restored'`),
+  uniqueIndex('access_grant_events_granted_once_unique').on(table.grantId)
+    .where(sql`${table.eventType} = 'granted'`),
   check('access_grant_events_type', sql`${table.eventType} in ('granted', 'revoked', 'restored')`),
   check('access_grant_events_authority', sql`${table.authority} in ('settlement', 'refund', 'dispute')`),
   check('access_grant_events_shape', sql`

@@ -30,8 +30,11 @@ CREATE TABLE "access_grants" (
         "revoke_reason" text,
         "created_at" timestamp with time zone DEFAULT now() NOT NULL,
         CONSTRAINT "access_grants_payment_unique" UNIQUE("payment_id"),
+        CONSTRAINT "access_grants_account_owner_unique" UNIQUE("id","account_id"),
         CONSTRAINT "access_grants_state" CHECK ("access_grants"."state" in ('granted', 'revoked')),
-        CONSTRAINT "access_grants_duration" CHECK ("access_grants"."ends_at" = "access_grants"."starts_at" + interval '30 days'),
+        CONSTRAINT "access_grants_duration" CHECK (
+    isfinite("access_grants"."starts_at") and isfinite("access_grants"."ends_at")
+    and "access_grants"."ends_at" = "access_grants"."starts_at" + interval '720 hours'),
         CONSTRAINT "access_grants_revoked_at_consistency" CHECK (("access_grants"."state" = 'revoked') = ("access_grants"."revoked_at" is not null)),
         CONSTRAINT "access_grants_revoke_reason_consistency" CHECK ("access_grants"."state" <> 'revoked' or "access_grants"."revoke_reason" is not null)
 );
@@ -120,6 +123,7 @@ CREATE TABLE "payments" (
         "settled_at" timestamp with time zone,
         "created_at" timestamp with time zone DEFAULT now() NOT NULL,
         CONSTRAINT "payments_account_owner_unique" UNIQUE("id","account_id"),
+        CONSTRAINT "payments_checkout_unique" UNIQUE("checkout_id"),
         CONSTRAINT "payments_merchant_transaction_unique" UNIQUE("merchant_account_id","provider_transaction_ref"),
         CONSTRAINT "payments_amounts" CHECK (
     "payments"."subtotal_minor" >= 0
@@ -132,9 +136,9 @@ CREATE TABLE "payments" (
     and "payments"."provider_transaction_ref" ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
 );
 --> statement-breakpoint
-ALTER TABLE "access_grant_events" ADD CONSTRAINT "access_grant_events_grant_fk" FOREIGN KEY ("grant_id") REFERENCES "public"."access_grants"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "access_grant_events" ADD CONSTRAINT "access_grant_events_grant_fk" FOREIGN KEY ("grant_id","account_id") REFERENCES "public"."access_grants"("id","account_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "access_grant_events" ADD CONSTRAINT "access_grant_events_account_fk" FOREIGN KEY ("account_id") REFERENCES "public"."accounts"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "access_grant_events" ADD CONSTRAINT "access_grant_events_payment_fk" FOREIGN KEY ("payment_id") REFERENCES "public"."payments"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "access_grant_events" ADD CONSTRAINT "access_grant_events_payment_fk" FOREIGN KEY ("payment_id","account_id") REFERENCES "public"."payments"("id","account_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "access_grants" ADD CONSTRAINT "access_grants_account_fk" FOREIGN KEY ("account_id") REFERENCES "public"."accounts"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "access_grants" ADD CONSTRAINT "access_grants_payment_owner_fk" FOREIGN KEY ("payment_id","account_id") REFERENCES "public"."payments"("id","account_id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "catalog_prices" ADD CONSTRAINT "catalog_prices_catalog_fk" FOREIGN KEY ("catalog_version_id") REFERENCES "public"."catalog_versions"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
@@ -152,6 +156,7 @@ ALTER TABLE "payments" ADD CONSTRAINT "payments_account_fk" FOREIGN KEY ("accoun
 ALTER TABLE "payments" ADD CONSTRAINT "payments_merchant_fk" FOREIGN KEY ("merchant_account_id") REFERENCES "public"."payment_merchant_accounts"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "access_grant_events_grant_type_idx" ON "access_grant_events" USING btree ("grant_id","event_type");--> statement-breakpoint
 CREATE UNIQUE INDEX "access_grant_events_restored_replay_unique" ON "access_grant_events" USING btree ("grant_id","event_ref") WHERE "access_grant_events"."event_type" = 'restored';--> statement-breakpoint
+CREATE UNIQUE INDEX "access_grant_events_granted_once_unique" ON "access_grant_events" USING btree ("grant_id") WHERE "access_grant_events"."event_type" = 'granted';--> statement-breakpoint
 CREATE INDEX "access_grants_account_window_idx" ON "access_grants" USING btree ("account_id","starts_at","ends_at");--> statement-breakpoint
 CREATE INDEX "catalog_prices_route_idx" ON "catalog_prices" USING btree ("route_version_id");--> statement-breakpoint
 CREATE UNIQUE INDEX "checkouts_merchant_provider_ref_unique" ON "checkouts" USING btree ("merchant_account_id","provider_checkout_ref") WHERE "checkouts"."provider_checkout_ref" is not null;--> statement-breakpoint
@@ -200,12 +205,14 @@ CREATE FUNCTION commerce_access.guard_catalog_price_insert() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   route record;
+  key bigint;
 BEGIN
   -- Catalog price rows are written only inside the restricted publication transaction
-  -- (Topic 12.1 §2.2): the publication store sets the transaction-scoped marker first.
-  IF current_setting('resume_studio.commerce_catalog_insert', true) IS DISTINCT FROM 'on' THEN
-    RAISE EXCEPTION 'Catalog prices are written only by the publication transaction' USING ERRCODE = '42501';
-  END IF;
+  -- (Topic 12.1 §2.2). Authorization is structural, never a caller-settable GUC: the
+  -- inserting transaction must hold the environment's exclusive configuration advisory
+  -- lock (the same key publishSettings takes exclusively) and the referenced catalog
+  -- must be fresh - no publication, active or historical, references it yet - so appends
+  -- into a published catalog are rejected outright.
   SELECT v.environment, v.charge_currency, v.supported_markets, c.environment AS catalog_environment
     INTO route
     FROM public.settlement_route_versions v
@@ -216,6 +223,22 @@ BEGIN
     OR NEW.market IS NULL OR NOT (NEW.market = ANY (SELECT jsonb_array_elements_text(route.supported_markets)))
     OR NEW.currency IS DISTINCT FROM route.charge_currency THEN
     RAISE EXCEPTION 'Catalog price must match the referenced route market, currency and environment' USING ERRCODE = '23514';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.config_publications p
+    WHERE p.environment = route.catalog_environment AND p.catalog_id = NEW.catalog_version_id
+  ) THEN
+    RAISE EXCEPTION 'Published catalogs are frozen; catalog prices are appended only by a fresh publication' USING ERRCODE = '42501';
+  END IF;
+  key := hashtextextended('resume-studio:configuration:' || route.catalog_environment::text, 0);
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_locks l
+    WHERE l.locktype = 'advisory' AND l.pid = pg_backend_pid() AND l.granted
+      AND l.mode = 'ExclusiveLock' AND l.objsubid = 1
+      AND l.classid::bigint = ((key >> 32) & 4294967295)
+      AND l.objid::bigint = (key & 4294967295)
+  ) THEN
+    RAISE EXCEPTION 'Catalog prices are written only by the publication transaction' USING ERRCODE = '42501';
   END IF;
   IF EXISTS (
     SELECT 1 FROM jsonb_array_elements(NEW.purchased_terms->'allowances'->'units') unit(value)
@@ -317,6 +340,33 @@ CREATE TRIGGER payments_no_delete BEFORE DELETE ON public.payments
 CREATE TRIGGER payments_no_truncate BEFORE TRUNCATE ON public.payments
   FOR EACH STATEMENT EXECUTE FUNCTION commerce_access.reject_commerce_record_removal();
 --> statement-breakpoint
+CREATE FUNCTION commerce_access.guard_payment_identity() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  -- Payment identity and purchase linkage are frozen at insert (Topic 12.1 §3 item 3):
+  -- a payment can never be reparented to another checkout, account or originating
+  -- merchant, and its settled zero-tax purchase amounts stay exactly as recorded.
+  IF OLD.id IS DISTINCT FROM NEW.id
+    OR OLD.checkout_id IS DISTINCT FROM NEW.checkout_id
+    OR OLD.account_id IS DISTINCT FROM NEW.account_id
+    OR OLD.merchant_account_id IS DISTINCT FROM NEW.merchant_account_id
+    OR OLD.provider_transaction_ref IS DISTINCT FROM NEW.provider_transaction_ref
+    OR OLD.currency IS DISTINCT FROM NEW.currency
+    OR OLD.subtotal_minor IS DISTINCT FROM NEW.subtotal_minor
+    OR OLD.tax_minor IS DISTINCT FROM NEW.tax_minor
+    OR OLD.total_minor IS DISTINCT FROM NEW.total_minor
+    OR OLD.created_at IS DISTINCT FROM NEW.created_at THEN
+    RAISE EXCEPTION 'Payment identity and purchase linkage are immutable' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION commerce_access.guard_payment_identity() FROM PUBLIC;
+--> statement-breakpoint
+CREATE TRIGGER payments_guarded_identity BEFORE UPDATE ON public.payments
+  FOR EACH ROW EXECUTE FUNCTION commerce_access.guard_payment_identity();
+--> statement-breakpoint
 CREATE FUNCTION commerce_access.guard_grant_lifecycle() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
@@ -379,12 +429,20 @@ CREATE TRIGGER access_grants_no_truncate BEFORE TRUNCATE ON public.access_grants
 --> statement-breakpoint
 CREATE FUNCTION commerce_access.guard_grant_ledger() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  grant_payment uuid;
 BEGIN
   IF TG_OP <> 'INSERT' THEN
     RAISE EXCEPTION 'Access grant evidence is append-only' USING ERRCODE = '42501';
   END IF;
   IF current_setting('resume_studio.commerce_ledger_insert', true) IS DISTINCT FROM NEW.grant_id::text THEN
     RAISE EXCEPTION 'Access grant evidence is written only by the restricted transition functions' USING ERRCODE = '42501';
+  END IF;
+  SELECT g.payment_id INTO grant_payment
+    FROM public.access_grants g
+    WHERE g.id = NEW.grant_id AND g.account_id = NEW.account_id;
+  IF grant_payment IS NULL OR grant_payment IS DISTINCT FROM NEW.payment_id THEN
+    RAISE EXCEPTION 'Access grant evidence must match the grant, account and payment provenance' USING ERRCODE = '42501';
   END IF;
   RETURN NEW;
 END
@@ -445,6 +503,57 @@ BEGIN
 END
 $$;
 --> statement-breakpoint
+CREATE FUNCTION commerce_access.active_offer_matches(
+  bound_environment public.governance_environment,
+  bound_price_id uuid
+) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.active_config_publications acp
+    INNER JOIN public.config_publications p
+      ON p.environment = acp.environment AND p.id = acp.publication_id
+    INNER JOIN public.settings_versions s
+      ON s.environment = p.environment AND s.id = p.settings_id
+    INNER JOIN public.catalog_prices cp
+      ON cp.catalog_version_id = p.catalog_id AND cp.id = active_offer_matches.bound_price_id
+    CROSS JOIN LATERAL jsonb_array_elements(
+      CASE WHEN jsonb_typeof(s.settings->'commerce'->'offers') = 'object'
+            AND jsonb_typeof(s.settings->'commerce'->'offers'->'offers') = 'array'
+           THEN s.settings->'commerce'->'offers'->'offers' ELSE '[]'::jsonb END) offer(value)
+    WHERE acp.environment = active_offer_matches.bound_environment
+      AND offer.value->>'offerId' = cp.sku
+      AND offer.value->>'market' = cp.market
+      AND offer.value->>'currency' = cp.currency
+      AND offer.value->>'routeVersionId' = cp.route_version_id::text
+      AND offer.value->'amountMinor' = to_jsonb(cp.amount_minor)
+      AND offer.value->>'providerPriceRef' = cp.provider_price_ref
+      AND jsonb_build_object(
+            'durationDays', offer.value->'durationDays',
+            'allowances', offer.value->'allowances',
+            'refundTermsRef', offer.value->'refundTermsRef',
+            'expiryTermsRef', offer.value->'expiryTermsRef') = cp.purchased_terms
+  )
+$$;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION commerce_access.active_offer_matches(public.governance_environment, uuid) FROM PUBLIC;
+--> statement-breakpoint
+DO $$
+DECLARE
+  role_name text;
+BEGIN
+  FOREACH role_name IN ARRAY ARRAY['resume_governance_bootstrap', 'resume_governance_runtime',
+    'resume_identity_runtime', 'resume_privacy_runtime', 'resume_eligibility_runtime',
+    'resume_policy_runtime', 'resume_commerce_runtime']
+  LOOP
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name) THEN
+      EXECUTE format('REVOKE ALL ON FUNCTION commerce_access.active_offer_matches(public.governance_environment, uuid) FROM %I', role_name);
+    END IF;
+  END LOOP;
+END
+$$;
+--> statement-breakpoint
 CREATE FUNCTION commerce_access.resolve_catalog_price(
   environment public.governance_environment,
   deployment text,
@@ -470,10 +579,11 @@ CREATE FUNCTION commerce_access.resolve_catalog_price(
 )
 LANGUAGE plpgsql SECURITY DEFINER
 -- The eleven-argument interface pins the GPT-6.2 contract parameter names (environment,
--- issuer, subject, market, sku, currency), which collide with query column names; every
--- column reference below is table-qualified, so parameters win unqualified references.
-SET search_path = pg_catalog, pg_temp
-SET plpgsql.variable_conflict = use_variable AS $$
+-- issuer, subject, market, sku, currency), which collide with query column names. No
+-- superuser-only plpgsql.variable_conflict setting is used: every colliding parameter
+-- reference is qualified with the function name, so unqualified references stay
+-- unambiguous and ambiguity errors are preserved (PostgreSQL §42.10.2).
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   resolved_account uuid;
   active_route jsonb;
@@ -501,7 +611,8 @@ BEGIN
   SELECT a.id INTO resolved_account
     FROM public.auth_identities i
     INNER JOIN public.accounts a ON a.id = i.account_id AND a.state = 'active' AND a.deleted_at IS NULL
-    WHERE i.provider = 'clerk' AND i.issuer = issuer AND i.subject = subject AND i.revoked_at IS NULL;
+    WHERE i.provider = 'clerk' AND i.issuer = resolve_catalog_price.issuer
+      AND i.subject = resolve_catalog_price.subject AND i.revoked_at IS NULL;
   IF resolved_account IS NULL OR resolved_account IS DISTINCT FROM requested_account_id
     OR NOT commerce_access.is_authorized_deployment(environment, deployment) THEN
     RETURN QUERY SELECT 'access_denied'::text, NULL::uuid, NULL::uuid, NULL::uuid, NULL::integer,
@@ -526,9 +637,19 @@ BEGIN
     FROM public.active_config_publications acp
     INNER JOIN public.config_publications p ON p.environment = acp.environment AND p.id = acp.publication_id
     INNER JOIN public.catalog_prices cp ON cp.catalog_version_id = p.catalog_id
-      AND cp.sku = sku AND cp.market = market AND cp.currency = currency
-    WHERE acp.environment = environment AND cp.route_version_id::text = active_route_version;
+      AND cp.sku = resolve_catalog_price.sku AND cp.market = resolve_catalog_price.market
+      AND cp.currency = resolve_catalog_price.currency
+    WHERE acp.environment = resolve_catalog_price.environment AND cp.route_version_id::text = active_route_version;
   IF NOT FOUND THEN
+    RETURN QUERY SELECT 'offer_unavailable'::text, NULL::uuid, NULL::uuid, NULL::uuid, NULL::integer,
+      NULL::bigint, NULL::char(3), NULL::jsonb, NULL::text;
+    RETURN;
+  END IF;
+
+  -- The frozen row must still be the exact published offer in the active publication
+  -- (Topic 12.1 §2.2): amount, currency, route and purchased terms are re-validated
+  -- against the active offers payload, never trusted from the frozen row alone.
+  IF NOT commerce_access.active_offer_matches(resolve_catalog_price.environment, price.price_id) THEN
     RETURN QUERY SELECT 'offer_unavailable'::text, NULL::uuid, NULL::uuid, NULL::uuid, NULL::integer,
       NULL::bigint, NULL::char(3), NULL::jsonb, NULL::text;
     RETURN;
@@ -597,6 +718,8 @@ DECLARE
   gate_one_rerun_rows integer := 0;
   quote record;
   quote_rerun record;
+  active_settings jsonb;
+  qual_id text;
   now_ts timestamptz;
   new_checkout_id uuid;
 BEGIN
@@ -650,17 +773,9 @@ BEGIN
     RETURN;
   END IF;
 
-  -- (5) lock the Topic 2.2 route rows the quote's route binding depends on (canonical
-  -- merchant/seller order), then run Gate 1 under this entry point's ownership.
-  PERFORM m.id
-    FROM public.catalog_prices cp
-    INNER JOIN public.settlement_route_versions v ON v.id = cp.route_version_id
-    INNER JOIN public.payment_merchant_accounts m ON m.environment = v.environment AND m.id = v.merchant_account_id
-    INNER JOIN public.seller_profiles s ON s.environment = v.environment AND s.id = v.seller_id
-    WHERE cp.id = catalog_price_id
-    ORDER BY m.id, s.id
-    FOR SHARE OF m, s;
-
+  -- (5) run Gate 1 under this entry point's ownership, after the exclusive #2 account
+  -- lock (never before it) and before any commerce row lock, so the verifier's own
+  -- #3/#5 policy locks and its #6 qualification subset come first (§1.4.10).
   FOR gate_one_row IN
     SELECT * FROM policy_access.verify_purchase_admission(
       bound_environment, bound_deployment, bound_issuer,
@@ -686,6 +801,51 @@ BEGIN
     RETURN QUERY SELECT 'unavailable'::text, NULL::uuid, NULL::uuid, NULL::uuid, NULL::timestamptz;
     RETURN;
   END IF;
+
+  -- (5b) #6: lock the deduplicated, sorted union of the Gate 1 and route qualification
+  -- rows - identity, legal, eligibility markets and the quoted route's - so every #6
+  -- acquisition in this transaction follows one sorted order; already-held Gate 1 rows
+  -- are same-transaction re-locks (no-ops), and the quoted route's row is acquired here
+  -- before the merchant/seller stage, never after it (§1.4.10).
+  SELECT s.settings INTO active_settings
+    FROM public.active_config_publications a
+    INNER JOIN public.config_publications p ON p.environment = a.environment AND p.id = a.publication_id
+    INNER JOIN public.settings_versions s ON s.environment = p.environment AND s.id = p.settings_id
+    WHERE a.environment = admit_checkout.bound_environment;
+  IF NOT FOUND OR active_settings IS NULL THEN
+    RETURN QUERY SELECT 'unavailable'::text, NULL::uuid, NULL::uuid, NULL::uuid, NULL::timestamptz;
+    RETURN;
+  END IF;
+  FOR qual_id IN
+    SELECT DISTINCT candidate FROM (
+      SELECT active_settings->'identity'->>'qualification'
+      UNION SELECT active_settings->'legal'->>'qualification'
+      UNION SELECT market_row.value->>'qualification'
+        FROM jsonb_array_elements(active_settings->'eligibility'->'markets') market_row(value)
+      UNION SELECT route_row.value->>'qualification'
+        FROM jsonb_array_elements(active_settings->'commerce'->'routes') route_row(value)
+        WHERE route_row.value->>'routeVersionId' = (SELECT cp.route_version_id::text
+          FROM public.catalog_prices cp WHERE cp.id = admit_checkout.catalog_price_id)
+    ) candidates(candidate) WHERE candidate IS NOT NULL
+    ORDER BY candidate
+  LOOP
+    PERFORM 1 FROM public.identity_qualifications q
+      WHERE q.environment = admit_checkout.bound_environment
+        AND q.deployment_id = admit_checkout.bound_deployment AND q.id = qual_id
+      FOR SHARE;
+  END LOOP;
+
+  -- (5c) canonical merchant/seller locks for the quoted route, after the #6 union and
+  -- Gate 1, matching the read_active_routes order so no route writer can interleave
+  -- the two stages across concurrent admissions (§1.4.10).
+  PERFORM m.id
+    FROM public.catalog_prices cp
+    INNER JOIN public.settlement_route_versions v ON v.id = cp.route_version_id
+    INNER JOIN public.payment_merchant_accounts m ON m.environment = v.environment AND m.id = v.merchant_account_id
+    INNER JOIN public.seller_profiles s ON s.environment = v.environment AND s.id = v.seller_id
+    WHERE cp.id = admit_checkout.catalog_price_id
+    ORDER BY m.id, s.id
+    FOR SHARE OF m, s;
 
   -- (6) authoritative account-wide recheck under the held lock with fresh database time.
   now_ts := clock_timestamp();
@@ -724,7 +884,15 @@ BEGIN
     OR quote.price_currency IS DISTINCT FROM quoted_currency
     OR quote.amount_minor IS DISTINCT FROM quoted_amount_minor
     OR quote.route_version_id::text IS DISTINCT FROM quote.active_route_version
-    OR quote.active_merchant IS DISTINCT FROM quoted_merchant_account_id::text THEN
+    OR quote.active_merchant IS DISTINCT FROM quoted_merchant_account_id::text
+    OR NOT commerce_access.active_offer_matches(admit_checkout.bound_environment, catalog_price_id) THEN
+    RETURN QUERY SELECT 'offer_unavailable'::text, NULL::uuid, NULL::uuid, NULL::uuid, NULL::timestamptz;
+    RETURN;
+  END IF;
+
+  -- (7b) quote freshness is revalidated after every lock wait and before insertion: an
+  -- expired quote denies with the typed outcome and zero insert attempts (§1.4.10 step 9).
+  IF quoted_expires_at <= clock_timestamp() THEN
     RETURN QUERY SELECT 'offer_unavailable'::text, NULL::uuid, NULL::uuid, NULL::uuid, NULL::timestamptz;
     RETURN;
   END IF;
@@ -771,7 +939,8 @@ BEGIN
     OR gate_one_rerun.contractual_version IS DISTINCT FROM gate_one.contractual_version
     OR gate_one_rerun.material_version IS DISTINCT FROM gate_one.material_version
     OR gate_one_rerun.bundle_digest_sha256 IS DISTINCT FROM gate_one.bundle_digest_sha256
-    OR gate_one_rerun.document_versions IS DISTINCT FROM gate_one.document_versions THEN
+    OR gate_one_rerun.document_versions IS DISTINCT FROM gate_one.document_versions
+    OR gate_one_rerun.notice_document_version IS DISTINCT FROM gate_one.notice_document_version THEN
     RAISE EXCEPTION 'Checkout admission failed at the commit-boundary recheck' USING ERRCODE = '40001';
   END IF;
   SELECT cp.id AS price_id, cp.route_version_id, cp.sku, cp.market, cp.currency AS price_currency,
@@ -792,7 +961,8 @@ BEGIN
     OR quote_rerun.amount_minor IS DISTINCT FROM quote.amount_minor
     OR quote_rerun.route_version_id IS DISTINCT FROM quote.route_version_id
     OR quote_rerun.active_route_version IS DISTINCT FROM quote.active_route_version
-    OR quote_rerun.active_merchant IS DISTINCT FROM quote.active_merchant THEN
+    OR quote_rerun.active_merchant IS DISTINCT FROM quote.active_merchant
+    OR NOT commerce_access.active_offer_matches(admit_checkout.bound_environment, catalog_price_id) THEN
     RAISE EXCEPTION 'Checkout admission failed at the commit-boundary recheck' USING ERRCODE = '40001';
   END IF;
 
@@ -845,7 +1015,8 @@ BEGIN
     RETURN;
   END IF;
 
-  SELECT g.id AS grant_id, g.account_id, g.starts_at, g.ends_at, cp.purchased_terms
+  SELECT g.id AS grant_id, g.account_id, g.starts_at, g.ends_at, cp.purchased_terms,
+      cv.environment AS catalog_environment
     INTO covering
     FROM public.access_grants g
     INNER JOIN public.payments p ON p.id = g.payment_id AND p.account_id = g.account_id
@@ -853,10 +1024,17 @@ BEGIN
     INNER JOIN public.catalog_prices cp ON cp.id = c.catalog_price_id
     INNER JOIN public.catalog_versions cv ON cv.id = cp.catalog_version_id
     WHERE g.account_id = resolved_account AND g.state = 'granted'
-      AND g.starts_at <= clock_timestamp() AND clock_timestamp() < g.ends_at
-      AND cv.environment = bound_environment;
+      AND g.starts_at <= clock_timestamp() AND clock_timestamp() < g.ends_at;
   IF NOT FOUND THEN
     RETURN QUERY SELECT 'no_effective_pass'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz, NULL::jsonb;
+    RETURN;
+  END IF;
+
+  -- A covering grant from another environment is a cross-environment boundary denial
+  -- with zero pass fields (Topic 12.1 §1.4.9): the grant's catalog environment is
+  -- compared before any effective outcome is returned.
+  IF covering.catalog_environment IS DISTINCT FROM effective_pass.bound_environment THEN
+    RETURN QUERY SELECT 'access_denied'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz, NULL::jsonb;
     RETURN;
   END IF;
 
@@ -935,10 +1113,11 @@ CREATE FUNCTION commerce_access.activate_pass(
   ends_at timestamptz
 )
 LANGUAGE plpgsql SECURITY DEFINER
--- The payment_id parameter name collides with the access_grants.payment_id column; every
--- column reference below is table-qualified, so the parameter wins unqualified references.
-SET search_path = pg_catalog, pg_temp
-SET plpgsql.variable_conflict = use_variable AS $$
+-- The payment_id parameter name collides with the access_grants.payment_id and
+-- access_grant_events.payment_id columns. No superuser-only plpgsql.variable_conflict
+-- setting is used: every colliding reference is qualified with the function name, so
+-- unqualified references stay unambiguous and ambiguity errors are preserved.
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   chain record;
   chain_locked record;
@@ -954,17 +1133,26 @@ BEGIN
   END IF;
 
   SELECT p.id AS payment_row, p.account_id, p.merchant_account_id, p.currency, p.total_minor,
-      p.provider_transaction_ref, c.id AS checkout_row, c.catalog_price_id, c.route_version_id,
-      cv.environment AS catalog_environment
+      p.subtotal_minor, p.provider_transaction_ref, c.id AS checkout_row, c.catalog_price_id, c.route_version_id,
+      c.quoted_amount_minor, c.quoted_currency, cv.environment AS catalog_environment
     INTO chain
     FROM public.payments p
     INNER JOIN public.checkouts c ON c.id = p.checkout_id AND c.account_id = p.account_id
       AND c.merchant_account_id = p.merchant_account_id
     INNER JOIN public.catalog_prices cp ON cp.id = c.catalog_price_id
     INNER JOIN public.catalog_versions cv ON cv.id = cp.catalog_version_id
-    WHERE p.id = payment_id AND cv.environment = bound_environment;
+    WHERE p.id = activate_pass.payment_id AND cv.environment = bound_environment;
   IF NOT FOUND THEN
     RETURN QUERY SELECT 'not_found'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz;
+    RETURN;
+  END IF;
+
+  -- Zero-tax frozen quote binding (Topic 12.1 §1.4.8, Gate 2): the verified payment's
+  -- pre-tax subtotal is exactly the locked checkout's frozen quote; a payment that
+  -- disagrees with its checkout's pinned quote never activates.
+  IF chain.subtotal_minor IS DISTINCT FROM chain.quoted_amount_minor
+    OR chain.currency IS DISTINCT FROM chain.quoted_currency THEN
+    RETURN QUERY SELECT 'conflict'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz;
     RETURN;
   END IF;
 
@@ -979,20 +1167,24 @@ BEGIN
 
   -- Re-read the locked payment and its pinned chain under the held #2 lock and match exactly.
   SELECT p.id AS payment_row, p.account_id, p.merchant_account_id, p.currency, p.total_minor,
-      p.provider_transaction_ref, c.catalog_price_id, c.route_version_id
+      p.subtotal_minor, p.provider_transaction_ref, c.catalog_price_id, c.route_version_id,
+      c.quoted_amount_minor, c.quoted_currency
     INTO chain_locked
     FROM public.payments p
     INNER JOIN public.checkouts c ON c.id = p.checkout_id AND c.account_id = p.account_id
       AND c.merchant_account_id = p.merchant_account_id
     INNER JOIN public.catalog_prices cp ON cp.id = c.catalog_price_id
     INNER JOIN public.catalog_versions cv ON cv.id = cp.catalog_version_id
-    WHERE p.id = payment_id AND cv.environment = bound_environment;
+    WHERE p.id = activate_pass.payment_id AND cv.environment = bound_environment;
   IF NOT FOUND
     OR chain_locked.payment_row IS DISTINCT FROM chain.payment_row
     OR chain_locked.account_id IS DISTINCT FROM chain.account_id
     OR chain_locked.merchant_account_id IS DISTINCT FROM chain.merchant_account_id
     OR chain_locked.currency IS DISTINCT FROM chain.currency
     OR chain_locked.total_minor IS DISTINCT FROM chain.total_minor
+    OR chain_locked.subtotal_minor IS DISTINCT FROM chain.subtotal_minor
+    OR chain_locked.quoted_amount_minor IS DISTINCT FROM chain.quoted_amount_minor
+    OR chain_locked.quoted_currency IS DISTINCT FROM chain.quoted_currency
     OR chain_locked.provider_transaction_ref IS DISTINCT FROM chain.provider_transaction_ref
     OR chain_locked.catalog_price_id IS DISTINCT FROM chain.catalog_price_id
     OR chain_locked.route_version_id IS DISTINCT FROM chain.route_version_id THEN
@@ -1000,13 +1192,9 @@ BEGIN
     RETURN;
   END IF;
 
-  -- Idempotent activation: replays return the existing grant for the payment (I3).
-  SELECT g.id, g.account_id, g.starts_at, g.ends_at INTO existing
-    FROM public.access_grants g WHERE g.payment_id = payment_id;
-  IF FOUND THEN
-    RETURN QUERY SELECT 'granted'::text, existing.id, existing.account_id, existing.starts_at, existing.ends_at;
-    RETURN;
-  END IF;
+  -- Idempotent activation runs only AFTER the live-control and settlement authority
+  -- checks below: replay is authorized, never a shortcut around Gate 2 (I3). A revoked
+  -- grant never replays as granted; restoration is the separate §1.4.6 path.
 
   -- Live-control evidence is locked FOR SHARE immediately after the exclusive #2 lock and
   -- held through commit (Topic 12.1 §3 item 6 amendment).
@@ -1020,9 +1208,22 @@ BEGIN
 
   SELECT settlement.event_ref, settlement.evidence_digest, settlement.verified_at
     INTO witness
-    FROM commerce_access.activation_settlement(bound_environment, payment_id) settlement;
+    FROM commerce_access.activation_settlement(bound_environment, activate_pass.payment_id) settlement;
   IF NOT FOUND OR witness.event_ref IS NULL OR witness.evidence_digest IS NULL OR witness.verified_at IS NULL THEN
     RETURN QUERY SELECT 'authority_unavailable'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz;
+    RETURN;
+  END IF;
+
+  -- Authorized replay: return the existing grant without a second grant or ledger event;
+  -- a revoked grant denies with the typed conflict outcome (I3).
+  SELECT g.id, g.account_id, g.starts_at, g.ends_at, g.state INTO existing
+    FROM public.access_grants g WHERE g.payment_id = activate_pass.payment_id;
+  IF FOUND THEN
+    IF existing.state IS DISTINCT FROM 'granted' THEN
+      RETURN QUERY SELECT 'conflict'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz;
+      RETURN;
+    END IF;
+    RETURN QUERY SELECT 'granted'::text, existing.id, existing.account_id, existing.starts_at, existing.ends_at;
     RETURN;
   END IF;
 
@@ -1043,34 +1244,39 @@ BEGIN
   PERFORM set_config('resume_studio.commerce_grant_transition', 'insert:' || new_grant_id::text, true);
   PERFORM set_config('resume_studio.commerce_ledger_insert', new_grant_id::text, true);
   INSERT INTO public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
-    VALUES (new_grant_id, chain.account_id, payment_id, now_ts, now_ts + interval '30 days', 'granted');
+    VALUES (new_grant_id, chain.account_id, activate_pass.payment_id, now_ts,
+      now_ts + interval '720 hours', 'granted');
   INSERT INTO public.access_grant_events (
       id, grant_id, account_id, payment_id, event_type, authority, case_ref, event_ref,
       reason, evidence_digest, occurred_at)
     VALUES (
-      gen_random_uuid(), new_grant_id, chain.account_id, payment_id,
-      'granted', 'settlement', payment_id::text, payment_id::text,
+      gen_random_uuid(), new_grant_id, chain.account_id, activate_pass.payment_id,
+      'granted', 'settlement', activate_pass.payment_id::text, activate_pass.payment_id::text,
       'Verified payment settlement activated the pass',
       witness.evidence_digest, clock_timestamp());
 
   -- Final write boundary: locked payment evidence, account state and controls are rechecked
-  -- with fresh database time; any denial aborts the whole transaction (I8).
+  -- with fresh database time, and the settlement witness is compared for exact equality
+  -- with the frozen pins - never mere existence - so any denial or drift aborts the whole
+  -- transaction with zero committed grant or ledger rows (I8).
   IF EXISTS (
     SELECT 1 FROM public.accounts a
-    WHERE a.id = chain.account_id AND a.state = 'active' AND a.deleted_at IS NULL
+      WHERE a.id = chain.account_id AND a.state = 'active' AND a.deleted_at IS NULL
   ) IS NOT TRUE
     OR NOT EXISTS (
       SELECT 1 FROM commerce_access.activation_controls_allow(bound_environment, chain.account_id) ctl
       WHERE ctl.allowed IS TRUE
     )
     OR NOT EXISTS (
-      SELECT 1 FROM commerce_access.activation_settlement(bound_environment, payment_id) settlement
-      WHERE settlement.event_ref IS NOT NULL AND settlement.evidence_digest IS NOT NULL
+      SELECT 1 FROM commerce_access.activation_settlement(bound_environment, activate_pass.payment_id) settlement
+      WHERE settlement.event_ref IS NOT DISTINCT FROM witness.event_ref
+        AND settlement.evidence_digest IS NOT DISTINCT FROM witness.evidence_digest
+        AND settlement.verified_at IS NOT DISTINCT FROM witness.verified_at
     ) THEN
     RAISE EXCEPTION 'Pass activation failed at the final write boundary' USING ERRCODE = '40001';
   END IF;
 
-  RETURN QUERY SELECT 'granted'::text, new_grant_id, chain.account_id, now_ts, now_ts + interval '30 days';
+  RETURN QUERY SELECT 'granted'::text, new_grant_id, chain.account_id, now_ts, now_ts + interval '720 hours';
 END
 $$;
 --> statement-breakpoint
@@ -1104,18 +1310,34 @@ BEGIN
     RETURN;
   END IF;
 
-  SELECT g.id AS grant_row, g.account_id, g.payment_id, g.state INTO target
-    FROM public.access_grants g WHERE g.id = target_grant_id;
+  -- Deployment authorization comes before every target-specific outcome, and the
+  -- target grant's own catalog environment is bound to the caller's environment: a
+  -- covering or historical grant from another environment denies with access_denied
+  -- and zero state change (§1.4.9).
+  IF NOT commerce_access.is_authorized_deployment(bound_environment, bound_deployment) THEN
+    RETURN QUERY SELECT 'access_denied'::text, NULL::uuid;
+    RETURN;
+  END IF;
+
+  SELECT g.id AS grant_row, g.account_id, g.payment_id, g.state, cv.environment AS grant_environment
+    INTO target
+    FROM public.access_grants g
+    INNER JOIN public.payments p ON p.id = g.payment_id AND p.account_id = g.account_id
+    INNER JOIN public.checkouts c ON c.id = p.checkout_id AND c.account_id = g.account_id
+      AND c.merchant_account_id = p.merchant_account_id
+    INNER JOIN public.catalog_prices cp ON cp.id = c.catalog_price_id
+    INNER JOIN public.catalog_versions cv ON cv.id = cp.catalog_version_id
+    WHERE g.id = target_grant_id;
   IF NOT FOUND THEN
     RETURN QUERY SELECT 'not_found'::text, NULL::uuid;
     RETURN;
   END IF;
-  IF target.payment_id IS DISTINCT FROM payment_id THEN
-    RETURN QUERY SELECT 'conflict'::text, NULL::uuid;
+  IF target.grant_environment IS DISTINCT FROM bound_environment THEN
+    RETURN QUERY SELECT 'access_denied'::text, NULL::uuid;
     RETURN;
   END IF;
-  IF NOT commerce_access.is_authorized_deployment(bound_environment, bound_deployment) THEN
-    RETURN QUERY SELECT 'access_denied'::text, NULL::uuid;
+  IF target.payment_id IS DISTINCT FROM payment_id THEN
+    RETURN QUERY SELECT 'conflict'::text, NULL::uuid;
     RETURN;
   END IF;
 
@@ -1157,10 +1379,11 @@ CREATE FUNCTION commerce_access.restore_pass(
   grant_id uuid
 )
 LANGUAGE plpgsql SECURITY DEFINER
--- The payment_id parameter name collides with the access_grant_events.payment_id column;
--- every column reference below is table-qualified, so the parameter wins unqualified refs.
-SET search_path = pg_catalog, pg_temp
-SET plpgsql.variable_conflict = use_variable AS $$
+-- The payment_id parameter name collides with the access_grants.payment_id and
+-- access_grant_events.payment_id columns. No superuser-only plpgsql.variable_conflict
+-- setting is used: every colliding reference is qualified with the function name, so
+-- unqualified references stay unambiguous and ambiguity errors are preserved.
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   target record;
   latest_revocation record;
@@ -1173,18 +1396,35 @@ BEGIN
     RETURN;
   END IF;
 
-  SELECT g.id AS grant_row, g.account_id, g.payment_id, g.state, g.starts_at, g.ends_at INTO target
-    FROM public.access_grants g WHERE g.id = target_grant_id;
+  -- Deployment authorization comes before every target-specific outcome, and the
+  -- target grant's own catalog environment is bound to the caller's environment: a
+  -- revoked grant from another environment denies with access_denied and zero state
+  -- change (§1.4.9).
+  IF NOT commerce_access.is_authorized_deployment(bound_environment, bound_deployment) THEN
+    RETURN QUERY SELECT 'access_denied'::text, NULL::uuid;
+    RETURN;
+  END IF;
+
+  SELECT g.id AS grant_row, g.account_id, g.payment_id, g.state, g.starts_at, g.ends_at,
+      cv.environment AS grant_environment
+    INTO target
+    FROM public.access_grants g
+    INNER JOIN public.payments p ON p.id = g.payment_id AND p.account_id = g.account_id
+    INNER JOIN public.checkouts c ON c.id = p.checkout_id AND c.account_id = g.account_id
+      AND c.merchant_account_id = p.merchant_account_id
+    INNER JOIN public.catalog_prices cp ON cp.id = c.catalog_price_id
+    INNER JOIN public.catalog_versions cv ON cv.id = cp.catalog_version_id
+    WHERE g.id = target_grant_id;
   IF NOT FOUND THEN
     RETURN QUERY SELECT 'not_found'::text, NULL::uuid;
     RETURN;
   END IF;
-  IF target.payment_id IS DISTINCT FROM payment_id THEN
-    RETURN QUERY SELECT 'conflict'::text, NULL::uuid;
+  IF target.grant_environment IS DISTINCT FROM bound_environment THEN
+    RETURN QUERY SELECT 'access_denied'::text, NULL::uuid;
     RETURN;
   END IF;
-  IF NOT commerce_access.is_authorized_deployment(bound_environment, bound_deployment) THEN
-    RETURN QUERY SELECT 'access_denied'::text, NULL::uuid;
+  IF target.payment_id IS DISTINCT FROM restore_pass.payment_id THEN
+    RETURN QUERY SELECT 'conflict'::text, NULL::uuid;
     RETURN;
   END IF;
 
@@ -1206,7 +1446,8 @@ BEGIN
   -- revocation evidence with the matching payment (§1.4.6 binding ii).
   SELECT e.id AS event_row, e.case_ref, e.event_ref INTO latest_revocation
     FROM public.access_grant_events e
-    WHERE e.grant_id = target_grant_id AND e.event_type = 'revoked' AND e.payment_id = payment_id
+    WHERE e.grant_id = target_grant_id AND e.event_type = 'revoked'
+      AND e.payment_id = restore_pass.payment_id
     ORDER BY e.occurred_at DESC, e.id DESC
     LIMIT 1;
   IF NOT FOUND OR latest_revocation.event_row IS DISTINCT FROM revoked_event_id THEN
