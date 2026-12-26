@@ -142,9 +142,10 @@ test('commerce store composition serves the sixth pool with readiness parity and
   assert.equal(readyBefore.status, 200)
   assert.deepEqual(await readyBefore.json(), { status: 'ready' })
 
-  // The unauthorized account-scoped routes are absent from the composed server: every
-  // /api/commerce/offer and /api/commerce/pass request answers 404 — the surface stays
-  // unexposed at the HTTP boundary until 12.1.4 authorizes the gateway projection.
+  // The account-scoped surface stays behind authenticated HTTP: no offer-quote route exists
+  // at all (offer resolution stays a store seam for the checkout flow), so every
+  // /api/commerce/offer request answers 404, while the 12.1.4 pass-status route answers
+  // 401 sign_in_required for the unauthenticated probe — it never reaches the store.
   const offerProbe = await fetch(`${apiOrigin}/api/commerce/offer?market=${syntheticMarketA}&sku=pass.synthetic&currency=CAD`, {
     headers: { [authIngress.gateway]: deployment.gatewaySecret, [authIngress.clientIp]: '127.0.0.1', origin: deployment.origin, 'sec-fetch-site': 'same-origin' },
   })
@@ -152,7 +153,8 @@ test('commerce store composition serves the sixth pool with readiness parity and
   const passProbe = await fetch(`${apiOrigin}/api/commerce/pass`, {
     headers: { [authIngress.gateway]: deployment.gatewaySecret, [authIngress.clientIp]: '127.0.0.1', origin: deployment.origin, 'sec-fetch-site': 'same-origin' },
   })
-  assert.equal(passProbe.status, 404)
+  assert.equal(passProbe.status, 401)
+  assert.equal((await passProbe.json()).status, 'sign_in_required')
 
   // 3. Bootstrap the environment with the full runtime (governance, legal, eligibility,
   // privacy), a qualified seller route and the offers section so Gate 1 and offer
