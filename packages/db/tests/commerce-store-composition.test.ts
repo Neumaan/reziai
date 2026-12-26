@@ -15,9 +15,9 @@ import { privacyPolicyFixture, privacyQualificationFixture } from '../../config/
 import { deployment, fixtureBindings, providerSession, sessionToken } from '../../auth/tests/fixtures.ts'
 import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { createConfiguredApiServer } from '../../../apps/api/src/runtime-server.ts'
-import { provisionGovernanceCommands } from './governance-command-fixture.ts'
+import { bindGovernanceLogins } from './governance-command-fixture.ts'
 import { connectDatabase } from '../src/client.ts'
-import { createPublicationGovernance } from '../src/governance.ts'
+import { createGovernanceAuthorityConnection, createPublicationGovernance } from '../src/governance.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import {
   accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
@@ -32,63 +32,94 @@ const context = (timeoutMs = 8_000) => ({ deadline: Date.now() + timeoutMs, sign
 // denial matrix through the normal entry points; offer-unavailable isolation (F2 §1.4.8)
 // blocking only new admissions while a pending settlement still activates on pinned terms.
 test('commerce pass reads and offer resolution run through the sixth pool with typed error parity', async (t) => {
-  await migrateDatabase(settings)
-  const setup = connectDatabase(settings)
+  // Disposable database (the commerce-grants fixture pattern): genesis requires empty state
+  // and the append-only commerce evidence stays behind, so the shared resume_test database
+  // is never polluted for the rest of the suite.
   const suffix = randomUUID().replaceAll('-', '').slice(0, 12)
+  const database = `resume_c13_${suffix}`
+  const migrationOwner = `c13_owner_${suffix}`
+  const adminUrl = new URL(settings.connectionUrl)
+  adminUrl.pathname = '/postgres'
+  const cluster = connectDatabase({ ...settings, connectionUrl: adminUrl.href })
+  const fixtureUrl = new URL(settings.connectionUrl)
+  fixtureUrl.pathname = `/${database}`
+  const fixtureSettings = { ...settings, connectionUrl: fixtureUrl.href }
+  const groups = ['bootstrap', 'governance', 'authority', 'identity', 'privacy', 'eligibility', 'policy', 'commerce'] as const
+  const logins = Object.fromEntries(groups.map((group) => [group, `c13_${group}_${suffix}`])) as Record<typeof groups[number], string>
   const deploymentId = `srv-c13.${suffix}`
-  const identityRole = `c13_id_${suffix}`
-  const governanceRole = `c13_gov_${suffix}`
-  const bootstrapRole = `c13_boot_${suffix}`
-  const privacyRole = `c13_priv_${suffix}`
-  const eligibilityRole = `c13_elig_${suffix}`
-  const policyRole = `c13_pol_${suffix}`
-  const commerceRole = `c13_comm_${suffix}`
-  const accountIds: string[] = []
   const extraClosers: Array<() => Promise<unknown>> = []
 
+  await cluster.db.execute(sql`do $$ begin
+    if to_regrole('resume_governance_publish') is null then create role resume_governance_publish nologin; end if;
+  end $$`)
+  for (const group of groups) {
+    const role = group === 'bootstrap' ? 'resume_governance_bootstrap'
+      : group === 'authority' ? 'resume_governance_authority' : `resume_${group}_runtime`
+    const { rows } = await cluster.db.execute(sql`select from pg_roles where rolname = ${role}`)
+    if (!rows.length) await cluster.db.execute(sql`create role ${sql.identifier(role)} nologin noinherit`)
+    await cluster.db.execute(sql`create role ${sql.identifier(logins[group])} login password 'fixture-runtime' in role ${sql.identifier(role)}`)
+    if (group === 'governance') {
+      await cluster.db.execute(sql`grant resume_governance_publish to ${sql.identifier(logins.governance)}`)
+    }
+  }
+  await cluster.db.execute(sql`create role ${sql.identifier(migrationOwner)}
+    login password 'fixture-runtime' nosuperuser nobypassrls in role pg_read_all_stats`)
+  await cluster.db.execute(sql`create database ${sql.identifier(database)} owner ${sql.identifier(migrationOwner)}`)
+
+  const ownerUrl = new URL(fixtureUrl)
+  ownerUrl.username = migrationOwner
+  ownerUrl.password = 'fixture-runtime'
+  const ownerSettings = { ...settings, connectionUrl: ownerUrl.href }
+  await migrateDatabase(ownerSettings)
+  const setup = connectDatabase(ownerSettings)
+  extraClosers.push(setup.close)
+
+  t.after(async () => {
+    await Promise.allSettled(extraClosers.map((close) => close()))
+    try {
+      await cluster.db.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity
+        where datname = ${database} and pid <> pg_backend_pid()`)
+      await cluster.db.execute(sql`drop database if exists ${sql.identifier(database)} with (force)`)
+      await cluster.db.execute(sql`drop role if exists ${sql.identifier(migrationOwner)}`)
+      for (const login of Object.values(logins)) await cluster.db.execute(sql`drop role if exists ${sql.identifier(login)}`)
+    } finally {
+      await cluster.close()
+    }
+  })
+
   function roleUrl(login: string) {
-    const url = new URL(settings.connectionUrl)
+    const url = new URL(fixtureUrl)
     url.username = login
     url.password = 'fixture-runtime'
     return url.href
   }
 
-  await setup.db.execute(sql`create role ${sql.identifier(identityRole)} login password 'fixture-runtime' in role resume_identity_runtime`)
-  await setup.db.execute(sql`create role ${sql.identifier(governanceRole)} login password 'fixture-runtime' in role resume_governance_runtime`)
-  await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
-  const commands = await provisionGovernanceCommands(t, setup.db, settings.connectionUrl, bootstrapRole, {
-    environment: 'test', deploymentId, issuer: deployment.issuer,
-  }, governanceRole)
-  await setup.db.execute(sql`create role ${sql.identifier(privacyRole)} login password 'fixture-runtime' in role resume_privacy_runtime`)
-  await setup.db.execute(sql`create role ${sql.identifier(eligibilityRole)} login password 'fixture-runtime' in role resume_eligibility_runtime`)
-  await setup.db.execute(sql`create role ${sql.identifier(policyRole)} login password 'fixture-runtime' in role resume_policy_runtime`)
-  await setup.db.execute(sql`create role ${sql.identifier(commerceRole)} login password 'fixture-runtime' in role resume_commerce_runtime`)
+  const binding = {
+    environment: 'test' as const, issuer: deployment.issuer, deploymentId,
+  }
+  await bindGovernanceLogins(setup.db, logins, binding)
+  const authorityUrl = new URL(fixtureUrl)
+  authorityUrl.username = logins.authority
+  authorityUrl.password = 'fixture-runtime'
+  const authority = createGovernanceAuthorityConnection({ ...settings, connectionUrl: authorityUrl.href })
+  extraClosers.push(authority.close)
+  const governanceDb = (() => {
+    const url = new URL(fixtureUrl)
+    url.username = logins.governance
+    url.password = 'fixture-runtime'
+    const pool = connectDatabase({ ...settings, connectionUrl: url.href })
+    extraClosers.push(pool.close)
+    return pool.db
+  })()
+  const bootstrapDb = (() => {
+    const url = new URL(fixtureUrl)
+    url.username = logins.bootstrap
+    url.password = 'fixture-runtime'
+    const pool = connectDatabase({ ...settings, connectionUrl: url.href })
+    extraClosers.push(pool.close)
+    return pool.db
+  })()
 
-  t.after(async () => {
-    // Commerce registry rows (sellers, merchants, route versions, release approvals,
-    // frozen catalog prices and route qualifications) are append-only under the
-    // 0011/0012 guards, so the fixture leaves them behind like every other disposable
-    // commerce fixture in the suite; the account-scoped rows and login roles are torn
-    // down with per-statement tolerance for the append-only evidence tables.
-    const soft = async (run: () => Promise<unknown>) => { try { await run() } catch { /* append-only evidence row */ } }
-    await Promise.allSettled(extraClosers.map((fn) => fn()))
-    try {
-      await soft(() => setup.db.execute(sql`delete from config_bootstrap_approvals where deployment_id = ${deploymentId}`))
-      await soft(() => setup.db.execute(sql`delete from governance_founder_eligibility where deployment_id = ${deploymentId}`))
-      await soft(() => setup.db.execute(sql`delete from auth_identities where account_id in (${accountIds.map((id) => sql`${id}::uuid`)})`))
-      await soft(() => setup.db.execute(sql`delete from accounts where id in (${accountIds.map((id) => sql`${id}::uuid`)})`))
-      await setup.db.execute(sql`drop role if exists
-        ${sql.identifier(commerceRole)},
-        ${sql.identifier(policyRole)},
-        ${sql.identifier(eligibilityRole)},
-        ${sql.identifier(privacyRole)},
-        ${sql.identifier(bootstrapRole)},
-        ${sql.identifier(governanceRole)},
-        ${sql.identifier(identityRole)}`)
-    } finally {
-      await setup.close()
-    }
-  })
 
   async function person(name: string) {
     const [account] = await setup.db.insert(accounts).values({}).returning({ id: accounts.id })
@@ -96,7 +127,6 @@ test('commerce pass reads and offer resolution run through the sixth pool with t
     await setup.db.insert(authIdentities).values({
       accountId: account.id, provider: 'clerk', issuer: deployment.issuer, subject,
     })
-    accountIds.push(account.id)
     return {
       accountId: account.id,
       identity: { provider: 'clerk' as const, issuer: deployment.issuer, subject },
@@ -115,13 +145,16 @@ test('commerce pass reads and offer resolution run through the sixth pool with t
 
   const baseBindings = {
     ...fixtureBindings,
-    DATABASE_URL: roleUrl(identityRole),
-    GOVERNANCE_DATABASE_URL: roleUrl(governanceRole),
-    ...commands.bindings,
-    PRIVACY_DATABASE_URL: roleUrl(privacyRole),
-    ELIGIBILITY_DATABASE_URL: roleUrl(eligibilityRole),
-    POLICY_DATABASE_URL: roleUrl(policyRole),
-    COMMERCE_DATABASE_URL: roleUrl(commerceRole),
+    DATABASE_URL: roleUrl(logins.identity),
+    GOVERNANCE_DATABASE_URL: roleUrl(logins.governance),
+    GOVERNANCE_AUTHORITY_DATABASE_URL: authorityUrl.href,
+    GOVERNANCE_AUTHORITY_CONNECTION_BUDGET: JSON.stringify({
+      peakProcesses: 1, otherConnections: 5, reservedConnections: 3, connectionLimit: 100,
+    }),
+    PRIVACY_DATABASE_URL: roleUrl(logins.privacy),
+    ELIGIBILITY_DATABASE_URL: roleUrl(logins.eligibility),
+    POLICY_DATABASE_URL: roleUrl(logins.policy),
+    COMMERCE_DATABASE_URL: roleUrl(logins.commerce),
     COMMERCE_CREDENTIALS_JSON: credentialJson,
     DEPLOYMENT_ID: deploymentId,
     DATABASE_POOL_MAX: '3',
@@ -133,14 +166,14 @@ test('commerce pass reads and offer resolution run through the sixth pool with t
   await assert.rejects(
     () => createConfiguredApiServer({
       ...baseBindings,
-      GOVERNANCE_DATABASE_URL: roleUrl(identityRole),
+      GOVERNANCE_DATABASE_URL: roleUrl(logins.identity),
     }, { listen: false, skipProviderBindingCheck: true }),
     (err: unknown) => err instanceof Error && err.name === 'DeploymentConfigError' && !err.message.includes('fixture-runtime'),
   )
   await assert.rejects(
     () => createConfiguredApiServer({
       ...baseBindings,
-      COMMERCE_DATABASE_URL: roleUrl(identityRole),
+      COMMERCE_DATABASE_URL: roleUrl(logins.identity),
     }, { listen: false, skipProviderBindingCheck: true }),
     (err: unknown) => err instanceof Error && err.name === 'DeploymentConfigError' && !err.message.includes('fixture-runtime'),
   )
@@ -247,7 +280,7 @@ test('commerce pass reads and offer resolution run through the sixth pool with t
     values ('test', ${deploymentId}, ${bootstrapPlan.requestId}, ${bootstrapPlan.requestId}, ${owner.accountId},
       'local-deploy.1', now() + interval '10 minutes', ${JSON.stringify(bootstrapPlan)}::jsonb)`)
 
-  const bootPool = connectDatabase({ connectionUrl: roleUrl(bootstrapRole), timeoutMs: 5000 })
+  const bootPool = connectDatabase({ connectionUrl: roleUrl(logins.bootstrap), timeoutMs: 5000 })
   const govContext = (timeoutMs = 10_000) => ({ deadline: Date.now() + timeoutMs, signal: AbortSignal.timeout(timeoutMs) })
   try {
     // Bootstrap genesis runs under the bootstrap login; the publication and approval
@@ -260,12 +293,12 @@ test('commerce pass reads and offer resolution run through the sixth pool with t
       commerceCredentials: readCommerceCredentials({ APP_ENVIRONMENT: 'test', COMMERCE_CREDENTIALS_JSON: credentialJson }),
     })
     await bootstrap.bootstrap(govContext(), bootstrapPlan)
-    const admin = createPublicationGovernance(commands.publisher.db, {
+    const admin = createPublicationGovernance(governanceDb, {
       environment: 'test', issuer: deployment.issuer, deploymentId,
       runtimeContext: { ...runtimeContext, supportedCapabilities: [...runtimeContext.supportedCapabilities,
         'commerce.seller-routes' as const, 'commerce.offers' as const] },
       commerceCredentials: readCommerceCredentials({ APP_ENVIRONMENT: 'test', COMMERCE_CREDENTIALS_JSON: credentialJson }),
-    }, commands.authority)
+    }, authority)
     // Freeze the seller route and the offers section through the governance store on the
     // governance pool (the publication path owns the catalog; the commerce pool only reads).
     const actor = () => ({ ...govContext(20_000), identity: { provider: 'clerk' as const, issuer: deployment.issuer, subject: `user_c13_owner_${suffix}` },
@@ -410,11 +443,11 @@ test('commerce pass reads and offer resolution run through the sixth pool with t
 
   // 6. Revoking the commerce pool grant degrades /readyz -> 503; restoring returns 200
   // (readiness parity across the sixth pool).
-  await setup.db.execute(sql`revoke resume_commerce_runtime from ${sql.identifier(commerceRole)}`)
+  await cluster.db.execute(sql`revoke resume_commerce_runtime from ${sql.identifier(logins.commerce)}`)
   try {
     assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 503)
   } finally {
-    await setup.db.execute(sql`grant resume_commerce_runtime to ${sql.identifier(commerceRole)}`)
+    await cluster.db.execute(sql`grant resume_commerce_runtime to ${sql.identifier(logins.commerce)}`)
   }
   assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 200)
 

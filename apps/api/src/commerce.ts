@@ -40,17 +40,24 @@ const commercePassStatuses = {
   commerce_unavailable: 503,
 } as const
 
-function commerceFailure(reply: FastifyReply, request: FastifyRequest, error: unknown, statuses: typeof commerceOfferStatuses) {
+// The offer and pass routes carry distinct error contracts; the mapper takes the
+// matching status table and zod schema so a typed outcome never serializes against the
+// wrong contract (offer errors never carry pass-only statuses and vice versa).
+function commerceFailure(
+  reply: FastifyReply, request: FastifyRequest, error: unknown,
+  statuses: typeof commerceOfferStatuses | typeof commercePassStatuses,
+  errorSchema: typeof commerceOfferError | typeof commercePassError,
+) {
   if (reply.sent) return
   if (error instanceof CommerceError && error.status in statuses) {
     const status = error.status as keyof typeof statuses
     const code = statuses[status]
     if (code === 503) {
-      return reply.code(503).send(commerceOfferError.parse({ status, trace: request.id }))
+      return reply.code(503).send(errorSchema.parse({ status, trace: request.id }))
     }
-    return reply.code(code).send(commerceOfferError.parse({ status }))
+    return reply.code(code).send(errorSchema.parse({ status }))
   }
-  return reply.code(503).send(commerceOfferError.parse({ status: 'commerce_unavailable', trace: request.id }))
+  return reply.code(503).send(errorSchema.parse({ status: 'commerce_unavailable', trace: request.id }))
 }
 
 export function registerCommerceRoutes(
@@ -75,12 +82,16 @@ export function registerCommerceRoutes(
     done()
   })
 
-  const wrap = (run: (request: FastifyRequest, reply: FastifyReply, actor: Actor) => Promise<unknown>) =>
+  const wrap = (
+    run: (request: FastifyRequest, reply: FastifyReply, actor: Actor) => Promise<unknown>,
+    statuses: typeof commerceOfferStatuses | typeof commercePassStatuses,
+    errorSchema: typeof commerceOfferError | typeof commercePassError,
+  ) =>
     (request: FastifyRequest, reply: FastifyReply) => authenticate(request, reply, 'protected', async (req, res, actor) => {
       try {
         return await run(req, res, actor)
       } catch (error) {
-        return commerceFailure(res, req, error, commercePassStatuses)
+        return commerceFailure(res, req, error, statuses, errorSchema)
       }
     })
 
@@ -97,12 +108,12 @@ export function registerCommerceRoutes(
     }
     const quote = await commerce.resolveCatalogPrice(actor, actor, { market, sku, currency })
     return reply.send(offerQuote.parse(quote))
-  }))
+  }, commerceOfferStatuses, commerceOfferError))
 
   // GET /api/commerce/pass — pass-status read (Topic 12.1 §1.4.9 ownership binding).
   // access_denied maps to HTTP 403 with zero pass fields.
   app.get(commercePassContract.status['~orpc'].route.path!, { exposeHeadRoute: false }, wrap(async (_request, reply, actor) => {
     const status = await commerce.effectivePass(actor, actor)
     return reply.send(passStatus.parse(status))
-  }))
+  }, commercePassStatuses, commercePassError))
 }

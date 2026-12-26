@@ -84,7 +84,6 @@ export type OfferQuote = {
 export type PassStatusView =
   | { status: 'effective'; accountId: string; grantId: string; startsAt: string; endsAt: string; purchasedTerms: unknown }
   | { status: 'no_effective_pass' }
-  | { status: 'access_denied' }
 
 export type CheckoutAdmissionReceipt = {
   status: 'admitted'
@@ -347,7 +346,10 @@ export function createCommerceStore(db: Database, deployment: {
         `)
         const row = rows[0]
         if (!row) throw new CommerceError('commerce_unavailable')
-        if (row.outcome === 'access_denied') return { status: 'access_denied' as const }
+        // §1.4.9 denial parity: the ownership-binding denials (unresolved claims,
+        // foreign-account, foreign-environment, unapproved deployment) are typed
+        // access_denied rejections mapped to HTTP 403 — never a resolved view.
+        if (row.outcome === 'access_denied') throw new CommerceError('access_denied')
         if (row.outcome === 'no_effective_pass') return { status: 'no_effective_pass' as const }
         if (row.outcome !== 'effective' || !row.account_id || !row.grant_id ||
             !row.starts_at || !row.ends_at) {

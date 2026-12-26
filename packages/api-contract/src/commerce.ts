@@ -57,6 +57,10 @@ export type CommerceOfferErrorBody = z.output<typeof commerceOfferError>
 // Topic 12.1 §3 item 6, effective_pass: the covering granted range with its pinned-terms
 // summary, or the typed denial row with zero pass fields. Every normal entry point maps
 // access_denied to HTTP 403 (§1.4.9).
+// The pass read resolves only its coverage states; every §1.4.9 ownership denial
+// (unresolved claims, foreign-account, foreign-environment, unapproved deployment) is a
+// typed access_denied error mapped to HTTP 403 with zero pass fields — never a resolved
+// view, so no pass data can attach to a denied actor.
 export const passStatus = z.discriminatedUnion('status', [
   z.strictObject({
     status: z.literal('effective'),
@@ -68,9 +72,6 @@ export const passStatus = z.discriminatedUnion('status', [
   }),
   z.strictObject({
     status: z.literal('no_effective_pass'),
-  }),
-  z.strictObject({
-    status: z.literal('access_denied'),
   }),
 ])
 export type PassStatus = z.output<typeof passStatus>
