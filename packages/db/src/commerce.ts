@@ -33,7 +33,7 @@ type MerchantRow = {
 // admission authority stays inside commerce_access.admit_checkout under the ordered
 // locks. The store only maps SQL outcome rows to typed commerce errors — every unknown
 // outcome, malformed row and unexpected cardinality fails closed — and buffers receipts
-// until the ambient transaction commits.
+// until the store-owned transaction commits.
 export type CommerceStatus =
   | 'invalid_request'
   | 'access_denied'
@@ -57,7 +57,7 @@ export type CommerceStatus =
 // effective_pass bodies; migration 0009 Gate 1 verifier vocabulary surfacing through
 // admit_checkout; policy.ts admissionErrorMap precedent for setup_required and
 // unavailable). Exported for the vocabulary-consistency assertion in the store tests.
-export const commerceAdmissionErrorMap: Record<string, CommerceStatus> = {
+export const commerceAdmissionErrorMap: Readonly<Record<string, CommerceStatus>> = Object.freeze({
   invalid_request: 'invalid_request',
   setup_required: 'access_denied',
   access_denied: 'access_denied',
@@ -72,49 +72,40 @@ export const commerceAdmissionErrorMap: Record<string, CommerceStatus> = {
   active_pass: 'active_pass',
   pending_checkout: 'pending_checkout',
   unavailable: 'commerce_unavailable',
-}
-const resolutionErrorMap: Record<string, CommerceStatus> = {
+})
+const resolutionErrorMap: Readonly<Record<string, CommerceStatus>> = Object.freeze({
   invalid_request: 'invalid_request',
   access_denied: 'access_denied',
   offer_unavailable: 'offer_unavailable',
   active_pass: 'active_pass',
   pending_checkout: 'pending_checkout',
-}
-const activationErrorMap: Record<string, CommerceStatus> = {
+})
+const activationErrorMap: Readonly<Record<string, CommerceStatus>> = Object.freeze({
   invalid_request: 'invalid_request',
   access_denied: 'access_denied',
   not_found: 'not_found',
   conflict: 'conflict',
   authority_unavailable: 'authority_unavailable',
   active_pass: 'active_pass',
-}
-const transitionErrorMap: Record<string, CommerceStatus> = {
+})
+const transitionErrorMap: Readonly<Record<string, CommerceStatus>> = Object.freeze({
   invalid_request: 'invalid_request',
   access_denied: 'access_denied',
   not_found: 'not_found',
   conflict: 'conflict',
   authority_unavailable: 'authority_unavailable',
+})
+
+const effectivePassErrorMap = Object.freeze({ access_denied: 'access_denied' } as const)
+
+function hasOutcomePayload(row: Record<string, unknown>): boolean {
+  return Object.entries(row).some(([key, value]) => key !== 'outcome' && value != null)
 }
 
-// The exhaustive outcome vocabulary per entry point: every outcome the SQL can emit.
-// Any outcome outside a table fails closed as commerce_unavailable — a typed denial is
-// returned only when the SQL contract itself defines that outcome for the entry point.
-const admissionOutcomes = new Set(Object.keys(commerceAdmissionErrorMap))
-const resolutionOutcomes = new Set(Object.keys(resolutionErrorMap))
-const activationOutcomes = new Set(Object.keys(activationErrorMap))
-const transitionOutcomes = new Set(Object.keys(transitionErrorMap))
-
-// Typed denials carry zero payload columns by construction in the SQL (every denial row
-// is SELECT 'outcome', NULL, NULL, ...); a denial row that carries payload fields is a
-// malformed database result and fails closed. The outcome column itself is the denial
-// discriminator and is exempt from the null check.
-function typedDenial(map: Record<string, CommerceStatus>, outcomes: Set<string>, outcome: string, row: Record<string, unknown>): CommerceError | undefined {
-  if (!outcomes.has(outcome)) return undefined
-  for (const [key, value] of Object.entries(row)) {
-    if (key === 'outcome') continue
-    if (value !== null && value !== undefined) return undefined
-  }
-  return new CommerceError(map[outcome])
+function typedDenial(map: Readonly<Record<string, CommerceStatus>>, row: Record<string, unknown> & { outcome: string }) {
+  if (!Object.hasOwn(map, row.outcome)) return undefined
+  if (hasOutcomePayload(row)) throw new CommerceError('commerce_unavailable')
+  return new CommerceError(map[row.outcome])
 }
 
 export class CommerceError extends Error {
@@ -139,11 +130,11 @@ export async function transactCommerce<T>(
 ) {
   let preservedError: { error: unknown } | undefined
   try {
-    return await scopeTransaction(db as Parameters<typeof scopeTransaction>[0], context, async (tx) => {
+    return await scopeTransaction(db, context, async (tx) => {
       context.signal.throwIfAborted()
       if (Date.now() >= context.deadline) throw new CommerceError('commerce_unavailable')
       try {
-        const result = await run(tx as unknown as Transaction)
+        const result = await run(tx)
         context.signal.throwIfAborted()
         if (Date.now() >= context.deadline) throw new CommerceError('commerce_unavailable')
         return result
@@ -157,8 +148,8 @@ export async function transactCommerce<T>(
       }
     })
   } catch (error) {
-    if (error instanceof CommerceError) throw error
-    if (preservedError && error === preservedError.error && !isInfrastructureFailure(error, context)) {
+    if (!isInfrastructureFailure(error, context) &&
+        (error instanceof CommerceError || (preservedError && error === preservedError.error))) {
       throw error
     }
     throw new CommerceError('commerce_unavailable')
@@ -306,8 +297,8 @@ export function createCommerceStore(db: Database, deployment: {
   // PG rollback, and any infrastructure failure maps to the typed commerce_unavailable
   // outcome — the F-02 domain-error parity contract (policy.ts/privacy.ts discipline,
   // including the preserveDomainError hook the policy pool exposes for composition).
-  const transact = <T>(ctx: IdentityContext, run: (tx: Transaction) => Promise<T>, preserveDomainError?: (error: unknown) => boolean) =>
-    transactCommerce(db, ctx, run, preserveDomainError)
+  const transact = <T>(ctx: IdentityContext, run: (tx: Transaction) => Promise<T>) =>
+    transactCommerce(db, ctx, run)
 
   return {
     environment,
@@ -321,7 +312,8 @@ export function createCommerceStore(db: Database, deployment: {
           and not exists (
             select from pg_roles where pg_has_role(current_user, oid, 'MEMBER') and
             (rolsuper or rolbypassrls or rolcreaterole or rolcreatedb or rolreplication or rolname in
-              ('resume_governance_runtime', 'resume_governance_bootstrap', 'resume_identity_runtime',
+              ('resume_governance_runtime', 'resume_governance_bootstrap', 'resume_governance_publish',
+               'resume_governance_authority', 'resume_identity_runtime',
                'resume_privacy_runtime', 'resume_eligibility_runtime', 'resume_policy_runtime'))
           )
           and has_schema_privilege(current_user, 'commerce_access', 'USAGE')
@@ -392,16 +384,16 @@ export function createCommerceStore(db: Database, deployment: {
 
     // The early-resolution fast path (Topic 12.1 §3 item 6): advisory only — it can reject
     // earlier, never admit. The authoritative checks stay inside admit_checkout.
-    resolveCatalogPrice(actor: CommerceActor, context: IdentityContext, request: {
+    async resolveCatalogPrice(actor: CommerceActor, context: IdentityContext, request: {
       market: string; sku: string; currency: string
     }): Promise<OfferQuote> {
       if (actor.identity.provider !== 'clerk' || actor.identity.issuer !== issuer) {
-        return Promise.reject(new CommerceError('access_denied'))
+        throw new CommerceError('access_denied')
       }
       if (!canonicalMarketCode.safeParse(request.market).success ||
           !offerIdPattern.test(request.sku) ||
           typeof request.currency !== 'string' || !currencyPattern.test(request.currency)) {
-        return Promise.reject(new CommerceError('invalid_request'))
+        throw new CommerceError('invalid_request')
       }
       requireUuid(actor.accountId, () => new CommerceError('access_denied'))
       return transact(context, async (tx) => {
@@ -411,7 +403,7 @@ export function createCommerceStore(db: Database, deployment: {
         `)
         if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
         const row = rows[0]
-        const denial = typedDenial(resolutionErrorMap, resolutionOutcomes, row.outcome, row)
+        const denial = typedDenial(resolutionErrorMap, row)
         if (denial) throw denial
         if (row.outcome !== 'available' || !row.price_id || !row.route_version_id ||
             !row.merchant_account_id || !row.publication_version || !row.amount_minor ||
@@ -435,9 +427,9 @@ export function createCommerceStore(db: Database, deployment: {
 
     // Pass-status read (Topic 12.1 §1.4.9): ownership binding is executable inside
     // effective_pass; the store passes the verified claim pair and deployment context.
-    effectivePass(actor: CommerceActor, context: IdentityContext): Promise<PassStatusView> {
+    async effectivePass(actor: CommerceActor, context: IdentityContext): Promise<PassStatusView> {
       if (actor.identity.provider !== 'clerk' || actor.identity.issuer !== issuer) {
-        return Promise.reject(new CommerceError('access_denied'))
+        throw new CommerceError('access_denied')
       }
       requireUuid(actor.accountId, () => new CommerceError('access_denied'))
       return transact(context, async (tx) => {
@@ -450,25 +442,33 @@ export function createCommerceStore(db: Database, deployment: {
         // §1.4.9 denial parity: the ownership-binding denials (unresolved claims,
         // foreign-account, foreign-environment, unapproved deployment) are typed
         // access_denied rejections mapped to HTTP 403 — never a resolved view.
-        if (row.outcome === 'access_denied') throw new CommerceError('access_denied')
-        if (row.outcome === 'no_effective_pass') return { status: 'no_effective_pass' as const }
-        if (row.outcome !== 'effective' || !row.account_id || !row.grant_id ||
+        const denial = typedDenial(effectivePassErrorMap, row)
+        if (denial) throw denial
+        if (row.outcome === 'no_effective_pass') {
+          if (hasOutcomePayload(row)) throw new CommerceError('commerce_unavailable')
+          return { status: 'no_effective_pass' as const }
+        }
+        if (row.outcome !== 'effective' || row.account_id !== actor.accountId ||
+            !row.grant_id || !uuidPattern.test(row.grant_id) ||
             !row.starts_at || !row.ends_at) {
           throw new CommerceError('commerce_unavailable')
         }
+        const startsAt = iso(row.starts_at, 'commerce_unavailable')
+        const endsAt = iso(row.ends_at, 'commerce_unavailable')
+        if (Date.parse(startsAt) >= Date.parse(endsAt)) throw new CommerceError('commerce_unavailable')
         return {
           status: 'effective' as const,
           accountId: row.account_id,
           grantId: row.grant_id,
-          startsAt: iso(row.starts_at, 'commerce_unavailable'),
-          endsAt: iso(row.ends_at, 'commerce_unavailable'),
+          startsAt,
+          endsAt,
           purchasedTerms: parsePurchasedTerms(row.purchased_terms),
         }
       })
     },
 
     // Checkout admission (Topic 12.1 §1.4.10): admit_checkout runs as the final SQL
-    // operation before commit inside the caller's ambient transaction; the receipt is
+    // operation before commit inside the store-owned transaction; the receipt is
     // returned only after the transaction commits. Every typed denial aborts the
     // transaction with zero checkout rows.
     admitCheckout(actor: CommerceActor, context: IdentityContext, request: {
@@ -520,7 +520,7 @@ export function createCommerceStore(db: Database, deployment: {
         // stale_policy — with setup_required mapping to access_denied and the SQL's own
         // unavailable mapping to commerce_unavailable, the policy.ts precedent); every
         // typed denial aborts with zero insert attempts and zero receipts.
-        const denial = typedDenial(commerceAdmissionErrorMap, admissionOutcomes, row.outcome, row)
+        const denial = typedDenial(commerceAdmissionErrorMap, row)
         if (denial) throw denial
         if (row.outcome !== 'admitted' || !row.checkout_id || !row.account_id ||
             !row.merchant_account_id || !row.expires_at) {
@@ -559,7 +559,7 @@ export function createCommerceStore(db: Database, deployment: {
         const row = rows[0]
         // active_pass is an activation outcome (0012): the one-active-pass recheck before
         // the write denies a second concurrent grant with the typed outcome.
-        const denial = typedDenial(activationErrorMap, activationOutcomes, row.outcome, row)
+        const denial = typedDenial(activationErrorMap, row)
         if (denial) throw denial
         if (row.outcome !== 'granted' || !row.grant_id || !row.account_id || !row.starts_at || !row.ends_at) {
           throw new CommerceError('commerce_unavailable')
@@ -601,7 +601,7 @@ export function createCommerceStore(db: Database, deployment: {
         `)
         if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
         const row = rows[0]
-        const denial = typedDenial(transitionErrorMap, transitionOutcomes, row.outcome, row)
+        const denial = typedDenial(transitionErrorMap, row)
         if (denial) throw denial
         if (row.outcome !== 'revoked' || !row.grant_id) {
           throw new CommerceError('commerce_unavailable')
@@ -634,7 +634,7 @@ export function createCommerceStore(db: Database, deployment: {
         `)
         if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
         const row = rows[0]
-        const denial = typedDenial(transitionErrorMap, transitionOutcomes, row.outcome, row)
+        const denial = typedDenial(transitionErrorMap, row)
         if (denial) throw denial
         if (row.outcome !== 'restored' || !row.grant_id) {
           throw new CommerceError('commerce_unavailable')

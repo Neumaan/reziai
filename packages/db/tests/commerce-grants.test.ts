@@ -12,20 +12,21 @@ import { commercePolicySchema, commerceRouteApprovalDigest, commerceRouteSchema,
 import type { CommercePolicy, CommerceRoute } from '@resume-studio/config/commerce-route'
 import { readCommerceCredentials } from '@resume-studio/config/commerce-deployment'
 import { Client as PgClient } from 'pg'
-import { readServerAuthDeployment } from '@resume-studio/config/deployment'
 import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
-import { deployment, fixtureBindings } from '../../auth/tests/fixtures.ts'
+import { deployment } from '../../auth/tests/fixtures.ts'
 import { eligibilityPolicyFixture, eligibilityQualificationsFixture, syntheticMarketA, syntheticMarketB } from '../../config/tests/eligibility-fixture.ts'
 import { legalDraftFixture, legalPolicyFixture, legalQualificationFixture } from '../../config/tests/legal-fixture.ts'
 import { privacyPolicyFixture, privacyQualificationFixture } from '../../config/tests/privacy-fixture.ts'
 import { connectDatabase } from '../src/client.ts'
 import { createGovernanceAuthorityConnection, createPublicationGovernance, GovernanceError } from '../src/governance.ts'
-import { bindGovernanceLogin, bindGovernanceLogins } from './governance-command-fixture.ts'
+import { bindGovernanceLogins } from './governance-command-fixture.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import {
   accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
 } from '../src/schema.ts'
 import { settings } from './settings.ts'
+import { bootstrapCommerceDevelopment } from './commerce-development-fixture.ts'
+import { commitCommerceWitnessPayment, installCommerceSettlementFixture } from './commerce-settlement-fixture.ts'
 
 function pgCode(error: unknown) {
   let current = error as { code?: unknown; cause?: unknown } | undefined
@@ -1062,170 +1063,10 @@ test('checkout admission, activation, restoration and revocation run through the
     assert.equal(ledger[0].count, 0)
   })
 
-  // The disposable fixture harness: a private schema owned by the fixture owner, with reader
-  // bodies replaced so settlement and live-control authority comes from verified records.
-  await admin.db.execute(sql`
-    create schema commerce_fixture;
-    revoke all on schema commerce_fixture from public;
-    create table commerce_fixture.settlement_witnesses (
-      environment public.governance_environment not null,
-      payment_id uuid not null primary key,
-      account_id uuid not null,
-      checkout_id uuid not null,
-      merchant_account_id uuid not null,
-      route_version_id uuid not null,
-      catalog_price_id uuid not null,
-      provider_transaction_ref text not null,
-      amount_minor bigint not null,
-      currency char(3) not null,
-      event_ref text not null unique,
-      evidence_digest bytea not null,
-      verified_at timestamptz not null,
-      valid_until timestamptz not null,
-      revoked_at timestamptz
-    );
-    create table commerce_fixture.activation_controls (
-      environment public.governance_environment not null,
-      account_id uuid not null,
-      key text not null,
-      state text not null,
-      valid_until timestamptz not null,
-      updated_at timestamptz not null default now(),
-      primary key (environment, account_id, key)
-    );
-    create table commerce_fixture.environment_controls (
-      environment public.governance_environment not null,
-      key text not null,
-      state text not null,
-      valid_until timestamptz not null,
-      primary key (environment, key)
-    );
-    insert into commerce_fixture.environment_controls
-      values ('test', 'pass_activation', 'running', clock_timestamp() + interval '1 hour');
-  `)
-  await admin.db.execute(sql`
-    insert into commerce_fixture.activation_controls (environment, account_id, key, state, valid_until)
-    values ${sql.join(
-      [...buyers.map(({ account }) => account), owner].flatMap((account) => [
-        sql`('test', ${account.id}, 'account_security', 'clear', now() + interval '1 hour')`,
-        sql`('test', ${account.id}, 'account_privacy', 'clear', now() + interval '1 hour')`,
-      ]),
-      sql`, `,
-    )}
-  `)
-  await admin.db.execute(sql`
-    create or replace function commerce_access.activation_settlement(
-      bound_environment public.governance_environment, payment_id uuid
-    ) returns table (event_ref text, evidence_digest bytea, verified_at timestamptz)
-    language plpgsql security definer set search_path = pg_catalog, pg_temp as $fixture$
-    declare
-      witness record;
-      payment record;
-    begin
-      if bound_environment is distinct from 'test'::public.governance_environment or payment_id is null then
-        return;
-      end if;
-      -- The witness binds to the exact locked checkout and the zero-tax frozen quote: the
-      -- stored checkout id, account, originating merchant, route, catalog price, provider
-      -- reference, currency and amount must match the payment's pre-tax subtotal AND the
-      -- checkout's frozen quote before any settlement authority is returned.
-      select ew.event_ref, ew.evidence_digest, ew.verified_at, ew.valid_until, ew.account_id,
-        ew.checkout_id, ew.merchant_account_id, ew.route_version_id, ew.catalog_price_id,
-        ew.provider_transaction_ref, ew.amount_minor, ew.currency
-        into witness
-      from commerce_fixture.settlement_witnesses ew
-      where ew.environment = bound_environment and ew.payment_id = activation_settlement.payment_id
-        and ew.revoked_at is null
-      for share;
-      if not found then return; end if;
-      select p.account_id, p.checkout_id, p.merchant_account_id, p.currency, p.subtotal_minor, p.tax_minor, p.total_minor,
-        p.provider_transaction_ref, c.catalog_price_id, c.route_version_id,
-        c.quoted_amount_minor, c.quoted_currency
-        into payment
-      from public.payments p
-      join public.checkouts c on c.id = p.checkout_id and c.account_id = p.account_id
-        and c.merchant_account_id = p.merchant_account_id
-      where p.id = activation_settlement.payment_id
-      for share of p, c;
-      if not found
-        or payment.account_id is distinct from witness.account_id
-        or payment.checkout_id is distinct from witness.checkout_id
-        or payment.merchant_account_id is distinct from witness.merchant_account_id
-        or payment.currency is distinct from witness.currency
-        or witness.verified_at > clock_timestamp() or witness.valid_until <= clock_timestamp()
-        or payment.tax_minor is distinct from 0::bigint
-        or payment.total_minor is distinct from witness.amount_minor
-        or payment.total_minor is distinct from payment.quoted_amount_minor
-        or payment.subtotal_minor is distinct from payment.quoted_amount_minor
-        or payment.currency is distinct from payment.quoted_currency
-        or payment.provider_transaction_ref is distinct from witness.provider_transaction_ref
-        or payment.catalog_price_id is distinct from witness.catalog_price_id
-        or payment.route_version_id is distinct from witness.route_version_id then
-        return;
-      end if;
-      return query select witness.event_ref, witness.evidence_digest, witness.verified_at;
-    end
-    $fixture$
-  `)
-  await admin.db.execute(sql`
-    create or replace function commerce_access.activation_controls_allow(
-      bound_environment public.governance_environment, account_id uuid
-    ) returns table (allowed boolean)
-    language plpgsql security definer set search_path = pg_catalog, pg_temp as $fixture$
-    declare
-      pause record;
-      valid_account_controls integer;
-    begin
-      if bound_environment <> 'test' or bound_environment is null or account_id is null then
-        return query select false::boolean;
-        return;
-      end if;
-      -- One locked pause record per environment. Writers update only this row.
-      select ec.state, ec.valid_until into pause from commerce_fixture.environment_controls ec
-        where ec.environment = bound_environment and ec.key = 'pass_activation' for share;
-      if not found then
-        return query select false::boolean;
-        return;
-      end if;
-      select count(*)::integer into valid_account_controls from (
-        select ec.key, ec.state, ec.valid_until from commerce_fixture.activation_controls ec
-          where ec.environment = bound_environment and ec.account_id = activation_controls_allow.account_id
-            and ec.key in ('account_security', 'account_privacy')
-          order by ec.key for share
-      ) locked where locked.state = 'clear' and locked.valid_until > clock_timestamp();
-      return query select pause.state = 'running' and pause.valid_until > clock_timestamp() and valid_account_controls = 2;
-    end
-    $fixture$
-  `)
-
-  async function commitWitnessPayment(checkoutId: string, account: { id: string }, amountMinor: number, txnRef: string,
-    validForMs = 3_600_000, values = { taxMinor: 0, totalMinor: amountMinor }) {
-    return admin.db.transaction(async (tx) => {
-      await tx.execute(sql`select id from public.accounts where id = ${account.id} for update`)
-      const { rows: paymentRows } = await tx.execute<{ id: string }>(sql`
-        insert into public.payments (checkout_id, account_id, merchant_account_id, provider_transaction_ref, currency,
-          subtotal_minor, tax_minor, total_minor, refund_minor, status, provider_updated_at, settled_at)
-        values (${checkoutId}, ${account.id}, ${merchant.id}, ${txnRef}, 'CAD',
-          ${amountMinor}, ${values.taxMinor}, ${values.totalMinor}, 0, 'fixture-verified', now(), now())
-        returning id
-      `)
-      const paymentId = paymentRows[0].id
-      const { rows: chainRows } = await tx.execute<{ catalog_price_id: string; route_version_id: string }>(sql`
-        select catalog_price_id, route_version_id from public.checkouts where id = ${checkoutId}
-      `)
-      await tx.execute(sql`
-        insert into commerce_fixture.settlement_witnesses (
-          environment, payment_id, account_id, checkout_id, merchant_account_id, route_version_id,
-          catalog_price_id, provider_transaction_ref, amount_minor, currency, event_ref, evidence_digest,
-          verified_at, valid_until)
-        values ('test', ${paymentId}, ${account.id}, ${checkoutId}, ${merchant.id}, ${chainRows[0].route_version_id},
-          ${chainRows[0].catalog_price_id}, ${txnRef}, ${amountMinor}, 'CAD', ${`event-${txnRef}`},
-          decode(${createHash('sha256').update(`${txnRef}:${paymentId}`).digest('hex')}, 'hex'),
-          clock_timestamp(), clock_timestamp() + (${validForMs} / 1000.0) * interval '1 second')
-      `)
-      return paymentId
-    })
-  }
+  await installCommerceSettlementFixture(admin.db, [...buyers.map(({ account }) => account), owner])
+  const commitWitnessPayment = (checkoutId: string, account: { id: string }, amountMinor: number, reference: string,
+    validForMs?: number, values?: { taxMinor: number; totalMinor: number }) =>
+    commitCommerceWitnessPayment(admin.db, merchant.id, checkoutId, account, amountMinor, reference, validForMs, values)
 
   type FixtureTx = Parameters<Parameters<typeof admin.db.transaction>[0]>[0]
   async function justGrantedFixtureEvent(tx: FixtureTx, grant: string, account: string, payment: string) {
@@ -3106,57 +2947,8 @@ test('checkout admission, activation, restoration and revocation run through the
     // Bootstrap a full second environment ('development') through the same restricted
     // governance entry points, with its own deployment and its own founder evidence.
     const devDeploymentId = `passes-dev-${suffix}`
-    const devCredentials = readCommerceCredentials({ APP_ENVIRONMENT: 'development', COMMERCE_CREDENTIALS_JSON: credentialJson })
-    const deploymentDev = readServerAuthDeployment({ ...fixtureBindings, APP_ENVIRONMENT: 'development' })!
-    const devRuntimeContext = verificationRuntimeContext(deploymentDev)
-    const devBinding = {
-      environment: 'development' as const, issuer: deploymentDev.issuer, deploymentId: devDeploymentId,
-      commerceCredentials: devCredentials,
-      runtimeContext: { ...devRuntimeContext, supportedCapabilities: [...devRuntimeContext.supportedCapabilities,
-        'commerce.seller-routes' as const, 'commerce.offers' as const] },
-    }
-    const devLegal = legalPolicyFixture('development')
-    const devEligibility = eligibilityPolicyFixture('development')
-    const devPrivacy = privacyPolicyFixture('development')
-    const devBaseRuntime = verificationRuntimeFixture('development')
-    const devGovernancePolicy = {
-      schemaVersion: 1, environment: 'development', version: 'governance.1', ownerRoles: ['founder'],
-      roles: [{ id: 'founder', kind: 'founder', permissions: [
-        { action: 'governance.policy.change' }, { action: 'governance.history.read' },
-      { action: 'commerce.seller.transition', section: 'commerce' },
-        ...['commerce', 'presentation'].flatMap((section) => ['settings.validate', 'settings.publish', 'settings.rollback',
-          'settings.history.read'].map((action) => ({ action, section }))),
-      ] }],
-    }
-    const devEvidence = [
-      { ...devRuntimeContext.qualifications![0], source: 'local-publication' },
-      ...eligibilityQualificationsFixture('development', 'local-publication'),
-      legalQualificationFixture('development', devLegal, { source: 'local-publication' }),
-      { ...privacyQualificationFixture('development'), source: 'local-publication' },
-    ]
-    for (const row of devEvidence) {
-      await admin.db.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
-        values ('development', ${devDeploymentId}, ${row.id}, ${JSON.stringify(row)}::jsonb)`)
-    }
-    const devFounderRef = `founder-dev-${suffix}`
-    await admin.db.execute(sql`insert into governance_founder_eligibility (environment, deployment_id, account_id, reference)
-      values ('development', ${devDeploymentId}, ${owner.id}, ${devFounderRef})`)
-    const devPlan = {
-      environment: 'development' as const, deploymentId: devDeploymentId, ownerId: owner.id, requestId: randomUUID(),
-      expectedActivePublication: null, reason: 'Pass lifecycle development bootstrap',
-      runtime: { ...devBaseRuntime, policies: {
-        ...devBaseRuntime.policies, governance: devGovernancePolicy, legal: devLegal, eligibility: devEligibility,
-        privacy: devPrivacy,
-      } },
-      grants: [{ accountId: owner.id, roleId: 'founder', founderEvidence: devFounderRef }],
-    }
-    await admin.db.execute(sql`insert into config_bootstrap_approvals
-      (environment, deployment_id, request_id, reference, approver_id, executor, expires_at, plan)
-      values ('development', ${devDeploymentId}, ${devPlan.requestId}, ${devPlan.requestId}, ${owner.id}, 'fixture',
-        now() + interval '10 minutes', ${JSON.stringify(devPlan)}::jsonb)`)
     const devBootstrapRole = `dev_bootstrap_${suffix}`
     await cluster.db.execute(sql`create role ${sql.identifier(devBootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
-    await bindGovernanceLogin(admin.db, devBootstrapRole, 'resume_governance_bootstrap', devBinding)
     const devUrl = new URL(fixtureUrl)
     devUrl.username = devBootstrapRole
     devUrl.password = 'fixture-runtime'
@@ -3167,8 +2959,10 @@ test('checkout admission, activation, restoration and revocation run through the
       try { await connection.db.execute(sql`drop role if exists ${sql.identifier(devBootstrapRole)}`) }
       finally { await connection.close() }
     })
-    const devBootstrap = createPublicationGovernance(devPool.db, devBinding)
-    await devBootstrap.bootstrap(context(), devPlan)
+    const { deployment: deploymentDev, runtime: devBaseRuntime } = await bootstrapCommerceDevelopment(
+      admin.db, devPool.db, devBootstrapRole,
+      { deploymentId: devDeploymentId, ownerId: owner.id, suffix, credentialJson, context: context() },
+    )
 
     // The development deployment is genuinely authorized, and the test-environment buyer
     // pass stays readable through its own environment.

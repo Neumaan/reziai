@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID, createHash } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { sql } from 'drizzle-orm'
 import { authIngress } from '../../api-contract/src/auth.ts'
 import { commerceRouteApprovalDigest, commerceRouteSchema, commercePolicySchema, commerceTransitionDigest } from '@resume-studio/config/commerce-route'
@@ -19,7 +20,7 @@ import { bindGovernanceLogins } from './governance-command-fixture.ts'
 import { connectDatabase } from '../src/client.ts'
 import { createGovernanceAuthorityConnection, createPublicationGovernance } from '../src/governance.ts'
 import { createCommerceStore, CommerceError } from '../src/commerce.ts'
-import { migrateDatabase } from '../src/migrate.ts'
+import { commerceDisposableFixture } from './commerce-disposable-fixture.ts'
 import {
   accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
 } from '../src/schema.ts'
@@ -35,92 +36,16 @@ const context = (timeoutMs = 8_000) => ({ deadline: Date.now() + timeoutMs, sign
 // composed server proves the sixth pool participates in the shared-role and missing-URL
 // negative wiring checks without exposing any unauthorized account-scoped surface.
 test('commerce store composition serves the sixth pool with readiness parity and no unauthorized HTTP surface', async (t) => {
-  // Disposable database (the commerce-grants fixture pattern): genesis requires empty state
-  // and the append-only commerce evidence stays behind, so the shared resume_test database
-  // is never polluted for the rest of the suite. Teardown is registered BEFORE any
-  // dependent resource is provisioned and tracks partially created state so setup
-  // failures remain recoverable.
-  const suffix = randomUUID().replaceAll('-', '').slice(0, 12)
-  const database = `resume_c13_${suffix}`
-  const migrationOwner = `c13_owner_${suffix}`
-  const adminUrl = new URL(settings.connectionUrl)
-  adminUrl.pathname = '/postgres'
-  const fixtureUrl = new URL(settings.connectionUrl)
-  fixtureUrl.pathname = `/${database}`
-  const groups = ['bootstrap', 'governance', 'authority', 'identity', 'privacy', 'eligibility', 'policy', 'commerce'] as const
-  const logins = Object.fromEntries(groups.map((group) => [group, `c13_${group}_${suffix}`])) as Record<typeof groups[number], string>
-  const deploymentId = `srv-c13.${suffix}`
-  const extraClosers: Array<() => Promise<unknown>> = []
-
-  const createdLogins: string[] = []
-  let databaseCreated = false
-  let ownerCreated = false
-  t.after(async () => {
-    // Cleanup executes on success, assertion failure, setup failure and timeout: every
-    // server and connection closes BEFORE the database and roles drop.
-    await Promise.allSettled(extraClosers.map((close) => close()))
-    try {
-      const cluster = connectDatabase({ ...settings, connectionUrl: adminUrl.href })
-      try {
-        if (databaseCreated) {
-          await cluster.db.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity
-            where datname = ${database} and pid <> pg_backend_pid()`)
-          await cluster.db.execute(sql`drop database if exists ${sql.identifier(database)} with (force)`)
-        }
-        if (ownerCreated) await cluster.db.execute(sql`drop role if exists ${sql.identifier(migrationOwner)}`)
-        for (const login of createdLogins) await cluster.db.execute(sql`drop role if exists ${sql.identifier(login)}`)
-      } finally {
-        await cluster.close()
-      }
-    } catch {
-      // Never mask the original test result with a failed cleanup connection.
-    }
-  })
-
-  const cluster = connectDatabase({ ...settings, connectionUrl: adminUrl.href })
-  await cluster.db.execute(sql`do $$ begin
-    if to_regrole('resume_governance_publish') is null then create role resume_governance_publish nologin; end if;
-  end $$`)
-  for (const group of groups) {
-    const role = group === 'bootstrap' ? 'resume_governance_bootstrap'
-      : group === 'authority' ? 'resume_governance_authority' : `resume_${group}_runtime`
-    const { rows } = await cluster.db.execute(sql`select from pg_roles where rolname = ${role}`)
-    if (!rows.length) await cluster.db.execute(sql`create role ${sql.identifier(role)} nologin noinherit`)
-    await cluster.db.execute(sql`create role ${sql.identifier(logins[group])} login password 'fixture-runtime' in role ${sql.identifier(role)}`)
-    createdLogins.push(logins[group])
-    if (group === 'governance') {
-      await cluster.db.execute(sql`grant resume_governance_publish to ${sql.identifier(logins.governance)}`)
-    }
-  }
-  await cluster.db.execute(sql`create role ${sql.identifier(migrationOwner)}
-    login password 'fixture-runtime' nosuperuser nobypassrls in role pg_read_all_stats`)
-  ownerCreated = true
-  await cluster.db.execute(sql`create database ${sql.identifier(database)} owner ${sql.identifier(migrationOwner)}`)
-  databaseCreated = true
-
-  const ownerUrl = new URL(fixtureUrl)
-  ownerUrl.username = migrationOwner
-  ownerUrl.password = 'fixture-runtime'
-  const ownerSettings = { ...settings, connectionUrl: ownerUrl.href }
-  await migrateDatabase(ownerSettings)
-  const setup = connectDatabase(ownerSettings)
-  extraClosers.push(setup.close)
-
-  function roleUrl(login: string) {
-    const url = new URL(fixtureUrl)
-    url.username = login
-    url.password = 'fixture-runtime'
-    return url.href
-  }
+  const {
+    suffix, cluster, logins, deploymentId, closers: extraClosers, roleUrl, setup: createFixture,
+  } = commerceDisposableFixture(t, 'c13')
+  const setup = await createFixture()
 
   const binding = {
     environment: 'test' as const, issuer: deployment.issuer, deploymentId,
   }
   await bindGovernanceLogins(setup.db, logins, binding)
-  const authorityUrl = new URL(fixtureUrl)
-  authorityUrl.username = logins.authority
-  authorityUrl.password = 'fixture-runtime'
-  const authority = createGovernanceAuthorityConnection({ ...settings, connectionUrl: authorityUrl.href })
+  const authority = createGovernanceAuthorityConnection({ ...settings, connectionUrl: roleUrl(logins.authority) })
   extraClosers.push(authority.close)
   const governanceDb = (() => {
     const pool = connectDatabase({ ...settings, connectionUrl: roleUrl(logins.governance) })
@@ -159,7 +84,7 @@ test('commerce store composition serves the sixth pool with readiness parity and
     ...fixtureBindings,
     DATABASE_URL: roleUrl(logins.identity),
     GOVERNANCE_DATABASE_URL: roleUrl(logins.governance),
-    GOVERNANCE_AUTHORITY_DATABASE_URL: authorityUrl.href,
+    GOVERNANCE_AUTHORITY_DATABASE_URL: roleUrl(logins.authority),
     GOVERNANCE_AUTHORITY_CONNECTION_BUDGET: JSON.stringify({
       peakProcesses: 1, otherConnections: 5, reservedConnections: 3, connectionLimit: 100,
     }),
@@ -470,7 +395,61 @@ test('commerce store composition serves the sixth pool with readiness parity and
   }
   assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 200)
 
+  for (const role of ['resume_governance_publish', 'resume_governance_authority'] as const) {
+    await cluster.db.execute(sql`grant ${sql.identifier(role)} to ${sql.identifier(logins.commerce)}`)
+    try {
+      assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 503, `commerce cannot share ${role}`)
+    } finally {
+      await cluster.db.execute(sql`revoke ${sql.identifier(role)} from ${sql.identifier(logins.commerce)}`)
+    }
+  }
+  assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 200)
+
   await server.close()
   closed = true
-  assert.ok(providerCalls >= 0, 'provider transport exercised')
+  assert.equal(providerCalls, 0, 'readiness, public routes and absent routes never call the identity provider')
+})
+
+
+test('a real partial provisioning failure releases fixture roles and the cluster connection', async (t) => {
+  const url = new URL(settings.connectionUrl)
+  url.pathname = '/postgres'
+  const observer = connectDatabase({ ...settings, connectionUrl: url.href })
+  let databaseCreated: string | undefined
+  t.after(async () => {
+    try {
+      if (databaseCreated) await observer.db.execute(sql`drop database ${sql.identifier(databaseCreated)}`)
+    } finally {
+      await observer.close()
+    }
+  })
+  let names: { database: string; roles: string[] } | undefined
+
+  await t.test('a preexisting database rejects the fixture CREATE DATABASE', async (subtest) => {
+    const fixture = commerceDisposableFixture(subtest, 'c13f')
+    names = { database: fixture.database, roles: [fixture.migrationOwner, ...Object.values(fixture.logins)] }
+    await observer.db.execute(sql`create database ${sql.identifier(fixture.database)}`)
+    // Registered on the parent so it observes the fixture cleanup before dropping this independent DB.
+    databaseCreated = fixture.database
+    await assert.rejects(fixture.provision(), (error: unknown) =>
+      error instanceof Error && (error.cause as { code?: string })?.code === '42P04')
+    const { rows } = await observer.db.execute(sql`select rolname from pg_roles
+      where rolname in (${sql.join(names.roles, sql`, `)})`)
+    assert.equal(rows.length, names.roles.length, 'provisioning failed after allocating roles')
+  })
+
+  assert.ok(names)
+  const { database, roles } = names
+  assert.deepEqual((await observer.db.execute(sql`select rolname from pg_roles
+    where rolname in (${sql.join(roles, sql`, `)})`)).rows, [])
+  assert.deepEqual((await observer.db.execute(sql`select datname from pg_database where datname = ${database}`)).rows,
+    [{ datname: database }], 'fixture teardown leaves the preexisting database intact')
+  const deadline = Date.now() + settings.timeoutMs
+  let active
+  do {
+    active = (await observer.db.execute(sql`select pid from pg_stat_activity where application_name = ${database}`)).rows
+    if (!active.length) break
+    await delay(10)
+  } while (Date.now() < deadline)
+  assert.deepEqual(active, [], 'fixture cluster pool is closed after partial provisioning')
 })

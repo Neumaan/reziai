@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { sql } from 'drizzle-orm'
 import {
   eligibilityQualificationsFixture, eligibilityPolicyFixture, syntheticMarketA,
 } from '../../config/tests/eligibility-fixture.ts'
-import { legalPolicyFixture, legalQualificationFixture } from '../../config/tests/legal-fixture.ts'
+import { legalDraftFixture, legalPolicyFixture, legalQualificationFixture } from '../../config/tests/legal-fixture.ts'
 import { privacyPolicyFixture, privacyQualificationFixture } from '../../config/tests/privacy-fixture.ts'
 import { deployment } from '../../auth/tests/fixtures.ts'
 import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
@@ -15,7 +16,9 @@ import { connectDatabase } from '../src/client.ts'
 import { createCommerceStore, transactCommerce, commerceAdmissionErrorMap, CommerceError } from '../src/commerce.ts'
 import { ProtectedDomainError } from '../src/identity.ts'
 import { createGovernanceAuthorityConnection, createPublicationGovernance } from '../src/governance.ts'
-import { migrateDatabase } from '../src/migrate.ts'
+import { commitCommerceWitnessPayment, installCommerceSettlementFixture, recordCommerceSettlementWitness } from './commerce-settlement-fixture.ts'
+import { bootstrapCommerceDevelopment } from './commerce-development-fixture.ts'
+import { commerceDisposableFixture } from './commerce-disposable-fixture.ts'
 import {
   accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
 } from '../src/schema.ts'
@@ -42,7 +45,10 @@ test('commerce admission outcome map preserves the exhaustive Gate 1 vocabulary'
     pending_checkout: 'pending_checkout',
     unavailable: 'commerce_unavailable',
   })
+  assert.equal(Object.isFrozen(commerceAdmissionErrorMap), true)
 })
+
+const hasStatus = (status: string) => (error: unknown) => error instanceof CommerceError && error.status === status
 
 const context = (timeoutMs = 8_000) => ({ deadline: Date.now() + timeoutMs, signal: AbortSignal.timeout(timeoutMs) })
 
@@ -57,83 +63,11 @@ const context = (timeoutMs = 8_000) => ({ deadline: Date.now() + timeoutMs, sign
 // ProtectedDomainError boundary (F-02 parity with the policy pool), and fails closed on
 // unknown outcomes and unexpected cardinality.
 test('commerce store entry points serve admission, activation and pass reads with typed parity', async (t) => {
-  // Disposable database (the commerce-grants fixture pattern): genesis requires empty state
-  // and the append-only commerce evidence stays behind, so the shared resume_test database
-  // is never polluted for the rest of the suite. The teardown is registered BEFORE any
-  // resource is provisioned and tracks every partially created database, role and login,
-  // so setup failures at any point remain recoverable.
-  const suffix = randomUUID().replaceAll('-', '').slice(0, 12)
-  const database = `resume_c13s_${suffix}`
-  const migrationOwner = `c13s_owner_${suffix}`
-  const groups = ['bootstrap', 'governance', 'authority', 'identity', 'privacy', 'eligibility', 'policy', 'commerce'] as const
-  const logins = Object.fromEntries(groups.map((group) => [group, `c13s_${group}_${suffix}`])) as Record<typeof groups[number], string>
-  const deploymentId = `srv-c13s.${suffix}`
-  const adminUrl = new URL(settings.connectionUrl)
-  adminUrl.pathname = '/postgres'
-  const fixtureUrl = new URL(settings.connectionUrl)
-  fixtureUrl.pathname = `/${database}`
+  const { suffix, logins, deploymentId, closers, roleUrl, createLogin, setup } = commerceDisposableFixture(t, 'c13s')
+  const admin = await setup()
 
-  const createdLogins: string[] = []
-  let databaseCreated = false
-  let ownerCreated = false
-  const closers: Array<() => Promise<unknown>> = []
-  t.after(async () => {
-    await Promise.allSettled(closers.map((close) => close()))
-    try {
-      const cluster = connectDatabase({ ...settings, connectionUrl: adminUrl.href })
-      try {
-        if (databaseCreated) {
-          await cluster.db.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity
-            where datname = ${database} and pid <> pg_backend_pid()`)
-          await cluster.db.execute(sql`drop database if exists ${sql.identifier(database)} with (force)`)
-        }
-        if (ownerCreated) await cluster.db.execute(sql`drop role if exists ${sql.identifier(migrationOwner)}`)
-        for (const login of createdLogins) await cluster.db.execute(sql`drop role if exists ${sql.identifier(login)}`)
-      } finally {
-        await cluster.close()
-      }
-    } catch {
-      // Teardown runs on success, assertion failure, setup failure and timeout alike; a
-      // failed cleanup connection must not mask the original test result.
-    }
-  })
-
-  // Cluster-level authority for role administration (the oem superuser on the shared
-  // cluster), and the fixture database owner for database-local function/schema work.
-  const cluster = connectDatabase({ ...settings, connectionUrl: adminUrl.href })
-  await cluster.db.execute(sql`do $$ begin
-    if to_regrole('resume_governance_publish') is null then create role resume_governance_publish nologin; end if;
-  end $$`)
-  for (const group of groups) {
-    const role = group === 'bootstrap' ? 'resume_governance_bootstrap'
-      : group === 'authority' ? 'resume_governance_authority' : `resume_${group}_runtime`
-    const { rows } = await cluster.db.execute(sql`select from pg_roles where rolname = ${role}`)
-    if (!rows.length) await cluster.db.execute(sql`create role ${sql.identifier(role)} nologin noinherit`)
-    await cluster.db.execute(sql`create role ${sql.identifier(logins[group])} login password 'fixture-runtime' in role ${sql.identifier(role)}`)
-    createdLogins.push(logins[group])
-    if (group === 'governance') {
-      await cluster.db.execute(sql`grant resume_governance_publish to ${sql.identifier(logins.governance)}`)
-    }
-  }
-  await cluster.db.execute(sql`create role ${sql.identifier(migrationOwner)}
-    login password 'fixture-runtime' nosuperuser nobypassrls in role pg_read_all_stats`)
-  ownerCreated = true
-  await cluster.db.execute(sql`create database ${sql.identifier(database)} owner ${sql.identifier(migrationOwner)}`)
-  databaseCreated = true
-
-  const ownerUrl = new URL(fixtureUrl)
-  ownerUrl.username = migrationOwner
-  ownerUrl.password = 'fixture-runtime'
-  const ownerSettings = { ...settings, connectionUrl: ownerUrl.href }
-  await migrateDatabase(ownerSettings)
-  const admin = connectDatabase(ownerSettings)
-  closers.push(admin.close)
-
-  function connect(group: typeof groups[number]) {
-    const url = new URL(fixtureUrl)
-    url.username = logins[group]
-    url.password = 'fixture-runtime'
-    const pool = connectDatabase({ ...settings, connectionUrl: url.href })
+  function connect(group: keyof typeof logins) {
+    const pool = connectDatabase({ ...settings, connectionUrl: roleUrl(logins[group]) })
     closers.push(pool.close)
     return pool.db
   }
@@ -147,10 +81,7 @@ test('commerce store entry points serve admission, activation and pass reads wit
     environment: 'test' as const, issuer: deployment.issuer, deploymentId,
   }
   await bindGovernanceLogins(admin.db, logins, binding)
-  const authorityUrl = new URL(fixtureUrl)
-  authorityUrl.username = logins.authority
-  authorityUrl.password = 'fixture-runtime'
-  const authority = createGovernanceAuthorityConnection({ ...settings, connectionUrl: authorityUrl.href })
+  const authority = createGovernanceAuthorityConnection({ ...settings, connectionUrl: roleUrl(logins.authority) })
   closers.push(authority.close)
 
   const credentialJson = JSON.stringify({
@@ -171,17 +102,26 @@ test('commerce store entry points serve admission, activation and pass reads wit
   const store = createCommerceStore(commerceDb, storeBinding, credentials)
   const identityDeployment = runtimeContext.identityDeployment!
 
-  const [ownerAccount, buyerAccount] = await admin.db.insert(accounts).values([{}, {}]).returning()
+  const [ownerAccount, buyerAccount, otherAccount, freshAccount] = await admin.db.insert(accounts).values([{}, {}, {}, {}]).returning()
   const ownerIdentity = { provider: 'clerk' as const, issuer: deployment.issuer, subject: `user_c13s_owner_${suffix}` }
   const buyer = {
     account: buyerAccount,
     identity: { provider: 'clerk' as const, issuer: deployment.issuer, subject: `user_c13s_buyer_${suffix}` },
   }
+  const other = {
+    account: otherAccount,
+    identity: { ...buyer.identity, subject: `user_c13s_other_${suffix}` },
+  }
+  const fresh = {
+    account: freshAccount, identity: { ...buyer.identity, subject: `user_c13s_fresh_${suffix}` },
+  }
   await admin.db.insert(authIdentities).values([
     { ...ownerIdentity, accountId: ownerAccount.id },
     { ...buyer.identity, accountId: buyer.account.id },
+    { ...other.identity, accountId: other.account.id },
+    { ...fresh.identity, accountId: fresh.account.id },
   ])
-  const actor = () => ({ ...context(10_000), ...buyer, accountId: buyer.account.id, identity: buyer.identity })
+  const actor = (person = buyer) => ({ ...context(10_000), accountId: person.account.id, identity: person.identity })
   const govActor = () => ({ ...context(20_000), identity: ownerIdentity, accountId: ownerAccount.id,
     identityPolicyVersion: verificationRuntimeFixture('test').policies.identity!.policy.version, sessionExpiresAt: Date.now() + 30_000 })
 
@@ -193,6 +133,8 @@ test('commerce store entry points serve admission, activation and pass reads wit
     schemaVersion: 1 as const, environment: 'test' as const, version: 'governance.c13s.1', ownerRoles: ['founder'],
     roles: [{ id: 'founder', kind: 'founder' as const, permissions: [
       { action: 'governance.policy.change' as const },
+      { action: 'governance.owner.transfer' as const },
+      { action: 'governance.role.grant' as const, role: 'founder' },
       { action: 'governance.history.read' as const },
       { action: 'commerce.seller.transition' as const, section: 'commerce' },
       ...(['identity', 'presentation', 'privacy', 'eligibility', 'legal', 'commerce'] as const).flatMap((section) => ([
@@ -215,14 +157,15 @@ test('commerce store entry points serve admission, activation and pass reads wit
   }
   const founderRef = `founder-c13s-${suffix}`
   await admin.db.execute(sql`insert into governance_founder_eligibility (environment, deployment_id, account_id, reference)
-    values ('test', ${deploymentId}, ${ownerAccount.id}, ${founderRef})`)
+    values ('test', ${deploymentId}, ${ownerAccount.id}, ${founderRef}),
+      ('test', ${deploymentId}, ${other.account.id}, ${founderRef})`)
   const plan = {
     environment: 'test' as const, deploymentId, ownerId: ownerAccount.id, requestId: randomUUID(),
     expectedActivePublication: null, reason: 'Store-level pass lifecycle bootstrap',
     runtime: { ...baseRuntime, policies: {
       ...baseRuntime.policies, governance: governancePolicy, legal, eligibility, privacy: privacyPolicyFixture('test'),
     } },
-    grants: [{ accountId: ownerAccount.id, roleId: 'founder', founderEvidence: founderRef }],
+    grants: [ownerAccount, other.account].map(({ id }) => ({ accountId: id, roleId: 'founder', founderEvidence: founderRef })),
   }
   await admin.db.execute(sql`insert into config_bootstrap_approvals
     (environment, deployment_id, request_id, reference, approver_id, executor, expires_at, plan)
@@ -321,45 +264,52 @@ test('commerce store entry points serve admission, activation and pass reads wit
     commerceTransition: { approvalId: approval.targetId, reconciliations: {} },
   })
 
-  // Buyer eligibility attestation and policy acceptance (Gate 1 evidence, commerce-grants shape).
-  const eligDigest = createHash('sha256').update(JSON.stringify({
-    expectedMarketPolicyVersion: eligibility.markets[0].policyVersion,
-    expectedStatementVersion: eligibility.markets[0].statement.version,
-    market: syntheticMarketA,
-  })).digest('hex')
-  const { rows: eligRows } = await eligibilityDb.execute<{ status: string }>(sql`
-    select status from eligibility_access.append_eligibility(
-      'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
-      ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
-      ${identityDeployment.providerTokenLifetimeMs}::bigint, ${buyer.identity.subject},
-      'attested', ${syntheticMarketA}, ${eligibility.markets[0].policyVersion}, ${eligibility.markets[0].statement.version},
-      ${randomUUID()}::uuid, ${eligDigest})
-  `)
-  assert.equal(eligRows[0].status, 'recorded')
-  const { rows: bundleRows } = await admin.db.execute<{
-    contractual_version: string; bundle_digest: string
-  }>(sql`
-    select b.contractual_version, b.bundle_digest_sha256 as bundle_digest
-    from public.policy_bundle_snapshots b
-    where b.environment = 'test'
-    and b.publication_id = (select publication_id from public.active_config_publications where environment = 'test')
-    order by b.section_version desc limit 1
-  `)
-  const usdDigest = createHash('sha256').update(JSON.stringify({
-    expectedBundleDigest: bundleRows[0].bundle_digest,
-    expectedContractualVersion: bundleRows[0].contractual_version,
-    market: syntheticMarketA, offerId: 'pass.synthetic', sourceContext: 'checkout_gate',
-  })).digest('hex')
-  const { rows: acceptRows } = await policyDb.execute<{ status: string }>(sql`
-    select status from policy_access.append_acceptance(
-      'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
-      ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
-      ${identityDeployment.providerTokenLifetimeMs}::bigint, ${buyer.identity.subject},
-      ${bundleRows[0].contractual_version}, ${bundleRows[0].bundle_digest},
-      ${syntheticMarketA}, 'pass.synthetic', 'checkout_gate',
-      ${randomUUID()}::uuid, ${usdDigest})
-  `)
-  assert.equal(acceptRows[0].status, 'recorded')
+  async function attest(person = buyer) {
+    const eligDigest = createHash('sha256').update(JSON.stringify({
+      expectedMarketPolicyVersion: eligibility.markets[0].policyVersion,
+      expectedStatementVersion: eligibility.markets[0].statement.version,
+      market: syntheticMarketA,
+    })).digest('hex')
+    const { rows: eligRows } = await eligibilityDb.execute<{ status: string }>(sql`
+      select status from eligibility_access.append_eligibility(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${person.identity.subject},
+        'attested', ${syntheticMarketA}, ${eligibility.markets[0].policyVersion}, ${eligibility.markets[0].statement.version},
+        ${randomUUID()}::uuid, ${eligDigest})
+    `)
+    assert.equal(eligRows[0].status, 'recorded')
+  }
+
+  async function accept(person = buyer, offerId = 'pass.synthetic') {
+    const { rows: bundleRows } = await admin.db.execute<{
+      contractual_version: string; bundle_digest: string
+    }>(sql`
+      select b.contractual_version, b.bundle_digest_sha256 as bundle_digest
+      from public.policy_bundle_snapshots b
+      where b.environment = 'test'
+      and b.publication_id = (select publication_id from public.active_config_publications where environment = 'test')
+      order by b.section_version desc limit 1
+    `)
+    const acceptanceDigest = createHash('sha256').update(JSON.stringify({
+      expectedBundleDigest: bundleRows[0].bundle_digest,
+      expectedContractualVersion: bundleRows[0].contractual_version,
+      market: syntheticMarketA, offerId, sourceContext: 'checkout_gate',
+    })).digest('hex')
+    const { rows: acceptRows } = await policyDb.execute<{ status: string }>(sql`
+      select status from policy_access.append_acceptance(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${person.identity.subject},
+        ${bundleRows[0].contractual_version}, ${bundleRows[0].bundle_digest},
+        ${syntheticMarketA}, ${offerId}, 'checkout_gate',
+        ${randomUUID()}::uuid, ${acceptanceDigest})
+    `)
+    assert.equal(acceptRows[0].status, 'recorded')
+  }
+
+  await attest()
+  await accept()
 
   // Readiness: the sixth-pool store asserts the six entry-point grants and the private
   // reader denials before serving anything.
@@ -372,8 +322,8 @@ test('commerce store entry points serve admission, activation and pass reads wit
     join public.active_config_publications a on a.environment = 'test' and a.publication_id = p.id
     order by cp.sku
   `)).rows
-  const buyerCheckoutCount = async () => (await admin.db.execute<{ count: number }>(sql`
-    select count(*)::int as count from public.checkouts where account_id = ${buyer.account.id}::uuid
+  const buyerCheckoutCount = async (person = buyer) => (await admin.db.execute<{ count: number }>(sql`
+    select count(*)::int as count from public.checkouts where account_id = ${person.account.id}::uuid
   `)).rows[0].count
 
   // 1. Offer resolution (early path): available with pinned terms, then the typed denials.
@@ -489,8 +439,122 @@ test('commerce store entry points serve admission, activation and pass reads wit
     }, () => false),
     (error: unknown) => error instanceof CommerceError && error.status === 'commerce_unavailable',
   )
+  await t.test('abort, deadline and PostgreSQL errors take precedence over a protected domain error', async () => {
+    const controller = new AbortController()
+    const abort = { deadline: Date.now() + 8_000, signal: controller.signal }
+    await assert.rejects(transactCommerce(admin.db, abort, async (tx) => {
+      await tx.execute(sql`insert into ${sql.identifier(probeTable)} values (${buyer.account.id}, 'abort')`)
+      controller.abort()
+      throw new ProtectedDomainError('conflict', 'concurrent_abort')
+    }), hasStatus('commerce_unavailable'), 'abort overrides ProtectedDomainError')
+
+    const deadline = { deadline: Date.now() + 8_000, signal: new AbortController().signal }
+    await assert.rejects(transactCommerce(admin.db, deadline, async (tx) => {
+      await tx.execute(sql`insert into ${sql.identifier(probeTable)} values (${buyer.account.id}, 'deadline')`)
+      deadline.deadline = Date.now() + 25
+      await delay(40)
+      throw new ProtectedDomainError('conflict', 'concurrent_deadline')
+    }), hasStatus('commerce_unavailable'), 'elapsed deadline overrides ProtectedDomainError without an abort')
+
+    await assert.rejects(transactCommerce(admin.db, context(), async (tx) => {
+      await tx.execute(sql`insert into ${sql.identifier(probeTable)} values (${buyer.account.id}, 'database')`)
+      const failure = await tx.execute(sql`select 1 / 0`).then(
+        () => assert.fail('expected PostgreSQL division-by-zero'), (error: unknown) => error,
+      )
+      const domain = new ProtectedDomainError('conflict', 'concurrent_database_error')
+      throw Object.assign(domain, { cause: failure })
+    }, () => true), hasStatus('commerce_unavailable'), 'real PostgreSQL failure overrides ProtectedDomainError and custom predicate')
+    assert.deepEqual((await admin.db.execute(sql`select * from ${sql.identifier(probeTable)}`)).rows, [])
+  })
   await admin.db.execute(sql`drop table ${sql.identifier(probeTable)}`)
   assert.equal(await buyerCheckoutCount(), 0)
+
+  const quoteRequest = { market: syntheticMarketA, sku: 'pass.synthetic', currency: 'CAD' }
+  const checkout = () => ({
+    market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: priceSynthetic.id,
+    requestId: randomUUID(), merchantAccountId: merchant.id, quotedAmountMinor: 1000, quotedCurrency: 'CAD',
+    quotedExpiresAt: new Date(Date.now() + 60_000),
+  })
+  const admit = (person = buyer, request = checkout()) => store.admitCheckout(actor(person), context(), request)
+  const resolve = (person = buyer) => store.resolveCatalogPrice(actor(person), context(), quoteRequest)
+
+  await t.test('Gate 1 denials occur through the store before any checkout write', async () => {
+    await assert.rejects(admit(other), hasStatus('eligibility_required'))
+    await attest(other)
+    await assert.rejects(admit(other), hasStatus('acceptance_required'))
+    await accept(other)
+    await assert.rejects(admit(other, { ...checkout(), market: 'ZZ' }), hasStatus('market_unavailable'))
+    await assert.rejects(admit(other, { ...checkout(), offerId: 'pass.pro' }), hasStatus('scope_mismatch'))
+
+    assert.equal(await buyerCheckoutCount(other), 0)
+    assert.equal(await buyerCheckoutCount(fresh), 0)
+  })
+
+  await t.test('step (9) rolls back an attempted checkout without returning a receipt', async () => {
+    // As in the #206 final-probe fixture, change only the probe that can see the inserted row.
+    await admin.db.execute(sql`
+      create sequence public.fixture_checkout_attempts;
+      alter function commerce_access.active_offer_matches(public.governance_environment, uuid)
+        rename to fixture_original_offer_matches;
+      create function commerce_access.active_offer_matches(
+        bound_environment public.governance_environment, bound_price_id uuid
+      ) returns boolean language plpgsql security definer set search_path = pg_catalog, pg_temp as $probe$
+      begin
+        if exists (select from public.checkouts where catalog_price_id = bound_price_id) then
+          perform nextval('public.fixture_checkout_attempts');
+          return false;
+        end if;
+        return commerce_access.fixture_original_offer_matches(bound_environment, bound_price_id);
+      end
+      $probe$;
+      revoke all on function commerce_access.active_offer_matches(public.governance_environment, uuid) from public;
+    `)
+    try {
+      assert.equal(await buyerCheckoutCount(), 0)
+      await assert.rejects(admit(), hasStatus('commerce_unavailable'), 'final offer probe must reject admission after INSERT')
+      const { rows } = await admin.db.execute<{ is_called: boolean; last_value: string }>(
+        sql`select is_called, last_value from public.fixture_checkout_attempts`)
+      assert.deepEqual(rows, [{ is_called: true, last_value: '1' }], 'one final probe saw the uncommitted checkout')
+      assert.equal(await buyerCheckoutCount(), 0, 'step (9) rejection leaves no durable checkout')
+    } finally {
+      await admin.db.execute(sql`
+        drop function commerce_access.active_offer_matches(public.governance_environment, uuid);
+        alter function commerce_access.fixture_original_offer_matches(public.governance_environment, uuid)
+          rename to active_offer_matches;
+        drop sequence public.fixture_checkout_attempts;
+      `)
+    }
+  })
+
+  await t.test('a deferred commit failure cannot release the successful SQL receipt', async () => {
+    await admin.db.execute(sql`
+      create sequence public.fixture_commit_attempts;
+      create function public.fixture_deny_checkout_commit() returns trigger
+      language plpgsql security definer set search_path = pg_catalog, pg_temp as $probe$
+      begin
+        perform nextval('public.fixture_commit_attempts');
+        raise exception 'Fixture rejected checkout commit';
+      end
+      $probe$;
+      revoke all on function public.fixture_deny_checkout_commit() from public;
+      create constraint trigger fixture_deny_checkout_commit
+        after insert on public.checkouts deferrable initially deferred
+        for each row execute function public.fixture_deny_checkout_commit();
+    `)
+    try {
+      await assert.rejects(admit(), hasStatus('commerce_unavailable'), 'receipt must wait for commit')
+      const { rows } = await admin.db.execute<{ is_called: boolean }>(
+        sql`select is_called from public.fixture_commit_attempts`)
+      assert.deepEqual(rows, [{ is_called: true }], 'admission reached COMMIT with an inserted checkout')
+      assert.equal(await buyerCheckoutCount(), 0)
+    } finally {
+      await admin.db.execute(sql`
+        drop trigger fixture_deny_checkout_commit on public.checkouts;
+        drop function public.fixture_deny_checkout_commit();
+        drop sequence public.fixture_commit_attempts;
+      `)
+    }
+  })
 
   // The successful admission: the store runs admit_checkout as the final SQL operation
   // before commit; the receipt is commit-buffered. Every typed denial leaves zero rows.
@@ -534,31 +598,22 @@ test('commerce store entry points serve admission, activation and pass reads wit
   )
   assert.equal(await buyerCheckoutCount(), 1)
 
-  // 3. Activation (F2 isolation, §1.4.8): the admitted checkout settles on its pinned
-  // terms; activation runs under the account lock and writes the grant + ledger row.
-  const checkoutId = (await admin.db.execute<{ id: string }>(sql`
-    select id::text as id from public.checkouts where account_id = ${buyer.account.id}::uuid and state = 'pending'
-  `)).rows[0].id
+  await assert.rejects(resolve(), hasStatus('pending_checkout'), 'pending checkout blocks price resolution')
+
+  const checkoutId = admitted.checkoutId
   const paymentId = await admin.db.transaction(async (tx) => {
-    await tx.execute(sql`select id from public.accounts where id = ${buyer.account.id}::uuid for update`)
-    const { rows: paymentRows } = await tx.execute<{ id: string }>(sql`
+    await tx.execute(sql`select id from public.accounts where id = ${buyer.account.id} for update`)
+    const { rows } = await tx.execute<{ id: string }>(sql`
       insert into public.payments (checkout_id, account_id, merchant_account_id, provider_transaction_ref, currency,
         subtotal_minor, tax_minor, total_minor, refund_minor, status, provider_updated_at, settled_at)
-      values (${checkoutId}::uuid, ${buyer.account.id}::uuid, ${merchant.id}::uuid, ${`txn-c13s-${suffix}`}, 'CAD',
-        ${Number(priceSynthetic.amount_minor)}, 0, ${Number(priceSynthetic.amount_minor)}, 0, 'fixture-verified', now(), now())
-      returning id::text
+      values (${checkoutId}, ${buyer.account.id}, ${merchant.id}, ${`txn-c13s-${suffix}`}, 'CAD',
+        1000, 0, 1000, 0, 'fixture-verified', now(), now())
+      returning id
     `)
-    return paymentRows[0].id
+    return rows[0].id
   })
-  // The migrated SQL denies activation without settlement authority: zero grants, zero ledger.
-  await assert.rejects(
-    () => store.activatePass(actor(), context(), { paymentId }),
-    (error: unknown) => error instanceof CommerceError && error.status === 'authority_unavailable',
-  )
-  const { rows: noGrants } = await admin.db.execute<{ count: number }>(sql`
-    select count(*)::int as count from public.access_grants
-  `)
-  assert.equal(noGrants[0].count, 0)
+  await assert.rejects(store.activatePass(actor(), context(), { paymentId }), hasStatus('authority_unavailable'))
+  assert.deepEqual((await admin.db.execute(sql`select id from public.access_grants`)).rows, [])
 
   // An invalid payment UUID rejects invalid_request before any SQL runs.
   await assert.rejects(
@@ -647,4 +702,291 @@ test('commerce store entry points serve admission, activation and pass reads wit
     (error: unknown) => error instanceof CommerceError && error.status === 'commerce_unavailable',
   )
   assert.equal(await buyerCheckoutCount(), 1)
+
+  let effective: Extract<Awaited<ReturnType<typeof store.effectivePass>>, { status: 'effective' }>
+  let winningPayment: string
+  await t.test('witnessed payments compete under the exclusive account lock', async () => {
+    await installCommerceSettlementFixture(admin.db, [buyer.account, other.account])
+    await recordCommerceSettlementWitness(admin.db, paymentId, `txn-c13s-${suffix}`)
+
+    // Dispatch the first checkout before admitting the second. Each payment has its own pins.
+    await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${checkoutId}`)
+    const second = await admit()
+    assert.notEqual(second.checkoutId, checkoutId)
+    const competingPayment = await commitCommerceWitnessPayment(
+      admin.db, merchant.id, second.checkoutId, buyer.account, 1000, `txn-competing-${suffix}`,
+    )
+
+    const activate = (id: string) => store.activatePass(actor(), context(), { paymentId: id })
+    const attempt = (id: string) => activate(id).then(
+      receipt => ({ id, receipt, error: undefined }),
+      (error: unknown) => ({ id, receipt: undefined, error }),
+    )
+    let attempts: ReturnType<typeof attempt>[] = []
+    try {
+      await admin.db.transaction(async (tx) => {
+        // SHARE permits readers. Waiting on it proves activation requests an exclusive row lock.
+        await tx.execute(sql`select id from public.accounts where id = ${buyer.account.id} for share`)
+        const { rows: [{ pid }] } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
+        attempts = [attempt(paymentId), attempt(competingPayment)]
+        let blocked = 0
+        const deadline = Date.now() + 4_000
+        do {
+          const { rows } = await admin.db.execute<{ count: number }>(sql`
+            with recursive waiters(waiter, blocker) as (
+              select a.pid, unnest(pg_blocking_pids(a.pid)) from pg_stat_activity a
+              where a.usename = ${logins.commerce} and a.query like '%commerce_access.activate_pass%'
+              union
+              select w.waiter, unnest(pg_blocking_pids(w.blocker)) from waiters w
+            )
+            select count(distinct waiter)::int as count from waiters where blocker = ${pid}
+          `)
+          blocked = rows[0].count
+          if (blocked === 2) break
+          await delay(10)
+        } while (Date.now() < deadline)
+        assert.equal(blocked, 2, 'both store activations must wait for the exclusive account lock')
+        // No payment lock may precede #2. NOWAIT makes an inversion immediately visible.
+        const { rows } = await tx.execute(sql`
+          select id from public.payments where id in (${paymentId}, ${competingPayment}) order by id for update nowait
+        `)
+        assert.equal(rows.length, 2)
+        assert.deepEqual((await tx.execute(sql`select id from public.access_grants`)).rows, [])
+      })
+    } finally {
+      await Promise.all(attempts)
+    }
+    const results = await Promise.all(attempts)
+    const winners = results.filter(({ receipt }) => receipt?.status === 'granted')
+    assert.equal(winners.length, 1, 'two witnessed store activations produce exactly one grant receipt')
+    const [{ id, receipt }] = winners
+    assert.ok(receipt)
+    winningPayment = id
+    const loser = results.find(result => result.id !== id)!
+    assert.equal(loser.receipt, undefined)
+    assert.ok(hasStatus('active_pass')(loser.error), 'the competing payment must fail as active_pass')
+
+    const pass = await store.effectivePass(actor(), context())
+    assert.equal(pass.status, 'effective')
+    effective = pass
+    assert.deepEqual(effective, {
+      status: 'effective', accountId: buyer.account.id, grantId: receipt.grantId,
+      startsAt: receipt.startsAt, endsAt: receipt.endsAt, purchasedTerms: quote.purchasedTerms,
+    }, 'effective pass returns the purchased terms pinned before publication')
+    assert.equal(Date.parse(receipt.endsAt) - Date.parse(receipt.startsAt), 720 * 3_600_000)
+    assert.deepEqual(await activate(id), receipt, 'exact payment replay returns the original receipt and window')
+    await admin.db.execute(sql`update commerce_fixture.settlement_witnesses
+      set valid_until = clock_timestamp() where payment_id = ${id}`)
+    await assert.rejects(activate(id), hasStatus('authority_unavailable'), 'replay rechecks live settlement evidence')
+    const { rows: ledger } = await admin.db.execute(sql`
+      select grant_id, payment_id, event_type from public.access_grant_events where account_id = ${buyer.account.id}
+    `)
+    assert.deepEqual(ledger, [{ grant_id: receipt.grantId, payment_id: id, event_type: 'granted' }])
+    await accept()
+    await assert.rejects(resolve(), hasStatus('active_pass'), 'effective pass blocks price resolution')
+    await assert.rejects(admit(), hasStatus('active_pass'), 'effective pass blocks admission after current acceptance')
+    assert.equal(await buyerCheckoutCount(), 2)
+  })
+
+  await t.test('F2 blocks newly invalid offers and settles a pending checkout on its frozen terms', async () => {
+    const pending = await admit(other)
+    await attest(fresh)
+    await accept(fresh)
+    const pinned = (await admin.db.execute(sql`
+      select catalog_price_id, route_version_id, merchant_account_id, quoted_amount_minor, accepted_bundle_digest
+      from public.checkouts where id = ${pending.checkoutId}
+    `)).rows
+    const legalChange = {
+      qualification: `legal-c13s-invalidation.${suffix}`, refundVersion: 'synthetic-refund.2',
+      refundText: 'SYNTHETIC TEST PASS RULES TWO', contractualKind: 'material' as const,
+      acceptanceScope: { marketScope: { kind: 'all-qualified' as const },
+        offerScope: { kind: 'explicit' as const, offerIds: ['pass.synthetic'] } },
+    }
+    const newEvidence = legalQualificationFixture('test', legalPolicyFixture('test', legalChange), { source: 'local-publication' })
+    await admin.db.execute(sql`insert into public.identity_qualifications (environment, deployment_id, id, evidence)
+      values ('test', ${deploymentId}, ${legalChange.qualification}, ${JSON.stringify(newEvidence)}::jsonb)`)
+    const { rows: [publication] } = await admin.db.execute<{ id: string; version: number }>(sql`
+      select p.id, p.version from public.config_publications p join public.active_config_publications a
+        on p.environment = a.environment and p.id = a.publication_id where a.environment = 'test'
+    `)
+    await governance.publishSettings(govActor(), {
+      requestId: randomUUID(),
+      proposal: { schemaVersion: 1, reason: 'Invalidate frozen pass offers with qualified legal policy',
+        expectedActivePublication: { kind: 'published', publication },
+        changes: [{ section: 'legal', values: legalDraftFixture(legalChange) }] },
+    })
+    await assert.rejects(admit(fresh), hasStatus('stale_policy'), 'material publication requires new acceptance')
+    await assert.rejects(admit(fresh, { ...checkout(), offerId: 'pass.pro' }), hasStatus('scope_unavailable'))
+    await accept(fresh)
+    await assert.rejects(resolve(fresh), hasStatus('offer_unavailable'), 'current invalid offers block resolution after fresh acceptance')
+    await assert.rejects(admit(fresh), hasStatus('offer_unavailable'), 'current invalid offers block admission after fresh acceptance')
+    assert.equal(await buyerCheckoutCount(fresh), 0)
+
+    const settlement = await commitCommerceWitnessPayment(
+      admin.db, merchant.id, pending.checkoutId, other.account, 1000, `txn-pinned-${suffix}`,
+    )
+    const receipt = await store.activatePass(actor(other), context(), { paymentId: settlement })
+    assert.equal(receipt.status, 'granted', 'offer invalidation cannot block a witnessed pinned settlement')
+    const view = await store.effectivePass(actor(other), context())
+    assert.deepEqual(view, {
+      status: 'effective', accountId: other.account.id, grantId: receipt.grantId,
+      startsAt: receipt.startsAt, endsAt: receipt.endsAt, purchasedTerms: quote.purchasedTerms,
+    })
+    assert.deepEqual((await admin.db.execute(sql`
+      select catalog_price_id, route_version_id, merchant_account_id, quoted_amount_minor, accepted_bundle_digest
+      from public.checkouts where id = ${pending.checkoutId}
+    `)).rows, pinned)
+  })
+  await t.test('§1.4.9 isolates verified identity, account and deployment through the store', async () => {
+    const view = () => store.effectivePass(actor(), context())
+    const denied = hasStatus('access_denied')
+    assert.deepEqual(await view(), effective, 'consumed deployment serves the effective pass')
+    await assert.rejects(store.effectivePass({ ...actor(), identity: {
+      ...buyer.identity, subject: `user_unresolved_${suffix}`,
+    } }, context()), denied)
+    await assert.rejects(store.effectivePass({ ...actor(), accountId: other.account.id }, context()), denied)
+    await assert.rejects(store.effectivePass({ ...actor(), identity: {
+      ...buyer.identity, issuer: 'https://foreign.example',
+    } }, context()), denied)
+    await assert.rejects(store.effectivePass({ ...actor(), accountId: 'not-a-uuid' }, context()), denied)
+    await assert.rejects(store.resolveCatalogPrice({ ...actor(), accountId: 'not-a-uuid' }, context(), quoteRequest), denied)
+
+    const unconsumed = deploymentId + '-unconsumed'
+    await admin.db.execute(sql`insert into public.config_bootstrap_approvals
+      (environment, deployment_id, request_id, reference, approver_id, executor, expires_at, plan)
+      values ('test', ${unconsumed}, ${randomUUID()}, ${unconsumed}, ${ownerAccount.id}, 'fixture',
+        clock_timestamp() + interval '10 minutes', '{}'::jsonb)`)
+    const unconsumedStore = createCommerceStore(commerceDb, { ...storeBinding, deploymentId: unconsumed }, credentials)
+    await assert.rejects(unconsumedStore.effectivePass(actor(), context()), denied, 'unconsumed approval must deny')
+
+    await admin.db.execute(sql`update public.config_bootstrap_approvals set revoked_at = clock_timestamp()
+      where environment = 'test' and deployment_id = ${deploymentId}`)
+    try {
+      await assert.rejects(view(), denied, 'explicitly revoked deployment must deny')
+    } finally {
+      await admin.db.execute(sql`update public.config_bootstrap_approvals set revoked_at = null
+        where environment = 'test' and deployment_id = ${deploymentId}`)
+    }
+
+    const updateIdentity = (revoked: boolean) => admin.db.execute(sql`update public.auth_identities
+      set revoked_at = case when ${revoked} then clock_timestamp() else null end
+      where issuer = ${buyer.identity.issuer} and subject = ${buyer.identity.subject}`)
+    await updateIdentity(true)
+    try {
+      assert.deepEqual((await admin.db.execute(sql`select state from public.accounts where id = ${buyer.account.id}`)).rows,
+        [{ state: 'active' }])
+      await assert.rejects(view(), denied, 'revoked identity on an active account must deny')
+    } finally {
+      await updateIdentity(false)
+    }
+
+    const developmentId = `srv-c13s-dev.${suffix}`
+    const devLogin = `c13s_dev_bootstrap_${suffix}`
+    await createLogin(devLogin, 'resume_governance_bootstrap')
+    const devBootstrap = connectDatabase({ ...settings, connectionUrl: roleUrl(devLogin) })
+    closers.push(devBootstrap.close)
+    const { binding: devBinding } = await bootstrapCommerceDevelopment(admin.db, devBootstrap.db, devLogin, {
+      deploymentId: developmentId, ownerId: ownerAccount.id, suffix, credentialJson, context: context(),
+    })
+    const developmentStore = createCommerceStore(commerceDb, devBinding, devBinding.commerceCredentials)
+    // The claims resolve and the deployment is genuinely consumed in development.
+    // The covering buyer grant belongs to test, while the grant-free founder resolves normally.
+    assert.equal(devBinding.issuer, buyer.identity.issuer)
+    assert.deepEqual(await developmentStore.effectivePass({ ...context(), accountId: ownerAccount.id,
+      identity: ownerIdentity }, context()), { status: 'no_effective_pass' })
+    await assert.rejects(developmentStore.effectivePass(actor(), context()), denied,
+      'authorized development deployment must deny the test-environment pass')
+    const crossDeployment = createCommerceStore(commerceDb, { ...storeBinding, deploymentId: developmentId }, credentials)
+    await assert.rejects(crossDeployment.effectivePass(actor(), context()), denied, 'deployment must belong to bound environment')
+
+    const result = await governance.transfer(govActor(), {
+      requestId: randomUUID(), expectedDesignation: 1, expectedPolicy: governancePolicy.version,
+      accountId: other.account.id, reason: 'Verify authorized owner transfer preserves consumed deployment',
+    })
+    assert.equal('targetId' in result && result.targetId, other.account.id)
+    assert.deepEqual((await admin.db.execute(sql`select account_id, version from public.release_owner_designations
+      where environment = 'test'`)).rows, [{ account_id: other.account.id, version: 2 }])
+    assert.deepEqual(await view(), effective, 'authorized owner transfer preserves deployment continuity')
+  })
+
+  await t.test('malformed PostgreSQL pass results fail closed before releasing fields', async () => {
+    const signature = 'commerce_access.effective_pass(public.governance_environment, text, text, text, uuid)'
+    const { rows: [{ definition }] } = await admin.db.execute<{ definition: string }>(sql`
+      select pg_get_functiondef(${signature}::regprocedure) as definition
+    `)
+    const header = definition.slice(0, definition.indexOf('AS $function$'))
+    assert.ok(header.startsWith('CREATE OR REPLACE FUNCTION') && header.includes('SECURITY DEFINER'))
+    const empty = 'null::uuid, null::uuid, null::timestamptz, null::timestamptz, null::jsonb'
+    const cases = [
+      ['denial with pass fields', sql`select 'access_denied'::text, requested_account_id,
+        null::uuid, null::timestamptz, null::timestamptz, null::jsonb`],
+      ['empty view carrying pass fields', sql`select 'no_effective_pass'::text, requested_account_id,
+        null::uuid, null::timestamptz, null::timestamptz, null::jsonb`],
+      ['effective result for another account', sql`select 'effective'::text, gen_random_uuid(),
+        gen_random_uuid(), now(), now() + interval '720 hours', '{}'::jsonb`],
+      ['unknown outcome', sql`select 'constructor'::text, ${sql.raw(empty)}`],
+      ['no outcome row', sql`select 'no_effective_pass'::text, ${sql.raw(empty)} where false`],
+      ['multiple outcome rows', sql`select 'no_effective_pass'::text, ${sql.raw(empty)} from generate_series(1, 2)`],
+    ] as const
+    try {
+      for (const [name, body] of cases) {
+        // SQL function definitions cannot bind protocol parameters. These fragments are
+        // constants from this test. The function remains owner-controlled with its original grants.
+        await admin.db.execute(sql`${sql.raw(header.replace('LANGUAGE plpgsql', 'LANGUAGE sql'))}
+          as $fixture$ ${body} $fixture$`)
+        await assert.rejects(store.effectivePass(actor(), context()), hasStatus('commerce_unavailable'), name)
+      }
+    } finally {
+      await admin.db.execute(sql.raw(definition))
+    }
+    assert.deepEqual(await store.effectivePass(actor(), context()), effective)
+  })
+
+  await t.test('existing-grant revoke and restore remain fail-closed', async () => {
+    const verifiedEventId = randomUUID()
+    const targetGrantId = effective.grantId
+    const revoke = { paymentId: winningPayment, targetGrantId, verifiedEventId, caseRef: `case-${suffix}` }
+    const events = () => admin.db.execute(sql`select id, event_type from public.access_grant_events
+      where grant_id = ${targetGrantId} order by occurred_at, id`).then(({ rows }) => rows)
+    const granted = await events()
+    await assert.rejects(store.revokePass(actor(), context(), revoke), hasStatus('authority_unavailable'))
+    assert.deepEqual(await events(), granted)
+    assert.deepEqual(await store.effectivePass(actor(), context()), effective)
+
+    // #206 evidence-first structural fixture as owner. The commerce login still cannot revoke or restore.
+    await admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select id from public.accounts where id = ${buyer.account.id} for update`)
+      await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${targetGrantId}, true)`)
+      await tx.execute(sql`insert into public.access_grant_events
+        (id, grant_id, account_id, payment_id, event_type, authority, case_ref, event_ref, reason, evidence_digest)
+        values (${verifiedEventId}, ${targetGrantId}, ${buyer.account.id}, ${winningPayment},
+          'revoked', 'dispute', ${revoke.caseRef}, ${`fixture-${verifiedEventId}`}, 'Test-only revocation evidence',
+          decode(repeat('ab', 32), 'hex'))`)
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'update:' + targetGrantId}, true)`)
+      await tx.execute(sql`update public.access_grants set state = 'revoked', revoked_at = clock_timestamp(),
+        revoke_reason = 'fixture' where id = ${targetGrantId}`)
+    })
+    const revoked = await events()
+    assert.deepEqual(revoked.map(({ event_type }) => event_type), ['granted', 'revoked'])
+    await assert.rejects(store.restorePass(actor(), context(), {
+      grantId: targetGrantId, paymentId: winningPayment, revokedEventId: verifiedEventId, resolutionEventId: randomUUID(),
+    }), hasStatus('authority_unavailable'))
+    assert.deepEqual(await events(), revoked)
+    assert.deepEqual(await store.effectivePass(actor(), context()), { status: 'no_effective_pass' })
+  })
+
+  await t.test('revoked Gate 1 evidence denies as policy_unavailable or commerce_unavailable', async () => {
+    // Run last: the historical ledger deliberately disallows restoring revoked qualification rows.
+    const revokeQualification = (predicate: ReturnType<typeof sql>) => admin.db.execute(sql`
+      update public.identity_qualifications set evidence = jsonb_set(evidence, '{status}', '"revoked"'::jsonb)
+      where environment = 'test' and deployment_id = ${deploymentId} and ${predicate}
+    `)
+    await revokeQualification(sql`evidence->>'kind' = 'legal-policy-acceptance'`)
+    await assert.rejects(admit(fresh), hasStatus('policy_unavailable'))
+
+    await revokeQualification(sql`evidence->>'kind' = 'market-adult-eligibility'`)
+    await assert.rejects(store.admitCheckout({ ...context(), accountId: ownerAccount.id, identity: ownerIdentity },
+      context(), checkout()), hasStatus('commerce_unavailable'), 'Gate 1 unavailable maps to commerce_unavailable')
+    assert.equal(await buyerCheckoutCount(fresh), 0)
+  })
 })
