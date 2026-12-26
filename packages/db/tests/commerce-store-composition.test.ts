@@ -98,22 +98,20 @@ test('commerce store composition serves the sixth pool with readiness parity and
     OUTBOX_POLL_INTERVAL_MS: '100',
   }
 
-  // 1. Startup validation parity: the commerce pool participates in the shared-role and
-  // missing-governance negative wiring checks without credential leak.
-  await assert.rejects(
-    () => createConfiguredApiServer({
-      ...baseBindings,
-      GOVERNANCE_DATABASE_URL: roleUrl(logins.identity),
-    }, { listen: false, skipProviderBindingCheck: true }),
-    (err: unknown) => err instanceof Error && err.name === 'DeploymentConfigError' && !err.message.includes('fixture-runtime'),
-  )
-  await assert.rejects(
-    () => createConfiguredApiServer({
-      ...baseBindings,
-      COMMERCE_DATABASE_URL: roleUrl(logins.identity),
-    }, { listen: false, skipProviderBindingCheck: true }),
-    (err: unknown) => err instanceof Error && err.name === 'DeploymentConfigError' && !err.message.includes('fixture-runtime'),
-  )
+  // Track any unexpectedly successful startup so a failing assertion cannot leak its pools.
+  async function bootForDenial(bindings: Parameters<typeof createConfiguredApiServer>[0]) {
+    const unexpected = await createConfiguredApiServer(bindings, { listen: false, skipProviderBindingCheck: true })
+    extraClosers.push(unexpected.close)
+  }
+  const redactedConfigError = (err: unknown) =>
+    err instanceof Error && err.name === 'DeploymentConfigError' && !err.message.includes('fixture-runtime')
+  for (const bindings of [
+    { ...baseBindings, GOVERNANCE_DATABASE_URL: roleUrl(logins.identity) },
+    { ...baseBindings, COMMERCE_DATABASE_URL: roleUrl(logins.identity) },
+    { ...baseBindings, GOVERNANCE_DATABASE_URL: undefined },
+  ]) {
+    await assert.rejects(bootForDenial(bindings), redactedConfigError)
+  }
 
   // 2. Boot the real listening standalone server with six isolated PG pools. The account-
   // scoped commerce surface (offer resolution, pass reads) stays INTERNAL to the store on
@@ -394,6 +392,26 @@ test('commerce store composition serves the sixth pool with readiness parity and
     await setup.db.execute(sql`grant execute on function commerce_access.effective_pass(public.governance_environment, text, text, text, uuid) to resume_commerce_runtime`)
   }
   assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 200)
+
+  const privateReaders = [
+    'is_authorized_deployment(public.governance_environment, text)',
+    'activation_settlement(public.governance_environment, uuid)',
+    'activation_controls_allow(public.governance_environment, uuid)',
+  ]
+  for (const reader of privateReaders) {
+    const qualifiedReader = sql.raw(`commerce_access.${reader}`)
+    await setup.db.execute(sql`grant execute on function ${qualifiedReader} to resume_commerce_runtime`)
+    try {
+      assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 503, `commerce cannot execute ${reader}`)
+      if (reader === privateReaders[0]) {
+        await assert.rejects(bootForDenial(baseBindings), {
+          message: 'API startup failed while initializing the database or identity service',
+        })
+      }
+    } finally {
+      await setup.db.execute(sql`revoke execute on function ${qualifiedReader} from resume_commerce_runtime`)
+    }
+  }
 
   for (const role of ['resume_governance_publish', 'resume_governance_authority'] as const) {
     await cluster.db.execute(sql`grant ${sql.identifier(role)} to ${sql.identifier(logins.commerce)}`)

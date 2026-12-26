@@ -97,9 +97,13 @@ try {
     try {
       writeFileSync(file, mutated)
       const result = test()
-      const assertion = result.output.split('\n').some(line => line.trim() === `error: '${control.assertion}'`)
+      const assertion = result.output.split('  ---\n').some(block => {
+        const lines = block.split('\n').map(line => line.trim())
+        return lines.includes("code: 'ERR_ASSERTION'") &&
+          ['', 'Missing expected rejection: '].some(prefix => lines.includes(`error: '${prefix}${control.assertion}'`))
+      })
       assert.equal(result.status, 1, `${control.name} must fail an assertion\n${result.output}`)
-      assert.ok(assertion && result.output.includes("code: 'ERR_ASSERTION'"),
+      assert.ok(assertion,
         `${control.name} did not reach the intended assertion\n${result.output}`)
       console.log(`${control.name}: ${control.assertion}`)
     } finally {

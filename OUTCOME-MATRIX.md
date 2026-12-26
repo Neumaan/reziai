@@ -1,11 +1,8 @@
 # Outcome matrix — six SQL entry points (authoritative: migration 0012 + 0009 Gate 1)
 
-Derived line-by-line from `packages/db/migrations/0012_catalog_prices_access_grants.sql` (and
-`0009_policy_admission_identity_remediation.sql` for Gate 1 outcomes surfacing through
-`admit_checkout`), cross-referenced with `packages/db/src/policy.ts:413-425` (admissionErrorMap
-precedent: `setup_required`→`access_denied`, `unavailable`→`unavailable`).
+The SQL entry points in [migration 0012](packages/db/migrations/0012_catalog_prices_access_grants.sql) consume the Gate 1 verifier contract from [migration 0009](packages/db/migrations/0009_policy_admission_identity_remediation.sql). Every lifecycle call requires exactly one result row. Unexpected cardinality, unknown outcomes or denial payloads reject as `commerce_unavailable`. The store buffers successful write receipts until its transaction commits.
 
-## 1. resolve_catalog_price (0012:775-898)
+## 1. resolve_catalog_price (0012:775)
 | SQL outcome | Domain mapping (store) |
 | --- | --- |
 | invalid_request | invalid_request |
@@ -17,7 +14,7 @@ precedent: `setup_required`→`access_denied`, `unavailable`→`unavailable`).
 | (no row) | commerce_unavailable |
 | unknown text | commerce_unavailable (fail-closed) |
 
-## 2. admit_checkout (0012:916-1250) — Gate 1 outcomes surface verbatim (0012:1058-1064: `coalesce(gate_one.outcome,'unavailable')`)
+## 2. admit_checkout (0012:916)
 | SQL outcome | Domain mapping (store) |
 | --- | --- |
 | invalid_request | invalid_request |
@@ -38,7 +35,7 @@ precedent: `setup_required`→`access_denied`, `unavailable`→`unavailable`).
 | (no row) | commerce_unavailable |
 | unknown text | commerce_unavailable (fail-closed) |
 
-## 3. activate_pass (0012:1340-1512)
+## 3. activate_pass (0012:1334)
 | SQL outcome | Domain mapping (store) |
 | --- | --- |
 | invalid_request | invalid_request |
@@ -46,12 +43,12 @@ precedent: `setup_required`→`access_denied`, `unavailable`→`unavailable`).
 | conflict | conflict |
 | access_denied | access_denied |
 | authority_unavailable | authority_unavailable |
-| active_pass | **active_pass** (0012:1458 — must be in activationStatuses) |
+| active_pass | active_pass |
 | granted | PassActivationReceipt (fail-closed: missing grant/account/starts/ends → commerce_unavailable; account mismatch → access_denied) |
 | (no row) | commerce_unavailable |
 | unknown text | commerce_unavailable (fail-closed) |
 
-## 4. revoke_pass (0012:1516-1597)
+## 4. revoke_pass (0012:1519)
 | SQL outcome | Domain mapping (store) |
 | --- | --- |
 | invalid_request | invalid_request |
@@ -62,34 +59,22 @@ precedent: `setup_required`→`access_denied`, `unavailable`→`unavailable`).
 | (no row) | commerce_unavailable |
 | unknown text | commerce_unavailable (fail-closed) |
 
-## 5. restore_pass (0012:1604-1726)
+## 5. restore_pass (0012:1610)
 Same as revoke_pass (invalid_request, access_denied, not_found, conflict, authority_unavailable;
 unknown → commerce_unavailable; no row → commerce_unavailable).
 
-## 6. effective_pass (0012:1210-1276)
+## 6. effective_pass (0012:1206)
 | SQL outcome | Domain mapping (store) |
 | --- | --- |
 | access_denied | access_denied (403 parity, zero pass fields) |
-| no_effective_pass | no_effective_pass |
-| effective | PassStatusView (fail-closed: missing account/grant/starts/ends → commerce_unavailable) |
+| no_effective_pass | no_effective_pass with zero pass fields |
+| effective | PassStatusView for the requested account, with a valid grant UUID, ordered timestamps and an object containing the purchased terms |
 | (no row) | commerce_unavailable |
 | unknown text | commerce_unavailable (fail-closed) |
 
-## Input validation (pre-SQL, before PostgreSQL casts)
-- All UUID-typed request fields (catalogPriceId, requestId, merchantAccountId, paymentId,
-  targetGrantId, verifiedEventId, grantId, revokedEventId, resolutionEventId): `z.uuid()`-style
-  pre-validation → malformed caller input rejects `invalid_request`, never a 22P02 cast failure
-  (infrastructure). `actor.accountId` is server-established (identity seam) but validated the same way.
-- quotedAmountMinor: canonical decimal string/number — `Number.isSafeInteger` + `> 0` (no
-  truncation/rounding of bigint; values outside safe-integer range reject `invalid_request`).
-- Market/SKU/currency/caseRef pattern validation stays as-is.
+## Boundary behavior
 
-## API-contract alignment
-`commercePassError` / admission-related error unions keep the authoritative vocabulary:
-`invalid_request, access_denied, stale_policy, offer_unavailable, active_pass, pending_checkout,
-conflict, authority_unavailable, not_found, commerce_unavailable`. The offer-error contract loses
-its endpoint role (routes removed with P1-1) but its vocabulary remains the resolution-path subset.
-Gate-1-only vocabulary (acceptance_required, eligibility_required, market_unavailable,
-policy_unavailable, scope_unavailable, scope_mismatch) surfaces through the store seam (CommerceError.status)
-for downstream composition; the api-contract pass-error schema gains these statuses to stay aligned
-with the domain vocabulary the store can emit (12.1.4 will map them at its own boundary).
+- Malformed request UUIDs and nonpositive or unsafe integer quote amounts reject as `invalid_request`. Commerce methods that accept an account UUID reject malformed actor accounts as `access_denied`.
+- The admission map retains the defensive Gate 1 `setup_required` translation. At the normal SQL entry point, unresolved claims already deny before the locked verifier runs.
+- Same-request checkout admission while pending returns `pending_checkout`. An exact activation replay returns the original grant and window only while its authority evidence remains valid.
+- The [API data schemas](packages/api-contract/src/commerce.ts) carry the typed outcomes. Checkpoint 12.1.4 owns the new HTTP routes and response mapping.
