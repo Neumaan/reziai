@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { foundationPresentation } from '@resume-studio/config/presentation'
 import { isAuthApiPath, routes } from '@resume-studio/config/routes'
 import { authContract } from '../src/auth-routes.ts'
+import { commerceContract, passStatus, passStatusError, publicOffersView } from '../src/commerce.ts'
 import { eligibilityContract, eligibilityError } from '../src/eligibility.ts'
 import { gatewayRouteList, gatewayRoutes, matchGatewayRoute } from '../src/gateway.ts'
 import { governanceContract, validateSettingsResult } from '../src/governance.ts'
@@ -18,6 +20,7 @@ test('R-4 gatewayRouteList covers every isAuthApiPath route uniquely with matchi
     routes.eligibility,
     routes.eligibilityAttestation,
     routes.policy,
+    routes.apiPassStatus,
     routes.policyAcceptance,
   ]
   assert.deepEqual(gatewayRouteList.map((r) => r.path), expectedPaths)
@@ -37,6 +40,14 @@ test('R-4 gatewayRouteList covers every isAuthApiPath route uniquely with matchi
   assert.equal(matchGatewayRoute('/api/unknown'), undefined)
   assert.equal(matchGatewayRoute(routes.apiPresentation), undefined)
   assert.equal(isAuthApiPath(routes.apiPresentation), false)
+  // Topic 12.1 §5 12.1.4: the pass-status read is the only commerce route on the authenticated
+  // gateway path; the public offers projection is a public endpoint outside both sets.
+  assert.equal(matchGatewayRoute(routes.apiPassStatus)?.method, 'GET')
+  assert.equal(matchGatewayRoute(routes.apiPassStatus)?.successSchema, passStatus)
+  assert.equal(matchGatewayRoute(routes.apiPublicOffers), undefined)
+  assert.equal(matchGatewayRoute(routes.apiPublicCommerce), undefined)
+  assert.equal(isAuthApiPath(routes.apiPublicOffers), false)
+  assert.equal(isAuthApiPath(routes.apiPublicCommerce), false)
 })
 
 test('R-4 API contract routes align with routes.ts and validate input/output schemas', () => {
@@ -48,6 +59,10 @@ test('R-4 API contract routes align with routes.ts and validate input/output sch
   assert.equal(eligibilityContract.attestation['~orpc'].route.path, routes.eligibilityAttestation)
   assert.equal(policyContract.view['~orpc'].route.path, routes.policy)
   assert.equal(policyContract.acceptance['~orpc'].route.path, routes.policyAcceptance)
+  assert.equal(commerceContract.publicOffers['~orpc'].route.method, 'GET')
+  assert.equal(commerceContract.publicOffers['~orpc'].route.path, routes.apiPublicOffers)
+  assert.equal(commerceContract.passStatus['~orpc'].route.method, 'GET')
+  assert.equal(commerceContract.passStatus['~orpc'].route.path, routes.apiPassStatus)
 
   const opsPrefix = `/api${routes.operations}/`
   for (const endpoint of Object.values(governanceContract)) {
@@ -74,4 +89,40 @@ test('R-4 API contract routes align with routes.ts and validate input/output sch
   assert.equal(policyError.safeParse({ status: 'scope_unavailable', extra: true }).success, false)
   assert.equal(policyView.safeParse({ status: 'unavailable' }).success, true)
   assert.ok(foundationPresentation.brand['--rs-brand-primary'])
+})
+
+test('Topic 12.1 §5 12.1.4 commerce endpoint contracts stay allowlisted and typed', () => {
+  // The pass-status read resolves exactly the two approved coverage states (§2.3) and
+  // rejects any unexpected field.
+  assert.equal(passStatus.safeParse({ status: 'no_effective_pass', extra: true }).success, false)
+  assert.equal(passStatusError.safeParse({ status: 'commerce_unavailable' }).success, true)
+  assert.equal(passStatusError.safeParse({ status: 'commerce_unavailable', trace: randomUUID() }).success, true)
+  assert.equal(passStatusError.safeParse({ status: 'enrollment_closed' }).success, false)
+  assert.equal(passStatusError.safeParse({ status: 'offer_unavailable' }).success, false)
+  assert.equal(passStatusError.safeParse({ status: 'access_denied', extra: true }).success, false)
+
+  // The public offers view allowlists exactly the published projection fields and denies
+  // internal route/merchant/credential/founder identifiers (§2.3).
+  const offered = publicOffersView.safeParse({
+    status: 'available',
+    version: 'offers.1',
+    offers: [{
+      offerId: 'pass.synthetic', market: 'SYNTH-AA', currency: 'CAD', amountMinor: 1000,
+      durationDays: 30, refundTermsRef: 'terms.1', expiryTermsSummary: 'Pass terms summary',
+      sellerDisclosureLabel: 'Verification Merchant of Record',
+    }],
+  })
+  assert.equal(offered.success, true)
+  assert.equal(publicOffersView.safeParse({ status: 'unavailable' }).success, true)
+  assert.equal(publicOffersView.safeParse({ status: 'unavailable', reason: 'detail' }).success, false)
+  for (const internal of ['routeVersionId', 'providerPriceRef', 'merchantAccountId', 'apiCredentialRef']) {
+    assert.equal(publicOffersView.safeParse({
+      status: 'available', version: 'offers.1',
+      offers: [{
+        offerId: 'pass.synthetic', market: 'SYNTH-AA', currency: 'CAD', amountMinor: 1000,
+        durationDays: 30, refundTermsRef: 'terms.1', expiryTermsSummary: 'Pass terms summary',
+        sellerDisclosureLabel: 'Verification Merchant of Record', [internal]: 'leak',
+      }],
+    }).success, false, internal)
+  }
 })

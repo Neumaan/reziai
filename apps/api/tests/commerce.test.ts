@@ -1,0 +1,270 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { test } from 'node:test'
+import { authIngress } from '@resume-studio/api-contract/auth'
+import { publicOffersView } from '@resume-studio/api-contract/commerce'
+import { createClerkVerifier } from '@resume-studio/auth'
+import { AuthRateLimited } from '@resume-studio/rate-limit'
+import { routes } from '@resume-studio/config/routes'
+import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
+import { CommerceError } from '@resume-studio/db/commerce'
+import { ProtectedDomainError } from '@resume-studio/db/identity'
+import { deployment, fixtureBindings, providerSession, sessionToken } from '../../../packages/auth/tests/fixtures.ts'
+import { createApi } from '../src/app.ts'
+
+const runtimeContext = verificationRuntimeContext(deployment)
+const accountId = 'baa57201-9fa7-4a90-8a7d-f9778154d91c'
+const otherAccountId = '3f9d8c22-1a4b-4c0e-9a2d-6c3b7e5f8a11'
+const tokenA = sessionToken()
+const tokenB = sessionToken({ sub: 'user_candidateB', sid: 'sess_fixtureB' })
+const headers = {
+  [authIngress.gateway]: deployment.gatewaySecret,
+  [authIngress.clientIp]: '127.0.0.1',
+  origin: deployment.origin,
+  'sec-fetch-site': 'same-origin',
+  cookie: `__session=${tokenA}`,
+}
+
+const purchasedTerms = {
+  durationDays: 30,
+  allowances: {
+    allowancesSchemaVersion: 1,
+    units: [
+      { unit: 'ai.completions.budget', definitionVersion: 1, included: 4 },
+      { unit: 'assessments.runs', definitionVersion: 1, included: 3 },
+      { unit: 'exports.document.credits', definitionVersion: 1, included: 2 },
+    ],
+  },
+  refundTermsRef: 'refund.1',
+  expiryTermsRef: 'refund.1',
+}
+
+test('public offers endpoint projects the allowlisted publication or nothing, with no caller input', async (t) => {
+  let projected: { version: string, offers: unknown[] } | undefined
+  let fail = false
+  const { app } = createApi(
+    fixtureBindings,
+    async () => {},
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      readPublicOffers: async () => {
+        if (fail) throw new Error('driver detail must not leak')
+        return projected
+      },
+    },
+  )
+  await app.ready()
+  t.after(() => app.close())
+
+  // Nothing published: the public content stays safe and checkout stays closed (§2.3).
+  const empty = await app.inject({ method: 'GET', url: routes.apiPublicOffers })
+  assert.equal(empty.statusCode, 200)
+  assert.equal(empty.headers['cache-control'], 'no-store')
+  assert.deepEqual(empty.json(), { status: 'unavailable' })
+
+  projected = {
+    version: 'offers.c14a',
+    offers: [{
+      offerId: 'pass.synthetic', market: 'SYNTH-AA', currency: 'CAD', amountMinor: 1000,
+      durationDays: 30, refundTermsRef: 'refund.1', expiryTermsSummary: 'Pass terms summary',
+      sellerDisclosureLabel: 'Verification Merchant of Record',
+    }],
+  }
+  const available = await app.inject({ method: 'GET', url: routes.apiPublicOffers })
+  assert.equal(available.statusCode, 200)
+  assert.equal(available.headers['cache-control'], 'no-store')
+  const view = publicOffersView.parse(available.json())
+  assert.equal(view.status, 'available')
+  assert.equal(view.offers.length, 1)
+  // Allowlist: exactly the §2.3 public fields, nothing internal.
+  assert.deepEqual(Object.keys(view.offers[0]).sort(), ['amountMinor', 'currency', 'durationDays', 'expiryTermsSummary',
+    'market', 'offerId', 'refundTermsRef', 'sellerDisclosureLabel'])
+
+  // Query strings cannot steer the projection: no caller-controlled publication context.
+  const queried = await app.inject({ method: 'GET', url: `${routes.apiPublicOffers}?version=other&market=SYNTH-BB` })
+  assert.deepEqual(queried.json(), available.json())
+
+  // A projection failure fails closed to the safe public shape with no internal detail.
+  fail = true
+  const failed = await app.inject({ method: 'GET', url: routes.apiPublicOffers })
+  assert.equal(failed.statusCode, 200)
+  assert.deepEqual(failed.json(), { status: 'unavailable' })
+
+  // Unsupported methods never reach the projection.
+  assert.equal((await app.inject({ method: 'POST', url: routes.apiPublicOffers })).statusCode, 404)
+  assert.equal((await app.inject({ method: 'PUT', url: routes.apiPublicOffers })).statusCode, 404)
+})
+
+test('account pass-status read serves the approved shape with typed denials and redaction', async (t) => {
+  let pass: { status: 'effective', accountId: string, grantId: string, startsAt: string, endsAt: string, purchasedTerms: unknown }
+    | { status: 'no_effective_pass' } = { status: 'no_effective_pass' }
+  let failWith: 'none' | 'access_denied' | 'commerce_unavailable' | 'invalid_request' | 'domain' = 'none'
+  let resolvedActor: { accountId: string, subject: string } | undefined
+  let readinessChecks = 0
+  const reports: Array<{ outcome: string, environment: string, trace: string }> = []
+
+  const clerk = createClerkVerifier(deployment, async (url) => {
+    const id = new URL(String(url)).pathname.split('/').at(-1)!
+    return Response.json(providerSession({
+      id,
+      user_id: id === 'sess_fixtureB' ? 'user_candidateB' : 'user_candidateA',
+    }))
+  })
+  const authDeps = {
+    deployment,
+    clerk,
+    store: {
+      resolve: async (identity: { subject: string }) => ({
+        status: 'verified' as const,
+        accountId: identity.subject === 'user_candidateB' ? otherAccountId : accountId,
+      }),
+      provision: async () => { assert.fail('commerce routes must not provision') },
+    },
+    limiter: {
+      reserve: async () => () => undefined,
+    },
+    runtimeContext,
+    currentRuntime: () => verificationRuntimeFixture('test'),
+    report: (event: (typeof reports)[number]) => reports.push(event),
+  }
+
+  const commerce = {
+    environment: 'test' as const,
+    issuer: deployment.issuer,
+    async checkReadiness() { readinessChecks++ },
+    async effectivePass(actor: { accountId: string, identity: { subject: string } }) {
+      resolvedActor = { accountId: actor.accountId, subject: actor.identity.subject }
+      if (failWith === 'access_denied') throw new CommerceError('access_denied')
+      if (failWith === 'commerce_unavailable') throw new CommerceError('commerce_unavailable')
+      if (failWith === 'invalid_request') throw new CommerceError('invalid_request')
+      if (failWith === 'domain') throw new ProtectedDomainError('conflict', 'checkout_conflict', 409)
+      // Mirrors commerce_access.effective_pass: the covering grant belongs to one account.
+      return actor.accountId === accountId ? pass : { status: 'no_effective_pass' as const }
+    },
+    async readPublicRoutes() { return { status: 'unavailable' as const } },
+  }
+
+  const { app } = createApi(
+    fixtureBindings,
+    async () => {},
+    authDeps,
+    undefined,
+    undefined,
+    undefined,
+    { commerce },
+  )
+  await app.ready()
+  t.after(() => app.close())
+  assert.equal(readinessChecks, 1)
+
+  const read = (token = tokenA, url = routes.apiPassStatus) =>
+    app.inject({ method: 'GET', url, headers: { ...headers, cookie: `__session=${token}` } })
+
+  // No effective pass yet: exactly the approved coverage state.
+  const none = await read()
+  assert.equal(none.statusCode, 200)
+  assert.deepEqual(none.json(), { status: 'no_effective_pass' })
+
+  // Effective pass: the Journey 1.3 expiry-display window with the pinned purchased terms.
+  const grantId = randomUUID()
+  pass = {
+    status: 'effective', accountId, grantId,
+    startsAt: '2026-12-26T12:00:00.000Z', endsAt: '2027-01-25T12:00:00.000Z',
+    purchasedTerms,
+  }
+  const effective = await read()
+  assert.equal(effective.statusCode, 200)
+  assert.deepEqual(effective.json(), pass)
+  assert.equal(effective.headers['cache-control'], 'no-store')
+  assert.equal(effective.headers['x-robots-tag'], 'noindex, nofollow')
+  assert.ok(effective.headers['content-security-policy'])
+  // The read is claims-resolved: the actor the store received is the authenticated account.
+  assert.deepEqual(resolvedActor, { accountId, subject: 'user_candidateA' })
+
+  // Cross-account isolation: a different authenticated account resolves its own read only.
+  const other = await read(tokenB)
+  assert.equal(other.statusCode, 200)
+  assert.deepEqual(other.json(), { status: 'no_effective_pass' })
+  assert.deepEqual(resolvedActor, { accountId: otherAccountId, subject: 'user_candidateB' })
+  assert.equal(Object.keys(other.json()).length, 1)
+
+  // Ownership denial: typed access_denied with zero pass fields (§1.4.9).
+  failWith = 'access_denied'
+  const denied = await read()
+  assert.equal(denied.statusCode, 403)
+  assert.deepEqual(denied.json(), { status: 'access_denied' })
+
+  // Infrastructure failure: commerce_unavailable redacted to the request trace (F-02).
+  failWith = 'commerce_unavailable'
+  const unavailable = await read()
+  assert.equal(unavailable.statusCode, 503)
+  assert.equal(unavailable.json().status, 'commerce_unavailable')
+  assert.ok(unavailable.json().trace)
+
+  // Typed invalid_request maps to 400; domain errors keep their protected shape.
+  failWith = 'invalid_request'
+  assert.equal((await read()).statusCode, 400)
+  failWith = 'domain'
+  const domain = await read()
+  assert.equal(domain.statusCode, 409)
+  assert.deepEqual(domain.json(), { status: 'checkout_conflict' })
+  failWith = 'none'
+
+  // Strict input discipline: the read accepts no query parameters at all.
+  assert.equal((await read(tokenA, `${routes.apiPassStatus}?market=SYNTH-AA`)).statusCode, 400)
+  assert.equal((await read(tokenA, `${routes.apiPassStatus}?unknown=1`)).statusCode, 400)
+
+  // Gateway classification: the pass-status route is auth-gated (401 without a session,
+  // 403 without the trusted gateway) and rejects unsupported methods (404) — no mutation surface.
+  const { cookie: _session, ...gatewayHeaders } = headers
+  assert.equal((await app.inject({ method: 'GET', url: routes.apiPassStatus, headers: gatewayHeaders })).statusCode, 401)
+  assert.equal((await app.inject({
+    method: 'GET', url: routes.apiPassStatus,
+    headers: { ...headers, [authIngress.gateway]: 'forged' },
+  })).statusCode, 403)
+  assert.equal((await app.inject({ method: 'POST', url: routes.apiPassStatus, headers })).statusCode, 404)
+  assert.equal((await app.inject({ method: 'DELETE', url: routes.apiPassStatus, headers })).statusCode, 404)
+
+  // Rate limiting maps to the shared 429 envelope.
+  ;(authDeps.limiter as { reserve: unknown }).reserve = async () => { throw new AuthRateLimited(30) }
+  const limited = await read()
+  assert.equal(limited.statusCode, 429)
+  assert.equal(limited.headers['retry-after'], '30')
+  ;(authDeps.limiter as { reserve: unknown }).reserve = async () => () => undefined
+
+  // Telemetry carries outcomes only — no account, grant, market or subject identifiers.
+  assert.ok(reports.length > 0)
+  const serialized = JSON.stringify(reports)
+  assert.doesNotMatch(serialized, /baa57201|3f9d8c22|SYNTH-AA|user_|pass\.synthetic/)
+})
+
+test('commerce HTTP composition fails closed on deployment mismatch and missing identity', async () => {
+  const clerk = createClerkVerifier(deployment, async () => Response.json(providerSession()))
+  const authDeps = {
+    deployment,
+    clerk,
+    store: { resolve: async () => ({ status: 'verified' as const, accountId }) },
+    limiter: { reserve: async () => () => undefined },
+    runtimeContext,
+    currentRuntime: () => verificationRuntimeFixture('test'),
+    report: () => {},
+  }
+  const commerce = {
+    environment: 'test' as const,
+    issuer: 'https://foreign.example',
+    checkReadiness: async () => {},
+    effectivePass: async () => assert.fail('must not be reached'),
+    readPublicRoutes: async () => ({ status: 'unavailable' as const }),
+  }
+  assert.throws(() => createApi(fixtureBindings, async () => {}, authDeps, undefined, undefined, undefined, { commerce }),
+    /Commerce HTTP requires matching identity deployment/)
+
+  // Without the commerce store the pass-status route never exists: no bypass surface.
+  const bare = createApi(fixtureBindings, async () => {})
+  await bare.app.ready()
+  assert.equal((await bare.app.inject({ method: 'GET', url: routes.apiPassStatus, headers })).statusCode, 404)
+  await bare.app.close()
+})
