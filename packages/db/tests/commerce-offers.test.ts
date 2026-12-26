@@ -27,10 +27,18 @@ const context = () => ({ deadline: Date.now() + 10_000, signal: AbortSignal.time
 const assertGovernance = (promise: Promise<unknown>, status: string) =>
   assert.rejects(promise, (error: unknown) => error instanceof GovernanceError && error.status === status)
 
-function latch<T>() {
+// A bounded latch (#212): readiness waits carry a deadline, so a holder that never signals
+// can never hang the suite, and holder failures propagate through `fail` to every waiter.
+function latch<T>(deadlineMs = 10_000) {
   let resolve!: (value: T) => void
-  const promise = new Promise<T>((done) => { resolve = done })
-  return { promise, resolve }
+  let reject!: (error: Error) => void
+  const timer = setTimeout(() => reject(new Error('fixture latch deadline exceeded')), deadlineMs)
+  timer.unref?.()
+  const promise = new Promise<T>((done, fail) => {
+    resolve = (value) => { clearTimeout(timer); done(value) }
+    reject = (error) => { clearTimeout(timer); fail(error) }
+  })
+  return { promise, resolve, fail: reject }
 }
 
 test('offers stay isolated from unrelated reads, registry-qualified and rollback-guarded', async (t) => {
@@ -160,7 +168,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     `)
     return { kind: 'published' as const, publication: { id: rows[0].id, version } }
   }
-  async function registerRoute(version: number, disclosureLabel = 'Verification Merchant of Record') {
+  async function registerRoute(version: number, disclosureLabel = 'Verification Merchant of Record', expiresAtMs?: number) {
     const [supplier] = await admin.db.insert(sellerProfiles).values({
       environment: 'test', founderAccountId: owner.id, supportContactRef: 'support.1', state: 'active', createdBy: owner.id,
     }).returning()
@@ -195,7 +203,8 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     })
     const { qualification, ...qualified } = route
     const routeEvidence = { ...qualified, id: qualification, environment: 'test', kind: 'commerce-seller-route',
-      source: 'local-publication', status: 'current', releaseOwnerApprovalDigest: digest }
+      source: 'local-publication', status: 'current', releaseOwnerApprovalDigest: digest,
+      ...(expiresAtMs !== undefined ? { expiresAtMs } : {}) }
     await admin.db.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
       values ('test', ${deploymentId}, ${qualification}, ${JSON.stringify(routeEvidence)}::jsonb)`)
     return { route, merchant }
@@ -304,15 +313,21 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
   }
   type AdminTx = Parameters<Parameters<typeof admin.db.transaction>[0]>[0]
   // Hold an uncommitted row lock in a dedicated session; `locked` resolves with the holder's
-  // backend pid once the lock is acquired, and `release` frees it (bounded by the test timeout).
-  function rowHold(execute: (tx: AdminTx) => Promise<unknown>) {
-    const locked = latch<number>()
+  // backend pid once the lock is acquired, and `release` frees it. Readiness is bounded by the
+  // latch deadline, and a holder-query rejection before signalling readiness propagates to
+  // every waiter, so acquisition failure can never hang a test (#212); the fixture
+  // transaction rolls back on failure, and `held` keeps the failure observable afterwards.
+  function rowHold(execute: (tx: AdminTx) => Promise<unknown>, acquireDeadlineMs = 10_000) {
+    const locked = latch<number>(acquireDeadlineMs)
     const release = latch<void>()
     const held = admin.db.transaction(async (tx) => {
       const { rows } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
       await execute(tx)
       locked.resolve(rows[0]!.pid)
       await release.promise
+    })
+    held.then(() => {}, (error) => {
+      locked.fail(error instanceof Error ? error : new Error('fixture holder transaction failed', { cause: error }))
     })
     return { locked, release, held }
   }
@@ -725,6 +740,85 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     assert.ok(finalShared.identity)
     assert.equal(finalShared.commerce, undefined)
   })
+
+  await t.test('holder-query failure propagates to readiness waiters and cleans up the fixture (#212)', async () => {
+    // The holder fails after taking the merchant row lock but before signalling readiness: the
+    // waiter must observe the rejection instead of hanging, the fixture transaction must roll
+    // back so the row lock is released, and the failure must stay observable through `held`.
+    // The drizzle pool surfaces the failing statement verbatim, so the deterministic holder
+    // rejection is matched on its query text.
+    const hold = rowHold(async (tx) => {
+      await tx.execute(sql`update payment_merchant_accounts set state = 'active' where id = ${fourth.merchant.id}`)
+      await tx.execute(sql`select 1 / 0 as boom`) // 22012: deterministic holder-query rejection
+    })
+    await assert.rejects(hold.locked.promise, /boom/,
+      'the readiness latch must reject with the holder failure')
+    await assert.rejects(hold.held, /boom/)
+    hold.release.resolve()
+    // Cleanup proof: the failed fixture holds no row lock, so the same row can be held again.
+    const retry = rowHold((tx) => tx.execute(
+      sql`update payment_merchant_accounts set state = 'active' where id = ${fourth.merchant.id}`))
+    const pid = await retry.locked.promise
+    retry.release.resolve()
+    await retry.held
+    assert.ok(Number.isInteger(pid))
+  })
+
+  await t.test('a route expiring during the projector lock wait cannot produce an offer projection (#211)', async () => {
+    // A fresh route whose qualification evidence carries a finite expiry: registered first so
+    // the evidence (and its expiresAtMs) is committed before any projector starts. Replacing
+    // the active route set retires the outgoing fourth route, so the cutover carries its
+    // verified reconciliation (the established pattern for registry withdrawals). The expiry
+    // horizon (2.5s) keeps the projector's total lock wait well under the 5s pool statement
+    // timeout while still ordering the projector's start before the expiry instant.
+    const expiryMs = Date.now() + 2_500
+    const fifth = await registerRoute(5, 'Fifth Route Merchant of Record', expiryMs)
+    const [reconciliationD] = await admin.db.insert(settlementReconciliations).values({
+      environment: 'test', merchantAccountId: fourth.merchant.id, routeVersionId: fourth.route.routeVersionId,
+      coverageRef: 'fixture-coverage.4', balances: [], openObligationsDisposition: 'originating-merchant',
+      state: 'verified', verifierAccountId: owner.id, evidenceRef: 'fixture-reconciliation.4',
+    }).returning()
+    const offersD = { schemaVersion: 1 as const, offers: [offerFor(2000, fourth.route.routeVersionId)] }
+    const offersFifth = { schemaVersion: 1 as const, offers: [offerFor(2500, fifth.route.routeVersionId)] }
+    await (await cutover(fifth.route, offersFifth, commercePolicyFor(offersD, fourth.route),
+      { [fourth.route.routeVersionId]: reconciliationD.id }))()
+    const version = await activeOffersVersion()
+    // Sanity: the expiring route is still current, so the projection serves its offers.
+    assert.deepEqual(await publicOffersProjection(),
+      expectedProjection(2500, fifth.route.sellerOfRecord.label, version!))
+
+    // The projector parks inside assert_registry_route on the fifth merchant row; while it
+    // waits, the shared server clock passes the route's expiry instant. The evidence stays
+    // 'current' and locked the whole time — only the clock moves past expiresAtMs.
+    const hold = rowHold((tx) => tx.execute(
+      sql`update payment_merchant_accounts set state = 'active' where id = ${fifth.merchant.id}`))
+    const merchantPid = await hold.locked.promise
+    try {
+      const projection = publicOffersProjection()
+      const projector = await sessionBlockedBy(merchantPid, /assert_registry_route/)
+      assert.ok(projector.blockers.includes(merchantPid))
+      const deadline = Date.now() + 20_000
+      for (;;) {
+        const { rows } = await admin.db.execute<{ now_ms: string }>(sql`
+          select (floor(extract(epoch from clock_timestamp()) * 1000))::bigint::text as now_ms
+        `)
+        if (Number(rows[0]!.now_ms) > expiryMs) break
+        if (Date.now() > deadline) throw new Error('server clock did not reach the route expiry in time')
+        await new Promise((done) => setTimeout(done, 50))
+      }
+      hold.release.resolve()
+      // The post-wait clock read must judge the route expired: no offer projection.
+      assert.equal(await projection, undefined, 'a route expiring during the projector lock wait must not project')
+    } finally {
+      hold.release.resolve()
+    }
+    await hold.held
+    // The shared authentication read stays qualified-identity-only throughout the race.
+    const shared = await store.read()
+    assert.ok(shared.identity)
+    assert.equal(shared.commerce, undefined)
+  })
+
   await t.test('route-only publish and rollback replays retain their original seller-transition scope', async () => {
     assert.ok(replayRoutePublish && replayRouteRollback)
     assert.ok(await replayRoutePublish())
