@@ -798,9 +798,13 @@ test('checkout admission, activation, restoration and revocation run through the
     assert.equal(rows[0].status, 'recorded')
   }
 
+  // A dedicated backend connection to THIS disposable fixture database (parsed from the
+  // fixture URL, never a hard-coded host) makes the lock rendezvous deterministic: the
+  // queued operation dispatches immediately and observably parks on the held lock.
   async function connectCommerceClient() {
-    const client = new PgClient({ host: '127.0.0.1', port: 54329, user: logins.commerce,
-      password: 'fixture-runtime', database })
+    const bound = new URL(fixtureUrl.href)
+    const client = new PgClient({ host: bound.hostname, port: Number(bound.port || 5432),
+      user: logins.commerce, password: 'fixture-runtime', database: bound.pathname.slice(1) })
     await client.connect()
     return client
   }
