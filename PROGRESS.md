@@ -31,3 +31,10 @@ The historical migrations and the deployed `0012` remain byte-identical to `da92
 - Application commit `78707aa` passed `pnpm check`, the production dependency audit, browser verification (34/34), and PostgreSQL 16 integration (115/115). The six mutation controls reached their intended assertions.
 - The two store suites passed twice (16/16 each). The disposable cluster showed zero fixture databases, generated roles or tracked cluster sessions after teardown.
 - PR and push CI are recorded on [PR #219](https://github.com/Neumaan/reziai/pull/219).
+
+## Checkpoint 12.1.4 verification record
+
+- The public offers projection endpoint and the account pass-status read ship on the sixth-pool architecture (`GET /api/commerce/offers` from the publication store's `readPublicOffers`, `GET /api/commerce/pass` through the authenticated gateway path). PostgreSQL 16 integration passed **126/126** (115 baseline + the 11-subtest HTTP acceptance suite in `packages/db/tests/commerce-api.test.ts`, which passed twice consecutively — disposable fixture isolation, teardown and repeatability verified; zero residual fixture databases or roles).
+- Workspace verification: `pnpm check` 14/14 turbo tasks (typecheck, tests, builds), boundary and dependency-override checks 4/4, `pnpm audit --prod` 0 vulnerabilities.
+- Browser gate: the sandbox's Chromium lives only under the Playwright cache, outside `scripts/verify-browser.mjs`'s standard browser paths, and `/usr/bin` is not writable — no sandbox-specific script changes were committed; the gate runs in exact-head CI on [PR #222](https://github.com/Neumaan/reziai/pull/222).
+- During development the new tests failed at their intended assertions on every fixture defect (offers version expectation, stale frozen quote after republication, missing evidence-atomic ledger row, boundary clock arithmetic, the unconsumed-deployment runtime read) — each failure pinpointed the exact behavioral contract before the fix.
