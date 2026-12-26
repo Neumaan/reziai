@@ -263,3 +263,82 @@ test('forwards validated policy reads/acceptances with whitelisted query params 
   assert.equal(acceptRes.status, 409)
   assert.deepEqual(await acceptRes.json(), { status: 'stale_policy' })
 })
+
+test('forwards the commerce pass-status read with the verified session only', async () => {
+  const transport = async () => { assert.fail('unexpected forward'); return new Response() }
+  // The pass-status read is GET-only: no mutation action or body exists to forward.
+  assert.equal((await forwardAuth(new Request(origin + routes.apiPassStatus, { method: 'POST' }), bindings, transport)).status, 405)
+  assert.equal((await forwardAuth(new Request(origin + routes.apiPassStatus, {
+    method: 'GET', headers: { origin: 'https://other.invalid', 'sec-fetch-site': 'same-origin', cookie: '__session=aa.bb.cc' },
+  }), bindings, transport)).status, 403)
+
+  // The read accepts no query parameters: the gateway forwards the clean path only, and any
+  // caller-appended query never reaches the API (no caller-controlled context exists).
+  const queried = await forwardAuth(new Request(origin + routes.apiPassStatus + '?market=SYNTH-AA', {
+    headers: { origin, 'sec-fetch-site': 'same-origin', cookie: '__session=aa.bb.cc' },
+  }), bindings, async (target) => {
+    assert.equal(String(target), bindings.AUTH_API_ORIGIN + routes.apiPassStatus)
+    return Response.json({ status: 'no_effective_pass', pendingCheckout: true })
+  })
+  assert.equal(queried.status, 200)
+  assert.deepEqual(await queried.json(), { status: 'no_effective_pass', pendingCheckout: true })
+
+  // Effective pass: the gateway forwards the verified session and returns the exact shape.
+  const effective = await forwardAuth(new Request(origin + routes.apiPassStatus, {
+    headers: { origin, 'sec-fetch-site': 'same-origin', cookie: '__session=aa.bb.cc; other=secret' },
+  }), bindings, async (target, init) => {
+    assert.equal(String(target), bindings.AUTH_API_ORIGIN + routes.apiPassStatus)
+    const headers = new Headers(init?.headers)
+    assert.equal(headers.get('cookie'), '__session=aa.bb.cc')
+    assert.equal(headers.get(authIngress.gateway), bindings.AUTH_GATEWAY_SECRET)
+    assert.equal(headers.get(authIngress.action), null)
+    assert.equal(init?.body, undefined)
+    return Response.json({
+      status: 'effective',
+      pendingCheckout: false,
+      accountId: 'baa57201-9fa7-4a90-8a7d-f9778154d91c',
+      grantId: '6a3e2f10-9d47-4a52-8b1f-0c5d9e8f7a21',
+      startsAt: '2026-12-26T12:00:00.000Z',
+      endsAt: '2027-01-25T12:00:00.000Z',
+      purchasedTerms: {
+        durationDays: 30,
+        allowances: {
+          allowancesSchemaVersion: 1,
+          units: [{ unit: 'ai.completions.budget', definitionVersion: 1, included: 4 }],
+        },
+        refundTermsRef: 'refund.1',
+        expiryTermsRef: 'refund.1',
+      },
+    })
+  })
+  assert.equal(effective.status, 200)
+  assert.equal(effective.headers.get('cache-control'), 'no-store')
+  const body = await effective.json()
+  assert.equal(body.status, 'effective')
+  assert.equal(body.endsAt, '2027-01-25T12:00:00.000Z')
+
+  // Denial: typed access_denied with zero pass fields parses against the error contract.
+  const denied = await forwardAuth(new Request(origin + routes.apiPassStatus, {
+    headers: { origin, 'sec-fetch-site': 'same-origin', cookie: '__session=aa.bb.cc' },
+  }), bindings, async () => Response.json({ status: 'access_denied' }, { status: 403 }))
+  assert.equal(denied.status, 403)
+  assert.deepEqual(await denied.json(), { status: 'access_denied' })
+
+  for (const [status, label] of [[409, 'checkout_conflict'], [409, 'access_denied']] as const) {
+    const unexpected = await forwardAuth(new Request(origin + routes.apiPassStatus, {
+      headers: { origin, cookie: '__session=aa.bb.cc' },
+    }), bindings, async () => Response.json({ status: label }, { status }))
+    assert.equal(unexpected.status, 503)
+    assert.deepEqual(await unexpected.json(), { status: 'unavailable' })
+  }
+
+  // Infrastructure failures map to the typed commerce_unavailable error with the trace only.
+  const unavailable = await forwardAuth(new Request(origin + routes.apiPassStatus, {
+    headers: { origin, 'sec-fetch-site': 'same-origin', cookie: '__session=aa.bb.cc' },
+  }), bindings, async () => Response.json({
+    status: 'commerce_unavailable',
+    trace: 'baa57201-9fa7-4a90-8a7d-f9778154d91c',
+  }, { status: 503 }))
+  assert.equal(unavailable.status, 503)
+  assert.equal((await unavailable.json()).status, 'commerce_unavailable')
+})

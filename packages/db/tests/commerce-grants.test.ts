@@ -61,6 +61,7 @@ const commerceEntryPoints = [
   'commerce_access.resolve_catalog_price(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, char, uuid)',
   'commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, uuid, bigint, char, timestamptz)',
   'commerce_access.effective_pass(public.governance_environment, text, text, text, uuid)',
+  'commerce_access.read_pass_status(public.governance_environment, text, text, text, uuid)',
   'commerce_access.activate_pass(public.governance_environment, uuid)',
   'commerce_access.revoke_pass(public.governance_environment, text, uuid, uuid, uuid, text)',
   'commerce_access.restore_pass(public.governance_environment, text, uuid, uuid, uuid, uuid)',
@@ -72,10 +73,13 @@ const privateReaders = [
   'commerce_access.activation_controls_allow(public.governance_environment, uuid)',
 ] as const
 
-test('migration 0012 replays from fresh and populated 0011 databases with restricted commerce access intact', async (t) => {
+test('commerce migrations replay from fresh and populated 0011 databases with restricted commerce access intact', async (t) => {
   const suffix = randomUUID().replaceAll('-', '').slice(0, 12)
   const database = `resume_grants_${suffix}`
   const upgradeDb = `resume_grants_upg_${suffix}`
+  const restrictedOwner = `r_${suffix}`
+  const restrictedDb = `resume_grants_ro_${suffix}`
+  const upgradeRestrictedDb = `resume_grants_ro_upg_${suffix}`
   const adminUrl = new URL(settings.connectionUrl)
   adminUrl.pathname = '/postgres'
   const cluster = connectDatabase({ ...settings, connectionUrl: adminUrl.href })
@@ -100,7 +104,7 @@ test('migration 0012 replays from fresh and populated 0011 databases with restri
     }
   })
 
-  // 1. Fresh 0000..0012 installation plus idempotent migrator replay.
+  // 1. Fresh 0000..0013 installation plus idempotent migrator replay.
   await cluster.db.execute(sql`create database ${sql.identifier(database)}`)
   await migrateDatabase(fixtureSettings)
   await migrateDatabase(fixtureSettings)
@@ -128,7 +132,7 @@ test('migration 0012 replays from fresh and populated 0011 databases with restri
   const { rows: migrationRows } = await admin.db.execute<{ count: number }>(sql`
     select count(*)::int as count from drizzle.__drizzle_migrations
   `)
-  assert.equal(migrationRows[0].count, 13)
+  assert.equal(migrationRows[0].count, 14)
   const { rows: extensionRows } = await admin.db.execute<{ extname: string }>(sql`
     select extname from pg_extension where extname = 'btree_gist'
   `)
@@ -161,7 +165,7 @@ test('migration 0012 replays from fresh and populated 0011 databases with restri
   }
 
   // 2. Role isolation: zero direct table privileges and zero policy_access privileges for the
-  // commerce role, EXECUTE on exactly the six new entry points and denial on the private readers.
+  // commerce role, EXECUTE on the restricted entry points and denial on the private readers.
   const { rows: privilegeRows } = await admin.db.execute<{ restricted: boolean }>(sql`
     select (select not exists (
         select from pg_class where relnamespace = 'public'::regnamespace
@@ -250,7 +254,7 @@ test('migration 0012 replays from fresh and populated 0011 databases with restri
   assert.equal(mutated[0].granted, true)
   await admin.db.execute(sql`revoke execute on function commerce_access.is_authorized_deployment(public.governance_environment, text) from resume_commerce_runtime`)
 
-  // 5. Populated 0011 -> 0012 upgrade preserves prior data and applies the same invariants.
+  // 5. Populated 0011 -> 0013 upgrade preserves prior data and applies the same invariants.
   const tempMigrations = join(tmpdir(), `rezi-grants-mig-${suffix}`)
   const sourceMigrations = fileURLToPath(new URL('../migrations/', import.meta.url))
   await mkdir(join(tempMigrations, 'meta'), { recursive: true })
@@ -281,7 +285,7 @@ test('migration 0012 replays from fresh and populated 0011 databases with restri
       const { rows: upgradeCount } = await post.db.execute<{ count: number }>(sql`
         select count(*)::int as count from drizzle.__drizzle_migrations
       `)
-      assert.equal(upgradeCount[0].count, 13)
+      assert.equal(upgradeCount[0].count, 14)
       const { rows: identityRows } = await post.db.execute<{ count: number }>(sql`
         select count(*)::int as count from public.auth_identities where subject = ${`grants_upgrade_${suffix}`}
       `)
@@ -300,12 +304,10 @@ test('migration 0012 replays from fresh and populated 0011 databases with restri
   // 6. Deployment-equivalent restricted owner: a non-superuser database owner runs the
   // fresh and upgrade migration paths, the definer functions create without the
   // superuser-only plpgsql.variable_conflict setting, and the restricted privileges hold.
-  const restrictedOwner = `r_${suffix}`
   await cluster.db.execute(sql`
     create role ${sql.identifier(restrictedOwner)} login password 'fixture-runtime'
       nosuperuser nobypassrls createdb
   `)
-  const restrictedDb = `resume_grants_ro_${suffix}`
   await cluster.db.execute(sql`
     create database ${sql.identifier(restrictedDb)} owner ${sql.identifier(restrictedOwner)}
   `)
@@ -322,7 +324,7 @@ test('migration 0012 replays from fresh and populated 0011 databases with restri
     const { rows: freshCount } = await restrictedAdmin.db.execute<{ count: number }>(sql`
       select count(*)::int as count from drizzle.__drizzle_migrations
     `)
-    assert.equal(freshCount[0].count, 13)
+    assert.equal(freshCount[0].count, 14)
     for (const entryPoint of commerceEntryPoints) {
       const { rows } = await restrictedAdmin.db.execute<{ runtime: boolean; public: boolean; owner: boolean }>(sql`
         select has_function_privilege('resume_commerce_runtime'::name, ${entryPoint}::regprocedure::text, 'EXECUTE') as runtime,
@@ -342,8 +344,7 @@ test('migration 0012 replays from fresh and populated 0011 databases with restri
   }
 
   // Upgrade path under the same restricted owner: a populated 0011 database migrates to
-  // 0012 cleanly, proving the definer functions create without superuser-only settings.
-  const upgradeRestrictedDb = `resume_grants_ro_upg_${suffix}`
+  // 0013 cleanly, proving the definer functions create without superuser-only settings.
   await cluster.db.execute(sql`
     create database ${sql.identifier(upgradeRestrictedDb)} owner ${sql.identifier(restrictedOwner)}
   `)
@@ -372,7 +373,7 @@ test('migration 0012 replays from fresh and populated 0011 databases with restri
         const { rows: upgradeCount } = await postRestricted.db.execute<{ count: number }>(sql`
           select count(*)::int as count from drizzle.__drizzle_migrations
         `)
-        assert.equal(upgradeCount[0].count, 13)
+        assert.equal(upgradeCount[0].count, 14)
         const { rows: functionRows } = await postRestricted.db.execute<{ prosrc: string }>(sql`
           select p.prosrc from pg_proc p
           join pg_namespace n on n.oid = p.pronamespace

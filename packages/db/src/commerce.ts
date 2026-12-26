@@ -177,6 +177,8 @@ export type PassStatusView =
   | { status: 'effective'; accountId: string; grantId: string; startsAt: string; endsAt: string; purchasedTerms: unknown }
   | { status: 'no_effective_pass' }
 
+export type AccountPassStatusView = PassStatusView & { pendingCheckout: boolean }
+
 export type CheckoutAdmissionReceipt = {
   status: 'admitted'
   checkoutId: string
@@ -277,6 +279,31 @@ function iso(value: Date | null, status: CommerceStatus) {
   return new Date(value).toISOString()
 }
 
+function readEffectiveRow(row: EffectiveRow, actor: Pick<CommerceActor, 'accountId'>): PassStatusView {
+  const denial = typedDenial(effectivePassErrorMap, row)
+  if (denial) throw denial
+  if (row.outcome === 'no_effective_pass') {
+    if (hasOutcomePayload(row)) throw new CommerceError('commerce_unavailable')
+    return { status: 'no_effective_pass' as const }
+  }
+  if (row.outcome !== 'effective' || row.account_id !== actor.accountId ||
+      !row.grant_id || !uuidPattern.test(row.grant_id) ||
+      !row.starts_at || !row.ends_at) {
+    throw new CommerceError('commerce_unavailable')
+  }
+  const startsAt = iso(row.starts_at, 'commerce_unavailable')
+  const endsAt = iso(row.ends_at, 'commerce_unavailable')
+  if (Date.parse(startsAt) >= Date.parse(endsAt)) throw new CommerceError('commerce_unavailable')
+  return {
+    status: 'effective' as const,
+    accountId: row.account_id,
+    grantId: row.grant_id,
+    startsAt,
+    endsAt,
+    purchasedTerms: parsePurchasedTerms(row.purchased_terms),
+  }
+}
+
 export function createCommerceStore(db: Database, deployment: {
   environment: 'development' | 'test'
   deploymentId: string
@@ -340,6 +367,8 @@ export function createCommerceStore(db: Database, deployment: {
             'commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, uuid, bigint, char, timestamptz)', 'EXECUTE')
           and has_function_privilege(current_user,
             'commerce_access.effective_pass(public.governance_environment, text, text, text, uuid)', 'EXECUTE')
+          and has_function_privilege(current_user,
+            'commerce_access.read_pass_status(public.governance_environment, text, text, text, uuid)', 'EXECUTE')
           and has_function_privilege(current_user,
             'commerce_access.activate_pass(public.governance_environment, uuid)', 'EXECUTE')
           and has_function_privilege(current_user,
@@ -446,28 +475,27 @@ export function createCommerceStore(db: Database, deployment: {
         // §1.4.9 denial parity: the ownership-binding denials (unresolved claims,
         // foreign-account, foreign-environment, unapproved deployment) are typed
         // access_denied rejections mapped to HTTP 403 — never a resolved view.
+        return readEffectiveRow(row, actor)
+      })
+    },
+
+    async readPassStatus(actor: CommerceActor, context: IdentityContext): Promise<AccountPassStatusView> {
+      if (actor.identity.provider !== 'clerk' || actor.identity.issuer !== issuer) {
+        throw new CommerceError('access_denied')
+      }
+      requireUuid(actor.accountId, () => new CommerceError('access_denied'))
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<EffectiveRow & { pending_checkout: boolean | null }>(sql`
+          select * from commerce_access.read_pass_status(
+            ${environment}, ${deploymentId}, ${issuer}, ${actor.identity.subject}, ${actor.accountId}::uuid)
+        `)
+        if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
+        const row = rows[0]
         const denial = typedDenial(effectivePassErrorMap, row)
         if (denial) throw denial
-        if (row.outcome === 'no_effective_pass') {
-          if (hasOutcomePayload(row)) throw new CommerceError('commerce_unavailable')
-          return { status: 'no_effective_pass' as const }
-        }
-        if (row.outcome !== 'effective' || row.account_id !== actor.accountId ||
-            !row.grant_id || !uuidPattern.test(row.grant_id) ||
-            !row.starts_at || !row.ends_at) {
-          throw new CommerceError('commerce_unavailable')
-        }
-        const startsAt = iso(row.starts_at, 'commerce_unavailable')
-        const endsAt = iso(row.ends_at, 'commerce_unavailable')
-        if (Date.parse(startsAt) >= Date.parse(endsAt)) throw new CommerceError('commerce_unavailable')
-        return {
-          status: 'effective' as const,
-          accountId: row.account_id,
-          grantId: row.grant_id,
-          startsAt,
-          endsAt,
-          purchasedTerms: parsePurchasedTerms(row.purchased_terms),
-        }
+        const { pending_checkout, ...coverage } = row
+        if (typeof pending_checkout !== 'boolean') throw new CommerceError('commerce_unavailable')
+        return { ...readEffectiveRow(coverage, actor), pendingCheckout: pending_checkout }
       })
     },
 

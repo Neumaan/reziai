@@ -16,14 +16,18 @@ import { registerEligibilityRoutes } from './eligibility.ts'
 import type { EligibilityStoreApi } from './eligibility.ts'
 import { registerPolicyRoutes } from './policy.ts'
 import type { PolicyStoreApi } from './policy.ts'
+import { registerCommerceRoutes } from './commerce.ts'
+import type { CommerceStoreApi } from './commerce.ts'
 import type { createCommerceStore } from '@resume-studio/db/commerce'
+import type { PublicOffersProjection } from '@resume-studio/config/commerce-offers'
 
 export type ApiCompositionOptions = {
   publishedRuntime?: PublishedRuntimeReader
   readPresentationSnapshot?: () => ProjectionSnapshot | undefined
   readLegalSnapshot?: () => LegalProjectionSnapshot | Promise<LegalProjectionSnapshot | undefined> | undefined
+  readPublicOffers?: () => Promise<PublicOffersProjection | undefined>
   policy?: Pick<PolicyStoreApi, 'environment' | 'issuer' | 'checkReadiness' | 'read' | 'accept'>
-  commerce?: Pick<ReturnType<typeof createCommerceStore>, 'readPublicRoutes'>
+  commerce?: Pick<ReturnType<typeof createCommerceStore>, 'readPublicRoutes'> & CommerceStoreApi
 }
 
 export function createApi(bindings: unknown, checkReadiness: () => Promise<void>, auth?: AuthDependencies,
@@ -53,6 +57,12 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
   if (policy && (!auth || (deployment.environment !== 'test' && deployment.environment !== 'development') ||
       policy.environment !== deployment.environment || policy.issuer !== auth.deployment.issuer)) {
     throw new Error('Policy HTTP requires matching identity deployment')
+  }
+  if (options?.commerce?.readPassStatus && (!auth ||
+      (deployment.environment !== 'test' && deployment.environment !== 'development') ||
+      options.commerce.environment !== deployment.environment ||
+      options.commerce.issuer !== auth.deployment.issuer)) {
+    throw new Error('Commerce HTTP requires matching identity deployment')
   }
   const app = fastify({ genReqId: () => randomUUID(), requestIdHeader: false })
 
@@ -109,6 +119,21 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
     }
   })
 
+  // Topic 12.1 §2.3 / §5 12.1.4: the allowlisted public offers projection endpoint (RS-006
+  // data source). It takes no caller input; the sole authoritative projection comes from the
+  // publication store's readPublicOffers, and any failure or unqualified section projects
+  // nothing — safe public content stays usable while checkout stays closed.
+  app.get(routes.apiPublicOffers, async (_request, reply) => {
+    reply.header('cache-control', 'no-store')
+    try {
+      const projected = await options?.readPublicOffers?.()
+      if (!projected) return { status: 'unavailable' }
+      return { status: 'available', ...projected }
+    } catch {
+      return { status: 'unavailable' }
+    }
+  })
+
   if (auth) {
     app.register(async (identityApi) => {
       identityApi.setErrorHandler((_error, _request, reply) => {
@@ -130,6 +155,10 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
 
   if (policy && auth) {
     app.register(async (policyApi) => registerPolicyRoutes(policyApi, auth, policy, runtimeReader))
+  }
+
+  if (options?.commerce?.readPassStatus && auth) {
+    app.register(async (commerceApi) => registerCommerceRoutes(commerceApi, auth, options.commerce!, runtimeReader))
   }
 
   return { app, deployment }

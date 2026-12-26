@@ -14,6 +14,7 @@ import { authProtocolLimits, readIdentityPolicy } from '@resume-studio/config/au
 import type { IdentityPolicy } from '@resume-studio/config/auth-policy'
 import type { ServerAuthDeployment } from '@resume-studio/config/deployment'
 import type { createClerkVerifier } from '@resume-studio/auth'
+import { PublicationDeploymentDenied } from '@resume-studio/db/governance'
 import type { createIdentityStore, Identity, IdentityContext } from '@resume-studio/db/identity'
 import { AuthRateLimited } from '@resume-studio/rate-limit'
 import type { AuthLimiter } from '@resume-studio/rate-limit'
@@ -72,7 +73,7 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
   }
 
   return async function handle(request: FastifyRequest, reply: FastifyReply,
-    mode: 'session' | 'setup' | 'governance' | 'privacy' | 'eligibility' | 'policy' | 'protected', verified?: VerifiedHandler,
+    mode: 'session' | 'setup' | 'governance' | 'privacy' | 'eligibility' | 'policy' | 'protected' | 'pass-status', verified?: VerifiedHandler,
     protectedAction: string = authIngress.protected) {
     const provision = mode === 'setup'
     const started = Date.now()
@@ -142,7 +143,13 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
         if (preliminary.status !== 'verified') return fail(401, preliminary.status)
       }
 
-      const runtime = publishedRuntime ? await publishedRuntime() : readRuntime(await currentRuntime(), runtimeContext)
+      let runtime
+      try {
+        runtime = publishedRuntime ? await publishedRuntime() : readRuntime(await currentRuntime(), runtimeContext)
+      } catch (error) {
+        if (mode === 'pass-status' && error instanceof PublicationDeploymentDenied) return fail(403, 'access_denied')
+        throw error
+      }
       const identityConfig = runtime.identity
       if (!identityConfig) return fail(503, 'unavailable', request.id)
       policy = readIdentityPolicy(identityConfig.policy, deployment)
