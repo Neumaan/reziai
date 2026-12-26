@@ -300,7 +300,8 @@ test('migration 0012 replays from fresh and populated 0011 databases with restri
   // superuser-only plpgsql.variable_conflict setting, and the restricted privileges hold.
   const restrictedOwner = `r_${suffix}`
   await cluster.db.execute(sql`
-    create role ${sql.identifier(restrictedOwner)} login nosuperuser nobypassrls createdb
+    create role ${sql.identifier(restrictedOwner)} login password 'fixture-runtime'
+      nosuperuser nobypassrls createdb
   `)
   const restrictedDb = `resume_grants_ro_${suffix}`
   await cluster.db.execute(sql`
@@ -309,6 +310,7 @@ test('migration 0012 replays from fresh and populated 0011 databases with restri
   const restrictedDbUrl = new URL(settings.connectionUrl)
   restrictedDbUrl.pathname = `/${restrictedDb}`
   restrictedDbUrl.username = restrictedOwner
+  restrictedDbUrl.password = 'fixture-runtime'
   const freshRestricted = { ...settings, connectionUrl: restrictedDbUrl.href }
   await migrateDatabase(freshRestricted)
   await migrateDatabase(freshRestricted)
@@ -346,6 +348,7 @@ test('migration 0012 replays from fresh and populated 0011 databases with restri
   const upgradeRestrictedUrl = new URL(settings.connectionUrl)
   upgradeRestrictedUrl.pathname = `/${upgradeRestrictedDb}`
   upgradeRestrictedUrl.username = restrictedOwner
+  upgradeRestrictedUrl.password = 'fixture-runtime'
   const upgradeRestricted = { ...settings, connectionUrl: upgradeRestrictedUrl.href }
   const upgradeRestrictedMigrations = join(tmpdir(), `rezi-grants-ro-mig-${suffix}`)
   await mkdir(join(upgradeRestrictedMigrations, 'meta'), { recursive: true })
