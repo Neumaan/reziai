@@ -94,7 +94,10 @@ test('R-4 API contract routes align with routes.ts and validate input/output sch
 test('Topic 12.1 §5 12.1.4 commerce endpoint contracts stay allowlisted and typed', () => {
   // The pass-status read resolves exactly the two approved coverage states (§2.3) and
   // rejects any unexpected field.
-  assert.equal(passStatus.safeParse({ status: 'no_effective_pass', extra: true }).success, false)
+  assert.deepEqual(passStatus.parse({ status: 'no_effective_pass', pendingCheckout: true }),
+    { status: 'no_effective_pass', pendingCheckout: true })
+  assert.equal(passStatus.safeParse({ status: 'no_effective_pass' }).success, false)
+  assert.equal(passStatus.safeParse({ status: 'no_effective_pass', pendingCheckout: true, checkoutId: 'secret' }).success, false)
   assert.equal(passStatusError.safeParse({ status: 'commerce_unavailable' }).success, true)
   assert.equal(passStatusError.safeParse({ status: 'commerce_unavailable', trace: randomUUID() }).success, true)
   assert.equal(passStatusError.safeParse({ status: 'enrollment_closed' }).success, false)

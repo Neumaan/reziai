@@ -94,6 +94,11 @@ export async function forwardAuth(request: Request, bindings: unknown, transport
       method: request.method, headers, body, signal: request.signal, redirect: 'error',
     })
     const parsed = (upstream.status === 200 ? route.successSchema : route.errorSchema).parse(await upstream.json())
+    if (upstream.status !== 200 && route.errorStatuses &&
+        (!parsed || typeof parsed !== 'object' || !('status' in parsed) || typeof parsed.status !== 'string' ||
+          !Object.hasOwn(route.errorStatuses, parsed.status) || route.errorStatuses[parsed.status] !== upstream.status)) {
+      return response({ status: 'unavailable' }, 503)
+    }
     return response(parsed, upstream.status, upstream.status === 429 ? upstream.headers.get('retry-after') : null)
   } catch {
     return response({ status: 'unavailable' }, 503)

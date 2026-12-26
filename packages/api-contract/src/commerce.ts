@@ -55,16 +55,12 @@ export const commerceOfferError = z.strictObject({
 })
 export type CommerceOfferErrorBody = z.output<typeof commerceOfferError>
 
-// Topic 12.1 §3 item 6, effective_pass: the covering granted range with its pinned-terms
-// summary, or the typed denial row with zero pass fields. Every normal entry point maps
-// access_denied to HTTP 403 (§1.4.9).
-// The pass read resolves only its coverage states; every §1.4.9 ownership denial
-// (unresolved claims, foreign-account, foreign-environment, unapproved deployment) is a
-// typed access_denied error mapped to HTTP 403 with zero pass fields — never a resolved
-// view, so no pass data can attach to a denied actor.
+// Coverage and the unresolved-checkout flag come from the same authorized snapshot.
+// The flag is independent of pass or quote expiry and does not authorize checkout.
 export const passStatus = z.discriminatedUnion('status', [
   z.strictObject({
     status: z.literal('effective'),
+    pendingCheckout: z.boolean(),
     accountId: uuid,
     grantId: uuid,
     startsAt: z.iso.datetime(),
@@ -73,6 +69,7 @@ export const passStatus = z.discriminatedUnion('status', [
   }),
   z.strictObject({
     status: z.literal('no_effective_pass'),
+    pendingCheckout: z.boolean(),
   }),
 ])
 export type PassStatus = z.output<typeof passStatus>
@@ -112,6 +109,16 @@ export const passStatusError = z.strictObject({
   trace: uuid.optional(),
 })
 export type PassStatusErrorBody = z.output<typeof passStatusError>
+
+export const passStatusErrorHttpStatus: Readonly<Record<PassStatusErrorBody['status'], number>> = Object.freeze({
+  sign_in_required: 401,
+  session_expired: 401,
+  access_denied: 403,
+  invalid_request: 400,
+  rate_limited: 429,
+  unavailable: 503,
+  commerce_unavailable: 503,
+})
 
 // Topic 12.1 §5 12.1.4 route contracts: the public offers projection (no identity input) and
 // the account-scoped pass-status read (verified claims only — no client-supplied account).

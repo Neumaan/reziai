@@ -100,9 +100,9 @@ test('public offers endpoint projects the allowlisted publication or nothing, wi
 })
 
 test('account pass-status read serves the approved shape with typed denials and redaction', async (t) => {
-  let pass: { status: 'effective', accountId: string, grantId: string, startsAt: string, endsAt: string, purchasedTerms: unknown }
-    | { status: 'no_effective_pass' } = { status: 'no_effective_pass' }
-  let failWith: 'none' | 'access_denied' | 'commerce_unavailable' | 'invalid_request' | 'domain' = 'none'
+  let pass: Awaited<ReturnType<import('../src/commerce.ts').CommerceStoreApi['readPassStatus']>> =
+    { status: 'no_effective_pass', pendingCheckout: false }
+  let failWith: 'none' | 'access_denied' | 'commerce_unavailable' | 'invalid_request' | 'domain' | 'domain_denied' | 'domain_mismatch' = 'none'
   let resolvedActor: { accountId: string, subject: string } | undefined
   let readinessChecks = 0
   const reports: Array<{ outcome: string, environment: string, trace: string }> = []
@@ -136,14 +136,16 @@ test('account pass-status read serves the approved shape with typed denials and 
     environment: 'test' as const,
     issuer: deployment.issuer,
     async checkReadiness() { readinessChecks++ },
-    async effectivePass(actor: { accountId: string, identity: { subject: string } }) {
+    async readPassStatus(actor: { accountId: string, identity: { subject: string } }) {
       resolvedActor = { accountId: actor.accountId, subject: actor.identity.subject }
       if (failWith === 'access_denied') throw new CommerceError('access_denied')
       if (failWith === 'commerce_unavailable') throw new CommerceError('commerce_unavailable')
       if (failWith === 'invalid_request') throw new CommerceError('invalid_request')
       if (failWith === 'domain') throw new ProtectedDomainError('conflict', 'checkout_conflict', 409)
-      // Mirrors commerce_access.effective_pass: the covering grant belongs to one account.
-      return actor.accountId === accountId ? pass : { status: 'no_effective_pass' as const }
+      if (failWith === 'domain_denied') throw new ProtectedDomainError('forbidden', 'access_denied')
+      if (failWith === 'domain_mismatch') throw new ProtectedDomainError('conflict', 'access_denied')
+      // Mirrors commerce_access.read_pass_status: the covering grant belongs to one account.
+      return actor.accountId === accountId ? pass : { status: 'no_effective_pass' as const, pendingCheckout: false }
     },
     async readPublicRoutes() { return { status: 'unavailable' as const } },
   }
@@ -167,12 +169,12 @@ test('account pass-status read serves the approved shape with typed denials and 
   // No effective pass yet: exactly the approved coverage state.
   const none = await read()
   assert.equal(none.statusCode, 200)
-  assert.deepEqual(none.json(), { status: 'no_effective_pass' })
+  assert.deepEqual(none.json(), { status: 'no_effective_pass', pendingCheckout: false })
 
   // Effective pass: the Journey 1.3 expiry-display window with the pinned purchased terms.
   const grantId = randomUUID()
   pass = {
-    status: 'effective', accountId, grantId,
+    status: 'effective', pendingCheckout: true, accountId, grantId,
     startsAt: '2026-12-26T12:00:00.000Z', endsAt: '2027-01-25T12:00:00.000Z',
     purchasedTerms,
   }
@@ -188,9 +190,9 @@ test('account pass-status read serves the approved shape with typed denials and 
   // Cross-account isolation: a different authenticated account resolves its own read only.
   const other = await read(tokenB)
   assert.equal(other.statusCode, 200)
-  assert.deepEqual(other.json(), { status: 'no_effective_pass' })
+  assert.deepEqual(other.json(), { status: 'no_effective_pass', pendingCheckout: false })
   assert.deepEqual(resolvedActor, { accountId: otherAccountId, subject: 'user_candidateB' })
-  assert.equal(Object.keys(other.json()).length, 1)
+  assert.equal(Object.keys(other.json()).length, 2)
 
   // Ownership denial: typed access_denied with zero pass fields (§1.4.9).
   failWith = 'access_denied'
@@ -205,13 +207,20 @@ test('account pass-status read serves the approved shape with typed denials and 
   assert.equal(unavailable.json().status, 'commerce_unavailable')
   assert.ok(unavailable.json().trace)
 
-  // Typed invalid_request maps to 400; domain errors keep their protected shape.
   failWith = 'invalid_request'
   assert.equal((await read()).statusCode, 400)
-  failWith = 'domain'
-  const domain = await read()
-  assert.equal(domain.statusCode, 409)
-  assert.deepEqual(domain.json(), { status: 'checkout_conflict' })
+  failWith = 'domain_denied'
+  const domainDenied = await read()
+  assert.equal(domainDenied.statusCode, 403)
+  assert.deepEqual(domainDenied.json(), { status: 'access_denied' })
+  for (const failure of ['domain', 'domain_mismatch'] as const) {
+    failWith = failure
+    const unexpected = await read()
+    assert.equal(unexpected.statusCode, 503)
+    assert.equal(unexpected.json().status, 'unavailable')
+    assert.ok(unexpected.json().trace)
+    assert.deepEqual(Object.keys(unexpected.json()).sort(), ['status', 'trace'])
+  }
   failWith = 'none'
 
   // Strict input discipline: the read accepts no query parameters at all.
@@ -260,7 +269,7 @@ test('commerce HTTP composition fails closed on deployment mismatch and missing 
     environment: 'test' as const,
     issuer: 'https://foreign.example',
     checkReadiness: async () => {},
-    effectivePass: async () => assert.fail('must not be reached'),
+    readPassStatus: async () => assert.fail('must not be reached'),
     readPublicRoutes: async () => ({ status: 'unavailable' as const }),
   }
   assert.throws(() => createApi(fixtureBindings, async () => {}, authDeps, undefined, undefined, undefined, { commerce }),

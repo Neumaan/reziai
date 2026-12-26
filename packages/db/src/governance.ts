@@ -25,6 +25,8 @@ import { scopeTransaction } from './identity.ts'
 import type { Identity, IdentityContext, IdentityTransaction } from './identity.ts'
 import type { PublishedSnapshot } from './publication.ts'
 import { createPublicationStore, createRegistryContext } from './publication.ts'
+
+export { PublicationDeploymentDenied } from './publication.ts'
 import { operatorActions, privilegedRoleAssignments as assignments, releaseOwnerDesignations as designations } from './schema.ts'
 
 type Database = ReturnType<typeof connectDatabase>['db']

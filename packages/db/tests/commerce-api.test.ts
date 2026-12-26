@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { sql } from 'drizzle-orm'
 import { commercePolicySchema, commerceRouteApprovalDigest, commerceRouteSchema, commerceTransitionDigest } from '@resume-studio/config/commerce-route'
 import { readCommerceCredentials } from '@resume-studio/config/commerce-deployment'
@@ -12,11 +13,13 @@ import { deployment, fixtureBindings, providerSession, sessionToken } from '../.
 import { eligibilityPolicyFixture, eligibilityQualificationsFixture, syntheticMarketA } from '../../config/tests/eligibility-fixture.ts'
 import { legalPolicyFixture, legalQualificationFixture } from '../../config/tests/legal-fixture.ts'
 import { privacyPolicyFixture, privacyQualificationFixture } from '../../config/tests/privacy-fixture.ts'
+import { forwardAuth } from '../../../apps/marketing/src/auth-gateway.ts'
 import { createConfiguredApiServer } from '../../../apps/api/src/runtime-server.ts'
 import { connectDatabase } from '../src/client.ts'
 import { createCommerceStore } from '../src/commerce.ts'
 import { createGovernanceAuthorityConnection, createPublicationGovernance } from '../src/governance.ts'
 import { bindGovernanceLogins } from './governance-command-fixture.ts'
+import { bootstrapCommerceDevelopment } from './commerce-development-fixture.ts'
 import { commerceDisposableFixture } from './commerce-disposable-fixture.ts'
 import { commitCommerceWitnessPayment, installCommerceSettlementFixture } from './commerce-settlement-fixture.ts'
 import { accounts, authIdentities, activeConfigPublications, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions } from '../src/schema.ts'
@@ -231,6 +234,22 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
   const otherHeaders = session(other)
   const passRead = (headers: ReturnType<typeof session>) =>
     fetch(`${origin}${routes.apiPassStatus}`, { headers })
+  const gatewayPassRead = (headers: ReturnType<typeof session>, upstreamOrigin = origin, environment = 'test') =>
+    forwardAuth(new Request(deployment.origin + routes.apiPassStatus, {
+      headers: { cookie: headers.cookie, origin: deployment.origin, 'sec-fetch-site': 'same-origin' },
+    }), { ...fixtureBindings, APP_ENVIRONMENT: environment, AUTH_API_ORIGIN: 'http://localhost:8788' },
+    (target, init) => fetch(new URL(new URL(String(target)).pathname, upstreamOrigin), init))
+  async function assertPassView(headers: ReturnType<typeof session>, expected: unknown) {
+    for (const read of [passRead, gatewayPassRead]) {
+      const res = await read(headers)
+      assert.equal(res.status, 200)
+      assert.equal(res.headers.get('cache-control'), 'no-store')
+      assert.deepEqual(await res.json(), expected)
+    }
+  }
+  async function waitForDatabaseTime(at: Date) {
+    await admin.db.execute(sql`select pg_sleep(greatest(0, extract(epoch from (${at}::timestamptz - clock_timestamp()))))`)
+  }
   const offersRead = (query = '') => fetch(`${origin}${routes.apiPublicOffers}${query}`)
 
   assert.equal((await fetch(`${origin}/readyz`)).status, 200)
@@ -360,7 +379,7 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     assert.equal(res.headers.get('cache-control'), 'no-store')
     assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow')
     assert.ok(res.headers.get('content-security-policy'))
-    assert.deepEqual(await res.json(), { status: 'no_effective_pass' })
+    assert.deepEqual(await res.json(), { status: 'no_effective_pass', pendingCheckout: false })
     // An unauthenticated read never reaches the store (401), and a forged gateway never
     // reaches it either (403).
     assert.equal((await fetch(`${origin}${routes.apiPassStatus}`, { headers: { ...buyerHeaders, cookie: '' } })).status, 401)
@@ -371,19 +390,23 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     assert.equal((await fetch(`${origin}${routes.apiPassStatus}?market=SYNTH-AA`, { headers: buyerHeaders })).status, 400)
   })
 
+  const { rows: [{ expires_at: expiresAt }] } = await admin.db.execute<{ expires_at: string }>(sql`
+    select clock_timestamp() + interval '2 seconds' as expires_at
+  `)
+  const quoteExpiry = new Date(expiresAt)
   const admitted = await store.admitCheckout(actor(buyer), context(), {
     market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: frozen.id,
     requestId: randomUUID(), merchantAccountId: merchant.id,
-    quotedAmountMinor: Number(frozen.amount_minor), quotedCurrency: 'CAD',
-    quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
+    quotedAmountMinor: Number(frozen.amount_minor), quotedCurrency: 'CAD', quotedExpiresAt: quoteExpiry,
   })
   assert.equal(admitted.status, 'admitted')
 
-  await t.test('pass-status endpoint: a pending checkout is not a pass (Journey 1.3/1.4)', async () => {
-    // The pass-status read stays the coverage view while the checkout is unresolved: the
-    // client's pending state is its own checkout context, and new admissions block through
-    // the typed pending_checkout denial at the offer seam (verified here at the store edge).
-    assert.deepEqual(await (await passRead(buyerHeaders)).json(), { status: 'no_effective_pass' })
+  await t.test('pass-status endpoint: unresolved checkout survives quote expiry and is account-isolated', async () => {
+    const pending = { status: 'no_effective_pass', pendingCheckout: true }
+    await assertPassView(buyerHeaders, pending)
+    await assertPassView(otherHeaders, { status: 'no_effective_pass', pendingCheckout: false })
+    await waitForDatabaseTime(quoteExpiry)
+    await assertPassView(buyerHeaders, pending)
     await assert.rejects(
       store.resolveCatalogPrice(actor(buyer), context(), { market: syntheticMarketA, sku: 'pass.synthetic', currency: 'CAD' }),
       (error: unknown) => error instanceof Error && (error as { status?: string }).status === 'pending_checkout',
@@ -399,9 +422,60 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     )
   })
 
-  const paymentId = await commitCommerceWitnessPayment(admin.db, merchant.id, admitted.checkoutId, buyer.account, Number(frozen.amount_minor), `txn-c14a-${suffix}`)
-  const activation = await store.activatePass(actor(buyer), context(), { paymentId })
-  assert.equal(activation.status, 'granted')
+  const paymentId = await commitCommerceWitnessPayment(admin.db, merchant.id, admitted.checkoutId,
+    buyer.account, Number(frozen.amount_minor), `txn-c14a-${suffix}`)
+  let activatedGrant: string
+  await t.test('a gateway read spanning fixture settlement observes one authorized snapshot', async () => {
+    const signature = 'commerce_access.effective_pass(public.governance_environment, text, text, text, uuid)'
+    const { rows: [{ definition }] } = await admin.db.execute<{ definition: string }>(sql`
+      select pg_get_functiondef(${signature}::regprocedure) as definition
+    `)
+    const gate = 2081301
+    // Pause the actual coverage function after the enclosing status SELECT has its snapshot.
+    const probe = definition.replace('\nBEGIN\n', `\nBEGIN\n  PERFORM pg_advisory_xact_lock(${gate});\n`)
+    assert.notEqual(probe, definition)
+    await admin.db.execute(sql.raw(probe))
+    let inFlight: Promise<Response> | undefined
+    try {
+      await admin.db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(${gate}::bigint)`)
+        const { rows: [{ pid }] } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
+        inFlight = gatewayPassRead(buyerHeaders)
+        const deadline = Date.now() + 4_000
+        let waiting = false
+        do {
+          const { rows } = await admin.db.execute<{ waiting: boolean }>(sql`
+            select exists (select from pg_stat_activity where usename = ${logins.commerce}
+              and query like '%commerce_access.read_pass_status%' and ${pid} = any(pg_blocking_pids(pid))) as waiting
+          `)
+          waiting = rows[0].waiting
+          if (waiting) break
+          await delay(10)
+        } while (Date.now() < deadline)
+        assert.ok(waiting, 'HTTP status SQL must reach the snapshot rendezvous before settlement')
+
+        // Only the disposable owner composes the verified settlement fixture and terminal
+        // checkout update. The application still has no settlement authority or writer.
+        const { rows: [grant] } = await tx.execute<{ outcome: string; grant_id: string }>(sql`
+          select * from commerce_access.activate_pass('test', ${paymentId}::uuid)
+        `)
+        assert.equal(grant.outcome, 'granted')
+        activatedGrant = grant.grant_id
+        await tx.execute(sql`update public.checkouts set state = 'succeeded' where id = ${admitted.checkoutId}`)
+      })
+      assert.ok(inFlight)
+      const prior = await inFlight
+      assert.equal(prior.status, 200)
+      assert.deepEqual(await prior.json(), { status: 'no_effective_pass', pendingCheckout: true },
+        'the in-flight read must not mix the committed grant with old checkout state')
+    } finally {
+      try {
+        await inFlight
+      } finally {
+        await admin.db.execute(sql.raw(definition))
+      }
+    }
+  })
 
   await t.test('pass-status endpoint: the effective pass serves the Journey 1.3 expiry window', async () => {
     const res = await passRead(buyerHeaders)
@@ -409,7 +483,9 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     const view = await res.json()
     assert.equal(view.status, 'effective')
     assert.equal(view.accountId, buyer.account.id)
-    assert.equal(view.grantId, activation.grantId)
+    assert.equal(view.pendingCheckout, false, 'settlement commit resolves the checkout without losing coverage')
+    await assertPassView(buyerHeaders, view)
+    assert.equal(view.grantId, activatedGrant)
     assert.equal(Date.parse(view.endsAt) - Date.parse(view.startsAt), 30 * 86_400_000)
     assert.ok(Date.parse(view.startsAt) <= Date.now() && Date.now() < Date.parse(view.endsAt))
     assert.deepEqual(view.purchasedTerms, {
@@ -430,7 +506,7 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     // Cross-account isolation over HTTP: the other authenticated account reads only its own
     // coverage — never the buyer's grant, window or terms.
     const otherView = await (await passRead(otherHeaders)).json()
-    assert.deepEqual(otherView, { status: 'no_effective_pass' })
+    assert.deepEqual(otherView, { status: 'no_effective_pass', pendingCheckout: false })
   })
 
   await t.test('pass-status endpoint: purchased terms stay pinned across offer republication', async () => {
@@ -465,17 +541,13 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     assert.equal((await passRead(buyerHeaders)).status, 200)
   })
 
-  await t.test('an unapproved same-environment deployment serves no authenticated read at all', async () => {
+  await t.test('gateway distinguishes unauthorized deployments from genuine database failures', async () => {
     const unconsumedDeployment = `${deploymentId}-unconsumed`
     await admin.db.execute(sql`insert into config_bootstrap_approvals
       (environment, deployment_id, request_id, reference, approver_id, executor, expires_at, plan)
       values ('test', ${unconsumedDeployment}, ${randomUUID()}, ${unconsumedDeployment}, ${ownerAccount.id}, 'fixture',
         now() + interval '10 minutes', '{}'::jsonb)`)
-    // The rogue deployment carries the same qualification evidence, so only the consumed
-    // bootstrap approval is missing. It still fails closed before any authenticated read:
-    // the publication store's current-pair read requires the deployment's consumed bootstrap
-    // chain (§1.4.9 — exactly one authorized deployment per environment), so neither the
-    // session nor the pass-status read ever reaches the store, and zero pass fields exist.
+    // The rogue deployment has the same qualification evidence but no consumed approval.
     await admin.db.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
       select environment, ${unconsumedDeployment}, id, evidence from identity_qualifications
       where environment = 'test' and deployment_id = ${deploymentId}`)
@@ -485,18 +557,73 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     const rogueOrigin = `http://127.0.0.1:${(rogue.app.server.address() as AddressInfo).port}`
     assert.equal((await fetch(`${rogueOrigin}/readyz`)).status, 200)
     assert.equal((await fetch(`${rogueOrigin}${routes.authSession}`, { headers: buyerHeaders })).status, 503)
-    const res = await fetch(`${rogueOrigin}${routes.apiPassStatus}`, { headers: buyerHeaders })
-    assert.equal(res.status, 503)
-    const body = await res.json()
-    assert.equal(body.status, 'unavailable')
-    assert.ok(body.trace)
-    assert.equal(Object.keys(body).length, 2)
+    const readBoth = (upstreamOrigin: string) => Promise.all([
+      fetch(`${upstreamOrigin}${routes.apiPassStatus}`, { headers: buyerHeaders }),
+      gatewayPassRead(buyerHeaders, upstreamOrigin),
+    ])
+    const assertDenied = async (upstreamOrigin: string) => {
+      for (const res of await readBoth(upstreamOrigin)) {
+        assert.equal(res.status, 403)
+        assert.deepEqual(await res.json(), { status: 'access_denied' })
+      }
+    }
+    await assertDenied(rogueOrigin)
+
+    const revokeDeployment = (revoked: boolean) => admin.db.execute(sql`update public.config_bootstrap_approvals
+      set revoked_at = case when ${revoked} then clock_timestamp() else null end
+      where environment = 'test' and deployment_id = ${deploymentId}`)
+    await revokeDeployment(true)
+    try {
+      await assertDenied(origin)
+    } finally {
+      await revokeDeployment(false)
+    }
+
+    // Break an actual runtime-read permission while keeping consumed deployment evidence.
+    const reader = sql.raw('governance_access.lock_identity_qualification(public.governance_environment, text, text)')
+    await admin.db.execute(sql`revoke execute on function ${reader} from resume_governance_runtime`)
+    try {
+      for (const res of await readBoth(origin)) {
+        assert.equal(res.status, 503)
+        const body = await res.json()
+        assert.equal(body.status, 'unavailable')
+        assert.ok(body.trace)
+        assert.deepEqual(Object.keys(body).sort(), ['status', 'trace'])
+      }
+    } finally {
+      await admin.db.execute(sql`grant execute on function ${reader} to resume_governance_runtime`)
+    }
     // The public offers projection also stays fail-closed for the unapproved deployment:
     // safe public content, checkout closed (RS-006).
     assert.deepEqual(await (await fetch(`${rogueOrigin}${routes.apiPublicOffers}`)).json(), { status: 'unavailable' })
     // The one authorized deployment keeps serving both surfaces.
     assert.equal((await passRead(buyerHeaders)).status, 200)
     assert.equal((await (await offersRead()).json()).status, 'available')
+  })
+
+  let devOrigin: string
+  await t.test('an independently consumed development deployment denies the test-account grant', async () => {
+    const developmentId = `srv-c14a-dev.${suffix}`
+    const login = `c14a_dev_bootstrap_${suffix}`
+    await createLogin(login, 'resume_governance_bootstrap')
+    const bootstrapConnection = connectDatabase({ ...settings, connectionUrl: roleUrl(login) })
+    closers.push(bootstrapConnection.close)
+    await bootstrapCommerceDevelopment(admin.db, bootstrapConnection.db, login, {
+      deploymentId: developmentId, ownerId: ownerAccount.id, suffix, credentialJson, context: context(),
+    })
+    const dev = await createConfiguredApiServer(
+      { ...serverBindings, APP_ENVIRONMENT: 'development', DEPLOYMENT_ID: developmentId },
+      { ...serverOptions, listen: true, host: '127.0.0.1', port: 0 },
+    )
+    closers.push(dev.close)
+    devOrigin = `http://127.0.0.1:${(dev.app.server.address() as AddressInfo).port}`
+    const ownerHeaders = session({ account: ownerAccount, identity: ownerIdentity })
+    const own = await gatewayPassRead(ownerHeaders, devOrigin, 'development')
+    assert.equal(own.status, 200)
+    assert.deepEqual(await own.json(), { status: 'no_effective_pass', pendingCheckout: false })
+    const foreign = await gatewayPassRead(buyerHeaders, devOrigin, 'development')
+    assert.equal(foreign.status, 403)
+    assert.deepEqual(await foreign.json(), { status: 'access_denied' })
   })
 
   await t.test('pass-status endpoint: the exact expiry boundary flips coverage (Journey 1.3)', async () => {
@@ -520,8 +647,8 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
       await tx.execute(sql`
         insert into public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
         select ${boundaryGrant}, ${other.account.id}, ${otherPayment},
-          t.ends_at - interval '30 days', t.ends_at, 'granted'
-        from (select clock_timestamp() + interval '1600 milliseconds' as ends_at) t
+          t.ends_at - interval '720 hours', t.ends_at, 'granted'
+        from (select clock_timestamp() + interval '3 seconds' as ends_at) t
       `)
       await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${boundaryGrant}, true)`)
       await tx.execute(sql`
@@ -535,23 +662,29 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     const covering = await (await passRead(otherHeaders)).json()
     assert.equal(covering.status, 'effective')
     assert.equal(covering.grantId, boundaryGrant)
-    // Deterministic boundary: poll the same endpoint until the half-open window closes.
-    const deadline = Date.now() + 4_000
-    let expired: { status?: string } | undefined
-    while (Date.now() < deadline) {
-      const view = await (await passRead(otherHeaders)).json()
-      if (view.status === 'no_effective_pass') { expired = view; break }
-      assert.equal(view.status, 'effective', 'the boundary read must never expose a third state')
-    }
-    assert.deepEqual(expired, { status: 'no_effective_pass' }, 'coverage must flip at ends_at')
-    // After expiry the account has no effective pass, and its still-unresolved checkout
-    // keeps new admissions blocked through the typed pending_checkout denial (I7 / Journey 1.4:
-    // eligibility reopens at expiry or settlement resolution — the pass-status read stays the
-    // coverage view either way).
+    assert.equal(covering.pendingCheckout, true)
+    await admin.db.execute(sql`select pg_sleep(greatest(0, extract(epoch from (ends_at - clock_timestamp()))))
+      from public.access_grants where id = ${boundaryGrant}`)
+    await assertPassView(otherHeaders, { status: 'no_effective_pass', pendingCheckout: true })
     await assert.rejects(
       store.resolveCatalogPrice(actor(other), context(), { market: syntheticMarketA, sku: 'pass.synthetic', currency: 'CAD' }),
       (error: unknown) => error instanceof Error && (error as { status?: string }).status === 'pending_checkout',
     )
+  })
+
+  await t.test('pass-status endpoint: a terminal failed checkout clears pending after expiry', async () => {
+    await assertPassView(otherHeaders, { status: 'no_effective_pass', pendingCheckout: true })
+    const foreignPending = await gatewayPassRead(otherHeaders, devOrigin, 'development')
+    assert.equal(foreignPending.status, 403)
+    assert.deepEqual(await foreignPending.json(), { status: 'access_denied' })
+    await admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select id from public.accounts where id = ${other.account.id} for update`)
+      await tx.execute(sql`update public.checkouts set state = 'failed' where account_id = ${other.account.id} and state = 'pending'`)
+    })
+    await assertPassView(otherHeaders, { status: 'no_effective_pass', pendingCheckout: false })
+    const foreignResolved = await gatewayPassRead(otherHeaders, devOrigin, 'development')
+    assert.equal(foreignResolved.status, 200)
+    assert.deepEqual(await foreignResolved.json(), { status: 'no_effective_pass', pendingCheckout: false })
   })
 
   await t.test('offers endpoint: qualification revocation closes new-checkout offers only', async () => {

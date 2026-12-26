@@ -58,7 +58,7 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
       policy.environment !== deployment.environment || policy.issuer !== auth.deployment.issuer)) {
     throw new Error('Policy HTTP requires matching identity deployment')
   }
-  if (options?.commerce?.effectivePass && (!auth ||
+  if (options?.commerce?.readPassStatus && (!auth ||
       (deployment.environment !== 'test' && deployment.environment !== 'development') ||
       options.commerce.environment !== deployment.environment ||
       options.commerce.issuer !== auth.deployment.issuer)) {
@@ -157,7 +157,7 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
     app.register(async (policyApi) => registerPolicyRoutes(policyApi, auth, policy, runtimeReader))
   }
 
-  if (options?.commerce?.effectivePass && auth) {
+  if (options?.commerce?.readPassStatus && auth) {
     app.register(async (commerceApi) => registerCommerceRoutes(commerceApi, auth, options.commerce!, runtimeReader))
   }
 

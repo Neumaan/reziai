@@ -16,13 +16,19 @@ import {
 } from './schema.ts'
 
 type Database = ReturnType<typeof connectDatabase>['db']
-type PublicationConnection = Pick<Database, 'select'>
+type PublicationConnection = Pick<Database, 'select' | 'execute'>
 type LocalPublication = {
   environment: 'development' | 'test'
   deploymentId: string
   runtimeContext: RuntimeContext
 }
 export type PublishedSnapshot = RuntimeSnapshot & { source: Extract<RuntimeSnapshot['source'], { kind: 'published' }> }
+export class PublicationDeploymentDenied extends Error {
+  constructor() {
+    super('Published configuration unavailable')
+  }
+}
+
 const eventKind = 'configuration.published'
 
 function createQualificationContexts({ environment, deploymentId, runtimeContext }: LocalPublication) {
@@ -176,7 +182,22 @@ export function createPublicationStore(db: Database, { environment, deploymentId
             )
           )
       )`))
-    if (!row) throw new Error('Published configuration unavailable')
+    if (!row) {
+      // Classify only a successfully checked absence of consumed deployment evidence.
+      // A broken active pointer, malformed publication or failed query is unavailable.
+      const { rows: [proof] } = await connection.execute<{ consumed: boolean }>(sql`
+        select exists (
+          select from public.config_bootstrap_approvals approval
+          join public.config_publications initial on initial.environment = approval.environment
+            and initial.audit_id = approval.consumed_audit_id and initial.version = 1
+          join public.operator_actions audit on audit.environment = initial.environment and audit.id = initial.audit_id
+          where approval.environment = ${environment} and approval.deployment_id = ${deploymentId}
+            and audit.action_kind = 'bootstrap'
+        ) as consumed
+      `)
+      if (proof?.consumed === false) throw new PublicationDeploymentDenied()
+      throw new Error('Published configuration unavailable')
+    }
     return decode(row, isolatePrivacy)
   }
 

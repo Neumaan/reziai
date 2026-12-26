@@ -278,10 +278,10 @@ test('forwards the commerce pass-status read with the verified session only', as
     headers: { origin, 'sec-fetch-site': 'same-origin', cookie: '__session=aa.bb.cc' },
   }), bindings, async (target) => {
     assert.equal(String(target), bindings.AUTH_API_ORIGIN + routes.apiPassStatus)
-    return Response.json({ status: 'no_effective_pass' })
+    return Response.json({ status: 'no_effective_pass', pendingCheckout: true })
   })
   assert.equal(queried.status, 200)
-  assert.deepEqual(await queried.json(), { status: 'no_effective_pass' })
+  assert.deepEqual(await queried.json(), { status: 'no_effective_pass', pendingCheckout: true })
 
   // Effective pass: the gateway forwards the verified session and returns the exact shape.
   const effective = await forwardAuth(new Request(origin + routes.apiPassStatus, {
@@ -295,6 +295,7 @@ test('forwards the commerce pass-status read with the verified session only', as
     assert.equal(init?.body, undefined)
     return Response.json({
       status: 'effective',
+      pendingCheckout: false,
       accountId: 'baa57201-9fa7-4a90-8a7d-f9778154d91c',
       grantId: '6a3e2f10-9d47-4a52-8b1f-0c5d9e8f7a21',
       startsAt: '2026-12-26T12:00:00.000Z',
@@ -322,6 +323,14 @@ test('forwards the commerce pass-status read with the verified session only', as
   }), bindings, async () => Response.json({ status: 'access_denied' }, { status: 403 }))
   assert.equal(denied.status, 403)
   assert.deepEqual(await denied.json(), { status: 'access_denied' })
+
+  for (const [status, label] of [[409, 'checkout_conflict'], [409, 'access_denied']] as const) {
+    const unexpected = await forwardAuth(new Request(origin + routes.apiPassStatus, {
+      headers: { origin, cookie: '__session=aa.bb.cc' },
+    }), bindings, async () => Response.json({ status: label }, { status }))
+    assert.equal(unexpected.status, 503)
+    assert.deepEqual(await unexpected.json(), { status: 'unavailable' })
+  }
 
   // Infrastructure failures map to the typed commerce_unavailable error with the trace only.
   const unavailable = await forwardAuth(new Request(origin + routes.apiPassStatus, {
