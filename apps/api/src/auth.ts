@@ -56,6 +56,7 @@ type VerifiedHandler = (request: FastifyRequest, reply: FastifyReply,
     accountId: string
     identity: Identity
     identityPolicyVersion: string
+    sessionExpiresAt: number
     noteMarketPolicyVersion?: (version: string | undefined) => void
   }) => Promise<unknown>
 
@@ -185,6 +186,7 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
           identity,
           accountId: result.accountId,
           identityPolicyVersion: policy.version,
+          sessionExpiresAt: session.expiresAt,
           noteMarketPolicyVersion(version) {
             if (version) marketPolicyVersion = version
           },

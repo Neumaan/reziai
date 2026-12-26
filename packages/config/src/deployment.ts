@@ -26,6 +26,8 @@ const databaseBindings = z.object({
 const serverDatabaseBindings = databaseBindings.extend({
   DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(20).default(4),
   GOVERNANCE_DATABASE_URL: z.url().optional(),
+  GOVERNANCE_AUTHORITY_DATABASE_URL: z.url().optional(),
+  GOVERNANCE_AUTHORITY_CONNECTION_BUDGET: z.string().optional(),
   PRIVACY_DATABASE_URL: z.url().optional(),
   ELIGIBILITY_DATABASE_URL: z.url().optional(),
   POLICY_DATABASE_URL: z.url().optional(),
@@ -115,6 +117,13 @@ export function readDatabaseDeployment(bindings: unknown) {
 
 export type DatabaseDeployment = Readonly<{ connectionUrl: string; timeoutMs: number; poolMax?: number }>
 
+const authorityBudget = z.strictObject({
+  peakProcesses: z.int().positive(),
+  otherConnections: z.int().nonnegative(),
+  reservedConnections: z.int().positive(),
+  connectionLimit: z.int().positive(),
+})
+
 export function readServerDatabaseDeployments(bindings: unknown) {
   const inputs = validate(serverDatabaseBindings, bindings)
   const identity = validateDatabaseUrl(inputs.DATABASE_URL, inputs.APP_ENVIRONMENT, inputs.DATABASE_TIMEOUT_MS,
@@ -147,6 +156,44 @@ export function readServerDatabaseDeployments(bindings: unknown) {
     inputs.GOVERNANCE_DATABASE_URL || inputs.PRIVACY_DATABASE_URL ||
     inputs.ELIGIBILITY_DATABASE_URL || inputs.POLICY_DATABASE_URL || inputs.COMMERCE_DATABASE_URL,
   )
+  if (hasCapabilityStore && !inputs.DEPLOYMENT_ID && inputs.GOVERNANCE_DATABASE_URL
+      && (inputs.APP_ENVIRONMENT === 'test' || inputs.APP_ENVIRONMENT === 'development')) {
+    throw new DeploymentConfigError(['DEPLOYMENT_ID'])
+  }
+  const governanceCommands = Boolean(inputs.GOVERNANCE_DATABASE_URL && inputs.APP_ENVIRONMENT === 'test')
+  if (inputs.GOVERNANCE_AUTHORITY_DATABASE_URL && !inputs.GOVERNANCE_DATABASE_URL) {
+    throw new DeploymentConfigError(['GOVERNANCE_DATABASE_URL'])
+  }
+  if (inputs.GOVERNANCE_AUTHORITY_DATABASE_URL && !['test', 'development'].includes(inputs.APP_ENVIRONMENT)) {
+    throw new DeploymentConfigError(['APP_ENVIRONMENT'])
+  }
+  if (governanceCommands && !inputs.GOVERNANCE_AUTHORITY_DATABASE_URL) {
+    throw new DeploymentConfigError(['GOVERNANCE_AUTHORITY_DATABASE_URL'])
+  }
+  const authority = inputs.GOVERNANCE_AUTHORITY_DATABASE_URL && validateDatabaseUrl(
+    inputs.GOVERNANCE_AUTHORITY_DATABASE_URL, inputs.APP_ENVIRONMENT, inputs.DATABASE_TIMEOUT_MS,
+    undefined, 'GOVERNANCE_AUTHORITY_DATABASE_URL',
+  )
+  let budget: z.infer<typeof authorityBudget> | undefined
+  if (authority && inputs.GOVERNANCE_DATABASE_URL) {
+    const writer = new URL(authority.connectionUrl)
+    const settings = new URL(inputs.GOVERNANCE_DATABASE_URL)
+    const target = (url: URL) => [url.hostname, url.port || '5432', decodeURIComponent(url.pathname)].join('/')
+    if (!writer.username || target(writer) !== target(settings) || roleEntries.some(([, entry]) =>
+      decodeURIComponent(new URL(entry.connectionUrl).username) === decodeURIComponent(writer.username))) {
+      throw new DeploymentConfigError(['GOVERNANCE_AUTHORITY_DATABASE_URL'])
+    }
+    try {
+      budget = authorityBudget.parse(JSON.parse(inputs.GOVERNANCE_AUTHORITY_CONNECTION_BUDGET ?? 'null'))
+    } catch {
+      throw new DeploymentConfigError(['GOVERNANCE_AUTHORITY_CONNECTION_BUDGET'])
+    }
+    const localPools = roleEntries.filter(([, entry]) => target(new URL(entry.connectionUrl)) === target(writer)).length
+    if (budget.peakProcesses * (localPools * inputs.DATABASE_POOL_MAX + 1) + budget.otherConnections +
+        budget.reservedConnections > budget.connectionLimit) {
+      throw new DeploymentConfigError(['GOVERNANCE_AUTHORITY_CONNECTION_BUDGET'])
+    }
+  }
   if (hasCapabilityStore) {
     if (inputs.APP_ENVIRONMENT === 'staging' || inputs.APP_ENVIRONMENT === 'production') {
       throw new DeploymentConfigError(['APP_ENVIRONMENT'])
@@ -176,6 +223,8 @@ export function readServerDatabaseDeployments(bindings: unknown) {
     outboxBatchSize: inputs.OUTBOX_BATCH_SIZE,
     identity,
     governance: roleEntries.find(([field]) => field === 'GOVERNANCE_DATABASE_URL')?.[1],
+    authority: authority || undefined,
+    authorityBudget: budget,
     privacy: roleEntries.find(([field]) => field === 'PRIVACY_DATABASE_URL')?.[1],
     eligibility: roleEntries.find(([field]) => field === 'ELIGIBILITY_DATABASE_URL')?.[1],
     policy: roleEntries.find(([field]) => field === 'POLICY_DATABASE_URL')?.[1],

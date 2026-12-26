@@ -5,7 +5,7 @@ import {
   settingsSections, transferInput,
 } from '@resume-studio/config/governance'
 import type { GovernancePolicy, Permission, SettingsAction, SettingsSection } from '@resume-studio/config/governance'
-import { commerceApprovalInput, commerceTransitionDigest, sameCommercePolicyContent, versionCommercePolicy } from '@resume-studio/config/commerce-route'
+import { commerceApprovalInput, sameCommercePolicyContent, versionCommercePolicy } from '@resume-studio/config/commerce-route'
 import { sameCommerceOffersContent, summarizeCommerceOffers } from '@resume-studio/config/commerce-offers'
 import type { readCommerceCredentials } from '@resume-studio/config/commerce-deployment'
 import { rollbackEligibilityPolicy, sameEligibilityPolicyContent } from '@resume-studio/config/eligibility-policy'
@@ -18,17 +18,21 @@ import {
 import { baseReference, decodeRuntime, decodeRuntimeForRead, privacyQualificationId, readRuntime } from '@resume-studio/config/runtime'
 import type { BaseReference, PublicationReference, RuntimeContext, RuntimePolicies, RuntimeSnapshot } from '@resume-studio/config/runtime'
 import type { connectDatabase } from './client.ts'
+import type { createGovernanceAuthorityConnection } from './governance-connection.ts'
+import { runSettingsCommand } from './governance-connection.ts'
+export { createGovernanceAuthorityConnection } from './governance-connection.ts'
 import { scopeTransaction } from './identity.ts'
 import type { Identity, IdentityContext, IdentityTransaction } from './identity.ts'
 import type { PublishedSnapshot } from './publication.ts'
 import { createPublicationStore, createRegistryContext } from './publication.ts'
-import { operatorActions, privilegedRoleAssignments as assignments, releaseApprovals, releaseOwnerDesignations as designations,
-  sellerTransitions, settlementReconciliations } from './schema.ts'
+import { operatorActions, privilegedRoleAssignments as assignments, releaseOwnerDesignations as designations } from './schema.ts'
 
 type Database = ReturnType<typeof connectDatabase>['db']
 type Tx = IdentityTransaction
 type Assignment = typeof assignments.$inferSelect
-type Actor = IdentityContext & { identity: Identity; accountId: string; identityPolicyVersion?: string }
+type Actor = IdentityContext & { identity: Identity; accountId: string; identityPolicyVersion?: string; sessionExpiresAt?: number }
+type AuthorityConnection = ReturnType<typeof createGovernanceAuthorityConnection>
+type Receipt = { auditId: string; targetId: string }
 type Status = 'invalid_request' | 'access_denied' | 'not_found' | 'conflict' | 'unavailable'
 type LocalEnvironment = 'test' | 'development'
 
@@ -94,6 +98,20 @@ function ensureTime(context: IdentityContext) {
   if (context.signal.aborted || Date.now() >= context.deadline) throw new GovernanceError('unavailable')
 }
 
+function commandError(error: unknown): GovernanceError {
+  if (error instanceof GovernanceError) return error
+  let cause = error
+  for (let depth = 0; depth < 4 && cause && typeof cause === 'object'; depth++) {
+    const { code, cause: nested } = cause as { code?: string; cause?: unknown }
+    if (code === '42501') return new GovernanceError('access_denied')
+    if (code === 'P0002') return new GovernanceError('not_found')
+    if (code === '23505') return new GovernanceError('conflict')
+    if (code === '22023') return new GovernanceError('invalid_request')
+    cause = nested
+  }
+  return new GovernanceError('unavailable')
+}
+
 function has(permissions: readonly Permission[], needed: Permission) {
   return permissions.some((permission) => permissionKey(permission) === permissionKey(needed))
 }
@@ -134,16 +152,16 @@ type FixtureGovernance = LocalGovernance & {
   founderEvidence: (tx: Tx, accountId: string) => Promise<string | undefined> | string | undefined
 }
 
-export function createPublicationGovernance(db: Database, deployment: LocalGovernance, authorityDb?: Database) {
-  return createGovernanceCommands(db, deployment, createPublicationStore(db, deployment), undefined, authorityDb)
+export function createPublicationGovernance(db: Database, deployment: LocalGovernance, authority?: AuthorityConnection) {
+  return createGovernanceCommands(db, deployment, createPublicationStore(db, deployment), undefined, authority)
 }
 
-export function createGovernance(db: Database, deployment: FixtureGovernance, authorityDb?: Database) {
-  return createGovernanceCommands(db, deployment, undefined, deployment, authorityDb)
+export function createGovernance(db: Database, deployment: FixtureGovernance) {
+  return createGovernanceCommands(db, deployment, undefined, deployment)
 }
 
 function createGovernanceCommands(db: Database, deployment: LocalGovernance,
-  publication?: ReturnType<typeof createPublicationStore>, fixture?: FixtureGovernance, authorityDb?: Database) {
+  publication?: ReturnType<typeof createPublicationStore>, fixture?: FixtureGovernance, authority?: AuthorityConnection) {
   const { environment, issuer, deploymentId, runtimeContext } = deployment
   requireCondition((environment === 'test' || environment === 'development') &&
     environment === runtimeContext.environment && issuer === runtimeContext.identityDeployment?.issuer, 'unavailable')
@@ -152,8 +170,13 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
   // publication store projector's registryContext (assert_registry_route) instead of a store-
   // exposed surface (Topic 12.1 §2.2).
   const registryContext = publication ? createRegistryContext(deployment) : undefined
+  let authorityReadiness: Promise<void> | undefined
 
-  function transact<T>(context: IdentityContext, write: boolean, run: (tx: Tx) => Promise<T>, connection = db) {
+  function transact<T>(context: IdentityContext, write: boolean, run: (tx: Tx) => Promise<T>, connection = db,
+    settingsCommandOwnsGuard = false) {
+    if (settingsCommandOwnsGuard) {
+      return runSettingsCommand(connection.$client, context, run).catch((error: unknown) => { throw commandError(error) })
+    }
     return scopeTransaction(connection, context, async (tx) => {
       // The namespace and environment key also exist before any publication/designation row.
       const key = `resume-studio:configuration:${environment}`
@@ -165,17 +188,42 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
       return result
     }).catch((error: unknown) => {
       // Lock timeout, serialization failures, deadlocks and audit errors abort the entire transaction.
-      if (error instanceof GovernanceError) throw error
-      throw new GovernanceError('unavailable')
+      throw commandError(error)
     })
   }
 
-  async function releaseAuthority<T>(actor: Actor, run: (readTx: Tx, authorityTx: Tx) => Promise<T>) {
-    requireCondition(authorityDb, 'unavailable')
-    // The identity connection owns the exclusive environment lock. The governance
-    // connection runs the existing authorization checks and only reads on this path.
-    return transact(actor, true, (authorityTx) => scopeTransaction(db, actor, (readTx) =>
-      run(readTx, authorityTx)), authorityDb)
+  const providerBinding = runtimeContext.identityDeployment && {
+    providerMaxSessionAgeMs: runtimeContext.identityDeployment.providerMaxSessionAgeMs,
+    providerTokenLifetimeMs: runtimeContext.identityDeployment.providerTokenLifetimeMs,
+    providerActivityQualified: runtimeContext.identityDeployment.providerActivityQualified,
+  }
+
+  function commandContext(actor: Actor) {
+    requireCondition(actor.identity.provider === 'clerk' && actor.identity.issuer === issuer &&
+      actor.identityPolicyVersion && Number.isFinite(actor.sessionExpiresAt), 'access_denied')
+    return { environment, deployment: deploymentId, issuer, ...providerBinding, subject: actor.identity.subject, actorId: actor.accountId,
+      policyVersion: actor.identityPolicyVersion, expiresAt: new Date(actor.sessionExpiresAt!).toISOString(),
+      deadline: new Date(actor.deadline).toISOString() }
+  }
+
+  function authorityCommand<T>(actor: Actor, name: string, input: unknown) {
+    requireCondition(authority, 'unavailable')
+    const context = commandContext(actor)
+    return authority.run(actor, async (tx) => {
+      const { rows } = await tx.execute<{ result: T }>(sql`
+        select governance_access.${sql.identifier(name)}(${JSON.stringify(context)}::jsonb, ${JSON.stringify(input)}::jsonb) as result
+      `)
+      requireCondition(rows[0]?.result, 'unavailable')
+      return rows[0].result
+    }).catch((error: unknown) => { throw commandError(error) })
+  }
+
+  async function settingsCommand(tx: Tx, actor: Actor, action: SettingsAction, input: unknown, candidate?: unknown) {
+    const { rows } = await tx.execute<{ result: Receipt | null }>(sql`
+      select governance_access.write_settings_publication(${JSON.stringify(commandContext(actor))}::jsonb, ${action},
+        ${JSON.stringify(input)}::jsonb, ${candidate === undefined ? null : JSON.stringify(candidate)}::jsonb) as result
+    `)
+    return rows[0]?.result
   }
 
   async function checkDatabaseRole(connection: Pick<Database, 'execute'>, mode: 'runtime' | 'bootstrap') {
@@ -196,6 +244,43 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         ) as restricted
     `)
     requireCondition(rows[0]?.restricted, 'unavailable')
+  }
+
+  async function checkWriterRole(connection: Pick<Database, 'execute'>, expected: 'publisher' | 'authority') {
+    const publisher = expected === 'publisher'
+    const group = publisher ? 'resume_governance_publish' : 'resume_governance_authority'
+    const expectedLogin = publisher ? decodeURIComponent(new URL(db.$client.options.connectionString!).username) : null
+    const { rows } = await connection.execute<{ allowed: boolean }>(sql`
+      select pg_has_role(session_user, ${group}, 'USAGE')
+        and (${expectedLogin}::text is null or session_user = ${expectedLogin})
+        and pg_has_role(session_user, 'resume_governance_runtime', 'USAGE') = ${publisher}
+        and not exists (select from pg_roles r where pg_has_role(session_user, r.oid, 'MEMBER')
+          and (r.rolsuper or r.rolcreaterole or r.rolcreatedb or r.rolreplication or r.rolbypassrls
+            or (r.rolname <> session_user and r.rolname <> ${group}
+              and not (${publisher} and r.rolname = 'resume_governance_runtime'))))
+        and not has_schema_privilege(session_user, 'governance_access', 'CREATE')
+        and not exists (select from pg_class c join pg_namespace s on s.oid = c.relnamespace
+          where ((s.nspname = 'governance_access' and c.relname = 'command_logins') or
+            (s.nspname = 'public' and c.relname in ('privileged_role_assignments', 'operator_actions',
+              'release_owner_designations', 'settings_versions', 'catalog_versions', 'config_publications',
+              'active_config_publications', 'catalog_prices', 'config_bootstrap_approvals', 'seller_transitions',
+              'release_approvals', 'policy_bundle_snapshots', 'outbox_events')))
+          and (pg_has_role(session_user, c.relowner, 'MEMBER')
+            or has_table_privilege(session_user, c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')
+            or exists (select from pg_attribute col where col.attrelid = c.oid and col.attnum > 0 and not col.attisdropped
+              and (has_column_privilege(session_user, c.oid, col.attnum, 'INSERT')
+                or (has_column_privilege(session_user, c.oid, col.attnum, 'UPDATE')
+                  and (not ${publisher} or c.relname <> 'outbox_events' or col.attname not in
+                    ('state', 'available_at', 'lease_until', 'attempts', 'failure_code', 'delivered_at')))))))
+        and not exists (select from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+          where n.nspname = 'governance_access' and p.proname in ('write_settings_publication',
+            'record_commerce_approval', 'record_owner_transfer', 'grant_operator_role', 'revoke_operator_role',
+            'activate_governance_policy', 'read_authority_command_context', 'bootstrap_genesis')
+          and has_function_privilege(session_user, p.oid, 'EXECUTE') is distinct from
+            (p.proname <> 'bootstrap_genesis' and (p.proname = 'write_settings_publication') = ${publisher}))
+        as allowed
+    `)
+    requireCondition(rows[0]?.allowed, 'unavailable')
   }
 
   async function activeAccounts(tx: Tx, accountIds: readonly string[]) {
@@ -312,37 +397,23 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
   }
 
   async function commitSettings(tx: Tx, actor: Actor, action: 'settings.publish' | 'settings.rollback',
-    request: { requestId: string; reason: string; digest: string; commerceTransition?: { approvalId: string; reconciliations: Record<string, string> } },
-    sections: readonly SettingsSection[],
-    current: PublishedSnapshot, next: PublishedSnapshot, validation: RuntimeContext,
-    state: Awaited<ReturnType<typeof operatorState>>) {
-    requireCondition(publication, 'unavailable')
-    const requiresPrivacy = sections.includes('privacy') && next.policies.privacy !== undefined
-    const requiresEligibility = sections.includes('eligibility') && next.policies.eligibility !== undefined
-    const requiresLegal = sections.includes('legal') && next.policies.legal !== undefined
+    authored: { commerceTransition?: unknown }, sections: readonly SettingsSection[], current: PublishedSnapshot,
+    next: PublishedSnapshot, validation: RuntimeContext) {
     const changesCommerce = !sameCommercePolicyContent(current.policies.commerce, next.policies.commerce)
-    requireCondition(changesCommerce === Boolean(request.commerceTransition), 'access_denied')
-    const transition = request.commerceTransition && await prepareCommerceTransition(tx, actor, request, request.commerceTransition,
-      current, next, validation, state)
-    readRuntime(current, validation)
-    readRuntime(next, validation)
-    requireCondition(!requiresPrivacy || readRuntime(next, validation).privacy !== undefined, 'unavailable')
-    requireCondition(!requiresEligibility || readRuntime(next, validation).eligibility?.markets.length ===
-      next.policies.eligibility?.markets.length, 'unavailable')
-    requireCondition(!requiresLegal || readRuntime(next, validation).legal !== undefined, 'unavailable')
-    const receipt = await audit(tx, { actorId: actor.accountId, actionKind: action, targetId: next.source.publication.id,
-      requestId: request.requestId, requestDigest: request.digest, reason: request.reason,
-      changeSummary: summarize(sections, next.policies, current.policies),
+    requireCondition(changesCommerce === Boolean(authored.commerceTransition), 'access_denied')
+    if (changesCommerce) {
+      await assertCommerceRoutes(tx, next, validation)
+    }
+    const projection = readRuntime(next, validation)
+    requireCondition(!sections.includes('privacy') || !next.policies.privacy || projection.privacy, 'unavailable')
+    requireCondition(!sections.includes('eligibility') || !next.policies.eligibility ||
+      projection.eligibility?.markets.length === next.policies.eligibility.markets.length, 'unavailable')
+    requireCondition(!sections.includes('legal') || !next.policies.legal || projection.legal, 'unavailable')
+    const receipt = await settingsCommand(tx, actor, action, authored, {
+      publicationId: next.source.publication.id, settingsId: next.source.settings.id, catalogId: next.source.catalog.id,
+      settings: next.policies, summary: summarize(sections, next.policies, current.policies),
     })
-    await publication.write(tx, next, current, actor.accountId, receipt.auditId, request.commerceTransition?.approvalId)
-    if (transition?.length) await tx.insert(sellerTransitions).values(transition)
-    if (changesCommerce) await assertCommerceRoutes(tx, next, validation)
-    readRuntime(current, validation)
-    readRuntime(next, validation)
-    requireCondition(!requiresPrivacy || readRuntime(next, validation).privacy !== undefined, 'unavailable')
-    requireCondition(!requiresEligibility || readRuntime(next, validation).eligibility?.markets.length ===
-      next.policies.eligibility?.markets.length, 'unavailable')
-    requireCondition(!requiresLegal || readRuntime(next, validation).legal !== undefined, 'unavailable')
+    requireCondition(receipt, 'unavailable')
     return receipt
   }
 
@@ -364,80 +435,25 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     }
   }
 
-  async function prepareCommerceTransition(tx: Tx, actor: Actor, request: { requestId: string; reason: string },
-    transition: { approvalId: string; reconciliations: Record<string, string> },
-    current: PublishedSnapshot, next: PublishedSnapshot, validation: RuntimeContext,
-    state: Awaited<ReturnType<typeof operatorState>>) {
-    const [approval] = await tx.select().from(releaseApprovals).where(and(
-      eq(releaseApprovals.environment, environment), eq(releaseApprovals.id, transition.approvalId),
-    ))
-    const designation = state.currentOwner
-    requireCondition(approval?.authorityIssuedAt && designation && approval.signerAccountId === designation.accountId &&
-      approval.designationVersion === designation.version && approval.deploymentId === deploymentId &&
-      approval.purpose === 'commerce-transition' && approval.publicationId === current.source.publication.id &&
-      approval.catalogId === current.source.catalog.id && approval.targetEvidenceDigest === commerceTransitionDigest(
-        current.policies.commerce, next.policies.commerce, transition.reconciliations,
-      ), 'access_denied')
-    requireCondition(ownerRoles(state.policy, state.members, designation.accountId).length &&
-      state.current.has(designation.accountId), 'access_denied')
-    await assertCommerceRoutes(tx, next, validation)
-
-    const sources = new Map(current.policies.commerce?.routes.map((route) => [route.routeKey, route]))
-    const targets = new Map(next.policies.commerce?.routes.map((route) => [route.routeKey, route]))
-    const rows: (typeof sellerTransitions.$inferInsert)[] = []
-    const usedReconciliations = new Set<string>()
-    for (const key of [...new Set([...sources.keys(), ...targets.keys()])].sort()) {
-      const source = sources.get(key)
-      const target = targets.get(key)
-      if (source?.routeVersionId === target?.routeVersionId) continue
-      const outgoingReconciliationId = source && transition.reconciliations[source.routeVersionId]
-      if (source) {
-        requireCondition(outgoingReconciliationId, 'access_denied')
-        const [reconciled] = await tx.select().from(settlementReconciliations).where(and(
-          eq(settlementReconciliations.environment, environment), eq(settlementReconciliations.id, outgoingReconciliationId),
-        ))
-        requireCondition(reconciled?.state === 'verified' && reconciled.routeVersionId === source.routeVersionId &&
-          reconciled.merchantAccountId === source.merchantAccountId && reconciled.verifiedAt <= approval.approvedAt, 'access_denied')
-        usedReconciliations.add(source.routeVersionId)
-      }
-      rows.push({ environment, sourceRouteVersionId: source?.routeVersionId, targetRouteVersionId: target?.routeVersionId,
-        expectedPublicationId: current.source.publication.id, outgoingReconciliationId, releaseApprovalId: approval.id,
-        requestId: request.requestId, actorId: actor.accountId, reason: request.reason, cutoverPublicationId: next.source.publication.id })
-    }
-    requireCondition(usedReconciliations.size === Object.keys(transition.reconciliations).length, 'invalid_request')
-    return rows
-  }
-
-  function applyPolicy(actor: Actor, proposal: unknown, legacy?: {
+  function applyPolicy(actor: Actor, proposal: unknown, legacy: {
     expected: BaseReference
     usedRoleIds: (tx: Tx) => Promise<ReadonlySet<string>>
     commit: (tx: Tx, policy: GovernancePolicy, receipt: { auditId: string; targetId: string }) => Promise<void>
   }) {
     return transact(actor, true, async (tx) => {
       const state = await operatorState(tx, actor, true)
-      const published = state.published
       const action = 'governance.policy.change'
       requireCondition(isFounder(state.policy, state.members, actor.accountId) && has(state.permissions, { action }), 'access_denied')
-      const authored = published ? publishGovernanceInput.safeParse(proposal) : undefined
-      if (published) requireCondition(authored?.success, 'invalid_request')
-      const input = authored?.success ? {
-        requestId: authored.data.requestId, reason: authored.data.reason, targetId: randomUUID(),
-        policy: { ...authored.data.policy, version: randomUUID(), environment },
-      } : proposal
-      const parsed = policyActivationInput.safeParse(input)
+      const parsed = policyActivationInput.safeParse(proposal)
       requireCondition(parsed.success && parsed.data.policy.environment === environment, 'invalid_request')
       const { policy: next, reason, requestId, targetId } = parsed.data
-      const expected = authored?.success ? authored.data.expectedActivePublication : legacy?.expected
-      const digest = authored?.success ?
-        fingerprint(canonicalJSON({ expected, reason, policy: { ...next, version: undefined } })) :
-        fingerprint({ expected, targetId, policy: next, reason })
+      const expected = legacy.expected
+      const digest = fingerprint({ expected, targetId, policy: next, reason })
       const previousReceipt = await replay(tx, actor.accountId, action, requestId, digest)
       if (previousReceipt) return previousReceipt
       requireCondition(canonicalJSON(baseReference(state.runtime)) === canonicalJSON(expected), 'conflict')
       requireCondition(next.version !== state.policy.version, 'invalid_request')
-      if (published) requireCondition(canonicalJSON({ ...next, version: undefined }) !==
-        canonicalJSON({ ...state.policy, version: undefined }), 'invalid_request')
-      const historical = published ? await publication!.usedRoleIds(tx) : await legacy!.usedRoleIds(tx)
+      const historical = await legacy.usedRoleIds(tx)
       for (const role of next.roles) {
         const previousRole = state.policy.roles.find(({ id }) => id === role.id)
         requireCondition(previousRole ? role.kind === previousRole.kind : !historical.has(role.id), 'conflict')
@@ -459,18 +475,11 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         ownerRoles(next, state.members, state.currentOwner.accountId).length &&
         [...state.current].some((id) => isAdministrator(next, state.members, id)), 'conflict')
       ensureTime(actor)
-      const activation = published && newPublication(published, { ...published.policies, governance: next })
-      if (activation) readRuntime(activation, state.runtimeValidation)
       const receipt = await audit(tx, { actorId: actor.accountId, actionKind: action,
-        targetId: activation?.source.publication.id ?? targetId, requestId, reason, requestDigest: digest,
+        targetId, requestId, reason, requestDigest: digest,
         changeSummary: { priorPolicyVersion: state.policy.version, policyVersion: next.version },
       })
-      if (activation && published) {
-        await publication!.write(tx, activation, published, actor.accountId, receipt.auditId)
-        readRuntime(activation, state.runtimeValidation)
-      } else {
-        await legacy!.commit(tx, next, receipt)
-      }
+      await legacy.commit(tx, next, receipt)
       return receipt
     })
   }
@@ -478,7 +487,16 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
   return {
     environment,
     issuer,
-    checkReadiness: () => checkDatabaseRole(db, 'runtime'),
+    async checkReadiness() {
+      await checkDatabaseRole(db, 'runtime')
+      if (!authority) return
+      await checkWriterRole(db, 'publisher')
+      authorityReadiness ??= authority.probe((tx) => checkWriterRole(tx, 'authority')).catch((error: unknown) => {
+        authorityReadiness = undefined
+        throw commandError(error)
+      })
+      await authorityReadiness
+    },
 
     readPublishedRuntime: publication?.read,
 
@@ -486,6 +504,24 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
       return transact(context, true, async (tx) => {
         await checkDatabaseRole(tx, 'bootstrap')
         const plan = parsePlan(input)
+        if (publication) {
+          const { rows } = await tx.execute<{ installed: boolean }>(sql`
+            select to_regprocedure('governance_access.bootstrap_genesis(jsonb,jsonb,jsonb)') is not null as installed
+          `)
+          if (rows[0]?.installed) {
+            const contextValue = { environment, deployment: deploymentId, issuer, ...providerBinding,
+              deadline: new Date(context.deadline).toISOString(), expiresAt: new Date(context.deadline).toISOString() }
+            const summary = summarize([...settingsSections.filter((section) => plan.runtime.policies[section] !== undefined),
+              'governance'], plan.runtime.policies)
+            const result = await tx.execute<{ receipt: Receipt }>(sql`
+              select governance_access.bootstrap_genesis(${JSON.stringify(contextValue)}::jsonb,
+                ${JSON.stringify(input)}::jsonb, ${JSON.stringify(summary)}::jsonb) as receipt
+            `)
+            requireCondition(result.rows[0]?.receipt, 'unavailable')
+            return result.rows[0].receipt
+          }
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`resume-studio:configuration:${environment}`}, 0))`)
+        }
         const stored = await publication?.approval(tx, plan.requestId)
         const checked = publication ? publicationBootstrapApprovalSchema.safeParse(stored && {
           kind: 'local-publication', approverId: stored.approverId, reference: stored.reference, executor: stored.executor,
@@ -586,10 +622,16 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
           await adapter.activate(tx, plan.runtime)
         }
         return receipt
-      })
+      }, db, Boolean(publication))
     },
 
-    grant(actor: Actor, input: unknown) {
+    async grant(actor: Actor, input: unknown) {
+      if (authority) {
+        const plan = grantInput.safeParse(input)
+        requireCondition(plan.success, 'invalid_request')
+        return authorityCommand<Receipt>(actor, 'grant_operator_role', plan.data)
+      }
+      requireCondition(fixture, 'unavailable')
       return transact(actor, true, async (tx) => {
         const plan = grantInput.safeParse(input)
         requireCondition(plan.success, 'invalid_request')
@@ -621,7 +663,13 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
       })
     },
 
-    revoke(actor: Actor, input: unknown) {
+    async revoke(actor: Actor, input: unknown) {
+      if (authority) {
+        const plan = revokeInput.safeParse(input)
+        requireCondition(plan.success, 'invalid_request')
+        return authorityCommand<Receipt>(actor, 'revoke_operator_role', plan.data)
+      }
+      requireCondition(fixture, 'unavailable')
       return transact(actor, true, async (tx) => {
         const plan = revokeInput.safeParse(input)
         requireCondition(plan.success, 'invalid_request')
@@ -644,8 +692,14 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
       })
     },
 
-    transfer(actor: Actor, input: unknown) {
-      return releaseAuthority(actor, async (tx, authorityTx) => {
+    async transfer(actor: Actor, input: unknown) {
+      if (authority) {
+        const plan = transferInput.safeParse(input)
+        requireCondition(plan.success, 'invalid_request')
+        return authorityCommand<Receipt | { status: 'unchanged' }>(actor, 'record_owner_transfer', plan.data)
+      }
+      requireCondition(fixture, 'unavailable')
+      return transact(actor, true, async (tx) => {
         const plan = transferInput.safeParse(input)
         requireCondition(plan.success, 'invalid_request')
         const { accountId, expectedDesignation, requestId, reason, expectedPolicy } = plan.data
@@ -661,13 +715,11 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         requireCondition(expectedPolicy === state.policy.version && current.version === expectedDesignation, 'conflict')
         if (current.accountId === accountId) return { status: 'unchanged' as const }
         ensureTime(actor)
-        const { rows } = await authorityTx.execute<{ auditId: string; targetId: string }>(sql`
-          select audit_id as "auditId", target_id as "targetId" from governance_access.record_owner_transfer(
-            ${environment}, ${deploymentId}, ${issuer}, ${actor.identity.subject}, ${actor.accountId},
-            ${current.accountId}, ${accountId}, ${current.version}, ${state.policy.version}, ${requestId}, ${digest}, ${reason})
-        `)
-        requireCondition(rows[0], 'unavailable')
-        return rows[0]
+        await tx.update(designations).set({ accountId, version: current.version + 1, assignedAt: new Date() })
+          .where(and(eq(designations.environment, environment), eq(designations.version, current.version)))
+        return audit(tx, { actorId: actor.accountId, actionKind: action, targetId: accountId, requestId, reason,
+          requestDigest: digest, changeSummary: { previousAccountId: current.accountId,
+            priorDesignationVersion: current.version, designationVersion: current.version + 1, policyVersion: state.policy.version } })
       })
     },
 
@@ -709,23 +761,23 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
       })
     },
 
-    publishSettings(actor: Actor, input: unknown) {
+    async publishSettings(actor: Actor, input: unknown) {
+      requireCondition(authority, 'unavailable')
       return transact(actor, true, async (tx) => {
         const parsed = publishSettingsInput.safeParse(input)
         requireCondition(parsed.success, 'invalid_request')
-        const { requestId, proposal, commerceTransition } = parsed.data
+        const { proposal, commerceTransition } = parsed.data
+        const authored = { ...parsed.data, reason: proposal.reason }
+        const replayed = await settingsCommand(tx, actor, 'settings.publish', authored)
+        if (replayed) return replayed
         const state = await operatorState(tx, actor, Boolean(commerceTransition))
         requireCondition(publication && state.published, 'unavailable')
         const action = 'settings.publish'
         requireCondition(state.permissions.some((permission) => permission.action === action), 'access_denied')
-        const { expectedActivePublication, reason } = proposal
+        const { expectedActivePublication } = proposal
         requireCondition(expectedActivePublication?.kind === 'published', 'invalid_request')
         const sections = proposal.changes.map(({ section }) => section)
         assertSettingsScope(state, action, sections)
-        const changes = [...proposal.changes].sort((a, b) => a.section.localeCompare(b.section))
-        const digest = fingerprint(canonicalJSON({ ...proposal, changes, ...(commerceTransition ? { commerceTransition } : {}) }))
-        const previous = await replay(tx, actor.accountId, action, requestId, digest)
-        if (previous) return previous
         const json = JSON.stringify(proposal)
         // Publication keeps the unfiltered context here and asserts the authoritative route
         // registry at the commit seam instead (assertCommerceRoutes; Topic 12.1 §2.2).
@@ -739,16 +791,19 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
           result.status === 'unavailable' ? 'unavailable' : 'invalid_request')
         const next = newPublication(state.published,
           versionDraftPolicies(result.candidate, state.runtime.policies, result.effects, randomUUID(), () => randomUUID()))
-        return commitSettings(tx, actor, action, { requestId, reason, digest, commerceTransition },
-          result.effects.map(({ section }) => section), state.published, next, validation, state)
-      })
+        return commitSettings(tx, actor, action, authored,
+          result.effects.map(({ section }) => section), state.published, next, validation)
+      }, db, true)
     },
 
-    rollbackSettings(actor: Actor, input: unknown) {
+    async rollbackSettings(actor: Actor, input: unknown) {
+      requireCondition(authority, 'unavailable')
       return transact(actor, true, async (tx) => {
         const parsed = rollbackSettingsInput.safeParse(input)
         requireCondition(parsed.success, 'invalid_request')
-        const { requestId, reason, expectedActivePublication, target, commerceTransition } = parsed.data
+        const { expectedActivePublication, target, commerceTransition } = parsed.data
+        const replayed = await settingsCommand(tx, actor, 'settings.rollback', parsed.data)
+        if (replayed) return replayed
         const state = await operatorState(tx, actor, Boolean(commerceTransition))
         requireCondition(publication && state.published, 'unavailable')
         const action = 'settings.rollback'
@@ -757,17 +812,6 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         requireCondition(next, 'not_found')
         requireCondition(canonicalJSON(next.policies.governance) === canonicalJSON(state.policy) &&
           next.source.catalog.id === state.published.source.catalog.id, 'access_denied')
-        const previous = await findRequest(tx, actor.accountId, action, requestId)
-        const digest = fingerprint(canonicalJSON({ reason, expectedActivePublication, target,
-          ...(commerceTransition ? { commerceTransition } : {}),
-        }))
-        if (previous) {
-          const summary = publicationDiff.parse(previous.changeSummary)
-          const sections = summary.sections.filter((section) => section !== 'governance')
-          assertSettingsScope(state, action, sections)
-          requireCondition(previous.requestDigest === digest, 'conflict')
-          return { auditId: previous.id, targetId: previous.targetId }
-        }
         const sections = settingsSections.filter((section) => {
           if (section === 'eligibility') {
             return !sameEligibilityPolicyContent(next.policies.eligibility, state.runtime.policies.eligibility)
@@ -863,35 +907,16 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
           canonicalJSON(policies.eligibility) !== canonicalJSON(next.policies.eligibility) ||
           canonicalJSON(policies.legal) !== canonicalJSON(next.policies.legal) ||
           canonicalJSON(policies.commerce) !== canonicalJSON(next.policies.commerce)
-        return commitSettings(tx, actor, action, { requestId, reason, digest, commerceTransition }, sections, state.published,
-          newPublication(state.published, policies, next, freshSettings), validation, state)
-      })
+        return commitSettings(tx, actor, action, parsed.data, sections, state.published,
+          newPublication(state.published, policies, next, freshSettings), validation)
+      }, db, true)
     },
 
-    approveCommerce(actor: Actor, input: unknown) {
-      return releaseAuthority(actor, async (tx, authorityTx) => {
-        requireCondition(deployment.commerceCredentials, 'unavailable')
-        const parsed = commerceApprovalInput.safeParse(input)
-        requireCondition(parsed.success, 'invalid_request')
-        const approval = parsed.data
-        const state = await operatorState(tx, actor, true)
-        requireCondition(state.published && state.currentOwner.accountId === actor.accountId &&
-          ownerRoles(state.policy, state.members, actor.accountId).length, 'access_denied')
-        requireCondition(state.currentOwner.version === approval.expectedDesignation &&
-          state.published.source.publication.id === approval.expectedPublicationId, 'conflict')
-        const action = 'commerce.approve'
-        const digest = fingerprint(canonicalJSON(approval))
-        const previous = await replay(tx, actor.accountId, action, approval.requestId, digest)
-        if (previous) return previous
-        const { rows } = await authorityTx.execute<{ auditId: string; targetId: string }>(sql`
-          select audit_id as "auditId", target_id as "targetId" from governance_access.record_commerce_approval(
-            ${environment}, ${deploymentId}, ${issuer}, ${actor.identity.subject}, ${actor.accountId},
-            ${approval.expectedPublicationId}, ${approval.expectedDesignation},
-            ${approval.purpose}, ${approval.targetEvidenceDigest}, ${approval.requestId}, ${digest}, ${approval.reason})
-        `)
-        requireCondition(rows[0], 'unavailable')
-        return rows[0]
-      })
+    async approveCommerce(actor: Actor, input: unknown) {
+      requireCondition(deployment.commerceCredentials, 'unavailable')
+      const approval = commerceApprovalInput.safeParse(input)
+      requireCondition(approval.success, 'invalid_request')
+      return authorityCommand<Receipt>(actor, 'record_commerce_approval', approval.data)
     },
 
     publicationHistory(actor: Actor, input: unknown) {
@@ -946,9 +971,14 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
       return applyPolicy(actor, proposal, { expected, usedRoleIds, commit })
     },
 
-    publishGovernance(actor: Actor, input: unknown) {
-      requireCondition(publication, 'unavailable')
-      return applyPolicy(actor, input)
+    async publishGovernance(actor: Actor, input: unknown) {
+      requireCondition(publication && authority, 'unavailable')
+      const plan = publishGovernanceInput.safeParse(input)
+      requireCondition(plan.success, 'invalid_request')
+      const checked = policyActivationInput.safeParse({ requestId: plan.data.requestId, reason: plan.data.reason,
+        targetId: randomUUID(), policy: { ...plan.data.policy, version: randomUUID(), environment } })
+      requireCondition(checked.success, 'invalid_request')
+      return authorityCommand<Receipt>(actor, 'activate_governance_policy', plan.data)
     },
 
 

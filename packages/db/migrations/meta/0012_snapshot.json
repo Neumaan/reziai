@@ -4733,6 +4733,67 @@
         }
       },
       "isRLSEnabled": false
+    },
+    "governance_access.command_logins": {
+      "name": "command_logins",
+      "schema": "governance_access",
+      "columns": {
+        "login_name": {
+          "name": "login_name",
+          "type": "name",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "environment": {
+          "name": "environment",
+          "type": "governance_environment",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "deployment_id": {
+          "name": "deployment_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "command_role": {
+          "name": "command_role",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "issuer": {
+          "name": "issuer",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "command_logins_environment_check": {
+          "name": "command_logins_environment_check",
+          "value": "\"governance_access\".\"command_logins\".\"environment\" IN ('test', 'development')"
+        },
+        "command_logins_deployment_id_check": {
+          "name": "command_logins_deployment_id_check",
+          "value": "\"governance_access\".\"command_logins\".\"deployment_id\" ~ '^[a-z0-9][a-z0-9.-]{1,63}$'"
+        },
+        "command_logins_command_role_check": {
+          "name": "command_logins_command_role_check",
+          "value": "\"governance_access\".\"command_logins\".\"command_role\" IN (\n    'resume_governance_publish', 'resume_governance_authority', 'resume_governance_bootstrap'\n  )"
+        },
+        "command_logins_issuer_check": {
+          "name": "command_logins_issuer_check",
+          "value": "length(\"governance_access\".\"command_logins\".\"issuer\") > 0"
+        }
+      },
+      "isRLSEnabled": false
     }
   },
   "enums": {

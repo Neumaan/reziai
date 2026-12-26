@@ -20,6 +20,7 @@ import { createApi } from '../../../apps/api/src/app.ts'
 import { connectDatabase } from '../src/client.ts'
 import { createPublicationGovernance } from '../src/governance.ts'
 import { createIdentityStore } from '../src/identity.ts'
+import { provisionGovernanceCommands } from './governance-command-fixture.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import { createOutboxDelivery, OutboxHandlerError } from '../src/outbox.ts'
 import { createPrivacyStore, PrivacyError } from '../src/privacy.ts'
@@ -66,6 +67,9 @@ test('privacy consent ledger persists append-only account decisions under restri
 
   await setup.db.execute(sql`create role ${sql.identifier(runtimeRole)} login password 'fixture-runtime' in role resume_governance_runtime, resume_identity_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
+  const commands = await provisionGovernanceCommands(t, setup.db, settings.connectionUrl, bootstrapRole, {
+    environment: 'test', deploymentId, issuer: deployment.issuer,
+  })
   await setup.db.execute(sql`create role ${sql.identifier(privacyRole)} login password 'fixture-runtime' in role resume_privacy_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(publicRole)} login password 'fixture-runtime'`)
   await setup.db.execute(sql`create role ${sql.identifier(overRole)} login password 'fixture-runtime' in role resume_privacy_runtime, resume_governance_runtime`)
@@ -180,7 +184,7 @@ test('privacy consent ledger persists append-only account decisions under restri
 
   const config = { environment: 'test' as const, issuer: deployment.issuer, deploymentId, runtimeContext }
   const admin = createPublicationGovernance(bootstrap.db, config)
-  const service = createPublicationGovernance(runtime.db, config)
+  const service = createPublicationGovernance(commands.publisher.db, config, commands.authority)
   const privacyStore = createPrivacyStore(privacyDb.db, config)
 
   const plan = {

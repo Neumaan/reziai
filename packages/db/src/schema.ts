@@ -1,7 +1,7 @@
 import { deploymentEnvironments } from '@resume-studio/config/deployment'
 import { sql } from 'drizzle-orm'
 import {
-  bigint, char, check, customType, foreignKey, index, integer, jsonb, pgEnum, pgTable, primaryKey, text,
+  bigint, char, check, customType, foreignKey, index, integer, jsonb, pgEnum, pgSchema, pgTable, primaryKey, text,
   timestamp, unique, uniqueIndex, uuid,
 } from 'drizzle-orm/pg-core'
 import type { PgTableExtraConfigValue } from 'drizzle-orm/pg-core'
@@ -38,6 +38,24 @@ export const authIdentities = pgTable('auth_identities', {
 ])
 
 export const governanceEnvironment = pgEnum('governance_environment', deploymentEnvironments)
+
+const governanceAccess = pgSchema('governance_access')
+const pgName = customType<{ data: string }>({ dataType: () => 'name' })
+
+export const governanceCommandLogins = governanceAccess.table('command_logins', {
+  loginName: pgName('login_name').primaryKey(),
+  environment: governanceEnvironment('environment').notNull(),
+  deploymentId: text('deployment_id').notNull(),
+  commandRole: text('command_role').notNull(),
+  issuer: text('issuer').notNull(),
+}, (table) => [
+  check('command_logins_environment_check', sql`${table.environment} IN ('test', 'development')`),
+  check('command_logins_deployment_id_check', sql`${table.deploymentId} ~ '^[a-z0-9][a-z0-9.-]{1,63}$'`),
+  check('command_logins_command_role_check', sql`${table.commandRole} IN (
+    'resume_governance_publish', 'resume_governance_authority', 'resume_governance_bootstrap'
+  )`),
+  check('command_logins_issuer_check', sql`length(${table.issuer}) > 0`),
+])
 
 export const privilegedRoleAssignments = pgTable('privileged_role_assignments', {
   id: uuid('id').primaryKey().defaultRandom(),

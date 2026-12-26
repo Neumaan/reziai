@@ -20,6 +20,7 @@ import { connectDatabase } from '../src/client.ts'
 import { createEligibilityStore, EligibilityError } from '../src/eligibility.ts'
 import { createPublicationGovernance } from '../src/governance.ts'
 import { createIdentityStore } from '../src/identity.ts'
+import { provisionGovernanceCommands, verifiedGovernanceActor } from './governance-command-fixture.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import { createPrivacyStore } from '../src/privacy.ts'
 import { createPublicationStore } from '../src/publication.ts'
@@ -165,6 +166,9 @@ test('eligibility ledger enforces restricted isolation, provenance vs current au
 
   await setup.db.execute(sql`create role ${sql.identifier(runtimeRole)} login password 'fixture-runtime' in role resume_governance_runtime, resume_identity_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
+  const commands = await provisionGovernanceCommands(t, setup.db, settings.connectionUrl, bootstrapRole, {
+    environment: 'test', deploymentId, issuer: deployment.issuer,
+  })
   await setup.db.execute(sql`create role ${sql.identifier(eligibilityRole)} login password 'fixture-runtime' in role resume_eligibility_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(privacyRole)} login password 'fixture-runtime' in role resume_privacy_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(publicRole)} login password 'fixture-runtime'`)
@@ -259,7 +263,7 @@ test('eligibility ledger enforces restricted isolation, provenance vs current au
     person('revoked', { revoked: true }),
     person('legacy', { legacy: true }),
   ])
-  const actor = (entry: Person, timeoutMs = 5_000) => ({ ...context(timeoutMs), ...entry })
+  const actor = (entry: Person, timeoutMs = 5_000) => ({ ...context(timeoutMs), ...entry, ...verifiedGovernanceActor(baseSnapshot.policies.identity.policy.version, timeoutMs) })
 
   const baseSnapshot = verificationRuntimeFixture('test')
   const runtimeContext = verificationRuntimeContext(deployment)
@@ -353,9 +357,9 @@ test('eligibility ledger enforces restricted isolation, provenance vs current au
   const bootstrapGov = createPublicationGovernance(bootstrap.db, {
     environment: 'test', issuer: deployment.issuer, deploymentId, runtimeContext,
   })
-  const runtimeGov = createPublicationGovernance(runtime.db, {
+  const runtimeGov = createPublicationGovernance(commands.publisher.db, {
     environment: 'test', issuer: deployment.issuer, deploymentId, runtimeContext,
-  })
+  }, commands.authority)
   const pubStore = createPublicationStore(setup.db, { environment: 'test', deploymentId, runtimeContext })
   const privacyStore = createPrivacyStore(privDb.db, { environment: 'test', issuer: deployment.issuer, deploymentId, runtimeContext })
   const eligibilityStore = createEligibilityStore(eligDb.db, {

@@ -19,7 +19,8 @@ import { eligibilityPolicyFixture, eligibilityQualificationsFixture, syntheticMa
 import { legalDraftFixture, legalPolicyFixture, legalQualificationFixture } from '../../config/tests/legal-fixture.ts'
 import { privacyPolicyFixture, privacyQualificationFixture } from '../../config/tests/privacy-fixture.ts'
 import { connectDatabase } from '../src/client.ts'
-import { createPublicationGovernance, GovernanceError } from '../src/governance.ts'
+import { createGovernanceAuthorityConnection, createPublicationGovernance, GovernanceError } from '../src/governance.ts'
+import { bindGovernanceLogin, bindGovernanceLogins } from './governance-command-fixture.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import {
   accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
@@ -409,7 +410,7 @@ test('checkout admission, activation, restoration and revocation run through the
   const fixtureUrl = new URL(settings.connectionUrl)
   fixtureUrl.pathname = `/${database}`
   const fixtureSettings = { ...settings, connectionUrl: fixtureUrl.href }
-  const groups = ['bootstrap', 'governance', 'identity', 'privacy', 'eligibility', 'policy', 'commerce'] as const
+  const groups = ['bootstrap', 'governance', 'authority', 'identity', 'privacy', 'eligibility', 'policy', 'commerce'] as const
   const logins = Object.fromEntries(groups.map((group) => [group, `x_${group}_${suffix}`])) as Record<typeof groups[number], string>
   const closers: (() => Promise<unknown>)[] = []
   t.after(async () => {
@@ -423,11 +424,18 @@ test('checkout admission, activation, restoration and revocation run through the
     }
   })
 
+  await cluster.db.execute(sql`do $$ begin
+    if to_regrole('resume_governance_publish') is null then create role resume_governance_publish nologin; end if;
+  end $$`)
   for (const group of groups) {
-    const role = group === 'bootstrap' ? 'resume_governance_bootstrap' : `resume_${group}_runtime`
+    const role = group === 'bootstrap' ? 'resume_governance_bootstrap'
+      : group === 'authority' ? 'resume_governance_authority' : `resume_${group}_runtime`
     const { rows } = await cluster.db.execute(sql`select from pg_roles where rolname = ${role}`)
     if (!rows.length) await cluster.db.execute(sql`create role ${sql.identifier(role)} nologin noinherit`)
     await cluster.db.execute(sql`create role ${sql.identifier(logins[group])} login password 'fixture-runtime' in role ${sql.identifier(role)}`)
+    if (group === 'governance') {
+      await cluster.db.execute(sql`grant resume_governance_publish to ${sql.identifier(logins[group])}`)
+    }
   }
   await cluster.db.execute(sql`create role ${sql.identifier(migrationOwner)}
     login password 'fixture-runtime' nosuperuser nobypassrls in role pg_read_all_stats`)
@@ -476,7 +484,8 @@ test('checkout admission, activation, restoration and revocation run through the
     { ...ownerIdentity, accountId: owner.id },
     ...buyers.map(({ account, identity }) => ({ ...identity, accountId: account.id })),
   ])
-  const actor = () => ({ ...context(), identity: ownerIdentity, accountId: owner.id })
+  const actor = () => ({ ...context(), identity: ownerIdentity, accountId: owner.id,
+    identityPolicyVersion: verificationRuntimeFixture('test').policies.identity!.policy.version, sessionExpiresAt: Date.now() + 5000 })
   const legal = legalPolicyFixture('test')
   const eligibility = eligibilityPolicyFixture('test')
   const privacy = privacyPolicyFixture('test')
@@ -485,6 +494,7 @@ test('checkout admission, activation, restoration and revocation run through the
     schemaVersion: 1, environment: 'test', version: 'governance.1', ownerRoles: ['founder'],
     roles: [{ id: 'founder', kind: 'founder', permissions: [
       { action: 'governance.policy.change' }, { action: 'governance.history.read' },
+      { action: 'commerce.seller.transition', section: 'commerce' },
       ...['commerce', 'legal', 'presentation'].flatMap((section) => ['settings.validate', 'settings.publish', 'settings.rollback',
         'settings.history.read'].map((action) => ({ action, section }))),
     ] }],
@@ -515,7 +525,13 @@ test('checkout admission, activation, restoration and revocation run through the
     values ('test', ${deploymentId}, ${plan.requestId}, ${plan.requestId}, ${owner.id}, 'fixture', now() + interval '10 minutes',
       ${JSON.stringify(plan)}::jsonb)`)
   const bootstrap = createPublicationGovernance(bootstrapDb, binding)
-  const governance = createPublicationGovernance(governanceDb, binding, connect('identity'))
+  await bindGovernanceLogins(admin.db, logins, binding)
+  const authorityUrl = new URL(fixtureUrl)
+  authorityUrl.username = logins.authority
+  authorityUrl.password = 'fixture-runtime'
+  const authority = createGovernanceAuthorityConnection({ ...settings, connectionUrl: authorityUrl.href })
+  closers.push(authority.close)
+  const governance = createPublicationGovernance(governanceDb, binding, authority)
   await bootstrap.bootstrap(context(), plan)
 
   const [supplier] = await admin.db.insert(sellerProfiles).values({
@@ -2355,10 +2371,6 @@ test('checkout admission, activation, restoration and revocation run through the
       await assert.rejects(governanceDb.transaction(async (tx) => {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('resume-studio:configuration:test', 0))`)
         await tx.execute(sql`select set_config('resume_studio.commerce_catalog_insert', 'on', true)`)
-        if (catalog !== activeCatalog && catalog !== priceASynthetic.catalog_version) {
-          await tx.execute(sql`insert into public.catalog_versions (id, environment, version, created_by)
-            values (${catalog}, 'test', 5000, ${owner.id})`)
-        }
         await tx.execute(insertPrice(catalog, JSON.parse(validTerms)))
       }), (error) => pgCode(error) === '42501' && /catalog_prices/.test(pgMessage(error)))
     }
@@ -2375,10 +2387,9 @@ test('checkout admission, activation, restoration and revocation run through the
     await assert.rejects(governanceDb.execute(sql`
       update public.active_config_publications set publication_id = ${oldChild} where environment = 'test'
     `), (error) => pgCode(error) === '42501')
-    const { rows: staleCutover } = await governanceDb.execute<{ activated: boolean }>(sql`
-      select governance_access.activate_next_publication('test', ${oldPublication}, ${oldChild}) as activated
-    `)
-    assert.equal(staleCutover[0].activated, false)
+    await assert.rejects(governanceDb.execute(sql`
+      select governance_access.activate_next_publication('test', ${oldPublication}, ${oldChild})
+    `), (error) => pgCode(error) === '42883')
 
     const { rows: raw } = await admin.db.execute<{ commerce: CommercePolicy }>(sql`
       select s.settings->'commerce' as commerce from public.config_publications p
@@ -2398,11 +2409,9 @@ test('checkout admission, activation, restoration and revocation run through the
         request_id, request_digest, reason, change_summary, result_code)
       values ('test', ${owner.id}, 'commerce.approve', ${forgedApproval}, gen_random_uuid(),
         repeat('b', 64), 'Forged release-owner approval fixture', '{}'::jsonb, 'committed')
-    `), (error) => pgCode(error) === '42501' && /trusted identity writer/.test(pgMessage(error)))
+    `), (error) => pgCode(error) === '42501' && /operator_actions/.test(pgMessage(error)))
     await assert.rejects(governanceDb.execute(sql`
-      select * from governance_access.record_commerce_approval('test', ${deploymentId}, ${deployment.issuer},
-        ${ownerIdentity.subject}, ${owner.id}, ${activePublication.id}, 1, 'commerce-transition',
-        ${matchingDigest}, ${randomUUID()}, repeat('b', 64), 'Untrusted writer fixture')
+      select governance_access.record_commerce_approval('{}'::jsonb, '{}'::jsonb)
     `), (error) => pgCode(error) === '42501' && /record_commerce_approval/.test(pgMessage(error)))
     await assert.rejects(governanceDb.execute(sql`
       update public.release_owner_designations set account_id = ${buyers[0].account.id} where environment = 'test'
@@ -2422,40 +2431,23 @@ test('checkout admission, activation, restoration and revocation run through the
       values ('test', ${owner.id}, 'commerce.approve', ${forgedApproval}, gen_random_uuid(),
         repeat('b', 64), 'Legacy release ledger fixture', '{}'::jsonb, 'committed');
     `)
-    await assert.rejects(governanceDb.transaction(async (tx) => {
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('resume-studio:configuration:test', 0))`)
-      const catalog = randomUUID()
-      const settingsId = randomUUID()
-      const publicationId = randomUUID()
-      const auditId = randomUUID()
-      const version = activePublication.version + 1
-      await tx.execute(sql`insert into public.catalog_versions (id, environment, version, created_by)
-        values (${catalog}, 'test', 5000, ${owner.id})`)
-      await tx.execute(sql`
-        insert into public.settings_versions (id, environment, version, schema_version, settings, created_by, supersedes_id)
-        select ${settingsId}, 'test', ${version}, s.schema_version, s.settings, ${owner.id}, s.id
-        from public.settings_versions s join public.config_publications p on s.id = p.settings_id
-        where p.environment = 'test' and p.id = ${activePublication.id}
-      `)
-      await tx.execute(sql`
-        insert into public.operator_actions (id, environment, actor_id, action_kind, target_id,
-          request_id, request_digest, reason, change_summary, result_code)
-        values (${auditId}, 'test', ${owner.id}, 'settings.publish', ${publicationId}, gen_random_uuid(),
-          repeat('a', 64), 'Unapproved publication fixture', '{}'::jsonb, 'committed')
-      `)
-      await tx.execute(sql`
-        insert into public.config_publications (id, environment, version, settings_id, catalog_id, prior_id, audit_id, commerce_approval_id)
-        values (${publicationId}, 'test', ${version}, ${settingsId}, ${catalog}, ${activePublication.id}, ${auditId}, ${forgedApproval})
-      `)
-      const { rows: activation } = await tx.execute<{ activated: boolean }>(sql`
-        select governance_access.activate_next_publication('test', ${activePublication.id}, ${publicationId}) as activated
-      `)
-      assert.equal(activation[0].activated, true)
-      await tx.execute(sql`
-        insert into public.outbox_events (environment, event_kind, aggregate_id, dedupe_key)
-        values ('test', 'configuration.published', ${publicationId}, ${publicationId})
-      `)
-    }), (error) => pgCode(error) === '42501' && /authorized fresh publication/.test(pgMessage(error)))
+    const request = { proposal: { expectedActivePublication: { kind: 'published', publication: activePublication } },
+      commerceTransition: { approvalId: forgedApproval, reconciliations: {} }, requestId: randomUUID(), reason: 'Legacy approval' }
+    const { rows: candidate } = await admin.db.execute<{ settings: Record<string, unknown>; catalog_id: string }>(sql`
+      select s.settings, p.catalog_id from public.config_publications p
+      join public.settings_versions s on s.environment = p.environment and s.id = p.settings_id
+      where p.id = ${activePublication.id}
+    `)
+    const altered = structuredClone(candidate[0].settings) as { commerce: CommercePolicy }
+    altered.commerce.offers!.offers[0].amountMinor += 1
+    const writer = { environment: 'test', deployment: deploymentId, issuer: deployment.issuer,
+      actorId: owner.id, subject: ownerIdentity.subject, policyVersion: actor().identityPolicyVersion,
+      expiresAt: new Date(Date.now() + 5_000).toISOString(), deadline: new Date(Date.now() + 5_000).toISOString() }
+    await assert.rejects(governanceDb.execute(sql`
+      select governance_access.write_settings_publication(${JSON.stringify(writer)}::jsonb, 'settings.publish',
+        ${JSON.stringify(request)}::jsonb, ${JSON.stringify({ publicationId: randomUUID(), catalogId: randomUUID(),
+          settingsId: randomUUID(), settings: altered, summary: {} })}::jsonb)
+    `), (error) => pgCode(error) === '42501' && /Release approval does not bind/.test(pgMessage(error)))
     assert.deepEqual(await currentPublication(), activePublication)
 
     // Exercise the storage guard as the disposable owner, independently of runtime ACLs.
@@ -3131,6 +3123,7 @@ test('checkout admission, activation, restoration and revocation run through the
       schemaVersion: 1, environment: 'development', version: 'governance.1', ownerRoles: ['founder'],
       roles: [{ id: 'founder', kind: 'founder', permissions: [
         { action: 'governance.policy.change' }, { action: 'governance.history.read' },
+      { action: 'commerce.seller.transition', section: 'commerce' },
         ...['commerce', 'presentation'].flatMap((section) => ['settings.validate', 'settings.publish', 'settings.rollback',
           'settings.history.read'].map((action) => ({ action, section }))),
       ] }],
@@ -3161,7 +3154,20 @@ test('checkout admission, activation, restoration and revocation run through the
       (environment, deployment_id, request_id, reference, approver_id, executor, expires_at, plan)
       values ('development', ${devDeploymentId}, ${devPlan.requestId}, ${devPlan.requestId}, ${owner.id}, 'fixture',
         now() + interval '10 minutes', ${JSON.stringify(devPlan)}::jsonb)`)
-    const devBootstrap = createPublicationGovernance(bootstrapDb, devBinding)
+    const devBootstrapRole = `dev_bootstrap_${suffix}`
+    await cluster.db.execute(sql`create role ${sql.identifier(devBootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
+    await bindGovernanceLogin(admin.db, devBootstrapRole, 'resume_governance_bootstrap', devBinding)
+    const devUrl = new URL(fixtureUrl)
+    devUrl.username = devBootstrapRole
+    devUrl.password = 'fixture-runtime'
+    const devPool = connectDatabase({ ...settings, connectionUrl: devUrl.href })
+    closers.push(devPool.close)
+    t.after(async () => {
+      const connection = connectDatabase({ ...settings, connectionUrl: adminUrl.href })
+      try { await connection.db.execute(sql`drop role if exists ${sql.identifier(devBootstrapRole)}`) }
+      finally { await connection.close() }
+    })
+    const devBootstrap = createPublicationGovernance(devPool.db, devBinding)
     await devBootstrap.bootstrap(context(), devPlan)
 
     // The development deployment is genuinely authorized, and the test-environment buyer
@@ -3172,6 +3178,22 @@ test('checkout admission, activation, restoration and revocation run through the
         and revoked_at is null and consumed_audit_id is not null
     `)
     assert.equal(devAuthorized[0].count, 1)
+    const devCommand = { environment: 'development', deployment: devDeploymentId, issuer: deploymentDev.issuer,
+      actorId: owner.id, subject: ownerIdentity.subject, policyVersion: devBaseRuntime.policies.identity.policy.version,
+      expiresAt: new Date(Date.now() + 5000).toISOString(), deadline: new Date(Date.now() + 5000).toISOString() }
+    const { rows: devActive } = await admin.db.execute<{ publication_id: string }>(sql`
+      select publication_id from public.active_config_publications where environment = 'development'`)
+    const devApproval = { requestId: randomUUID(), expectedPublicationId: devActive[0].publication_id,
+      expectedDesignation: 1, purpose: 'commerce-route', targetEvidenceDigest: 'c'.repeat(64), reason: 'Foreign login denial' }
+    const authorityDb = connect('authority')
+    await assert.rejects(authorityDb.transaction(async (tx) => {
+      await tx.execute(sql`set local role resume_governance_authority`)
+      await tx.execute(sql`select governance_access.record_commerce_approval(
+        ${JSON.stringify(devCommand)}::jsonb, ${JSON.stringify(devApproval)}::jsonb)`)
+    }), (error) => pgCode(error) === '42501' && /command login denied/.test(pgMessage(error)))
+    await assert.rejects(governanceDb.execute(sql`select governance_access.write_settings_publication(
+      ${JSON.stringify(devCommand)}::jsonb, 'settings.publish', '{}'::jsonb)`),
+    (error) => pgCode(error) === '42501' && /command login denied/.test(pgMessage(error)))
     const { rows: sameEnv } = await commerceDb.execute<{ outcome: string }>(sql`
       select outcome from commerce_access.effective_pass('test'::public.governance_environment, ${deploymentId},
         ${deployment.issuer}, ${buyers[0].identity.subject}, ${buyers[0].account.id}::uuid)

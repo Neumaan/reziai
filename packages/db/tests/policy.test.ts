@@ -23,6 +23,7 @@ import { deployment } from '../../auth/tests/fixtures.ts'
 import { connectDatabase } from '../src/client.ts'
 import { createEligibilityStore } from '../src/eligibility.ts'
 import { createPublicationGovernance } from '../src/governance.ts'
+import { provisionGovernanceCommands, verifiedGovernanceActor } from './governance-command-fixture.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import { createOutboxDelivery } from '../src/outbox.ts'
 import { createPolicyStore, PolicyError, ProtectedDomainError, transactPolicy } from '../src/policy.ts'
@@ -173,6 +174,9 @@ test('policy acceptance ledger enforces 0008 upgrade, role isolation, RLS, immut
 
   await setup.db.execute(sql`create role ${sql.identifier(runtimeRole)} login password 'fixture-runtime' in role resume_governance_runtime, resume_identity_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
+  const commands = await provisionGovernanceCommands(t, setup.db, settings.connectionUrl, bootstrapRole, {
+    environment: 'test', deploymentId, issuer: deployment.issuer,
+  })
   await setup.db.execute(sql`create role ${sql.identifier(policyRole)} login password 'fixture-runtime' in role resume_policy_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(overprivRole)} login password 'fixture-runtime' in role resume_policy_runtime`)
   await setup.db.execute(sql`grant select on public.accounts to ${sql.identifier(overprivRole)}`)
@@ -507,7 +511,7 @@ test('policy acceptance ledger enforces 0008 upgrade, role isolation, RLS, immut
 
   const config = { environment: 'test' as const, issuer: deployment.issuer, deploymentId, runtimeContext }
   const admin = createPublicationGovernance(bootstrap.db, config)
-  const gov = createPublicationGovernance(runtime.db, config)
+  const gov = createPublicationGovernance(commands.publisher.db, config, commands.authority)
   const pubStore = createPublicationStore(setup.db, config)
   const eligStore = createEligibilityStore(eligDb.db, config)
   const policyStore = createPolicyStore(polDb.db, config)
@@ -519,8 +523,8 @@ test('policy acceptance ledger enforces 0008 upgrade, role isolation, RLS, immut
   await refresher.hydrate()
   assert.equal(refresher.legalCache.read().projection.status, 'available')
 
-  const ownerActor = { ...owner, ...context() }
-  const actor = (person: typeof alice, timeoutMs = 5_000) => ({ ...person, ...context(timeoutMs) })
+  const ownerActor = () => ({ ...owner, ...context(), ...verifiedGovernanceActor(baseRuntime.policies.identity.policy.version) })
+  const actor = (person: typeof alice, timeoutMs = 5_000) => ({ ...person, ...context(timeoutMs), ...verifiedGovernanceActor(baseRuntime.policies.identity.policy.version, timeoutMs) })
   const currentPub = async () => {
     const { rows } = await setup.db.execute<{ id: string; version: number }>(sql`
       select p.id, p.version from active_config_publications a
@@ -703,7 +707,7 @@ test('policy acceptance ledger enforces 0008 upgrade, role isolation, RLS, immut
     await setup.db.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
       values ('test', ${deploymentId}, ${qualLegalClarifyId},
         ${JSON.stringify(legalQualForDraft(qualLegalClarifyId, draftClarify, { allowClarificationNoReacceptance: true }))}::jsonb)`)
-    await gov.publishSettings(ownerActor, {
+    await gov.publishSettings(ownerActor(), {
       requestId: randomUUID(),
       proposal: {
         schemaVersion: 1,
@@ -751,7 +755,7 @@ test('policy acceptance ledger enforces 0008 upgrade, role isolation, RLS, immut
     await setup.db.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
       values ('test', ${deploymentId}, ${qualLegal2Id},
         ${JSON.stringify(legalQualForDraft(qualLegal2Id, draftMaterial))}::jsonb)`)
-    await gov.publishSettings(ownerActor, {
+    await gov.publishSettings(ownerActor(), {
       requestId: randomUUID(),
       proposal: {
         schemaVersion: 1,
@@ -781,7 +785,7 @@ test('policy acceptance ledger enforces 0008 upgrade, role isolation, RLS, immut
     const snapBeforeUnrelated = await pubStore.read()
     const pubBeforePresentation = await currentPub()
 
-    await gov.publishSettings(ownerActor, {
+    await gov.publishSettings(ownerActor(), {
       requestId: randomUUID(),
       proposal: {
         schemaVersion: 1,
@@ -795,7 +799,7 @@ test('policy acceptance ledger enforces 0008 upgrade, role isolation, RLS, immut
     })
     const afterPres = await pubStore.read()
     assert.equal(afterPres.legal?.version, snapBeforeUnrelated.legal?.version)
-    await gov.rollbackSettings(ownerActor, {
+    await gov.rollbackSettings(ownerActor(), {
       requestId: randomUUID(),
       target: pubBeforePresentation,
       expectedActivePublication: await currentPub(),
@@ -808,7 +812,7 @@ test('policy acceptance ledger enforces 0008 upgrade, role isolation, RLS, immut
     const snapV1Row = await setup.db.execute<{ id: string; version: number }>(sql`
       select id, version from config_publications where environment = 'test' and version = 1 limit 1
     `)
-    await gov.rollbackSettings(ownerActor, {
+    await gov.rollbackSettings(ownerActor(), {
       requestId: randomUUID(),
       target: { kind: 'published', publication: snapV1Row.rows[0]! },
       expectedActivePublication: await currentPub(),
@@ -891,7 +895,7 @@ test('policy acceptance ledger enforces 0008 upgrade, role isolation, RLS, immut
     await setup.db.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
       values ('test', ${deploymentId}, ${qualLegal3Id},
         ${JSON.stringify(legalQualForDraft(qualLegal3Id, draftV4))}::jsonb)`)
-    await gov.publishSettings(ownerActor, {
+    await gov.publishSettings(ownerActor(), {
       requestId: randomUUID(),
       proposal: {
         schemaVersion: 1,
@@ -1035,7 +1039,7 @@ test('policy acceptance ledger enforces 0008 upgrade, role isolation, RLS, immut
       values ('test', ${deploymentId}, ${qualLegalExpId}, ${JSON.stringify(
         legalQualForDraft(qualLegalExpId, draftExp, { expiresAtMs: expMs }),
       )}::jsonb)`)
-    await gov.publishSettings(ownerActor, {
+    await gov.publishSettings(ownerActor(), {
       requestId: randomUUID(),
       proposal: {
         schemaVersion: 1,

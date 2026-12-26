@@ -11,7 +11,11 @@ import { deployment, fixtureBindings, providerSession, sessionToken } from '../.
 import { connectDatabase } from '../src/client.ts'
 import { createGovernance, GovernanceError } from '../src/governance.ts'
 import { createIdentityStore } from '../src/identity.ts'
-import { migrateDatabase } from '../src/migrate.ts'
+import { migrate } from 'drizzle-orm/node-postgres/migrator'
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { settings } from './settings.ts'
 
 const fixture = verificationRuntimeFixture('test')
@@ -62,46 +66,45 @@ const candidate = { ...base, policies: { ...base.policies, presentation: {
 } } }
 
 test('restricted bootstrap and verified governance against PostgreSQL', async (t) => {
-  await migrateDatabase(settings)
-  const setup = connectDatabase(settings)
   const runId = randomUUID().replaceAll('-', '')
+  const cluster = connectDatabase(settings)
+  const database = `governance_fixture_${runId}`
+  const fixtureUrl = new URL(settings.connectionUrl)
+  fixtureUrl.pathname = `/${database}`
+  const fixtureSettings = { ...settings, connectionUrl: fixtureUrl.href }
+  await cluster.db.execute(sql`create database ${sql.identifier(database)}`)
+  const setup = connectDatabase(fixtureSettings)
+  const migrations = await mkdtemp(join(tmpdir(), 'governance-fixture-'))
+  try {
+    await cp(fileURLToPath(new URL('../migrations', import.meta.url)), migrations, { recursive: true })
+    const journalFile = join(migrations, 'meta', '_journal.json')
+    const journal = JSON.parse(await readFile(journalFile, 'utf8'))
+    journal.entries = journal.entries.filter(({ idx }: { idx: number }) => idx < 12)
+    await writeFile(journalFile, JSON.stringify(journal))
+    await migrate(setup.db, { migrationsFolder: migrations })
+  } finally {
+    await rm(migrations, { recursive: true, force: true })
+  }
   const runtimeRole = `t74_runtime_${runId}`
   const bootstrapRole = `t74_bootstrap_${runId}`
-  const authorityRole = `t74_authority_${runId}`
-  const fixtureAccounts: string[] = []
   await setup.db.execute(sql`create role ${sql.identifier(runtimeRole)} login password 'fixture-runtime' in role resume_governance_runtime, resume_identity_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
-  await setup.db.execute(sql`create role ${sql.identifier(authorityRole)} login password 'fixture-runtime' in role resume_identity_runtime`)
   const restricted = (name: string) => {
-    const url = new URL(settings.connectionUrl)
+    const url = new URL(fixtureSettings.connectionUrl)
     url.username = name
     url.password = 'fixture-runtime'
-    return connectDatabase({ ...settings, connectionUrl: url.href })
+    return connectDatabase({ ...fixtureSettings, connectionUrl: url.href })
   }
   const runtime = restricted(runtimeRole)
-  const authority = restricted(authorityRole)
   const bootstrap = restricted(bootstrapRole)
   t.after(async () => {
-    await Promise.all([runtime.close(), bootstrap.close(), authority.close()])
+    await Promise.all([runtime.close(), bootstrap.close(), setup.close()])
     try {
-      if (fixtureAccounts.length) {
-        const ids = sql.join(fixtureAccounts.map((id) => sql`${id}::uuid`), sql`, `)
-        await setup.db.transaction(async (tx) => {
-          await tx.execute(sql`alter table public.eligibility_events disable trigger eligibility_events_no_update_delete`)
-          try {
-            await tx.execute(sql`delete from public.eligibility_events where account_id in (${ids})`)
-          } finally {
-            await tx.execute(sql`alter table public.eligibility_events enable trigger eligibility_events_no_update_delete`)
-          }
-          await tx.execute(sql`delete from operator_actions where actor_id in (${ids})`)
-          await tx.execute(sql`delete from release_owner_designations where account_id in (${ids})`)
-          await tx.execute(sql`delete from privileged_role_assignments where account_id in (${ids})`)
-          await tx.execute(sql`delete from auth_identities where account_id in (${ids})`)
-          await tx.execute(sql`delete from accounts where id in (${ids})`)
-        })
-      }
-      await setup.db.execute(sql`drop role ${sql.identifier(runtimeRole)}, ${sql.identifier(bootstrapRole)}, ${sql.identifier(authorityRole)}`)
-    } finally { await setup.close() }
+      await cluster.db.execute(sql`drop database ${sql.identifier(database)} with (force)`)
+      await cluster.db.execute(sql`drop role ${sql.identifier(runtimeRole)}, ${sql.identifier(bootstrapRole)}`)
+    } finally {
+      await cluster.close()
+    }
   })
   const store = createIdentityStore(runtime.db)
   await store.checkReadiness()
@@ -110,7 +113,6 @@ test('restricted bootstrap and verified governance against PostgreSQL', async (t
     const result = await store.provision(identity, context())
     assert.equal(result.status, 'verified')
     if (result.status !== 'verified') assert.fail()
-    fixtureAccounts.push(result.accountId)
     return { accountId: result.accountId, identity }
   }
   const [first, second, preview, publisher, rollback, history, delegator, spare, foreign] = await Promise.all([
@@ -130,7 +132,7 @@ test('restricted bootstrap and verified governance against PostgreSQL', async (t
     },
     founderEvidence: (_tx: unknown, id: string) => [first.accountId, second.accountId].includes(id) ? 'founder-reviewed.1' : undefined,
   }
-  const service = createGovernance(runtime.db, config, authority.db)
+  const service = createGovernance(runtime.db, config)
   const bootstrapService = createGovernance(bootstrap.db, config)
   const plan = {
     environment: 'test', deploymentId: config.deploymentId, requestId: randomUUID(),

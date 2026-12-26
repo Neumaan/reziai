@@ -13,6 +13,7 @@ import { deployment, fixtureBindings, providerSession, sessionToken } from '../.
 import { connectDatabase } from '../src/client.ts'
 import { createPublicationGovernance, GovernanceError } from '../src/governance.ts'
 import { createIdentityStore } from '../src/identity.ts'
+import { provisionGovernanceCommands } from './governance-command-fixture.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import { createOutboxDelivery, OutboxHandlerError } from '../src/outbox.ts'
 import { createPublicationPresentationRefresh } from '../src/refresh.ts'
@@ -41,6 +42,9 @@ test('authoritative PostgreSQL first activation and settings lifecycle', async (
   const bootstrapRole = `t434_bootstrap_${roleSuffix}`
   await setup.db.execute(sql`create role ${sql.identifier(runtimeRole)} login password 'fixture-runtime' in role resume_governance_runtime, resume_identity_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
+  const commands = await provisionGovernanceCommands(t, setup.db, settings.connectionUrl, bootstrapRole, {
+    environment: 'test', deploymentId, issuer: deployment.issuer,
+  })
   function connection(login: string) {
     const url = new URL(settings.connectionUrl)
     url.username = login
@@ -69,6 +73,12 @@ test('authoritative PostgreSQL first activation and settings lifecycle', async (
             on a.id = p.audit_id where a.actor_id in (${ids})`
           await tx.execute(sql`delete from outbox_events where aggregate_id in (${publicationIds})`)
           await tx.execute(sql`delete from active_config_publications where publication_id in (${publicationIds})`)
+          await tx.execute(sql`alter table public.release_approvals disable trigger commerce_no_change`)
+          try {
+            await tx.execute(sql`delete from public.release_approvals where publication_id in (${publicationIds})`)
+          } finally {
+            await tx.execute(sql`alter table public.release_approvals enable trigger commerce_no_change`)
+          }
           await tx.execute(sql`delete from config_publications where id in (${publicationIds})`)
           await tx.execute(sql`delete from catalog_versions where created_by in (${ids})`)
           await tx.execute(sql`delete from settings_versions where created_by in (${ids})`)
@@ -111,6 +121,7 @@ test('authoritative PostgreSQL first activation and settings lifecycle', async (
         { action: 'settings.publish', section: 'identity' },
       ] },
       { id: 'editor', kind: 'operator', permissions: [{ action: 'settings.publish', section: 'presentation' }] },
+      { id: 'revoker', kind: 'operator', permissions: [{ action: 'governance.role.revoke', role: 'editor' }] },
       { id: 'viewer', kind: 'operator', permissions: [{ action: 'settings.history.read', section: 'presentation' }] },
       { id: 'identity', kind: 'operator', permissions: [
         { action: 'settings.publish', section: 'identity' }, { action: 'settings.validate', section: 'identity' },
@@ -123,7 +134,7 @@ test('authoritative PostgreSQL first activation and settings lifecycle', async (
     environment: 'test' as const, issuer: deployment.issuer, deploymentId, runtimeContext,
   }
   const admin = createPublicationGovernance(bootstrap.db, config)
-  const service = createPublicationGovernance(runtime.db, config)
+  const service = createPublicationGovernance(commands.publisher.db, config, commands.authority)
   const plan = {
     environment: 'test', deploymentId, expectedActivePublication: null, requestId: randomUUID(),
     ownerId: owner.accountId, reason: 'Approved local first activation', runtime: base,
@@ -247,7 +258,7 @@ test('authoritative PostgreSQL first activation and settings lifecycle', async (
     })
     await updatingFounder.ready
     const attempt = rejects(admin.bootstrap(context(), plan), 'access_denied')
-    try { await waitForDatabaseLock('lock_founder_evidence', bootstrapRole) } finally { finishFounder.resolve() }
+    try { await waitForDatabaseLock('bootstrap_genesis', bootstrapRole) } finally { finishFounder.resolve() }
     await Promise.all([founderRevocation, attempt])
     await setup.db.execute(sql`update governance_founder_eligibility set revoked_at = null
       where deployment_id = ${deploymentId} and account_id = ${owner.accountId}`)
@@ -382,7 +393,7 @@ test('authoritative PostgreSQL first activation and settings lifecycle', async (
     assert.deepEqual(rows[0], rows[1])
   })
 
-  async function waitForDatabaseLock(query: string, role = runtimeRole) {
+  async function waitForDatabaseLock(query: string, role = commands.publisherLogin) {
     for (let i = 0; i < 100; i++) {
       const { rows } = await setup.db.execute<{ waiting: boolean }>(sql`select exists (select from pg_stat_activity
         where usename = ${role} and wait_event_type = 'Lock' and query like ${'%' + query + '%'}) as waiting`)
@@ -411,7 +422,7 @@ test('authoritative PostgreSQL first activation and settings lifecycle', async (
     await updating.ready
     const pending = ops('settings/publish', identityOperator, publish(proposal))
     try {
-      await waitForDatabaseLock('lock_identity_qualification')
+      await waitForDatabaseLock('write_settings_publication')
     } finally { finish.resolve() }
     await change
     await status(await pending, 400)
@@ -448,7 +459,9 @@ test('authoritative PostgreSQL first activation and settings lifecycle', async (
     const revoke = (assignmentId: string) => ops('access/revoke', owner, {
       requestId: randomUUID(), expectedPolicy: policy.version, assignmentId, reason: 'Remove publishing authority',
     })
-    async function raceWrites(table: string, firstQuery: string, first: () => Promise<Response>, second: () => Promise<Response>) {
+    async function raceWrites(table: string, publishingFirst: boolean, first: () => Promise<Response>, second: () => Promise<Response>) {
+      const publisher: [string, string] = ['write_settings_publication', commands.publisherLogin]
+      const authority: [string, string] = ['revoke_operator_role', commands.authorityLogin]
       const lock = 'publication-test:' + table
       await setup.db.execute(sql`create function public.test_pause_publication_write() returns trigger language plpgsql as $$
         begin
@@ -471,9 +484,11 @@ test('authoritative PostgreSQL first activation and settings lifecycle', async (
         const leading = first()
         let trailing: Promise<Response> | undefined
         try {
-          await waitForDatabaseLock(firstQuery)
+          const [leadingQuery, leadingLogin] = publishingFirst ? publisher : authority
+          await waitForDatabaseLock(leadingQuery, leadingLogin)
           trailing = second()
-          await waitForDatabaseLock('select pg_advisory_xact_lock(')
+          const [trailingQuery, trailingLogin] = publishingFirst ? authority : publisher
+          await waitForDatabaseLock(trailingQuery, trailingLogin)
         } finally { release.resolve() }
         await pause
         return Promise.all([leading, trailing!])
@@ -483,7 +498,7 @@ test('authoritative PostgreSQL first activation and settings lifecycle', async (
     }
     const before = await currentReference()
     const publisherFirst = publish(draft(before, '#FFDF94'))
-    const [written, revoked] = await raceWrites('outbox_events', 'insert into "outbox_events"',
+    const [written, revoked] = await raceWrites('outbox_events', true,
       () => ops('settings/publish', editor, publisherFirst), () => revoke(id))
     await status(written, 200)
     await status(revoked, 200)
@@ -492,11 +507,113 @@ test('authoritative PostgreSQL first activation and settings lifecycle', async (
     const renewed = await status(await ops('access/grant', owner, { requestId: randomUUID(), expectedPolicy: policy.version,
       accountId: editor.accountId, roleId: 'editor', expectedAssignment: null, reason: 'Restore authorized publishing' }), 200)
     const after = await currentReference()
-    const [revokedFirst, denied] = await raceWrites('operator_actions', 'insert into "operator_actions"',
+    const [revokedFirst, denied] = await raceWrites('operator_actions', false,
       () => revoke(renewed.targetId), () => ops('settings/publish', editor, publish(draft(after, '#FFF3B4'))))
     await status(revokedFirst, 200)
     await status(denied, 403)
     assert.deepEqual(await currentReference(), after)
+  })
+
+  await t.test('pool-size-one commands serialize without borrowing a second connection', async () => {
+    const one = connectDatabase({ connectionUrl: commands.publisherUrl, timeoutMs: 2_000, poolMax: 1 })
+    const direct = createPublicationGovernance(one.db, config, commands.authority)
+    const accepted = async () => {
+      const policyVersion = (await service.readPublishedRuntime!()).identity!.policy.version
+      return { ...owner, ...context(), identityPolicyVersion: policyVersion, sessionExpiresAt: Date.now() + 5_000 }
+    }
+    async function runOrder(authorityFirst: boolean, color: string) {
+      const caller = await accepted()
+      const before = await currentReference()
+      const approval = { requestId: randomUUID(), expectedDesignation: 1, expectedPublicationId: before.publication.id,
+        purpose: 'commerce-route', targetEvidenceDigest: 'b'.repeat(64), reason: 'One-slot authority serialization' }
+      const proposal = publish(draft(before, color))
+      const command = (authorityFirst ? 'release_approvals' : 'outbox_events')
+      const table = sql.identifier(command)
+      const barrier = latch()
+      const release = latch()
+      const pausing = setup.db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('governance-one-slot',0))`)
+        barrier.resolve()
+        await release.ready
+      })
+      await barrier.ready
+      await setup.db.execute(sql`create function public.test_wait_governance_slot() returns trigger language plpgsql as $$
+        begin perform pg_advisory_xact_lock(hashtextextended('governance-one-slot',0)); return new; end $$`)
+      try {
+        await setup.db.execute(sql`create trigger test_wait_governance_slot before insert on ${table}
+          for each row execute function public.test_wait_governance_slot()`)
+        // Use the same server-only authority command adapter with the real authenticated fixture context.
+        const approved = () => commands.authority.run(caller, async (tx) => {
+          const commandContext = { environment: 'test', deployment: deploymentId, issuer: deployment.issuer,
+            actorId: owner.accountId, subject: owner.identity.subject, policyVersion: caller.identityPolicyVersion,
+            expiresAt: new Date(caller.sessionExpiresAt).toISOString(), deadline: new Date(caller.deadline).toISOString() }
+          return tx.execute(sql`select governance_access.record_commerce_approval(
+            ${JSON.stringify(commandContext)}::jsonb, ${JSON.stringify(approval)}::jsonb)`)
+        })
+        const write = () => direct.publishSettings(caller, proposal)
+        const lead = (authorityFirst ? approved() : write())
+        let follow: ReturnType<typeof Promise.allSettled> | undefined
+        try {
+          await waitForDatabaseLock(authorityFirst ? 'record_commerce_approval' : 'write_settings_publication',
+            authorityFirst ? commands.authorityLogin : commands.publisherLogin)
+          follow = Promise.allSettled([authorityFirst ? write() : approved()])
+          await waitForDatabaseLock(authorityFirst ? 'write_settings_publication' : 'record_commerce_approval',
+            authorityFirst ? commands.publisherLogin : commands.authorityLogin)
+        } finally { release.resolve() }
+        await pausing
+        await lead
+        const [result] = await follow!
+        if (authorityFirst) assert.equal(result.status, 'fulfilled')
+        else {
+          assert.equal(result.status, 'rejected')
+          assert.equal(result.reason.cause?.code, '23505')
+        }
+        assert.equal(one.db.$client.totalCount, 1)
+        assert.equal((await currentReference()).publication.version, before.publication.version + 1)
+      } finally {
+        release.resolve()
+        await setup.db.execute(sql`drop function public.test_wait_governance_slot() cascade`)
+      }
+    }
+    try {
+      await runOrder(true, '#FFF3B4')
+      await runOrder(false, '#FFDF94')
+    } finally { await one.close() }
+  })
+
+  await t.test('restricted commands deny stale isolation and cross-deployment principals', async () => {
+    const db = connectDatabase({ connectionUrl: commands.authorityUrl, timeoutMs: 2_000 })
+    const before = await state()
+    const identity = (await service.readPublishedRuntime!()).identity!
+    const caller = { environment: 'test', deployment: deploymentId, issuer: deployment.issuer,
+      actorId: owner.accountId, subject: owner.identity.subject, policyVersion: identity.policy.version,
+      expiresAt: new Date(Date.now() + 5000).toISOString(), deadline: new Date(Date.now() + 5000).toISOString() }
+    const input = { requestId: randomUUID(), expectedDesignation: 1,
+      expectedPublicationId: (await currentReference()).publication.id, purpose: 'commerce-route',
+      targetEvidenceDigest: 'b'.repeat(64), reason: 'Restricted SQL authority context fixture' }
+    const read = (value: typeof caller) => sql`select governance_access.read_authority_command_context(
+      ${JSON.stringify(value)}::jsonb, 'commerce.approve', ${JSON.stringify(input)}::jsonb) as context`
+    const denied = (error: unknown) => (error as { cause?: { code?: string } }).cause?.code === '42501'
+    try {
+      assert.ok((await db.db.execute(read(caller))).rows[0].context)
+      await assert.rejects(db.db.transaction(async (tx) => {
+        await tx.execute(sql`select 1`)
+        await tx.execute(read(caller))
+      }, { isolationLevel: 'repeatable read' }), denied)
+      for (const spoofed of [
+        { ...caller, deployment: 'foreign-target.1' },
+        { ...caller, issuer: 'https://foreign.clerk.accounts.dev' },
+        { ...caller, policyVersion: 'stale-policy.1' },
+        { ...caller, actorId: other.accountId },
+      ]) {
+        await assert.rejects(db.db.transaction(async (tx) => {
+          await tx.execute(sql`set local role resume_governance_authority`)
+          await tx.execute(read(spoofed))
+        }), denied)
+      }
+      await assert.rejects(bootstrap.db.execute(sql`insert into public.policy_bundle_snapshots default values`), denied)
+      assert.deepEqual(await state(), before)
+    } finally { await db.close() }
   })
 
   await t.test('activates role policy only through its dedicated guarded path', async () => {
@@ -518,6 +635,97 @@ test('authoritative PostgreSQL first activation and settings lifecycle', async (
     await status(await ops('settings/rollback', owner, { requestId: randomUUID(), reason: 'Disallowed policy restore',
       expectedActivePublication: await currentReference(), target: afterRace }), 403)
     assert.equal((await service.readPublishedRuntime!()).governance?.roles.find(({ id }) => id === 'editor')?.permissions.length, 0)
+  })
+
+  await t.test('continuity witnesses stay eligible through governance commit in both orders', async () => {
+    const { rows: created } = await setup.db.execute<{ id: string }>(sql`
+      insert into privileged_role_assignments(environment, account_id, role_id, role_kind, granted_by)
+      values ('test', ${viewer.accountId}, 'revoker', 'operator', ${owner.accountId}),
+        ('test', ${editor.accountId}, 'editor', 'operator', ${owner.accountId})
+      returning id`)
+    const assignment = created[1].id
+    const policyVersion = (await service.readPublishedRuntime!()).governance!.version
+    const revoke = () => ops('access/revoke', viewer, {
+      assignmentId: assignment, expectedPolicy: policyVersion, reason: 'Continuity witness race', requestId: randomUUID(),
+    })
+    const databaseLogin = (await setup.db.execute<{ login: string }>(sql`select current_user as login`)).rows[0].login
+    const beforeRevoke = await state()
+
+    async function raceWitness(command: string, operation: () => Promise<Response>,
+      disable: ReturnType<typeof sql>, restore: ReturnType<typeof sql>, updateQuery: string, assertUnchanged: () => Promise<void>) {
+      const changing = latch()
+      const release = latch()
+      const identityFirst = setup.db.transaction(async (tx) => {
+        await tx.execute(disable)
+        changing.resolve()
+        await release.ready
+      })
+      await changing.ready
+      const denied = operation()
+      try { await waitForDatabaseLock(command, commands.authorityLogin) }
+      finally { release.resolve() }
+      await identityFirst
+      try {
+        await status(await denied, 409)
+        await assertUnchanged()
+      } finally {
+        await setup.db.execute(restore)
+      }
+
+      await setup.db.execute(sql`create function public.test_pause_continuity() returns trigger language plpgsql as $$
+        begin perform pg_advisory_xact_lock(hashtextextended('governance-continuity', 0)); return new; end $$`)
+      await setup.db.execute(sql`create trigger test_pause_continuity before insert on public.operator_actions
+        for each row execute function public.test_pause_continuity()`)
+      const locked = latch()
+      const unlock = latch()
+      const waiting = setup.db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('governance-continuity', 0))`)
+        locked.resolve()
+        await unlock.ready
+      })
+      await locked.ready
+      const written = operation()
+      try {
+        await waitForDatabaseLock(command, commands.authorityLogin)
+        const identityLast = setup.db.execute(disable).then(() => undefined)
+        try { await waitForDatabaseLock(updateQuery, databaseLogin) }
+        finally { unlock.resolve() }
+        await waiting
+        await status(await written, 200)
+        await identityLast
+      } finally {
+        unlock.resolve()
+        await setup.db.execute(sql`drop function public.test_pause_continuity() cascade`)
+        await setup.db.execute(restore)
+      }
+    }
+
+    await raceWitness('revoke_operator_role', revoke,
+      sql`update public.auth_identities set revoked_at = clock_timestamp() where account_id = ${owner.accountId}`,
+      sql`update public.auth_identities set revoked_at = null where account_id = ${owner.accountId}`,
+      'update public.auth_identities set revoked_at = clock_timestamp()',
+      async () => {
+        assert.equal((await setup.db.execute(sql`select revoked_at from privileged_role_assignments where id = ${assignment}`)).rows[0].revoked_at, null)
+        assert.deepEqual(await state(), beforeRevoke)
+      })
+    assert.ok((await setup.db.execute(sql`select revoked_at from privileged_role_assignments where id = ${assignment}`)).rows[0].revoked_at)
+
+    await setup.db.execute(sql`insert into privileged_role_assignments(environment, account_id, role_id, role_kind, granted_by)
+      values ('test', ${other.accountId}, 'founder', 'founder', ${owner.accountId})`)
+    const { version: _version, environment: _environment, ...activePolicy } = (await service.readPublishedRuntime!()).governance!
+    const beforePolicy = await currentReference()
+    const beforeGovernance = await state()
+    const activate = () => ops('access/policy', other, {
+      expectedActivePublication: beforePolicy, reason: 'Verify eligibility through activation', requestId: randomUUID(),
+      policy: { ...activePolicy, roles: activePolicy.roles.map((role) => role.id === 'identity'
+        ? { ...role, permissions: role.permissions.filter(({ action }) => action !== 'settings.validate') } : role) },
+    })
+    await raceWitness('activate_governance_policy', activate,
+      sql`update public.accounts set state = 'blocked' where id = ${owner.accountId}`,
+      sql`update public.accounts set state = 'active' where id = ${owner.accountId}`,
+      'update public.accounts set state =',
+      async () => { assert.deepEqual(await state(), beforeGovernance) })
+    assert.equal((await currentReference()).publication.version, beforePolicy.publication.version + 1)
   })
 
   await t.test('fails closed for a stale pointer, missing proof and foreign environment; recovery preserves committed history', async () => {

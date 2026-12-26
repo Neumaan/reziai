@@ -16,6 +16,7 @@ export const roleKind = z.enum(['founder', 'operator'])
 
 const permissionSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.enum(settingsActions), section: settingsSectionSchema }),
+  z.strictObject({ action: z.literal('commerce.seller.transition'), section: z.literal('commerce') }),
   z.strictObject({ action: z.enum(['governance.role.grant', 'governance.role.revoke']), role: roleId }),
   z.strictObject({ action: z.enum(['governance.owner.transfer', 'governance.policy.change', 'governance.history.read']) }),
 ])
@@ -32,7 +33,7 @@ const maxRoles = 64
 const roleSchema = z.strictObject({
   id: roleId,
   kind: roleKind,
-  permissions: z.array(permissionSchema).max(settingsActions.length * settingsSections.length + 2 * maxRoles + 3),
+  permissions: z.array(permissionSchema).max(settingsActions.length * settingsSections.length + 2 * maxRoles + 4),
 })
 export const governancePolicyDraft = z.strictObject({
   schemaVersion: z.literal(1),

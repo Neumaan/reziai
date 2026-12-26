@@ -6,6 +6,7 @@ import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-
 import { deployment } from '../../auth/tests/fixtures.ts'
 import { connectDatabase } from '../src/client.ts'
 import { createPublicationGovernance } from '../src/governance.ts'
+import { provisionGovernanceCommands } from './governance-command-fixture.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import { createPublicationStore } from '../src/publication.ts'
 import { accounts, authIdentities } from '../src/schema.ts'
@@ -32,6 +33,9 @@ test('F-08 publication context ignores malformed unrelated identity-verification
 
   await setup.db.execute(sql`create role ${sql.identifier(runtimeRole)} login password 'fixture-runtime' in role resume_governance_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
+  const commands = await provisionGovernanceCommands(t, setup.db, settings.connectionUrl, bootstrapRole, {
+    environment: 'test', deploymentId, issuer: deployment.issuer,
+  })
 
   const runtime = connection(runtimeRole)
   const bootstrap = connection(bootstrapRole)

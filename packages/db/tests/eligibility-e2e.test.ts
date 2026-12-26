@@ -22,6 +22,7 @@ import { connectDatabase } from '../src/client.ts'
 import { createEligibilityStore } from '../src/eligibility.ts'
 import { createPublicationGovernance } from '../src/governance.ts'
 import { createIdentityStore } from '../src/identity.ts'
+import { provisionGovernanceCommands } from './governance-command-fixture.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import { createOutboxDelivery, OutboxHandlerError } from '../src/outbox.ts'
 import { createPrivacyStore } from '../src/privacy.ts'
@@ -60,6 +61,9 @@ test('executes all seven RS-002 Topic 8.1 lifecycle/recovery scenarios, race com
 
   await setup.db.execute(sql`create role ${sql.identifier(runtimeRole)} login password 'fixture-runtime' in role resume_governance_runtime, resume_identity_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
+  const commands = await provisionGovernanceCommands(t, setup.db, settings.connectionUrl, bootstrapRole, {
+    environment: 'test', deploymentId, issuer: deployment.issuer,
+  })
   await setup.db.execute(sql`create role ${sql.identifier(eligibilityRole)} login password 'fixture-runtime' in role resume_eligibility_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(privacyRole)} login password 'fixture-runtime' in role resume_privacy_runtime`)
   await setup.db.execute(sql`create table ${sql.identifier(probeTable)} (
@@ -232,7 +236,7 @@ test('executes all seven RS-002 Topic 8.1 lifecycle/recovery scenarios, race com
   await identityStore.checkReadiness()
   const config = { environment: 'test' as const, issuer: deployment.issuer, deploymentId, runtimeContext }
   const admin = createPublicationGovernance(bootstrap.db, config)
-  const service = createPublicationGovernance(runtime.db, config)
+  const service = createPublicationGovernance(commands.publisher.db, config, commands.authority)
   const pubStore = createPublicationStore(setup.db, config)
   const privacyStore = createPrivacyStore(privDb.db, config)
   const eligibilityStore = createEligibilityStore(eligDb.db, config)
