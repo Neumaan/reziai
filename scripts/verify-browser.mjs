@@ -21,6 +21,13 @@ const mimeTypes = {
 }
 
 function findBrowserBinary() {
+  // BROWSER_BIN lets local verification target an explicit Chromium binary; CI and the
+  // standard environments keep using the fixed candidate list.
+  const override = process.env.BROWSER_BIN
+  if (override) {
+    if (!existsSync(override)) throw new Error(`BROWSER_BIN does not exist: ${override}`)
+    return override
+  }
   const candidates = [
     '/usr/bin/google-chrome',
     '/usr/bin/chromium',
@@ -32,6 +39,12 @@ function findBrowserBinary() {
   }
   throw new Error(`No Chromium-based browser found in standard paths (${candidates.join(', ')})`)
 }
+
+// A bounded delay used only by the scenario servers to reproduce late-arriving refreshed
+// content deterministically (#215, #220): the post-409 policy/eligibility reloads land after
+// the synchronous stale notice, so the harness waits for the refreshed state instead of
+// reading it immediately.
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
 
 function safeStaticPath(root, pathname) {
   const normalized = normalize(decodeURIComponent(pathname)).replace(/^(\.\.(\/|\\|$))+/, '')
@@ -308,6 +321,9 @@ function startStaticServers() {
     }
     if (url.pathname === '/api/policy' && req.method === 'GET') {
       policyScenario.reads++
+      // The refreshed material policy loads late after the 409 (#215): the async reload
+      // triggered by the stale_policy handler must not be observed as instantly available.
+      if (policyScenario.name === 'stale-material-update' && policyScenario.stale) await sleep(400)
       if (policyScenario.name === 'fallback') {
         sendJson(res, 200, { status: 'unavailable' })
         return
@@ -441,6 +457,9 @@ function startStaticServers() {
     }
     if (url.pathname === '/api/eligibility' && req.method === 'GET') {
       eligibilityScenario.reads++
+      // The refreshed market list loads late after the 409 (#220): the async reload
+      // triggered by the stale_policy handler must not be observed as instantly available.
+      if (eligibilityScenario.name === 'stale-policy' && eligibilityScenario.stale) await sleep(400)
       if (eligibilityScenario.name === 'policy-unavailable') {
         sendJson(res, 503, { status: 'unavailable' })
         return
@@ -952,6 +971,22 @@ async function waitForBodyText(browser, expected, label) {
   assert.equal(found, true, `${label} missing expected body text: ${expected}`)
 }
 
+// Bounded wait for asynchronously refreshed UI state (#215, #220): the expression must
+// evaluate truthy within the window, so a state that never appears fails the check instead
+// of a stale read racing the reload.
+async function waitForEval(browser, description, expression, label, timeoutMs = 5000) {
+  const found = await browser.evalJs(`new Promise((resolve) => {
+    const start = Date.now()
+    const check = () => {
+      if (Boolean(${expression})) return resolve(true)
+      if (Date.now() - start > ${timeoutMs}) return resolve(false)
+      setTimeout(check, 25)
+    }
+    check()
+  })`)
+  assert.equal(found, true, `${label} missing expected state: ${description}`)
+}
+
 function consumeExpectedNetworkErrors(entries, expected) {
   const matched = []
   const remaining = []
@@ -1215,6 +1250,11 @@ async function run() {
           await waitForHeading(browser, scenario.finalHeading, label)
           await waitForBodyText(browser,
             'The market policy or statement changed. Review the updated terms and confirm again, or revoke your self-attestation below.', label)
+          // The stale notice is published synchronously, but the replacement markets arrive
+          // asynchronously with the delayed post-409 status reload, so the refreshed market
+          // option is awaited explicitly and separately before the market assertions (#220).
+          await waitForEval(browser, 'refreshed CA market option',
+            `Boolean(document.querySelector('#elig-market-CA'))`, label)
           const text = await browser.evalJs(`document.body.innerText`)
           assert.match(text, /CA \(Minimum age 18\+\)/, `${label} shows updated market`)
           assert.match(text, /Policy market\.ca\.2/, `${label} shows updated market policy version`)
@@ -1386,6 +1426,11 @@ async function run() {
           await waitForBodyText(browser,
             'The published contractual terms or linked privacy notice changed. Review the updated terms and confirm acceptance again.',
             label)
+          // The refreshed material banner appears asynchronously with the post-409 policy
+          // reload (the scenario server delivers it late by design), so wait for it before
+          // asserting that it cannot be dismissed (#215).
+          await waitForEval(browser, 'non-dismissible material banner',
+            `Boolean(document.querySelector('[data-policy-banner-kind="material-required"]'))`, label)
           const staleState = await browser.evalJs(`(() => ({
             checked: document.querySelector('#policy-accept-checkbox')?.checked,
             hasMaterialBanner: Boolean(document.querySelector('[data-policy-banner-kind="material-required"]')),

@@ -80,12 +80,13 @@ const controls = [
   {
     // #212: without the holder-failure propagation, a holder-query rejection before
     // signalling readiness leaves the caller waiting for the latch deadline instead of the
-    // holder's error.
+    // holder's error. The site is the rowHold holder (the rowHoldRollback variant repeats
+    // the propagation contract with a different release tail).
     name: 'Fixture holder failure propagation', file: 'packages/db/tests/commerce-offers.test.ts',
     tests: ['tests/commerce-offers.test.ts'],
     edits: [[
-      "    held.then(() => {}, (error) => {\n      locked.fail(error instanceof Error ? error : new Error('fixture holder transaction failed', { cause: error }))\n    })",
-      "    held.then(() => {}, () => {})",
+      "      locked.resolve(rows[0]!.pid)\n      await release.promise\n    })\n    held.then(() => {}, (error) => {\n      locked.fail(error instanceof Error ? error : new Error('fixture holder transaction failed', { cause: error }))\n    })",
+      "      locked.resolve(rows[0]!.pid)\n      await release.promise\n    })\n    held.then(() => {}, () => {})",
     ]],
     assertion: 'the readiness latch must reject with the holder failure',
   },

@@ -332,6 +332,27 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     return { locked, release, held }
   }
 
+  // Variant of rowHold whose holder transaction rolls back on release (#211): an aborted
+  // blocker leaves the merchant row version unchanged, so the projector's parked row-lock
+  // wait completes without re-evaluating the registry assertion against a post-wait clock —
+  // the projector's own post-wait clock read stays the only freshness gate for the route
+  // evidence that was already judged current before the wait.
+  function rowHoldRollback(execute: (tx: AdminTx) => Promise<unknown>, acquireDeadlineMs = 10_000) {
+    const locked = latch<number>(acquireDeadlineMs)
+    const release = latch<void>()
+    const held = admin.db.transaction(async (tx) => {
+      const { rows } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
+      await execute(tx)
+      locked.resolve(rows[0]!.pid)
+      await release.promise
+      throw new Error('row hold rolled back')
+    })
+    held.then(() => {}, (error) => {
+      locked.fail(error instanceof Error ? error : new Error('fixture holder transaction failed', { cause: error }))
+    })
+    return { locked, release, held }
+  }
+
   await publishRoutesOnly()
   const [reconciliation] = await admin.db.insert(settlementReconciliations).values({
     id: 'a589c335-0dad-42f2-8ab3-296d3f69c411', environment: 'test', merchantAccountId: merchant.id, routeVersionId: route.routeVersionId,
@@ -789,8 +810,11 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
 
     // The projector parks inside assert_registry_route on the fifth merchant row; while it
     // waits, the shared server clock passes the route's expiry instant. The evidence stays
-    // 'current' and locked the whole time — only the clock moves past expiresAtMs.
-    const hold = rowHold((tx) => tx.execute(
+    // 'current' and locked the whole time — only the clock moves past expiresAtMs. The
+    // holder rolls back (not commits) so the parked wait completes on the unchanged row
+    // version without re-running the registry assertion: the projector's own post-wait
+    // clock read is then the only freshness gate (#211).
+    const hold = rowHoldRollback((tx) => tx.execute(
       sql`update payment_merchant_accounts set state = 'active' where id = ${fifth.merchant.id}`))
     const merchantPid = await hold.locked.promise
     try {
@@ -807,12 +831,12 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
         await new Promise((done) => setTimeout(done, 50))
       }
       hold.release.resolve()
+      await assert.rejects(hold.held, /row hold rolled back/)
       // The post-wait clock read must judge the route expired: no offer projection.
       assert.equal(await projection, undefined, 'a route expiring during the projector lock wait must not project')
     } finally {
       hold.release.resolve()
     }
-    await hold.held
     // The shared authentication read stays qualified-identity-only throughout the race.
     const shared = await store.read()
     assert.ok(shared.identity)
