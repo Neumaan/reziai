@@ -499,6 +499,10 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     },
 
     readPublishedRuntime: publication?.read,
+    // Topic 12.1 §2.2–§2.3 / §5 12.1.4: the sole authoritative public-offers projection
+    // reader, exposed for the API composition exactly as readPublishedRuntime is. It accepts
+    // no snapshot, context, evidence or attestation from its caller.
+    readPublicOffers: publication?.readPublicOffers,
 
     bootstrap(context: IdentityContext, input: unknown, adapter?: BootstrapAdapter) {
       return transact(context, true, async (tx) => {

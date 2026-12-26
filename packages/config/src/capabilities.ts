@@ -42,7 +42,8 @@ export const capabilityRegistry = {
   'commerce.offers': {
     owner: 'RS-005', policy: 'commerce', scope: 'server',
     dependencies: ['identity.session', 'eligibility.adult-market', 'policy.acceptance', 'commerce.seller-routes'],
-    entryPoints: [], deployment: 'commerce-offers', qualification: 'commerce-seller-route',
+    entryPoints: [routes.apiPublicOffers, routes.apiPassStatus], deployment: 'commerce-offers',
+    qualification: 'commerce-seller-route',
   },
 } as const satisfies Record<string, {
   owner: string

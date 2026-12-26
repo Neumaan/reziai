@@ -1,4 +1,7 @@
+import { oc } from '@orpc/contract'
 import { z } from 'zod'
+import { publicOffersProjectionSchema } from '@resume-studio/config/commerce-offers'
+import { routes } from '@resume-studio/config/routes'
 
 const canonicalMarketCode = z.string().min(2).max(32).regex(/^[A-Z0-9]{2,16}(?:-[A-Z0-9]{1,16})*$/)
 const componentVersion = z.string().max(64).regex(/^[a-z0-9][a-z0-9.-]{0,63}$/)
@@ -73,6 +76,49 @@ export const passStatus = z.discriminatedUnion('status', [
   }),
 ])
 export type PassStatus = z.output<typeof passStatus>
+
+// Topic 12.1 §2.3 / §5 12.1.4: the public offers projection endpoint (RS-006 data source).
+// The allowlisted shape is exactly the published PublicOffersProjection — offerId, market,
+// currency, amountMinor, durationDays, refundTermsRef, the published expiry-terms summary and
+// the route's seller disclosure label. It never carries providerPriceRef, routeVersionId,
+// merchant/seller internal identifiers, credential references or founder identity, and an
+// unqualified or missing offers section projects nothing (status: 'unavailable').
+export const publicOffersView = z.discriminatedUnion('status', [
+  z.strictObject({
+    status: z.literal('available'),
+    version: publicOffersProjectionSchema.shape.version,
+    offers: publicOffersProjectionSchema.shape.offers,
+  }),
+  z.strictObject({
+    status: z.literal('unavailable'),
+  }),
+])
+export type PublicOffersView = z.output<typeof publicOffersView>
+
+// The pass-status endpoint error surface: the gateway/auth-layer outcomes every authenticated
+// entry point shares, plus the commerce domain's access_denied (403) and commerce_unavailable
+// (503) denials with zero pass fields (Topic 12.1 §1.4.9 — every ownership denial is a typed
+// access_denied error, never a resolved view).
+export const passStatusError = z.strictObject({
+  status: z.enum([
+    'sign_in_required',
+    'session_expired',
+    'access_denied',
+    'invalid_request',
+    'rate_limited',
+    'unavailable',
+    'commerce_unavailable',
+  ]),
+  trace: uuid.optional(),
+})
+export type PassStatusErrorBody = z.output<typeof passStatusError>
+
+// Topic 12.1 §5 12.1.4 route contracts: the public offers projection (no identity input) and
+// the account-scoped pass-status read (verified claims only — no client-supplied account).
+export const commerceContract = {
+  publicOffers: oc.route({ method: 'GET', path: routes.apiPublicOffers }).output(publicOffersView),
+  passStatus: oc.route({ method: 'GET', path: routes.apiPassStatus }).output(passStatus),
+}
 
 export const commercePassError = z.strictObject({
   status: z.enum([

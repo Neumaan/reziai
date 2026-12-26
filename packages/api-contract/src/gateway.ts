@@ -6,6 +6,7 @@ import {
   policyAcceptanceInput, policyAcceptanceReceipt, policyError, policyQueryInput, policyView,
 } from './policy.ts'
 import { consentInput, consentReceipt, privacyError, privacyView } from './privacy.ts'
+import { passStatus, passStatusError } from './commerce.ts'
 
 export type GatewayRouteSpec = Readonly<{
   path: string
@@ -70,6 +71,12 @@ export const gatewayRouteList: readonly GatewayRouteSpec[] = Object.freeze([
     query: policyQueryInput,
     successSchema: policyView,
     errorSchema: policyError,
+  }),
+  Object.freeze({
+    path: routes.apiPassStatus,
+    method: 'GET',
+    successSchema: passStatus,
+    errorSchema: passStatusError,
   }),
   Object.freeze({
     path: routes.policyAcceptance,

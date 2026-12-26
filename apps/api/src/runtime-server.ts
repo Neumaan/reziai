@@ -5,6 +5,7 @@ import {
 } from '@resume-studio/config/deployment'
 import { readIdentityPolicy } from '@resume-studio/config/auth-policy'
 import { readCommerceCredentials } from '@resume-studio/config/commerce-deployment'
+import type { PublicOffersProjection } from '@resume-studio/config/commerce-offers'
 import { seedLegalProjectionSnapshot, seedProjectionSnapshot } from '@resume-studio/config/projection'
 import { readRuntime, verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { connectDatabase } from '@resume-studio/db'
@@ -85,6 +86,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
     let readLegalSnapshot:
       | (() => ReturnType<typeof seedLegalProjectionSnapshot> | Promise<ReturnType<typeof seedLegalProjectionSnapshot>>)
       | undefined
+    let readPublicOffers: (() => Promise<PublicOffersProjection | undefined>) | undefined
     let drainOutbox: (() => Promise<void>) | undefined
 
     if (identityDeployment) {
@@ -101,7 +103,8 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
           deploymentId: databases.deploymentId!,
           runtimeContext: commercePool ? {
             ...runtimeContext,
-            supportedCapabilities: [...runtimeContext.supportedCapabilities, 'commerce.seller-routes' as const],
+            supportedCapabilities: [...runtimeContext.supportedCapabilities,
+              'commerce.seller-routes' as const, 'commerce.offers' as const],
           } : runtimeContext,
           commerceCredentials,
         }
@@ -110,6 +113,10 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
         if (env === 'test') {
           governance = governanceStore
         }
+        // Topic 12.1 §5 12.1.4: the offers projection endpoint reads the publication store's
+        // sole authoritative readPublicOffers (no caller input) exactly as the runtime reader
+        // and legal snapshot expose their dedicated projections.
+        readPublicOffers = governanceStore.readPublicOffers
         const delivery = createOutboxDelivery(governancePool.db, {
           environment: publicationConfig.environment,
           maxAttempts: 5,
@@ -215,7 +222,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
       governance,
       privacy,
       eligibility,
-      { publishedRuntime, readPresentationSnapshot, readLegalSnapshot, policy: policyStore, commerce },
+      { publishedRuntime, readPresentationSnapshot, readLegalSnapshot, readPublicOffers, policy: policyStore, commerce },
     )
     app.addHook('onClose', async () => {
       await closeAll()
