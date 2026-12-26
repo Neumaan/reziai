@@ -215,7 +215,8 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
       governance,
       privacy,
       eligibility,
-      { publishedRuntime, readPresentationSnapshot, readLegalSnapshot, policy: policyStore, commerce },
+      { publishedRuntime, readPresentationSnapshot, readLegalSnapshot, policy: policyStore, commerce,
+        commerceAccountRoutes: commerce && commerceCredentials ? commerce : undefined },
     )
     app.addHook('onClose', async () => {
       await closeAll()

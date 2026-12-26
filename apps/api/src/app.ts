@@ -16,6 +16,8 @@ import { registerEligibilityRoutes } from './eligibility.ts'
 import type { EligibilityStoreApi } from './eligibility.ts'
 import { registerPolicyRoutes } from './policy.ts'
 import type { PolicyStoreApi } from './policy.ts'
+import { registerCommerceRoutes } from './commerce.ts'
+import type { CommerceStoreApi } from './commerce.ts'
 import type { createCommerceStore } from '@resume-studio/db/commerce'
 
 export type ApiCompositionOptions = {
@@ -24,6 +26,7 @@ export type ApiCompositionOptions = {
   readLegalSnapshot?: () => LegalProjectionSnapshot | Promise<LegalProjectionSnapshot | undefined> | undefined
   policy?: Pick<PolicyStoreApi, 'environment' | 'issuer' | 'checkReadiness' | 'read' | 'accept'>
   commerce?: Pick<ReturnType<typeof createCommerceStore>, 'readPublicRoutes'>
+  commerceAccountRoutes?: CommerceStoreApi
 }
 
 export function createApi(bindings: unknown, checkReadiness: () => Promise<void>, auth?: AuthDependencies,
@@ -33,6 +36,12 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
   const deployment = readApiDeployment(bindings)
   const runtimeReader = options?.publishedRuntime ?? governance?.readPublishedRuntime
   const policy = options?.policy
+  const commerceAccountRoutes = options?.commerceAccountRoutes
+  if (commerceAccountRoutes && (!auth || (deployment.environment !== 'test' && deployment.environment !== 'development') ||
+      commerceAccountRoutes.environment !== deployment.environment ||
+      commerceAccountRoutes.issuer !== auth.deployment.issuer)) {
+    throw new Error('Commerce HTTP requires matching identity deployment')
+  }
   if (auth && (auth.deployment.origin !== deployment.origin || auth.deployment.environment !== deployment.environment ||
       auth.runtimeContext.environment !== deployment.environment)) {
     throw new Error('Identity deployment mismatch')
@@ -130,6 +139,10 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
 
   if (policy && auth) {
     app.register(async (policyApi) => registerPolicyRoutes(policyApi, auth, policy, runtimeReader))
+  }
+
+  if (commerceAccountRoutes && auth) {
+    app.register(async (commerceApi) => registerCommerceRoutes(commerceApi, auth, commerceAccountRoutes, runtimeReader))
   }
 
   return { app, deployment }
