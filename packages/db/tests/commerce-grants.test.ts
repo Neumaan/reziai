@@ -287,7 +287,7 @@ test('migration 0012 replays from fresh and populated 0011 databases with restri
       const { rows: triggerRowsUpgraded } = await post.db.execute<{ count: number }>(sql`
         select count(*)::int as count from pg_trigger where tgrelid = 'public.access_grant_events'::regclass and not tgisinternal
       `)
-      assert.equal(triggerRowsUpgraded[0].count, 2)
+      assert.equal(triggerRowsUpgraded[0].count, 3)
     } finally {
       await post.close()
     }
@@ -515,7 +515,7 @@ test('checkout admission, activation, restoration and revocation run through the
     values ('test', ${deploymentId}, ${plan.requestId}, ${plan.requestId}, ${owner.id}, 'fixture', now() + interval '10 minutes',
       ${JSON.stringify(plan)}::jsonb)`)
   const bootstrap = createPublicationGovernance(bootstrapDb, binding)
-  const governance = createPublicationGovernance(governanceDb, binding)
+  const governance = createPublicationGovernance(governanceDb, binding, connect('identity'))
   await bootstrap.bootstrap(context(), plan)
 
   const [supplier] = await admin.db.insert(sellerProfiles).values({
@@ -1546,11 +1546,6 @@ test('checkout admission, activation, restoration and revocation run through the
           'granted', 'settlement', ${`case-${revokedGrant}`}, ${`event-${revokedGrant}`},
           'Fixture grant for restoration denial', ${'a'.repeat(64)}::bytea)
       `)
-      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'update:' + revokedGrant}, true)`)
-      await tx.execute(sql`
-        update public.access_grants set state = 'revoked', revoked_at = clock_timestamp(), revoke_reason = 'fixture'
-        where id = ${revokedGrant}
-      `)
       await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${revokedGrant}, true)`)
       await tx.execute(sql`
         insert into public.access_grant_events (id, grant_id, account_id, payment_id, event_type, authority,
@@ -1558,6 +1553,11 @@ test('checkout admission, activation, restoration and revocation run through the
         values (gen_random_uuid(), ${revokedGrant}, ${buyers[4].account.id}, ${revokedPayment},
           'revoked', 'dispute', ${`case-${revokedGrant}`}, ${`event-revoke-${revokedGrant}`},
           'Fixture revocation for restoration denial', ${'b'.repeat(64)}::bytea)
+      `)
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'update:' + revokedGrant}, true)`)
+      await tx.execute(sql`
+        update public.access_grants set state = 'revoked', revoked_at = clock_timestamp(), revoke_reason = 'fixture'
+        where id = ${revokedGrant}
       `)
     })
     await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${revokedCheckout.checkout_id}`)
@@ -1611,11 +1611,6 @@ test('checkout admission, activation, restoration and revocation run through the
           'granted', 'settlement', ${`case-${expiredGrant}`}, ${`event-${expiredGrant}`},
           'Fixture grant for expiry denial', ${'c'.repeat(64)}::bytea)
       `)
-      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'update:' + expiredGrant}, true)`)
-      await tx.execute(sql`
-        update public.access_grants set state = 'revoked', revoked_at = now(), revoke_reason = 'fixture'
-        where id = ${expiredGrant}
-      `)
       await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${expiredGrant}, true)`)
       await tx.execute(sql`
         insert into public.access_grant_events (id, grant_id, account_id, payment_id, event_type, authority,
@@ -1623,6 +1618,11 @@ test('checkout admission, activation, restoration and revocation run through the
         values (gen_random_uuid(), ${expiredGrant}, ${buyers[11].account.id}, ${expiredPayment},
           'revoked', 'dispute', ${`case-${expiredGrant}`}, ${`event-revoke-${expiredGrant}`},
           'Fixture revocation for expiry denial', ${'d'.repeat(64)}::bytea)
+      `)
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'update:' + expiredGrant}, true)`)
+      await tx.execute(sql`
+        update public.access_grants set state = 'revoked', revoked_at = now(), revoke_reason = 'fixture'
+        where id = ${expiredGrant}
       `)
     })
     const expiredEvent = (await admin.db.execute<{ id: string }>(sql`
@@ -2365,6 +2365,63 @@ test('checkout admission, activation, restoration and revocation run through the
 
     await assert.rejects(admin.db.execute(insertPrice(activeCatalog, JSON.parse(validTerms))),
       (error) => pgCode(error) === '42501' && /catalogs are frozen/.test(pgMessage(error)))
+    const oldPublication = (await publicationBy(2)).publication.id
+    const oldChild = (await publicationBy(3)).publication.id
+    const { rows: lineage } = await admin.db.execute<{ prior_id: string; catalog_id: string }>(sql`
+      select prior_id, catalog_id from public.config_publications where id = ${oldChild}
+    `)
+    assert.equal(lineage[0].prior_id, oldPublication)
+    assert.notEqual(lineage[0].catalog_id, activeCatalog)
+    await assert.rejects(governanceDb.execute(sql`
+      update public.active_config_publications set publication_id = ${oldChild} where environment = 'test'
+    `), (error) => pgCode(error) === '42501')
+    const { rows: staleCutover } = await governanceDb.execute<{ activated: boolean }>(sql`
+      select governance_access.activate_next_publication('test', ${oldPublication}, ${oldChild}) as activated
+    `)
+    assert.equal(staleCutover[0].activated, false)
+
+    const { rows: raw } = await admin.db.execute<{ commerce: CommercePolicy }>(sql`
+      select s.settings->'commerce' as commerce from public.config_publications p
+      join public.settings_versions s on s.environment = p.environment and s.id = p.settings_id
+      where p.environment = 'test' and p.id = ${activePublication.id}
+    `)
+    const matchingDigest = commerceTransitionDigest(raw[0].commerce, raw[0].commerce, {})
+    const forgedApproval = randomUUID()
+    await assert.rejects(governanceDb.execute(sql`
+      insert into public.release_approvals (id, environment, deployment_id, signer_account_id,
+        designation_version, publication_id, catalog_id, purpose, target_evidence_digest, authority_issued_at)
+      values (${forgedApproval}, 'test', ${deploymentId}, ${owner.id}, 1,
+        ${activePublication.id}, ${activeCatalog}, 'commerce-transition', ${matchingDigest}, clock_timestamp())
+    `), (error) => pgCode(error) === '42501' && /release_approvals/.test(pgMessage(error)))
+    await assert.rejects(governanceDb.execute(sql`
+      insert into public.operator_actions (environment, actor_id, action_kind, target_id,
+        request_id, request_digest, reason, change_summary, result_code)
+      values ('test', ${owner.id}, 'commerce.approve', ${forgedApproval}, gen_random_uuid(),
+        repeat('b', 64), 'Forged release-owner approval fixture', '{}'::jsonb, 'committed')
+    `), (error) => pgCode(error) === '42501' && /trusted identity writer/.test(pgMessage(error)))
+    await assert.rejects(governanceDb.execute(sql`
+      select * from governance_access.record_commerce_approval('test', ${deploymentId}, ${deployment.issuer},
+        ${ownerIdentity.subject}, ${owner.id}, ${activePublication.id}, 1, 'commerce-transition',
+        ${matchingDigest}, ${randomUUID()}, repeat('b', 64), 'Untrusted writer fixture')
+    `), (error) => pgCode(error) === '42501' && /record_commerce_approval/.test(pgMessage(error)))
+    await assert.rejects(governanceDb.execute(sql`
+      update public.release_owner_designations set account_id = ${buyers[0].account.id} where environment = 'test'
+    `), (error) => pgCode(error) === '42501')
+
+    // Even a previously importable 0011 approval with a matching digest and an
+    // owner-attributed audit row is not independently issued for a fresh catalog.
+    await admin.db.execute(sql`
+      insert into public.release_approvals (id, environment, deployment_id, signer_account_id,
+        designation_version, publication_id, catalog_id, purpose, target_evidence_digest)
+      values (${forgedApproval}, 'test', ${deploymentId}, ${owner.id}, 1,
+        ${activePublication.id}, ${activeCatalog}, 'commerce-transition', ${matchingDigest})
+    `)
+    await admin.db.execute(sql`
+      insert into public.operator_actions (environment, actor_id, action_kind, target_id,
+        request_id, request_digest, reason, change_summary, result_code)
+      values ('test', ${owner.id}, 'commerce.approve', ${forgedApproval}, gen_random_uuid(),
+        repeat('b', 64), 'Legacy release ledger fixture', '{}'::jsonb, 'committed');
+    `)
     await assert.rejects(governanceDb.transaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('resume-studio:configuration:test', 0))`)
       const catalog = randomUUID()
@@ -2387,10 +2444,13 @@ test('checkout admission, activation, restoration and revocation run through the
           repeat('a', 64), 'Unapproved publication fixture', '{}'::jsonb, 'committed')
       `)
       await tx.execute(sql`
-        insert into public.config_publications (id, environment, version, settings_id, catalog_id, prior_id, audit_id)
-        values (${publicationId}, 'test', ${version}, ${settingsId}, ${catalog}, ${activePublication.id}, ${auditId})
+        insert into public.config_publications (id, environment, version, settings_id, catalog_id, prior_id, audit_id, commerce_approval_id)
+        values (${publicationId}, 'test', ${version}, ${settingsId}, ${catalog}, ${activePublication.id}, ${auditId}, ${forgedApproval})
       `)
-      await tx.execute(sql`update public.active_config_publications set publication_id = ${publicationId} where environment = 'test'`)
+      const { rows: activation } = await tx.execute<{ activated: boolean }>(sql`
+        select governance_access.activate_next_publication('test', ${activePublication.id}, ${publicationId}) as activated
+      `)
+      assert.equal(activation[0].activated, true)
       await tx.execute(sql`
         insert into public.outbox_events (environment, event_kind, aggregate_id, dedupe_key)
         values ('test', 'configuration.published', ${publicationId}, ${publicationId})
@@ -2501,6 +2561,64 @@ test('checkout admission, activation, restoration and revocation run through the
     })
     await publishOffers(validated, commerce)
     assert.equal((await resolvePrice(invalidatedBuyer, 'pass.synthetic')).outcome, 'available')
+
+    const twoOffers = commercePolicySchema.parse({
+      ...validated,
+      offers: { ...validated.offers!, offers: validated.offers!.offers.filter(({ offerId }) => offerId !== 'pass.usd') },
+    })
+    await publishOffers(twoOffers, validated)
+    assert.deepEqual((await frozenPrices()).map(({ sku }) => sku), ['pass.pro', 'pass.synthetic'])
+
+    const narrowed = {
+      qualification: `legal-policy-acceptance-scope.${suffix}`,
+      refundVersion: termsVersion,
+      refundText: 'SYNTHETIC TEST PASS RULES TWO - not production legal copy.',
+      contractualKind: 'material',
+      acceptanceScope: { marketScope: { kind: 'all-qualified' },
+        offerScope: { kind: 'explicit', offerIds: ['pass.synthetic'] } },
+    } as const
+    const narrowEvidence = legalQualificationFixture('test', legalPolicyFixture('test', {
+      ...narrowed, acceptanceScope: {
+        ...narrowed.acceptanceScope, offerScope: { kind: 'explicit', offerIds: ['pass.synthetic'] },
+      },
+    }), { source: 'local-publication' })
+    await admin.db.execute(sql`insert into public.identity_qualifications (environment, deployment_id, id, evidence)
+      values ('test', ${deploymentId}, ${narrowed.qualification}, ${JSON.stringify(narrowEvidence)}::jsonb)`)
+    const beforeScope = await currentPublication()
+    const narrowedPrice = (await frozenPrices()).find(({ sku }) => sku === 'pass.synthetic')!
+    await governance.publishSettings(actor(), {
+      requestId: randomUUID(), proposal: { schemaVersion: 1,
+        reason: 'Narrow the legal scope without changing frozen offers',
+        expectedActivePublication: { kind: 'published', publication: beforeScope },
+        changes: [{ section: 'legal', values: legalDraftFixture({ ...narrowed, acceptanceScope: {
+          ...narrowed.acceptanceScope, offerScope: { kind: 'explicit', offerIds: ['pass.synthetic'] },
+        } }) }],
+      },
+    })
+    await reAccept(invalidatedBuyer, 'pass.synthetic')
+    const { rows: scopeGate } = await policyDb.execute<{ outcome: string }>(sql`
+      select outcome from policy_access.verify_purchase_admission('test', ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${invalidatedBuyer.identity.subject},
+        ${syntheticMarketA}, 'pass.synthetic')
+    `)
+    assert.equal(scopeGate[0].outcome, 'admitted')
+    assert.equal((await resolvePrice(invalidatedBuyer, 'pass.synthetic')).outcome, 'offer_unavailable')
+    assert.equal((await admitCheckout(invalidatedBuyer, narrowedPrice)).outcome, 'offer_unavailable')
+    assert.equal((await resolvePrice(invalidatedBuyer, 'pass.pro')).outcome, 'offer_unavailable')
+    const { rows: scopeDenials } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.checkouts where account_id = ${invalidatedBuyer.account.id}
+    `)
+    assert.equal(scopeDenials[0].count, buyerTenBefore[0].count)
+
+    await governance.publishSettings(actor(), {
+      requestId: randomUUID(), proposal: { schemaVersion: 1, reason: 'Restore the offer scope',
+        expectedActivePublication: { kind: 'published', publication: await currentPublication() },
+        changes: [{ section: 'legal', values: invalidatingDraft }],
+      },
+    })
+
+    await publishOffers(validated, twoOffers)
     for (const buyer of [buyers[5], buyers[9], buyers[10]]) await reAccept(buyer, 'pass.synthetic')
     for (const buyer of [buyers[7], buyers[8]]) await reAccept(buyer, 'pass.usd')
 
@@ -2641,7 +2759,19 @@ test('checkout admission, activation, restoration and revocation run through the
         update public.access_grants set state = 'revoked', revoked_at = clock_timestamp(), revoke_reason = 'Fixture only'
         where id = ${springGrant}
       `)
+    }), (error) => pgCode(error) === '23514' && /before changing state/.test(pgMessage(error)))
+    let recorded = false
+    await assert.rejects(admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${springGrant}, true)`)
+      await tx.execute(sql`
+        insert into public.access_grant_events (grant_id, account_id, payment_id, event_type, authority,
+          case_ref, event_ref, reason, evidence_digest)
+        values (${springGrant}, ${buyer.account.id}, ${payments[0]}, 'revoked', 'dispute',
+          'fixture.case', 'fixture.event', 'Unpaired fixture event', decode(repeat('a', 64), 'hex'))
+      `)
+      recorded = true
     }), (error) => pgCode(error) === '23514' && /same transaction/.test(pgMessage(error)))
+    assert.equal(recorded, true, 'the ledger row is accepted first and rejected at commit without its state change')
     await assert.rejects(admin.db.transaction(async (tx) => {
       await justGrantedFixtureEvent(tx, springGrant, buyer.account.id, payments[0])
     }), (error) => pgCode(error) === '23514' && /matching pass transition/.test(pgMessage(error)))

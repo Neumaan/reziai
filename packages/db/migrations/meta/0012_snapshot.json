@@ -3534,6 +3534,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "authority_issued_at": {
+          "name": "authority_issued_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "approved_at": {
           "name": "approved_at",
           "type": "timestamp with time zone",

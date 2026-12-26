@@ -89,7 +89,7 @@ test('publishes and replaces a qualified Merchant of Record route through restri
     runtimeContext: { ...runtime, supportedCapabilities: [...runtime.supportedCapabilities, 'commerce.seller-routes' as const] },
   }
   const bootstrap = createPublicationGovernance(bootstrapDb, binding)
-  const governance = createPublicationGovernance(governanceDb, binding)
+  const governance = createPublicationGovernance(governanceDb, binding, connect('identity'))
   const commerce = createCommerceStore(commerceDb, binding, credentials)
   const [owner, successor] = await admin.db.insert(accounts).values([{}, {}]).returning()
   const identity = { provider: 'clerk' as const, issuer: deployment.issuer, subject: `user_founder${suffix}` }

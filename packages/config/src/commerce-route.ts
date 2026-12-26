@@ -138,9 +138,17 @@ export function publicCommerceRoute(route: CommerceRoute) {
   })
 }
 
+function canonicalReconciliations(entries: Record<string, string>) {
+  return Object.fromEntries(Object.entries(entries).map(([route, reconciliation]) =>
+    [route.toLowerCase(), reconciliation.toLowerCase()]))
+}
+
 export const commerceTransitionSchema = z.strictObject({
   approvalId: z.uuid(),
-  reconciliations: z.record(z.uuid(), z.uuid()).refine((entries) => Object.keys(entries).length <= 64),
+  reconciliations: z.record(z.uuid(), z.uuid()).refine((entries) => {
+    const keys = Object.keys(entries)
+    return keys.length <= 64 && new Set(keys.map((key) => key.toLowerCase())).size === keys.length
+  }, 'Require at most one reconciliation per route').transform(canonicalReconciliations),
 })
 export const commerceApprovalInput = z.strictObject({
   requestId: z.uuid(),
@@ -153,5 +161,6 @@ export const commerceApprovalInput = z.strictObject({
 
 export function commerceTransitionDigest(previous: CommercePolicy | undefined, next: CommercePolicy | undefined,
   reconciliations: Record<string, string>) {
-  return canonicalSha256({ previous: commercePolicyContent(previous) ?? null, next: commercePolicyContent(next) ?? null, reconciliations })
+  return canonicalSha256({ previous: commercePolicyContent(previous) ?? null, next: commercePolicyContent(next) ?? null,
+    reconciliations: canonicalReconciliations(reconciliations) })
 }

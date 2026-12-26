@@ -471,6 +471,7 @@ export const releaseApprovals = pgTable('release_approvals', {
   catalogId: uuid('catalog_id').notNull(),
   purpose: text('purpose').notNull(),
   targetEvidenceDigest: text('target_evidence_digest').notNull(),
+  authorityIssuedAt: timestamp('authority_issued_at', { withTimezone: true }),
   approvedAt: timestamp('approved_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
   unique('release_approvals_environment_id_unique').on(table.environment, table.id),

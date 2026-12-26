@@ -67,9 +67,11 @@ test('restricted bootstrap and verified governance against PostgreSQL', async (t
   const runId = randomUUID().replaceAll('-', '')
   const runtimeRole = `t74_runtime_${runId}`
   const bootstrapRole = `t74_bootstrap_${runId}`
+  const authorityRole = `t74_authority_${runId}`
   const fixtureAccounts: string[] = []
   await setup.db.execute(sql`create role ${sql.identifier(runtimeRole)} login password 'fixture-runtime' in role resume_governance_runtime, resume_identity_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
+  await setup.db.execute(sql`create role ${sql.identifier(authorityRole)} login password 'fixture-runtime' in role resume_identity_runtime`)
   const restricted = (name: string) => {
     const url = new URL(settings.connectionUrl)
     url.username = name
@@ -77,9 +79,10 @@ test('restricted bootstrap and verified governance against PostgreSQL', async (t
     return connectDatabase({ ...settings, connectionUrl: url.href })
   }
   const runtime = restricted(runtimeRole)
+  const authority = restricted(authorityRole)
   const bootstrap = restricted(bootstrapRole)
   t.after(async () => {
-    await Promise.all([runtime.close(), bootstrap.close()])
+    await Promise.all([runtime.close(), bootstrap.close(), authority.close()])
     try {
       if (fixtureAccounts.length) {
         const ids = sql.join(fixtureAccounts.map((id) => sql`${id}::uuid`), sql`, `)
@@ -97,7 +100,7 @@ test('restricted bootstrap and verified governance against PostgreSQL', async (t
           await tx.execute(sql`delete from accounts where id in (${ids})`)
         })
       }
-      await setup.db.execute(sql`drop role ${sql.identifier(runtimeRole)}, ${sql.identifier(bootstrapRole)}`)
+      await setup.db.execute(sql`drop role ${sql.identifier(runtimeRole)}, ${sql.identifier(bootstrapRole)}, ${sql.identifier(authorityRole)}`)
     } finally { await setup.close() }
   })
   const store = createIdentityStore(runtime.db)
@@ -127,7 +130,7 @@ test('restricted bootstrap and verified governance against PostgreSQL', async (t
     },
     founderEvidence: (_tx: unknown, id: string) => [first.accountId, second.accountId].includes(id) ? 'founder-reviewed.1' : undefined,
   }
-  const service = createGovernance(runtime.db, config)
+  const service = createGovernance(runtime.db, config, authority.db)
   const bootstrapService = createGovernance(bootstrap.db, config)
   const plan = {
     environment: 'test', deploymentId: config.deploymentId, requestId: randomUUID(),

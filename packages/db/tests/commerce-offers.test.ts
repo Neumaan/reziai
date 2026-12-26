@@ -86,7 +86,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
       'commerce.seller-routes' as const, 'commerce.offers' as const] },
   }
   const bootstrap = createPublicationGovernance(bootstrapDb, binding)
-  const governance = createPublicationGovernance(governanceDb, binding)
+  const governance = createPublicationGovernance(governanceDb, binding, connect('identity'))
   const [owner, candidate] = await admin.db.insert(accounts).values([{}, {}]).returning()
   const identity = { provider: 'clerk' as const, issuer: deployment.issuer, subject: `user_founder${suffix}` }
   const candidateIdentity = { ...identity, subject: `user_candidate${suffix}` }
@@ -301,7 +301,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
 
   await publishRoutesOnly()
   const [reconciliation] = await admin.db.insert(settlementReconciliations).values({
-    environment: 'test', merchantAccountId: merchant.id, routeVersionId: route.routeVersionId,
+    id: 'a589c335-0dad-42f2-8ab3-296d3f69c411', environment: 'test', merchantAccountId: merchant.id, routeVersionId: route.routeVersionId,
     coverageRef: 'fixture-coverage.1', balances: [], openObligationsDisposition: 'originating-merchant',
     state: 'verified', verifierAccountId: owner.id, evidenceRef: 'fixture-reconciliation.1',
   }).returning()
@@ -562,7 +562,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     const offersA = { schemaVersion: 1 as const, offers: [offerFor(1250)] }
     const offersB = { schemaVersion: 1 as const, offers: [offerFor(1500, second.route.routeVersionId)] }
     await (await cutover(second.route, offersB, commercePolicyFor(offersA),
-      { [route.routeVersionId]: reconciliation.id }))()
+      { [route.routeVersionId.toUpperCase()]: reconciliation.id.toUpperCase() }))()
     const versionA = await activeOffersVersion()
     assert.deepEqual(await publicOffersProjection(), expectedProjection(1500, second.route.sellerOfRecord.label, versionA!))
     // Eligible B: the third route, with distinct price, disclosure and offer version.

@@ -134,16 +134,16 @@ type FixtureGovernance = LocalGovernance & {
   founderEvidence: (tx: Tx, accountId: string) => Promise<string | undefined> | string | undefined
 }
 
-export function createPublicationGovernance(db: Database, deployment: LocalGovernance) {
-  return createGovernanceCommands(db, deployment, createPublicationStore(db, deployment))
+export function createPublicationGovernance(db: Database, deployment: LocalGovernance, authorityDb?: Database) {
+  return createGovernanceCommands(db, deployment, createPublicationStore(db, deployment), undefined, authorityDb)
 }
 
-export function createGovernance(db: Database, deployment: FixtureGovernance) {
-  return createGovernanceCommands(db, deployment, undefined, deployment)
+export function createGovernance(db: Database, deployment: FixtureGovernance, authorityDb?: Database) {
+  return createGovernanceCommands(db, deployment, undefined, deployment, authorityDb)
 }
 
 function createGovernanceCommands(db: Database, deployment: LocalGovernance,
-  publication?: ReturnType<typeof createPublicationStore>, fixture?: FixtureGovernance) {
+  publication?: ReturnType<typeof createPublicationStore>, fixture?: FixtureGovernance, authorityDb?: Database) {
   const { environment, issuer, deploymentId, runtimeContext } = deployment
   requireCondition((environment === 'test' || environment === 'development') &&
     environment === runtimeContext.environment && issuer === runtimeContext.identityDeployment?.issuer, 'unavailable')
@@ -153,8 +153,8 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
   // exposed surface (Topic 12.1 §2.2).
   const registryContext = publication ? createRegistryContext(deployment) : undefined
 
-  function transact<T>(context: IdentityContext, write: boolean, run: (tx: Tx) => Promise<T>) {
-    return scopeTransaction(db, context, async (tx) => {
+  function transact<T>(context: IdentityContext, write: boolean, run: (tx: Tx) => Promise<T>, connection = db) {
+    return scopeTransaction(connection, context, async (tx) => {
       // The namespace and environment key also exist before any publication/designation row.
       const key = `resume-studio:configuration:${environment}`
       if (write) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`)
@@ -168,6 +168,14 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
       if (error instanceof GovernanceError) throw error
       throw new GovernanceError('unavailable')
     })
+  }
+
+  async function releaseAuthority<T>(actor: Actor, run: (readTx: Tx, authorityTx: Tx) => Promise<T>) {
+    requireCondition(authorityDb, 'unavailable')
+    // The identity connection owns the exclusive environment lock. The governance
+    // connection runs the existing authorization checks and only reads on this path.
+    return transact(actor, true, (authorityTx) => scopeTransaction(db, actor, (readTx) =>
+      run(readTx, authorityTx)), authorityDb)
   }
 
   async function checkDatabaseRole(connection: Pick<Database, 'execute'>, mode: 'runtime' | 'bootstrap') {
@@ -364,7 +372,7 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
       eq(releaseApprovals.environment, environment), eq(releaseApprovals.id, transition.approvalId),
     ))
     const designation = state.currentOwner
-    requireCondition(approval && designation && approval.signerAccountId === designation.accountId &&
+    requireCondition(approval?.authorityIssuedAt && designation && approval.signerAccountId === designation.accountId &&
       approval.designationVersion === designation.version && approval.deploymentId === deploymentId &&
       approval.purpose === 'commerce-transition' && approval.publicationId === current.source.publication.id &&
       approval.catalogId === current.source.catalog.id && approval.targetEvidenceDigest === commerceTransitionDigest(
@@ -637,7 +645,7 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     },
 
     transfer(actor: Actor, input: unknown) {
-      return transact(actor, true, async (tx) => {
+      return releaseAuthority(actor, async (tx, authorityTx) => {
         const plan = transferInput.safeParse(input)
         requireCondition(plan.success, 'invalid_request')
         const { accountId, expectedDesignation, requestId, reason, expectedPolicy } = plan.data
@@ -653,12 +661,13 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         requireCondition(expectedPolicy === state.policy.version && current.version === expectedDesignation, 'conflict')
         if (current.accountId === accountId) return { status: 'unchanged' as const }
         ensureTime(actor)
-        const version = current.version + 1
-        await tx.update(designations).set({ accountId, version, assignedAt: new Date() })
-          .where(and(eq(designations.environment, environment), eq(designations.version, current.version)))
-        return audit(tx, { actorId: actor.accountId, actionKind: action, targetId: accountId, requestId, reason, requestDigest: digest,
-          changeSummary: { outgoingId: current.accountId, incomingId: accountId, priorDesignationVersion: current.version,
-            designationVersion: version, policyVersion: state.policy.version } })
+        const { rows } = await authorityTx.execute<{ auditId: string; targetId: string }>(sql`
+          select audit_id as "auditId", target_id as "targetId" from governance_access.record_owner_transfer(
+            ${environment}, ${deploymentId}, ${issuer}, ${actor.identity.subject}, ${actor.accountId},
+            ${current.accountId}, ${accountId}, ${current.version}, ${state.policy.version}, ${requestId}, ${digest}, ${reason})
+        `)
+        requireCondition(rows[0], 'unavailable')
+        return rows[0]
       })
     },
 
@@ -860,7 +869,7 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     },
 
     approveCommerce(actor: Actor, input: unknown) {
-      return transact(actor, true, async (tx) => {
+      return releaseAuthority(actor, async (tx, authorityTx) => {
         requireCondition(deployment.commerceCredentials, 'unavailable')
         const parsed = commerceApprovalInput.safeParse(input)
         requireCondition(parsed.success, 'invalid_request')
@@ -874,14 +883,14 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         const digest = fingerprint(canonicalJSON(approval))
         const previous = await replay(tx, actor.accountId, action, approval.requestId, digest)
         if (previous) return previous
-        const [record] = await tx.insert(releaseApprovals).values({ environment, deploymentId,
-          signerAccountId: actor.accountId, designationVersion: state.currentOwner.version,
-          publicationId: approval.expectedPublicationId, catalogId: state.published.source.catalog.id,
-          purpose: approval.purpose, targetEvidenceDigest: approval.targetEvidenceDigest,
-        }).returning({ id: releaseApprovals.id })
-        requireCondition(record, 'unavailable')
-        return audit(tx, { actorId: actor.accountId, actionKind: action, targetId: record.id, requestId: approval.requestId,
-          requestDigest: digest, reason: approval.reason, changeSummary: { purpose: approval.purpose } })
+        const { rows } = await authorityTx.execute<{ auditId: string; targetId: string }>(sql`
+          select audit_id as "auditId", target_id as "targetId" from governance_access.record_commerce_approval(
+            ${environment}, ${deploymentId}, ${issuer}, ${actor.identity.subject}, ${actor.accountId},
+            ${approval.expectedPublicationId}, ${approval.expectedDesignation},
+            ${approval.purpose}, ${approval.targetEvidenceDigest}, ${approval.requestId}, ${digest}, ${approval.reason})
+        `)
+        requireCondition(rows[0], 'unavailable')
+        return rows[0]
       })
     },
 

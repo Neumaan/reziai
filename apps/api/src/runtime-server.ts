@@ -102,7 +102,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
           } : runtimeContext,
           commerceCredentials,
         }
-        const governanceStore = createPublicationGovernance(governancePool.db, publicationConfig)
+        const governanceStore = createPublicationGovernance(governancePool.db, publicationConfig, identityPool.db)
         readinessChecks.push(governanceStore.checkReadiness)
         if (env === 'test') {
           governance = governanceStore

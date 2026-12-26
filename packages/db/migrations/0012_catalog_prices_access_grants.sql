@@ -202,6 +202,145 @@ ALTER TABLE public.config_publications ADD CONSTRAINT config_publications_commer
 ALTER TABLE public.config_publications ADD CONSTRAINT publication_commerce_approval
   FOREIGN KEY (environment, commerce_approval_id) REFERENCES public.release_approvals(environment, id);
 --> statement-breakpoint
+-- Preserve historical approvals for their originating routes. Only the trusted
+-- identity-side writer can set provenance for future catalog authorizations.
+ALTER TABLE public.release_approvals ADD COLUMN authority_issued_at timestamptz;
+--> statement-breakpoint
+REVOKE INSERT ON public.release_approvals FROM resume_governance_runtime;
+--> statement-breakpoint
+REVOKE UPDATE (account_id, version, assigned_at) ON public.release_owner_designations FROM resume_governance_runtime;
+--> statement-breakpoint
+REVOKE UPDATE (publication_id) ON public.active_config_publications FROM resume_governance_runtime;
+--> statement-breakpoint
+GRANT USAGE ON SCHEMA governance_access TO resume_identity_runtime;
+--> statement-breakpoint
+CREATE FUNCTION governance_access.guard_release_authority_audit() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  IF NEW.action_kind IN ('commerce.approve', 'governance.owner.transfer')
+    AND current_user <> pg_get_userbyid((SELECT relowner FROM pg_class WHERE oid = TG_RELID)) THEN
+    RAISE EXCEPTION 'Release authority audit requires the trusted identity writer' USING ERRCODE = '42501';
+  END IF;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION governance_access.guard_release_authority_audit() FROM PUBLIC;
+--> statement-breakpoint
+CREATE TRIGGER release_authority_audit BEFORE INSERT ON public.operator_actions
+  FOR EACH ROW EXECUTE FUNCTION governance_access.guard_release_authority_audit();
+--> statement-breakpoint
+CREATE FUNCTION governance_access.record_commerce_approval(
+  env public.governance_environment, deployment text, issuer text, subject text, actor uuid,
+  expected_publication uuid, expected_designation integer, approval_purpose text, evidence_digest text,
+  request uuid, request_digest text, reason text
+) RETURNS TABLE (audit_id uuid, target_id uuid)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  approval_id uuid;
+  approved_catalog uuid;
+  issued_at timestamptz;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtextextended('resume-studio:configuration:' || env::text, 0));
+  IF pg_has_role(session_user, 'resume_governance_runtime', 'MEMBER')
+    OR commerce_access.is_authorized_deployment(env, deployment) IS NOT TRUE OR NOT EXISTS (
+    SELECT FROM identity_access.resolve_clerk_identity(issuer, subject) i
+    WHERE i.outcome = 'verified' AND i.account_id = actor
+  ) THEN
+    RAISE EXCEPTION 'Approval requires verified release authority' USING ERRCODE = '42501';
+  END IF;
+  SELECT p.catalog_id INTO approved_catalog FROM public.config_publications p
+    JOIN public.active_config_publications a ON a.environment = p.environment AND a.publication_id = p.id
+    JOIN public.release_owner_designations d ON d.environment = p.environment AND d.account_id = actor
+      AND d.version = expected_designation
+    WHERE p.environment = env AND p.id = expected_publication;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Release approval does not bind current authority' USING ERRCODE = '42501';
+  END IF;
+  issued_at := clock_timestamp();
+  INSERT INTO public.release_approvals (environment, deployment_id, signer_account_id, designation_version,
+    publication_id, catalog_id, purpose, target_evidence_digest, approved_at, authority_issued_at)
+  VALUES (env, deployment, actor, expected_designation, expected_publication,
+    approved_catalog, approval_purpose, evidence_digest, issued_at, issued_at)
+  RETURNING id INTO approval_id;
+  RETURN QUERY INSERT INTO public.operator_actions AS action (environment, actor_id, action_kind, target_id,
+    request_id, request_digest, reason, change_summary, result_code)
+  VALUES (env, actor, 'commerce.approve', approval_id, request, record_commerce_approval.request_digest,
+    record_commerce_approval.reason, jsonb_build_object('purpose', approval_purpose), 'committed')
+  RETURNING action.id, action.target_id;
+END
+$$;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION governance_access.record_commerce_approval(public.governance_environment, text, text, text, uuid, uuid, integer, text, text, uuid, text, text) FROM PUBLIC;
+--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION governance_access.record_commerce_approval(public.governance_environment, text, text, text, uuid, uuid, integer, text, text, uuid, text, text) TO resume_identity_runtime;
+--> statement-breakpoint
+CREATE FUNCTION governance_access.record_owner_transfer(
+  env public.governance_environment, deployment text, issuer text, subject text, actor uuid,
+  outgoing uuid, incoming uuid, designation_version integer, policy_version text,
+  request uuid, request_digest text, reason text
+) RETURNS TABLE (audit_id uuid, target_id uuid)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtextextended('resume-studio:configuration:' || env::text, 0));
+  IF env NOT IN ('test', 'development') OR pg_has_role(session_user, 'resume_governance_runtime', 'MEMBER')
+    OR NOT EXISTS (
+    SELECT FROM identity_access.resolve_clerk_identity(issuer, subject) i
+    WHERE i.outcome = 'verified' AND i.account_id = actor
+  ) OR NOT EXISTS (SELECT FROM governance_access.active_accounts(issuer, ARRAY[incoming]))
+    OR (EXISTS (SELECT FROM public.active_config_publications a WHERE a.environment = env)
+    AND (commerce_access.is_authorized_deployment(env, deployment) IS NOT TRUE
+      OR NOT EXISTS (
+        SELECT FROM public.governance_founder_eligibility f
+        WHERE f.environment = env AND f.deployment_id = deployment AND f.account_id = actor
+          AND f.revoked_at IS NULL AND (f.expires_at IS NULL OR f.expires_at > clock_timestamp())
+      ) OR NOT EXISTS (
+        SELECT FROM public.governance_founder_eligibility f
+        WHERE f.environment = env AND f.deployment_id = deployment AND f.account_id = incoming
+          AND f.revoked_at IS NULL AND (f.expires_at IS NULL OR f.expires_at > clock_timestamp())
+      ))) THEN
+    RAISE EXCEPTION 'Transfer requires verified founder authority' USING ERRCODE = '42501';
+  END IF;
+
+  UPDATE public.release_owner_designations d
+    SET account_id = incoming, version = d.version + 1, assigned_at = clock_timestamp()
+    WHERE d.environment = env AND d.account_id = outgoing AND d.version = designation_version;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Release owner changed' USING ERRCODE = '40001';
+  END IF;
+  RETURN QUERY INSERT INTO public.operator_actions AS action (environment, actor_id, action_kind, target_id,
+    request_id, request_digest, reason, change_summary, result_code)
+  VALUES (env, actor, 'governance.owner.transfer', incoming, request, record_owner_transfer.request_digest,
+    record_owner_transfer.reason, jsonb_build_object('outgoingId', outgoing, 'incomingId', incoming,
+      'priorDesignationVersion', designation_version, 'designationVersion', designation_version + 1,
+      'policyVersion', policy_version), 'committed')
+  RETURNING action.id, action.target_id;
+END
+$$;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION governance_access.record_owner_transfer(public.governance_environment, text, text, text, uuid, uuid, uuid, integer, text, uuid, text, text) FROM PUBLIC;
+--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION governance_access.record_owner_transfer(public.governance_environment, text, text, text, uuid, uuid, uuid, integer, text, uuid, text, text) TO resume_identity_runtime;
+--> statement-breakpoint
+CREATE FUNCTION governance_access.activate_next_publication(env public.governance_environment,
+  previous_publication uuid, next_publication uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtextextended('resume-studio:configuration:' || env::text, 0));
+  UPDATE public.active_config_publications a SET publication_id = next_publication
+  FROM public.config_publications prev, public.config_publications next
+  WHERE env IN ('test', 'development') AND a.environment = env
+    AND a.publication_id = previous_publication AND prev.environment = env AND prev.id = a.publication_id
+    AND next.environment = env AND next.id = next_publication
+    AND next.prior_id = prev.id AND next.version = prev.version + 1;
+  RETURN FOUND;
+END
+$$;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION governance_access.activate_next_publication(public.governance_environment, uuid, uuid) FROM PUBLIC;
+--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION governance_access.activate_next_publication(public.governance_environment, uuid, uuid) TO resume_governance_runtime;
+--> statement-breakpoint
 CREATE FUNCTION commerce_access.reject_catalog_mutation() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
@@ -367,7 +506,8 @@ BEGIN
         AND committed.action_kind = 'settings.publish' AND committed.result_code = 'committed'
         AND committed.target_id = NEW.id
       JOIN public.release_approvals a ON a.environment = active.environment AND a.id = NEW.commerce_approval_id
-        AND a.purpose = 'commerce-transition' AND a.publication_id = NEW.prior_id AND a.catalog_id = previous_catalog
+        AND a.purpose = 'commerce-transition' AND a.authority_issued_at IS NOT NULL
+        AND a.publication_id = NEW.prior_id AND a.catalog_id = previous_catalog
         AND a.target_evidence_digest = expected_digest
       JOIN public.release_owner_designations d ON d.environment = a.environment AND d.account_id = a.signer_account_id
         AND d.version = a.designation_version
@@ -551,8 +691,8 @@ BEGIN
     OR OLD.created_at IS DISTINCT FROM NEW.created_at THEN
     RAISE EXCEPTION 'Access grant identity and purchase window are immutable' USING ERRCODE = '23514';
   END IF;
-  IF commerce_access.grant_history_matches(OLD.id, OLD.state) IS NOT TRUE THEN
-    RAISE EXCEPTION 'The previous pass transition has no matching evidence' USING ERRCODE = '23514';
+  IF commerce_access.grant_history_matches(OLD.id, NEW.state) IS NOT TRUE THEN
+    RAISE EXCEPTION 'Pass transition requires matching ledger evidence before changing state' USING ERRCODE = '23514';
   END IF;
   IF OLD.state = 'granted' AND NEW.state = 'revoked' THEN
     IF OLD.revoked_at IS NOT NULL OR OLD.revoke_reason IS NOT NULL
@@ -607,9 +747,9 @@ BEGIN
   END IF;
   IF (NEW.event_type = 'granted' AND grant_row.state = 'granted' AND NEW.authority = 'settlement'
         AND NOT EXISTS (SELECT FROM public.access_grant_events e WHERE e.grant_id = NEW.grant_id))
-    OR (NEW.event_type = 'revoked' AND grant_row.state = 'revoked' AND NEW.authority IN ('refund', 'dispute')
+    OR (NEW.event_type = 'revoked' AND grant_row.state = 'granted' AND NEW.authority IN ('refund', 'dispute')
         AND commerce_access.grant_history_matches(NEW.grant_id, 'granted'))
-    OR (NEW.event_type = 'restored' AND grant_row.state = 'granted' AND NEW.authority IN ('refund', 'dispute')
+    OR (NEW.event_type = 'restored' AND grant_row.state = 'revoked' AND NEW.authority IN ('refund', 'dispute')
         AND commerce_access.grant_history_matches(NEW.grant_id, 'revoked')) THEN
     RETURN NEW;
   END IF;
@@ -636,8 +776,15 @@ CREATE TRIGGER access_grant_events_no_truncate BEFORE TRUNCATE ON public.access_
 --> statement-breakpoint
 CREATE FUNCTION commerce_access.require_grant_history() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  grant_key uuid;
 BEGIN
-  IF NOT EXISTS (SELECT FROM public.access_grants g WHERE g.id = NEW.id
+  IF TG_TABLE_NAME = 'access_grant_events' THEN
+    grant_key := NEW.grant_id;
+  ELSE
+    grant_key := NEW.id;
+  END IF;
+  IF NOT EXISTS (SELECT FROM public.access_grants g WHERE g.id = grant_key
     AND commerce_access.grant_history_matches(g.id, g.state) IS TRUE) THEN
     RAISE EXCEPTION 'Pass transition requires matching ledger evidence in the same transaction' USING ERRCODE = '23514';
   END IF;
@@ -648,6 +795,9 @@ $$;
 REVOKE ALL ON FUNCTION commerce_access.require_grant_history() FROM PUBLIC;
 --> statement-breakpoint
 CREATE CONSTRAINT TRIGGER access_grants_require_evidence AFTER INSERT OR UPDATE ON public.access_grants
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION commerce_access.require_grant_history();
+--> statement-breakpoint
+CREATE CONSTRAINT TRIGGER access_grant_events_require_state AFTER INSERT ON public.access_grant_events
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION commerce_access.require_grant_history();
 --> statement-breakpoint
 CREATE FUNCTION commerce_access.is_authorized_deployment(
@@ -694,33 +844,44 @@ CREATE FUNCTION commerce_access.active_offer_matches(
 ) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp AS $$
-  SELECT EXISTS (
-    SELECT 1
+  WITH published AS (
+    SELECT p.catalog_id, s.settings
     FROM public.active_config_publications acp
-    INNER JOIN public.config_publications p
-      ON p.environment = acp.environment AND p.id = acp.publication_id
-    INNER JOIN public.settings_versions s
-      ON s.environment = p.environment AND s.id = p.settings_id
-    INNER JOIN public.catalog_prices cp
-      ON cp.catalog_version_id = p.catalog_id AND cp.id = $2
-    CROSS JOIN LATERAL jsonb_array_elements(
-      CASE WHEN jsonb_typeof(s.settings->'commerce'->'offers') = 'object'
-            AND jsonb_typeof(s.settings->'commerce'->'offers'->'offers') = 'array'
-           THEN s.settings->'commerce'->'offers'->'offers' ELSE '[]'::jsonb END) offer(value)
+    JOIN public.config_publications p ON p.environment = acp.environment AND p.id = acp.publication_id
+    JOIN public.settings_versions s ON s.environment = p.environment AND s.id = p.settings_id
     WHERE acp.environment = $1
-      AND commerce_access.offer_allowed_by_legal(s.settings->'legal', offer.value)
-      AND offer.value->>'offerId' = cp.sku
-      AND offer.value->>'market' = cp.market
-      AND offer.value->>'currency' = cp.currency
-      AND offer.value->>'routeVersionId' = cp.route_version_id::text
+  ), bound_offers AS (
+    SELECT cp.id, commerce_access.offer_allowed_by_legal(p.settings->'legal', offer.value)
+      AND EXISTS (
+        SELECT FROM jsonb_array_elements(p.settings->'commerce'->'routes') route(value)
+        WHERE route.value->'routeVersionId' = offer.value->'routeVersionId'
+          AND route.value->'chargeCurrency' = offer.value->'currency'
+          AND (route.value->'supportedMarkets') @> jsonb_build_array(offer.value->'market')
+      ) AS qualified
+    FROM published p
+    CROSS JOIN LATERAL jsonb_array_elements(
+      CASE WHEN jsonb_typeof(p.settings->'commerce'->'offers'->'offers') = 'array'
+        THEN p.settings->'commerce'->'offers'->'offers' ELSE '[]'::jsonb END
+    ) offer(value)
+    LEFT JOIN public.catalog_prices cp ON cp.catalog_version_id = p.catalog_id
+      AND offer.value->'offerId' = to_jsonb(cp.sku)
+      AND offer.value->'market' = to_jsonb(cp.market)
+      AND offer.value->'currency' = to_jsonb(cp.currency)
+      AND offer.value->'routeVersionId' = to_jsonb(cp.route_version_id)
       AND offer.value->'amountMinor' = to_jsonb(cp.amount_minor)
-      AND offer.value->>'providerPriceRef' = cp.provider_price_ref
+      AND offer.value->'providerPriceRef' = to_jsonb(cp.provider_price_ref)
       AND jsonb_build_object(
-            'durationDays', offer.value->'durationDays',
-            'allowances', offer.value->'allowances',
-            'refundTermsRef', offer.value->'refundTermsRef',
-            'expiryTermsRef', offer.value->'expiryTermsRef') = cp.purchased_terms
+        'durationDays', offer.value->'durationDays', 'allowances', offer.value->'allowances',
+        'refundTermsRef', offer.value->'refundTermsRef', 'expiryTermsRef', offer.value->'expiryTermsRef'
+      ) = cp.purchased_terms
   )
+  SELECT coalesce(bool_or(id = $2), false)
+    AND count(*) BETWEEN 1 AND 64
+    AND bool_and(id IS NOT NULL AND qualified IS TRUE)
+    AND count(DISTINCT id) = count(*)
+    AND count(*) = (SELECT count(*) FROM published p
+      JOIN public.catalog_prices cp ON cp.catalog_version_id = p.catalog_id)
+  FROM bound_offers
 $$;
 --> statement-breakpoint
 REVOKE ALL ON FUNCTION commerce_access.active_offer_matches(public.governance_environment, uuid) FROM PUBLIC;

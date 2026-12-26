@@ -370,10 +370,11 @@ export function createPublicationStore(db: Database, { environment, deploymentId
           .returning({ id: active.publicationId })
         if (!inserted) throw new Error('Active publication unavailable')
       } else {
-        const [updated] = await tx.update(active).set({ publicationId: publication.id }).where(and(
-          eq(active.environment, environment), eq(active.publicationId, previous.source.publication.id),
-        )).returning({ id: active.publicationId })
-        if (!updated) throw new Error('Active publication changed')
+        const { rows } = await tx.execute<{ activated: boolean }>(sql`
+          select governance_access.activate_next_publication(${environment}, ${previous.source.publication.id},
+            ${publication.id}) as activated
+        `)
+        if (rows[0]?.activated !== true) throw new Error('Active publication changed')
       }
       const [event] = await tx.insert(outbox).values({ environment, eventKind, aggregateId: publication.id,
         dedupeKey: `${eventKind}:${environment}:${publication.id}` }).returning({ id: outbox.id })
