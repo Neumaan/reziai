@@ -1,6 +1,6 @@
 # Agent handoff
 
-**Current checkpoint.** RS-005 checkpoint `12.1.2` ([#206](https://github.com/Neumaan/reziai/issues/206)) is paused at the governance authority specification amendment on [PR #216](https://github.com/Neumaan/reziai/pull/216). The closure audit at `54a24d5` returned **CHANGES REQUIRED**. Review and explicitly approve [Topic 12.1 §2.4](docs/specs/commercial/part-e/12/12.1.md#24-bounded-governance-authority-amendment-for-checkpoint-1212) before implementation. Checkpoint `12.1.1` and the [PR #214](https://github.com/Neumaan/reziai/pull/214) amendment are merged.
+**Current checkpoint.** RS-005 checkpoint `12.1.2` ([#206](https://github.com/Neumaan/reziai/issues/206)) is paused at the governance authority specification amendment on [PR #216](https://github.com/Neumaan/reziai/pull/216). The closure audit at `54a24d5` and specification review at `ddbdc25` returned **CHANGES REQUIRED**. Independently review and explicitly approve the revised [Topic 12.1 §2.4](docs/specs/commercial/part-e/12/12.1.md#24-bounded-governance-authority-amendment-for-checkpoint-1212) before implementation. Checkpoint `12.1.1` and the [PR #214](https://github.com/Neumaan/reziai/pull/214) amendment are merged.
 
 - **Date:** 26 December 2026 (`2026-12-26`)
 - **Workspace:** `glm/rs005-topic-12-1-2` targets `v1-development-handoff` in `Neumaan/reziai` under the review-gated workflow (§7).
