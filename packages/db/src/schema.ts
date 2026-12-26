@@ -4,6 +4,7 @@ import {
   bigint, char, check, customType, foreignKey, index, integer, jsonb, pgEnum, pgTable, primaryKey, text,
   timestamp, unique, uniqueIndex, uuid,
 } from 'drizzle-orm/pg-core'
+import type { PgTableExtraConfigValue } from 'drizzle-orm/pg-core'
 
 export const accountState = pgEnum('account_state', ['active', 'blocked', 'deletion_pending', 'erased'])
 
@@ -124,8 +125,9 @@ export const configPublications = pgTable('config_publications', {
   catalogId: uuid('catalog_id').notNull(),
   priorId: uuid('prior_id'),
   auditId: uuid('audit_id').notNull().unique(),
+  commerceApprovalId: uuid('commerce_approval_id').unique(),
   createdAt: createdAt(),
-}, (table) => [
+}, (table): PgTableExtraConfigValue[] => [
   unique('publication_version_per_environment').on(table.environment, table.version),
   unique('publication_id_per_environment').on(table.environment, table.id),
   foreignKey({ name: 'publication_settings', columns: [table.environment, table.settingsId],
@@ -135,6 +137,8 @@ export const configPublications = pgTable('config_publications', {
   foreignKey({ name: 'publication_prior', columns: [table.environment, table.priorId], foreignColumns: [table.environment, table.id] }),
   foreignKey({ name: 'publication_audit', columns: [table.environment, table.auditId],
     foreignColumns: [operatorActions.environment, operatorActions.id] }),
+  foreignKey({ name: 'publication_commerce_approval', columns: [table.environment, table.commerceApprovalId],
+    foreignColumns: [releaseApprovals.environment, releaseApprovals.id] }),
   check('publication_prior_required', sql`${table.version} > 0 and (${table.version} = 1) = (${table.priorId} is null)`),
 ])
 

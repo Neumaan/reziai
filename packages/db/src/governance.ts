@@ -326,7 +326,7 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
       requestId: request.requestId, requestDigest: request.digest, reason: request.reason,
       changeSummary: summarize(sections, next.policies, current.policies),
     })
-    await publication.write(tx, next, current, actor.accountId, receipt.auditId)
+    await publication.write(tx, next, current, actor.accountId, receipt.auditId, request.commerceTransition?.approvalId)
     if (transition?.length) await tx.insert(sellerTransitions).values(transition)
     if (changesCommerce) await assertCommerceRoutes(tx, next, validation)
     readRuntime(current, validation)

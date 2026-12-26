@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import { and, desc, eq, isNull, sql } from 'drizzle-orm'
 import { publicCommerceRoute, localCommerceRouteQualification } from '@resume-studio/config/commerce-route'
 import { publicOffersProjectionSchema, resolveCommerceOfferBindings } from '@resume-studio/config/commerce-offers'
@@ -11,7 +10,7 @@ import type { PublicationReference, RuntimeContext, RuntimePolicies, RuntimeSnap
 import type { connectDatabase } from './client.ts'
 import type { IdentityTransaction as Tx } from './identity.ts'
 import {
-  activeConfigPublications as active, bootstrapApprovals as approvals, catalogPrices, catalogVersions as catalogs,
+  activeConfigPublications as active, bootstrapApprovals as approvals, catalogVersions as catalogs,
   configPublications as publications, operatorActions as actions, outboxEvents as outbox,
   policyBundleSnapshots, settingsVersions as settings,
 } from './schema.ts'
@@ -325,7 +324,7 @@ export function createPublicationStore(db: Database, { environment, deploymentId
         .orderBy(desc(publications.version)).limit(100)
     },
 
-    async write(tx: Tx, next: PublishedSnapshot, previous: PublishedSnapshot | null, actorId: string, auditId: string) {
+    async write(tx: Tx, next: PublishedSnapshot, previous: PublishedSnapshot | null, actorId: string, auditId: string, commerceApprovalId?: string) {
       const { publication, settings: settingsVersion, catalog } = next.source
       const freshCatalog = previous === null || catalog.id !== previous.source.catalog.id
       if (freshCatalog) {
@@ -333,32 +332,9 @@ export function createPublicationStore(db: Database, { environment, deploymentId
         // publication (Topic 12.1 §2.2): prior catalogs and their frozen rows are retained.
         await tx.insert(catalogs).values({ ...catalog, environment, createdBy: actorId })
         const offers = next.policies.commerce?.offers
-        if (offers) {
-          const legal = next.policies.legal
-          if (!legal) throw new Error('Published offer set unavailable')
-          const bindings = resolveCommerceOfferBindings(offers, next.policies.commerce?.routes ?? [], legal)
-          if (!bindings) throw new Error('Published offer set unavailable')
-          // The frozen price rows carry the purchased terms by reference; they are never
-          // updated or deleted afterwards. Authorization is structural in migration 0012:
-          // the publication transaction holds the environment's exclusive configuration
-          // advisory lock and inserts into a fresh, never-published catalog, so no
-          // caller-settable GUC marker is consulted or needed.
-          await tx.insert(catalogPrices).values(bindings.map(({ offer }) => ({
-            id: randomUUID(),
-            catalogVersionId: catalog.id,
-            routeVersionId: offer.routeVersionId,
-            sku: offer.offerId,
-            market: offer.market,
-            currency: offer.currency,
-            amountMinor: offer.amountMinor,
-            purchasedTerms: {
-              durationDays: offer.durationDays,
-              allowances: offer.allowances,
-              refundTermsRef: offer.refundTermsRef,
-              expiryTermsRef: offer.expiryTermsRef,
-            },
-            providerPriceRef: offer.providerPriceRef,
-          })))
+        if (offers && (!next.policies.legal ||
+          !resolveCommerceOfferBindings(offers, next.policies.commerce?.routes ?? [], next.policies.legal))) {
+          throw new Error('Published offer set unavailable')
         }
       }
       if (settingsVersion.version === publication.version) {
@@ -366,7 +342,7 @@ export function createPublicationStore(db: Database, { environment, deploymentId
           settings: next.policies, createdBy: actorId, supersedesId: previous?.source.settings.id })
       }
       await tx.insert(publications).values({ ...publication, environment, settingsId: settingsVersion.id, catalogId: catalog.id,
-        priorId: previous?.source.publication.id, auditId })
+        priorId: previous?.source.publication.id, auditId, commerceApprovalId: freshCatalog ? commerceApprovalId : undefined })
       if (next.policies.legal) {
         const legal = next.policies.legal
         await tx.insert(policyBundleSnapshots).values({

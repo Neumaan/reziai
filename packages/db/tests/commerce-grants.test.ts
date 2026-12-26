@@ -15,7 +15,7 @@ import { Client as PgClient } from 'pg'
 import { readServerAuthDeployment } from '@resume-studio/config/deployment'
 import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { deployment, fixtureBindings } from '../../auth/tests/fixtures.ts'
-import { eligibilityPolicyFixture, eligibilityQualificationsFixture, syntheticMarketA } from '../../config/tests/eligibility-fixture.ts'
+import { eligibilityPolicyFixture, eligibilityQualificationsFixture, syntheticMarketA, syntheticMarketB } from '../../config/tests/eligibility-fixture.ts'
 import { legalDraftFixture, legalPolicyFixture, legalQualificationFixture } from '../../config/tests/legal-fixture.ts'
 import { privacyPolicyFixture, privacyQualificationFixture } from '../../config/tests/privacy-fixture.ts'
 import { connectDatabase } from '../src/client.ts'
@@ -402,6 +402,7 @@ test('migration 0012 replays from fresh and populated 0011 databases with restri
 test('checkout admission, activation, restoration and revocation run through the restricted entry points', async (t) => {
   const suffix = randomUUID().replaceAll('-', '').slice(0, 12)
   const database = `resume_passes_${suffix}`
+  const migrationOwner = `fixture_owner_${suffix}`
   const adminUrl = new URL(settings.connectionUrl)
   adminUrl.pathname = '/postgres'
   const cluster = connectDatabase({ ...settings, connectionUrl: adminUrl.href })
@@ -416,19 +417,28 @@ test('checkout admission, activation, restoration and revocation run through the
     try {
       await cluster.db.execute(sql`drop database if exists ${sql.identifier(database)} with (force)`)
       for (const login of Object.values(logins)) await cluster.db.execute(sql`drop role if exists ${sql.identifier(login)}`)
+      await cluster.db.execute(sql`drop role if exists ${sql.identifier(migrationOwner)}`)
     } finally {
       await cluster.close()
     }
   })
 
-  await cluster.db.execute(sql`create database ${sql.identifier(database)}`)
-  await migrateDatabase(fixtureSettings)
-  const admin = connectDatabase(fixtureSettings)
-  closers.push(admin.close)
   for (const group of groups) {
     const role = group === 'bootstrap' ? 'resume_governance_bootstrap' : `resume_${group}_runtime`
-    await admin.db.execute(sql`create role ${sql.identifier(logins[group])} login password 'fixture-runtime' in role ${sql.identifier(role)}`)
+    const { rows } = await cluster.db.execute(sql`select from pg_roles where rolname = ${role}`)
+    if (!rows.length) await cluster.db.execute(sql`create role ${sql.identifier(role)} nologin noinherit`)
+    await cluster.db.execute(sql`create role ${sql.identifier(logins[group])} login password 'fixture-runtime' in role ${sql.identifier(role)}`)
   }
+  await cluster.db.execute(sql`create role ${sql.identifier(migrationOwner)}
+    login password 'fixture-runtime' nosuperuser nobypassrls in role pg_read_all_stats`)
+  await cluster.db.execute(sql`create database ${sql.identifier(database)} owner ${sql.identifier(migrationOwner)}`)
+  const ownerUrl = new URL(fixtureSettings.connectionUrl)
+  ownerUrl.username = migrationOwner
+  ownerUrl.password = 'fixture-runtime'
+  const ownerSettings = { ...fixtureSettings, connectionUrl: ownerUrl.href }
+  await migrateDatabase(ownerSettings)
+  const admin = connectDatabase(ownerSettings)
+  closers.push(admin.close)
   function connect(group: typeof groups[number]) {
     const url = new URL(fixtureUrl)
     url.username = logins[group]
@@ -456,7 +466,7 @@ test('checkout admission, activation, restoration and revocation run through the
   }
   const identityDeployment = runtimeContext.identityDeployment!
 
-  const [owner, ...buyerAccounts] = await admin.db.insert(accounts).values([{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}]).returning()
+  const [owner, ...buyerAccounts] = await admin.db.insert(accounts).values(Array.from({ length: 17 }, () => ({}))).returning()
   const ownerIdentity = { provider: 'clerk' as const, issuer: deployment.issuer, subject: `user_owner_${suffix}` }
   const buyers = buyerAccounts.map((account, index) => ({
     account,
@@ -512,6 +522,7 @@ test('checkout admission, activation, restoration and revocation run through the
     environment: 'test', founderAccountId: owner.id, supportContactRef: 'support.1', state: 'active', createdBy: owner.id,
   }).returning()
   const [merchant] = await admin.db.insert(paymentMerchantAccounts).values({
+    id: 'f0000000-0000-4000-8000-000000000001',
     environment: 'test', sellerId: supplier.id, provider: 'dodo', providerMerchantRef: `fixture-merchant-${suffix}`,
     apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state: 'active',
   }).returning()
@@ -552,6 +563,7 @@ test('checkout admission, activation, restoration and revocation run through the
   // resolve_active_route stays unique per market/currency pair while two merchants are
   // simultaneously eligible for the cross-route lock-order and race coverage.
   const [merchant2] = await admin.db.insert(paymentMerchantAccounts).values({
+    id: '10000000-0000-4000-8000-000000000001',
     environment: 'test', sellerId: supplier.id, provider: 'dodo', providerMerchantRef: `fixture-merchant-two-${suffix}`,
     apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state: 'active',
   }).returning()
@@ -559,8 +571,8 @@ test('checkout admission, activation, restoration and revocation run through the
   const route2 = commerceRouteSchema.parse({
     routeKey: 'fixture-route-two', sellerProfileId: supplier.id, merchantAccountId: merchant2.id,
     routeVersionId: routeVersionId2, provider: 'dodo', sellerOfRecord: { reference: 'disclosure.2', label: 'Verification Merchant of Record Two' },
-    supportedMarkets: [syntheticMarketA], chargeCurrency: 'USD', remittanceCurrency: 'USD', bankCreditCurrency: 'EUR',
-    qualification: `route-evidence-two.${suffix}`,
+    supportedMarkets: [syntheticMarketA, syntheticMarketB], chargeCurrency: 'USD', remittanceCurrency: 'USD', bankCreditCurrency: 'EUR',
+    qualification: `a-commerce-route.${suffix}`,
   })
   const registry2 = {
     environment: 'test' as const, deploymentId, version: 1, founderAccountId: supplier.founderAccountId,
@@ -772,7 +784,7 @@ test('checkout admission, activation, restoration and revocation run through the
   // Fresh Gate 1 acceptance for a buyer against the CURRENT active legal publication, for
   // the fixture flows that follow a legal-only publication (§1.4.8: new admissions demand
   // fresh acceptance of a material legal change).
-  async function reAccept(buyer: (typeof buyers)[number], offerId: string) {
+  async function reAccept(buyer: (typeof buyers)[number], offerId: string, market = syntheticMarketA) {
     const { rows: bundleRows } = await admin.db.execute<{
       contractual_version: string; bundle_digest: string
     }>(sql`
@@ -785,7 +797,7 @@ test('checkout admission, activation, restoration and revocation run through the
     const freshDigest = createHash('sha256').update(JSON.stringify({
       expectedBundleDigest: bundleRows[0].bundle_digest,
       expectedContractualVersion: bundleRows[0].contractual_version,
-      market: syntheticMarketA,
+      market,
       offerId,
       sourceContext: 'checkout_gate',
     })).digest('hex')
@@ -795,7 +807,7 @@ test('checkout admission, activation, restoration and revocation run through the
         ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
         ${identityDeployment.providerTokenLifetimeMs}::bigint, ${buyer.identity.subject},
         ${bundleRows[0].contractual_version}, ${bundleRows[0].bundle_digest},
-        ${syntheticMarketA}, ${offerId}, 'checkout_gate',
+        ${market}, ${offerId}, 'checkout_gate',
         ${randomUUID()}::uuid, ${freshDigest})
     `)
     assert.equal(rows[0].status, 'recorded')
@@ -818,7 +830,7 @@ test('checkout admission, activation, restoration and revocation run through the
     return rows[0].at
   }
   async function admitCheckout(buyer: (typeof buyers)[number], price: { id: string; sku: string; amount_minor: string }, options?: {
-    requestedOfferId?: string; expiresAt?: Date; requestId?: string; merchantAccount?: string; currency?: string
+    requestedOfferId?: string; market?: string; expiresAt?: Date; requestId?: string; merchantAccount?: string; currency?: string
   }) {
     const expiresAt = options?.expiresAt ?? await quoteWindow()
     return commerceDb.transaction(async (tx) => {
@@ -831,7 +843,7 @@ test('checkout admission, activation, restoration and revocation run through the
           'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
           ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
           ${identityDeployment.providerTokenLifetimeMs}::bigint, ${buyer.identity.subject},
-          ${syntheticMarketA}, ${options?.requestedOfferId ?? price.sku}, ${buyer.account.id},
+          ${options?.market ?? syntheticMarketA}, ${options?.requestedOfferId ?? price.sku}, ${buyer.account.id},
           ${price.id}::uuid, ${options?.requestId ?? randomUUID()}::uuid, ${options?.merchantAccount ?? merchant.id}::uuid,
           ${Number(price.amount_minor)}::bigint, ${options?.currency ?? 'CAD'}, ${expiresAt})
       `)
@@ -929,7 +941,7 @@ test('checkout admission, activation, restoration and revocation run through the
         bound_environment => 'test'::public.governance_environment,
         bound_deployment => ${deploymentId},
         payment_id => ${randomUUID()}::uuid,
-        target_grant_id => ${randomUUID()}::uuid,
+        grant_id => ${randomUUID()}::uuid,
         revoked_event_id => ${randomUUID()}::uuid,
         resolution_event_id => ${randomUUID()}::uuid)
     `)
@@ -970,7 +982,7 @@ test('checkout admission, activation, restoration and revocation run through the
           requested_account_id => ${buyers[0].account.id}::uuid,
           catalog_price_id => ${priceASynthetic.id}::uuid,
           request_id => ${randomUUID()}::uuid,
-          quoted_merchant_account_id => ${merchant.id}::uuid,
+          merchant_account_id => ${merchant.id}::uuid,
           quoted_amount_minor => 1000::bigint,
           quoted_currency => 'CAD',
           quoted_expires_at => ${expiresAt})
@@ -1065,6 +1077,15 @@ test('checkout admission, activation, restoration and revocation run through the
       updated_at timestamptz not null default now(),
       primary key (environment, account_id, key)
     );
+    create table commerce_fixture.environment_controls (
+      environment public.governance_environment not null,
+      key text not null,
+      state text not null,
+      valid_until timestamptz not null,
+      primary key (environment, key)
+    );
+    insert into commerce_fixture.environment_controls
+      values ('test', 'pass_activation', 'running', clock_timestamp() + interval '1 hour');
   `)
   await admin.db.execute(sql`
     insert into commerce_fixture.activation_controls (environment, account_id, key, state, valid_until)
@@ -1072,7 +1093,6 @@ test('checkout admission, activation, restoration and revocation run through the
       [...buyers.map(({ account }) => account), owner].flatMap((account) => [
         sql`('test', ${account.id}, 'account_security', 'clear', now() + interval '1 hour')`,
         sql`('test', ${account.id}, 'account_privacy', 'clear', now() + interval '1 hour')`,
-        sql`('test', ${account.id}, 'pass_activation', 'running', now() + interval '1 hour')`,
       ]),
       sql`, `,
     )}
@@ -1086,7 +1106,7 @@ test('checkout admission, activation, restoration and revocation run through the
       witness record;
       payment record;
     begin
-      if bound_environment is null or bound_environment not in ('test', 'development') or payment_id is null then
+      if bound_environment is distinct from 'test'::public.governance_environment or payment_id is null then
         return;
       end if;
       -- The witness binds to the exact locked checkout and the zero-tax frozen quote: the
@@ -1099,10 +1119,10 @@ test('checkout admission, activation, restoration and revocation run through the
         into witness
       from commerce_fixture.settlement_witnesses ew
       where ew.environment = bound_environment and ew.payment_id = activation_settlement.payment_id
-        and ew.revoked_at is null and ew.valid_until > clock_timestamp()
+        and ew.revoked_at is null
       for share;
       if not found then return; end if;
-      select p.account_id, p.checkout_id, p.merchant_account_id, p.currency, p.subtotal_minor,
+      select p.account_id, p.checkout_id, p.merchant_account_id, p.currency, p.subtotal_minor, p.tax_minor, p.total_minor,
         p.provider_transaction_ref, c.catalog_price_id, c.route_version_id,
         c.quoted_amount_minor, c.quoted_currency
         into payment
@@ -1116,7 +1136,10 @@ test('checkout admission, activation, restoration and revocation run through the
         or payment.checkout_id is distinct from witness.checkout_id
         or payment.merchant_account_id is distinct from witness.merchant_account_id
         or payment.currency is distinct from witness.currency
-        or payment.subtotal_minor is distinct from witness.amount_minor
+        or witness.verified_at > clock_timestamp() or witness.valid_until <= clock_timestamp()
+        or payment.tax_minor is distinct from 0::bigint
+        or payment.total_minor is distinct from witness.amount_minor
+        or payment.total_minor is distinct from payment.quoted_amount_minor
         or payment.subtotal_minor is distinct from payment.quoted_amount_minor
         or payment.currency is distinct from payment.quoted_currency
         or payment.provider_transaction_ref is distinct from witness.provider_transaction_ref
@@ -1134,57 +1157,40 @@ test('checkout admission, activation, restoration and revocation run through the
     ) returns table (allowed boolean)
     language plpgsql security definer set search_path = pg_catalog, pg_temp as $fixture$
     declare
-      control record;
-      security_ok boolean := false;
-      privacy_ok boolean := false;
-      pause_ok boolean := false;
+      pause record;
+      valid_account_controls integer;
     begin
-      if bound_environment is null or bound_environment not in ('test', 'development') or account_id is null then
+      if bound_environment <> 'test' or bound_environment is null or account_id is null then
         return query select false::boolean;
         return;
       end if;
-      -- Separate current security, privacy and operational-pause evidence, each locked
-      -- FOR SHARE in canonical key order: account liveness alone never substitutes for
-      -- current security/privacy evidence, and each axis must independently allow.
-      for control in
-        select ec.key as control_key, ec.state as control_state, ec.valid_until as control_valid_until
-        from commerce_fixture.activation_controls ec
-        where ec.environment = bound_environment
-          and ec.account_id = activation_controls_allow.account_id
-          and ec.key in ('account_security', 'account_privacy', 'pass_activation')
-        order by ec.key
-        for share
-      loop
-        if clock_timestamp() >= control.control_valid_until then
-          return query select false::boolean;
-          return;
-        end if;
-        if control.control_key = 'account_security' then
-          security_ok := control.control_state = 'clear';
-        elsif control.control_key = 'account_privacy' then
-          privacy_ok := control.control_state = 'clear';
-        elsif control.control_key = 'pass_activation' then
-          pause_ok := control.control_state = 'running';
-        end if;
-      end loop;
-      if not (security_ok and privacy_ok and pause_ok) then
+      -- One locked pause record per environment. Writers update only this row.
+      select ec.state, ec.valid_until into pause from commerce_fixture.environment_controls ec
+        where ec.environment = bound_environment and ec.key = 'pass_activation' for share;
+      if not found then
         return query select false::boolean;
         return;
       end if;
-      return query select true::boolean;
+      select count(*)::integer into valid_account_controls from (
+        select ec.key, ec.state, ec.valid_until from commerce_fixture.activation_controls ec
+          where ec.environment = bound_environment and ec.account_id = activation_controls_allow.account_id
+            and ec.key in ('account_security', 'account_privacy')
+          order by ec.key for share
+      ) locked where locked.state = 'clear' and locked.valid_until > clock_timestamp();
+      return query select pause.state = 'running' and pause.valid_until > clock_timestamp() and valid_account_controls = 2;
     end
     $fixture$
   `)
 
   async function commitWitnessPayment(checkoutId: string, account: { id: string }, amountMinor: number, txnRef: string,
-    validForMs = 3_600_000) {
+    validForMs = 3_600_000, values = { taxMinor: 0, totalMinor: amountMinor }) {
     return admin.db.transaction(async (tx) => {
       await tx.execute(sql`select id from public.accounts where id = ${account.id} for update`)
       const { rows: paymentRows } = await tx.execute<{ id: string }>(sql`
         insert into public.payments (checkout_id, account_id, merchant_account_id, provider_transaction_ref, currency,
           subtotal_minor, tax_minor, total_minor, refund_minor, status, provider_updated_at, settled_at)
         values (${checkoutId}, ${account.id}, ${merchant.id}, ${txnRef}, 'CAD',
-          ${amountMinor}, 0, ${amountMinor}, 0, 'fixture-verified', now(), now())
+          ${amountMinor}, ${values.taxMinor}, ${values.totalMinor}, 0, 'fixture-verified', now(), now())
         returning id
       `)
       const paymentId = paymentRows[0].id
@@ -1203,6 +1209,17 @@ test('checkout admission, activation, restoration and revocation run through the
       `)
       return paymentId
     })
+  }
+
+  type FixtureTx = Parameters<Parameters<typeof admin.db.transaction>[0]>[0]
+  async function justGrantedFixtureEvent(tx: FixtureTx, grant: string, account: string, payment: string) {
+    await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${grant}, true)`)
+    await tx.execute(sql`
+      insert into public.access_grant_events (grant_id, account_id, payment_id, event_type, authority,
+        case_ref, event_ref, reason, evidence_digest)
+      values (${grant}, ${account}, ${payment}, 'granted', 'settlement', ${payment}, ${payment},
+        'Structural grant fixture', decode(repeat('a', 64), 'hex'))
+    `)
   }
 
   await t.test('activation succeeds through the fixture authority and the unchanged entry point', async () => {
@@ -1402,10 +1419,10 @@ test('checkout admission, activation, restoration and revocation run through the
     // Each denial case runs on its own buyer with its own admitted checkout and payment,
     // then asserts zero grant and ledger changes account-wide.
     const denial = async (buyer: (typeof buyers)[number], txnRef: string,
-      tamper: (payment: string) => Promise<void>) => {
+      tamper: (payment: string) => Promise<void>, amounts?: { taxMinor: number; totalMinor: number }) => {
       const admitted = await admitCheckout(buyer, priceASynthetic)
       assert.equal(admitted.outcome, 'admitted')
-      const payment = await commitWitnessPayment(admitted.checkout_id!, buyer.account, 1000, txnRef)
+      const payment = await commitWitnessPayment(admitted.checkout_id!, buyer.account, 1000, txnRef, undefined, amounts)
       await tamper(payment)
       const { rows } = await commerceDb.execute<{ outcome: string }>(sql`
         select outcome from commerce_access.activate_pass('test'::public.governance_environment, ${payment}::uuid)
@@ -1448,16 +1465,12 @@ test('checkout admission, activation, restoration and revocation run through the
         update commerce_fixture.settlement_witnesses set checkout_id = ${randomUUID()} where payment_id = ${payment}
       `)
     })
-    // Per-account operational pause denies activation with zero grant or ledger changes.
-    await denial(buyers[9], 'txn-paused', async (payment) => {
-      const account = (await admin.db.execute<{ account_id: string }>(sql`
-        select account_id::text as account_id from public.payments where id = ${payment}
-      `)).rows[0].account_id
-      await admin.db.execute(sql`
-        update commerce_fixture.activation_controls set state = 'paused'
-        where environment = 'test' and account_id = ${account} and key = 'pass_activation'
-      `)
+    await denial(buyers[9], 'txn-paused', async () => {
+      await admin.db.execute(sql`update commerce_fixture.environment_controls set state = 'paused'`)
     })
+    await admin.db.execute(sql`update commerce_fixture.environment_controls set state = 'running'`)
+    await denial(buyers[9], 'txn-wrong-total', async () => {}, { taxMinor: 0, totalMinor: 1001 })
+    await denial(buyers[9], 'txn-nonzero-tax', async () => {}, { taxMinor: 1, totalMinor: 1000 })
     // The separate security axis denies independently of account liveness.
     await denial(buyers[10], 'txn-security', async (payment) => {
       const account = (await admin.db.execute<{ account_id: string }>(sql`
@@ -1480,8 +1493,7 @@ test('checkout admission, activation, restoration and revocation run through the
     })
     // Restore the per-account control states for the later activation flows.
     await admin.db.execute(sql`
-      update commerce_fixture.activation_controls set state = case key
-        when 'pass_activation' then 'running' else 'clear' end
+      update commerce_fixture.activation_controls set state = 'clear'
       where environment = 'test' and key in ('account_security', 'account_privacy', 'pass_activation')
     `)
 
@@ -1534,6 +1546,11 @@ test('checkout admission, activation, restoration and revocation run through the
           'granted', 'settlement', ${`case-${revokedGrant}`}, ${`event-${revokedGrant}`},
           'Fixture grant for restoration denial', ${'a'.repeat(64)}::bytea)
       `)
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'update:' + revokedGrant}, true)`)
+      await tx.execute(sql`
+        update public.access_grants set state = 'revoked', revoked_at = clock_timestamp(), revoke_reason = 'fixture'
+        where id = ${revokedGrant}
+      `)
       await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${revokedGrant}, true)`)
       await tx.execute(sql`
         insert into public.access_grant_events (id, grant_id, account_id, payment_id, event_type, authority,
@@ -1541,11 +1558,6 @@ test('checkout admission, activation, restoration and revocation run through the
         values (gen_random_uuid(), ${revokedGrant}, ${buyers[4].account.id}, ${revokedPayment},
           'revoked', 'dispute', ${`case-${revokedGrant}`}, ${`event-revoke-${revokedGrant}`},
           'Fixture revocation for restoration denial', ${'b'.repeat(64)}::bytea)
-      `)
-      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'update:' + revokedGrant}, true)`)
-      await tx.execute(sql`
-        update public.access_grants set state = 'revoked', revoked_at = clock_timestamp(), revoke_reason = 'fixture'
-        where id = ${revokedGrant}
       `)
     })
     await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${revokedCheckout.checkout_id}`)
@@ -1599,6 +1611,11 @@ test('checkout admission, activation, restoration and revocation run through the
           'granted', 'settlement', ${`case-${expiredGrant}`}, ${`event-${expiredGrant}`},
           'Fixture grant for expiry denial', ${'c'.repeat(64)}::bytea)
       `)
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'update:' + expiredGrant}, true)`)
+      await tx.execute(sql`
+        update public.access_grants set state = 'revoked', revoked_at = now(), revoke_reason = 'fixture'
+        where id = ${expiredGrant}
+      `)
       await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${expiredGrant}, true)`)
       await tx.execute(sql`
         insert into public.access_grant_events (id, grant_id, account_id, payment_id, event_type, authority,
@@ -1606,11 +1623,6 @@ test('checkout admission, activation, restoration and revocation run through the
         values (gen_random_uuid(), ${expiredGrant}, ${buyers[11].account.id}, ${expiredPayment},
           'revoked', 'dispute', ${`case-${expiredGrant}`}, ${`event-revoke-${expiredGrant}`},
           'Fixture revocation for expiry denial', ${'d'.repeat(64)}::bytea)
-      `)
-      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'update:' + expiredGrant}, true)`)
-      await tx.execute(sql`
-        update public.access_grants set state = 'revoked', revoked_at = now(), revoke_reason = 'fixture'
-        where id = ${expiredGrant}
       `)
     })
     const expiredEvent = (await admin.db.execute<{ id: string }>(sql`
@@ -1637,8 +1649,10 @@ test('checkout admission, activation, restoration and revocation run through the
     assert.equal(restoredLedger[0].count, 0)
   })
 
+  const catalogBPolicy = commercePolicyFor(2000)
+  catalogBPolicy.offers!.offers.find(({ offerId }) => offerId === 'pass.synthetic')!.allowances.units[0].included = 9
+
   await t.test('quote freshness: catalog cutover and SKU mismatch reject with zero inserts', async () => {
-    const catalogBPolicy = commercePolicyFor(2000)
     await publishOffers(catalogBPolicy, catalogAPolicy)
     const priceRowsB = await frozenPrices()
     assert.equal(priceRowsB.length, 2)
@@ -1722,14 +1736,27 @@ test('checkout admission, activation, restoration and revocation run through the
 
     // Publish catalog C restoring catalog A's offer definitions (a fresh publication, never
     // a rollback target), while the same obligations exist.
-    const catalogCPolicy = commercePolicyFor(1000)
-    await publishOffers(catalogCPolicy, commercePolicyFor(2000))
+    const readFrozenOfferDefinitions = async (catalogId: string) =>
+      (await admin.db.execute<{ offer: unknown }>(sql`
+        select jsonb_build_object('offerId', sku, 'market', market, 'currency', currency,
+          'amountMinor', amount_minor, 'routeVersionId', route_version_id, 'providerPriceRef', provider_price_ref)
+          || purchased_terms as offer
+        from public.catalog_prices where catalog_version_id = ${catalogId} order by sku, market, currency
+      `)).rows.map(({ offer }) => offer)
+    const definitionsA = await readFrozenOfferDefinitions(priceASynthetic.catalog_version)
+    assert.equal(definitionsA.length, 2)
+    const catalogCPolicy = commercePolicySchema.parse({
+      ...catalogAPolicy, offers: { ...catalogAPolicy.offers!, offers: definitionsA },
+    })
+    await publishOffers(catalogCPolicy, catalogBPolicy)
     const priceRowsC = await frozenPrices()
     const priceCSynthetic = priceRowsC.find(({ sku }) => sku === 'pass.synthetic')!
     assert.equal(priceCSynthetic.amount_minor, '1000')
     // Fresh catalog C differs from BOTH the historical catalog A and catalog B versions.
     assert.notEqual(priceCSynthetic.catalog_version, priceASynthetic.catalog_version)
     assert.notEqual(priceCSynthetic.catalog_version, state.catalogBVersion)
+
+    assert.deepEqual(await readFrozenOfferDefinitions(priceCSynthetic.catalog_version), definitionsA)
 
     // New resolution uses catalog C.
     const resolved = await resolvePrice(buyers[3], 'pass.synthetic')
@@ -1785,11 +1812,15 @@ test('checkout admission, activation, restoration and revocation run through the
     assert.equal(settledTerms[0].amount_minor, '2000')
     assert.deepEqual(settledTerms[0].purchased_terms, state.grantBPins!.purchased_terms)
 
-    // The effective pass from catalog B keeps B's terms and its original window.
-    const { rows: grantWindow } = await admin.db.execute<{ starts_at: string; ends_at: string }>(sql`
-      select starts_at, ends_at from public.access_grants where id = ${state.grantAId}
+    const { rows: effectiveB } = await commerceDb.execute<{ outcome: string; purchased_terms: unknown }>(sql`
+      select outcome, purchased_terms from commerce_access.effective_pass(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${buyers[2].identity.subject}, ${buyers[2].account.id})
     `)
-    assert.equal(new Date(grantWindow[0].ends_at).getTime() - new Date(grantWindow[0].starts_at).getTime(), 720 * 3_600_000)
+    assert.equal(effectiveB[0].outcome, 'effective')
+    assert.deepEqual(effectiveB[0].purchased_terms, state.grantBPins!.purchased_terms)
+    assert.notDeepEqual((effectiveB[0].purchased_terms as { allowances: unknown }).allowances,
+      catalogCPolicy.offers!.offers.find(({ offerId }) => offerId === 'pass.synthetic')!.allowances)
     const { rows: activeCatalog } = await admin.db.execute<{ catalog_id: string }>(sql`
       select catalog_id from config_publications p
       join active_config_publications a on a.environment = p.environment and a.publication_id = p.id
@@ -1803,15 +1834,16 @@ test('checkout admission, activation, restoration and revocation run through the
 
   await t.test('same-catalog rollback of an unrelated section succeeds and catalog-changing rollback denies', async () => {
     const beforePresentation = await currentPublication()
-    // The live obligations before the rollback: the granted passes (B effective pass for
-    // buyer two, the settled B pass for buyer one, the A pass for buyer zero) and the
-    // remaining pending checkout(s) are each asserted individually after the rollback.
-    const { rows: grantedBefore } = await admin.db.execute<{ count: number }>(sql`
-      select count(*)::int as count from public.access_grants where state = 'granted'
-    `)
-    const { rows: pendingBefore } = await admin.db.execute<{ count: number }>(sql`
-      select count(*)::int as count from public.checkouts where state = 'pending'
-    `)
+    const rollbackBuyer = buyers[12]
+    const price = (await frozenPrices()).find(({ sku }) => sku === 'pass.synthetic')!
+    const checkout = await admitCheckout(rollbackBuyer, price)
+    assert.equal(checkout.outcome, 'admitted')
+    const readPending = async () => (await admin.db.execute<{ pins: unknown; state: string }>(sql`
+      select to_jsonb(c) - 'updated_at' as pins, c.state
+      from public.checkouts c where c.id = ${checkout.checkout_id}
+    `)).rows[0]
+    const pendingBefore = await readPending()
+    assert.equal(pendingBefore.state, 'pending')
     const { rows: pinsBefore } = await admin.db.execute<{
       starts_at: string; ends_at: string; purchased_terms: unknown
     }>(sql`
@@ -1830,19 +1862,7 @@ test('checkout admission, activation, restoration and revocation run through the
       target: { kind: 'published', publication: { id: beforePresentation.id, version: beforePresentation.version } },
     })
     assert.ok(receipt)
-    // Both obligations survive the same-catalog rollback individually: every granted pass
-    // is still granted and every pending checkout is still pending, with zero of either
-    // obligation lost or duplicated by the rollback.
-    const { rows: grantedAfter } = await admin.db.execute<{ count: number }>(sql`
-      select count(*)::int as count from public.access_grants where state = 'granted'
-    `)
-    assert.equal(grantedAfter[0].count, grantedBefore[0].count)
-    const { rows: pendingAfter } = await admin.db.execute<{ count: number }>(sql`
-      select count(*)::int as count from public.checkouts where state = 'pending'
-    `)
-    assert.equal(pendingAfter[0].count, pendingBefore[0].count)
-    // And the exact pins of the live B pass are unchanged individually: window and
-    // purchased terms compare field by field, not as a lumped obligation total.
+    assert.deepEqual(await readPending(), pendingBefore)
     const { rows: pinsAfter } = await admin.db.execute<{
       starts_at: string; ends_at: string; purchased_terms: unknown
     }>(sql`
@@ -1854,6 +1874,19 @@ test('checkout admission, activation, restoration and revocation run through the
       where g.id = ${state.grantBId}
     `)
     assert.deepEqual(pinsAfter[0], pinsBefore[0])
+
+    const settlement = await commitWitnessPayment(checkout.checkout_id!, rollbackBuyer.account, 1000, 'txn-after-rollback')
+    const { rows: settled } = await commerceDb.execute<{ outcome: string; grant_id: string }>(sql`
+      select outcome, grant_id from commerce_access.activate_pass('test', ${settlement}::uuid)
+    `)
+    assert.equal(settled[0].outcome, 'granted')
+    const { rows: settledPrice } = await admin.db.execute<{ catalog_price_id: string }>(sql`
+      select c.catalog_price_id from public.access_grants g
+      join public.payments p on p.id = g.payment_id join public.checkouts c on c.id = p.checkout_id
+      where g.id = ${settled[0].grant_id}
+    `)
+    assert.equal(settledPrice[0].catalog_price_id, price.id)
+    assert.deepEqual(await readPending(), pendingBefore)
 
     // A rollback targeting a publication of a different catalog version is denied outright.
     const active = await currentPublication()
@@ -1934,7 +1967,7 @@ test('checkout admission, activation, restoration and revocation run through the
     await admin.db.execute(sql`drop function commerce_fixture.trace_checkout_insert()`)
   })
 
-  await t.test('independently forced post-insert quote expiry aborts with rollback and no receipt', async () => {
+  await t.test('independently forced post-insert quote expiry aborts with rollback and no receipt', async (subtest) => {
     const buyer = buyers[4]
     const priceRows = await frozenPrices()
     const price = priceRows.find(({ sku }) => sku === 'pass.synthetic')!
@@ -1945,22 +1978,32 @@ test('checkout admission, activation, restoration and revocation run through the
       select clock_timestamp() + interval '1200 milliseconds' as at
     `)
     const expiresAt = windowRows[0].at
-    // The trace trigger parks the already-inserted checkout on a rendezvous held by the
-    // control session, which then holds the quote open past its expiry before releasing.
+    // Intercept only the last offer probe, after checkout INSERT and the initial
+    // post-write clock check. The price membership predicate itself still runs.
     await admin.db.execute(sql`
-      create or replace function commerce_fixture.trace_checkout_insert() returns trigger
-      language plpgsql as $trace$
+      alter function commerce_access.active_offer_matches(public.governance_environment, uuid)
+        rename to fixture_original_offer_matches;
+      create function commerce_access.active_offer_matches(
+        bound_environment public.governance_environment, bound_price_id uuid
+      ) returns boolean language plpgsql security definer set search_path = pg_catalog, pg_temp as $trace$
       begin
-        perform pg_advisory_lock(6161002);
-        perform pg_advisory_lock(6161003);
-        return null;
+        if exists (select from public.checkouts c where c.account_id = ${sql.raw(`'${buyer.account.id}'::uuid`)}
+          and c.catalog_price_id = bound_price_id) then
+          perform pg_advisory_lock(6161002);
+          perform pg_advisory_xact_lock(6161003);
+        end if;
+        return commerce_access.fixture_original_offer_matches(bound_environment, bound_price_id);
       end
-      $trace$
+      $trace$;
+      revoke all on function commerce_access.active_offer_matches(public.governance_environment, uuid) from public;
     `)
-    await admin.db.execute(sql`
-      create trigger checkouts_trace_insert after insert on public.checkouts
-      for each row execute function commerce_fixture.trace_checkout_insert()
-    `)
+    subtest.after(async () => {
+      await admin.db.execute(sql`
+        drop function commerce_access.active_offer_matches(public.governance_environment, uuid);
+        alter function commerce_access.fixture_original_offer_matches(public.governance_environment, uuid)
+          rename to active_offer_matches;
+      `)
+    })
     const rendezvousReady = latch<void>()
     const releaseRendezvous = latch<void>()
     const rendezvous = admin.db.transaction(async (tx) => {
@@ -1969,7 +2012,7 @@ test('checkout admission, activation, restoration and revocation run through the
       await releaseRendezvous.promise
     })
     await rendezvousReady.promise
-    const admission = admitCheckout(buyer, price, { expiresAt })
+    const outcome = admitCheckout(buyer, price, { expiresAt }).then(() => null, (error: unknown) => error)
     let inserted = false
     const deadline = Date.now() + 4_000
     do {
@@ -1980,14 +2023,14 @@ test('checkout admission, activation, restoration and revocation run through the
       if (inserted) break
       await delay(10)
     } while (Date.now() < deadline)
-    assert.ok(inserted, 'the checkout insert must execute and take the trace lock')
     try {
+      assert.ok(inserted, 'the final offer probe must run after the inserted checkout is visible')
       await delay(1_300)
     } finally {
       releaseRendezvous.resolve()
     }
     await rendezvous
-    await assert.rejects(admission, (error) => /commit-boundary recheck|checkout admission failed/i.test(pgMessage(error)))
+    assert.equal(pgCode(await outcome), '40001')
     const { rows: zeroRows } = await admin.db.execute<{ count: number }>(sql`
       select count(*)::int as count from public.checkouts where account_id = ${buyer.account.id}
     `)
@@ -1998,10 +2041,33 @@ test('checkout admission, activation, restoration and revocation run through the
       select count(*)::int as count from pg_locks where locktype = 'advisory' and objid = 6161002
     `)
     assert.equal(proofRows[0].count, 1)
-    await admin.db.execute(sql`drop trigger checkouts_trace_insert on public.checkouts`)
-    await admin.db.execute(sql`drop function commerce_fixture.trace_checkout_insert()`)
+
   })
 
+
+  await t.test('NULL Gate 1 outcomes deny before insertion and roll back after insertion', async () => {
+    const buyer = buyers[4]
+    const price = (await frozenPrices()).find(({ sku }) => sku === 'pass.synthetic')!
+    const { rows } = await admin.db.execute<{ definition: string }>(sql`
+      select pg_get_functiondef('policy_access.verify_purchase_admission(
+        public.governance_environment,text,text,bigint,boolean,bigint,text,text,text)'::regprocedure) as definition
+    `)
+    const { definition } = rows[0]
+    assert.ok(definition.includes("RETURN QUERY SELECT 'admitted'::text,"))
+    const requestId = randomUUID()
+    try {
+      await admin.db.execute(sql.raw(definition.replace("SELECT 'admitted'::text,", 'SELECT NULL::text,')))
+      assert.equal((await admitCheckout(buyer, price, { requestId })).outcome, 'unavailable')
+      await admin.db.execute(sql.raw(definition.replace("SELECT 'admitted'::text,", `SELECT CASE WHEN EXISTS (
+        SELECT FROM public.checkouts c WHERE c.request_id = '${requestId}'::uuid
+      ) THEN NULL::text ELSE 'admitted'::text END,`)))
+      await assert.rejects(admitCheckout(buyer, price, { requestId }), (error) => pgCode(error) === '40001')
+      const { rows: inserted } = await admin.db.execute(sql`select id from public.checkouts where request_id = ${requestId}`)
+      assert.equal(inserted.length, 0)
+    } finally {
+      await admin.db.execute(sql.raw(definition))
+    }
+  })
 
   await t.test('admission and activation serialize deterministically in both commit orders across two eligible merchants', async () => {
     // Publish a fresh catalog with BOTH eligible merchant routes so concurrent admissions
@@ -2149,9 +2215,11 @@ test('checkout admission, activation, restoration and revocation run through the
     assert.equal(admittedOne.outcome, 'admitted')
     const paymentOne = await commitWitnessPayment(admittedOne.checkout_id!, buyer.account, 1000, 'txn-compete-1')
     await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${admittedOne.checkout_id}`)
-    const admittedTwo = await admitCheckout(buyer, price)
+    await reAccept(buyer, 'pass.pro')
+    const secondPrice = priceRows.find(({ sku }) => sku === 'pass.pro')!
+    const admittedTwo = await admitCheckout(buyer, secondPrice)
     assert.equal(admittedTwo.outcome, 'admitted')
-    const paymentTwo = await commitWitnessPayment(admittedTwo.checkout_id!, buyer.account, 1000, 'txn-compete-2')
+    const paymentTwo = await commitWitnessPayment(admittedTwo.checkout_id!, buyer.account, 3000, 'txn-compete-2')
 
     // Payment checkout uniqueness: a second payment for the same checkout is rejected.
     await assert.rejects(admin.db.execute(sql`
@@ -2237,6 +2305,7 @@ test('checkout admission, activation, restoration and revocation run through the
         values (${expiredId}, ${buyer.account.id}, ${paymentOne},
           now() - interval '720 hours', now(), 'granted')
       `)
+      await justGrantedFixtureEvent(tx, expiredId, buyer.account.id, paymentOne)
       const coveringId = randomUUID()
       await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'insert:' + coveringId}, true)`)
       await tx.execute(sql`
@@ -2244,6 +2313,7 @@ test('checkout admission, activation, restoration and revocation run through the
         values (${coveringId}, ${buyer.account.id}, ${paymentTwo},
           now(), now() + interval '720 hours', 'granted')
       `)
+      await justGrantedFixtureEvent(tx, coveringId, buyer.account.id, paymentTwo)
     })
     const { rows: effective } = await commerceDb.execute<{ grant_id: string }>(sql`
       select grant_id from commerce_access.effective_pass('test'::public.governance_environment, ${deploymentId},
@@ -2273,116 +2343,78 @@ test('checkout admission, activation, restoration and revocation run through the
       refundTermsRef: terms.version, expiryTermsRef: terms.version,
     })
 
-    // (a) A governance login with the marker set is NOT authorized: the caller-settable GUC
-    // is no longer consulted at all, and a fresh-catalog insert without the environment
-    // lock denies.
-    const freshCatalogOne = randomUUID()
+    const insertPrice = (catalog: string, purchasedTerms: unknown) => sql`
+      insert into public.catalog_prices (catalog_version_id, route_version_id, sku, market, currency,
+        amount_minor, purchased_terms, provider_price_ref)
+      values (${catalog}, ${routeVersionId}, 'pass.forged', ${syntheticMarketA},
+        'CAD', 1000, ${JSON.stringify(purchasedTerms)}::jsonb, 'fixture_price_forged')
+    `
+    // Owning the configuration lock and setting a marker do not authorize either a
+    // fresh insertion or an append to an active or historical catalog.
+    for (const catalog of [randomUUID(), activeCatalog, priceASynthetic.catalog_version]) {
+      await assert.rejects(governanceDb.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('resume-studio:configuration:test', 0))`)
+        await tx.execute(sql`select set_config('resume_studio.commerce_catalog_insert', 'on', true)`)
+        if (catalog !== activeCatalog && catalog !== priceASynthetic.catalog_version) {
+          await tx.execute(sql`insert into public.catalog_versions (id, environment, version, created_by)
+            values (${catalog}, 'test', 5000, ${owner.id})`)
+        }
+        await tx.execute(insertPrice(catalog, JSON.parse(validTerms)))
+      }), (error) => pgCode(error) === '42501' && /catalog_prices/.test(pgMessage(error)))
+    }
+
+    await assert.rejects(admin.db.execute(insertPrice(activeCatalog, JSON.parse(validTerms))),
+      (error) => pgCode(error) === '42501' && /catalogs are frozen/.test(pgMessage(error)))
     await assert.rejects(governanceDb.transaction(async (tx) => {
-      await tx.execute(sql`select set_config('resume_studio.commerce_catalog_insert', 'on', true)`)
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('resume-studio:configuration:test', 0))`)
+      const catalog = randomUUID()
+      const settingsId = randomUUID()
+      const publicationId = randomUUID()
+      const auditId = randomUUID()
+      const version = activePublication.version + 1
+      await tx.execute(sql`insert into public.catalog_versions (id, environment, version, created_by)
+        values (${catalog}, 'test', 5000, ${owner.id})`)
       await tx.execute(sql`
-        insert into public.catalog_versions (id, environment, version, created_by)
-        values (${freshCatalogOne}, 'test', 5000, ${owner.id})
+        insert into public.settings_versions (id, environment, version, schema_version, settings, created_by, supersedes_id)
+        select ${settingsId}, 'test', ${version}, s.schema_version, s.settings, ${owner.id}, s.id
+        from public.settings_versions s join public.config_publications p on s.id = p.settings_id
+        where p.environment = 'test' and p.id = ${activePublication.id}
       `)
       await tx.execute(sql`
-        insert into public.catalog_prices (id, catalog_version_id, route_version_id, sku, market, currency,
-          amount_minor, purchased_terms, provider_price_ref)
-        values (gen_random_uuid(), ${freshCatalogOne}, ${routeVersionId}, 'pass.forged', ${syntheticMarketA},
-          'CAD', 1000, ${validTerms}::jsonb, 'fixture_price_forged')
+        insert into public.operator_actions (id, environment, actor_id, action_kind, target_id,
+          request_id, request_digest, reason, change_summary, result_code)
+        values (${auditId}, 'test', ${owner.id}, 'settings.publish', ${publicationId}, gen_random_uuid(),
+          repeat('a', 64), 'Unapproved publication fixture', '{}'::jsonb, 'committed')
       `)
-    }), (error) => /publication transaction/i.test(pgMessage(error)))
+      await tx.execute(sql`
+        insert into public.config_publications (id, environment, version, settings_id, catalog_id, prior_id, audit_id)
+        values (${publicationId}, 'test', ${version}, ${settingsId}, ${catalog}, ${activePublication.id}, ${auditId})
+      `)
+      await tx.execute(sql`update public.active_config_publications set publication_id = ${publicationId} where environment = 'test'`)
+      await tx.execute(sql`
+        insert into public.outbox_events (environment, event_kind, aggregate_id, dedupe_key)
+        values ('test', 'configuration.published', ${publicationId}, ${publicationId})
+      `)
+    }), (error) => pgCode(error) === '42501' && /authorized fresh publication/.test(pgMessage(error)))
+    assert.deepEqual(await currentPublication(), activePublication)
 
-    // (b) Even with the exclusive environment lock genuinely held by the same session and
-    // the marker set, a late append into the ACTIVE published catalog denies: published
-    // catalogs are sealed.
-    await assert.rejects(governanceDb.transaction(async (tx) => {
-      await tx.execute(sql`select set_config('resume_studio.commerce_catalog_insert', 'on', true)`)
-      await tx.execute(sql`
-        select pg_advisory_xact_lock(hashtextextended('resume-studio:configuration:' || 'test', 0))
-      `)
-      await tx.execute(sql`
-        insert into public.catalog_prices (id, catalog_version_id, route_version_id, sku, market, currency,
-          amount_minor, purchased_terms, provider_price_ref)
-        values (gen_random_uuid(), ${activeCatalog}, ${routeVersionId}, 'pass.late', ${syntheticMarketA},
-          'CAD', 1000, ${validTerms}::jsonb, 'fixture_price_late')
-      `)
-    }), (error) => /frozen|fresh publication/i.test(pgMessage(error)))
+    // Exercise the storage guard as the disposable owner, independently of runtime ACLs.
+    const units = JSON.parse(validTerms).allowances.units
+    for (const invalidUnits of [units.slice(1), [units[0], units[0], units[2]],
+      [{ ...units[0], definitionVersion: 2 }, ...units.slice(1)]]) {
+      const catalog = randomUUID()
+      await assert.rejects(admin.db.transaction(async (tx) => {
+        await tx.execute(sql`insert into public.catalog_versions (id, environment, version, created_by)
+          values (${catalog}, 'test', 5000, ${owner.id})`)
+        await tx.execute(insertPrice(catalog, { ...JSON.parse(validTerms),
+          allowances: { allowancesSchemaVersion: 1, units: invalidUnits } }))
+      }), (error) => pgCode(error) === '23514' && /versioned registry/.test(pgMessage(error)))
+    }
+    const pinnedBuyer = buyers[13]
+    const pending = await admitCheckout(pinnedBuyer, activeSynthetic)
+    assert.equal(pending.outcome, 'admitted')
 
-    // (c) A malformed allowance snapshot on a fresh catalog under the environment lock
-    // denies on the terms shape check.
-    const freshCatalogTwo = randomUUID()
-    await assert.rejects(governanceDb.transaction(async (tx) => {
-      await tx.execute(sql`
-        select pg_advisory_xact_lock(hashtextextended('resume-studio:configuration:' || 'test', 0))
-      `)
-      await tx.execute(sql`
-        insert into public.catalog_versions (id, environment, version, created_by)
-        values (${freshCatalogTwo}, 'test', 5001, ${owner.id})
-      `)
-      await tx.execute(sql`
-        insert into public.catalog_prices (id, catalog_version_id, route_version_id, sku, market, currency,
-          amount_minor, purchased_terms, provider_price_ref)
-        values (gen_random_uuid(), ${freshCatalogTwo}, ${routeVersionId}, 'pass.malformed', ${syntheticMarketA},
-          'CAD', 1000, ${JSON.stringify({
-            durationDays: 30,
-            allowances: { allowancesSchemaVersion: 1, units: [
-              { unit: 'ai.completions.budget', definitionVersion: 0, included: 4 },
-            ] },
-            refundTermsRef: terms.version, expiryTermsRef: terms.version,
-          })}::jsonb, 'fixture_price_malformed')
-      `)
-    }), (error) => /versioned registry definitions/i.test(pgMessage(error)))
-
-    // (d) A legal-only change that invalidates the offer set denies the publication itself:
-    // the offers' pinned refund terms no longer resolve against the new legal draft. The
-    // draft carries its own qualification row exactly as a genuine legal publication does.
-    const invalidatingDraft = legalDraftFixture({
-      qualification: `legal-policy-acceptance-two.${suffix}`,
-      refundVersion: 'synthetic-refund.2', contractualKind: 'material',
-      refundText: 'SYNTHETIC TEST PASS RULES TWO - not production legal copy.',
-    })
-    const invalidatingPolicy = legalPolicyFixture('test', {
-      qualification: `legal-policy-acceptance-two.${suffix}`,
-      refundVersion: 'synthetic-refund.2', contractualKind: 'material',
-      refundText: 'SYNTHETIC TEST PASS RULES TWO - not production legal copy.',
-    })
-    const invalidatingEvidence = legalQualificationFixture('test', invalidatingPolicy, { source: 'local-publication' })
-    await admin.db.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
-      values ('test', ${deploymentId}, ${`legal-policy-acceptance-two.${suffix}`}, ${JSON.stringify(invalidatingEvidence)}::jsonb)`)
-    const beforeLegalChange = await currentPublication()
-    const invalidatingReceipt = await governance.publishSettings(actor(), {
-      requestId: randomUUID(),
-      proposal: {
-        schemaVersion: 1, reason: 'Legal-only change that invalidates the offer set',
-        expectedActivePublication: { kind: 'published', publication: { id: activePublication.id, version: activePublication.version } },
-        changes: [{ section: 'legal', values: invalidatingDraft }],
-      },
-    })
-    assert.ok(invalidatingReceipt)
-    // The offer set is now invalid for NEW admissions: Gate 1 demands fresh acceptance of
-    // the material legal change, so the admission denies with the typed stale_policy
-    // outcome and zero insert attempts (the frozen catalog rows stay pinned, §1.4.8).
-    const { rows: checkoutsBefore } = await admin.db.execute<{ count: number }>(sql`
-      select count(*)::int as count from public.checkouts where account_id = ${buyers[9].account.id}
-    `)
-    const invalidatedAdmission = await admitCheckout(buyers[9], activeSynthetic)
-    assert.equal(invalidatedAdmission.outcome, 'stale_policy')
-    const { rows: invalidatedRows } = await admin.db.execute<{ count: number }>(sql`
-      select count(*)::int as count from public.checkouts where account_id = ${buyers[9].account.id}
-    `)
-    assert.equal(invalidatedRows[0].count, checkoutsBefore[0].count)
-    // New admissions after the material legal change demand fresh acceptance: the remaining
-    // fixture buyers re-accept against the now-active legal publication (their later
-    // admissions quote the passes below with the SAME offer scope as their latest
-    // acceptance).
-    await reAccept(buyers[5], 'pass.synthetic')
-    await reAccept(buyers[9], 'pass.synthetic')
-    await reAccept(buyers[10], 'pass.synthetic')
-    await reAccept(buyers[7], 'pass.usd')
-    await reAccept(buyers[8], 'pass.usd')
-
-    // (e) The SQL-side exact-terms validation: tampering the ACTIVE publication's offers
-    // payload makes resolution and admission deny offer_unavailable, never serve the frozen
-    // row alone. The tamper is reverted after the probes.
+    // An exact mismatch at the published-offer boundary denies independently of legal acceptance.
     const { rows: settingsRows } = await admin.db.execute<{ id: string; settings: unknown }>(sql`
       select s.id, s.settings from public.settings_versions s
       join public.config_publications p on p.environment = 'test' and p.settings_id = s.id
@@ -2395,7 +2427,7 @@ test('checkout admission, activation, restoration and revocation run through the
     await admin.db.execute(sql`
       update public.settings_versions set settings = ${JSON.stringify(settingsJson)}::jsonb where id = ${settingsRows[0].id}
     `)
-    const tamperedResolve = await resolvePrice(buyers[0], 'pass.synthetic')
+    const tamperedResolve = await resolvePrice(buyers[10], 'pass.synthetic')
     assert.equal(tamperedResolve.outcome, 'offer_unavailable')
     const { rows: buyerTenBefore } = await admin.db.execute<{ count: number }>(sql`
       select count(*)::int as count from public.checkouts where account_id = ${buyers[10].account.id}
@@ -2410,91 +2442,137 @@ test('checkout admission, activation, restoration and revocation run through the
     await admin.db.execute(sql`
       update public.settings_versions set settings = ${JSON.stringify(settingsJson)}::jsonb where id = ${settingsRows[0].id}
     `)
-    const restoredResolve = await resolvePrice(buyers[0], 'pass.synthetic')
-    assert.notEqual(restoredResolve.outcome, 'offer_unavailable')
+    assert.equal((await resolvePrice(buyers[10], 'pass.synthetic')).outcome, 'available')
+
+    // Publish qualified legal terms without changing offers or catalog identity.
+    const invalidatingDraft = legalDraftFixture({
+      qualification: `legal-policy-acceptance-two.${suffix}`,
+      refundVersion: 'synthetic-refund.2', contractualKind: 'material',
+      refundText: 'SYNTHETIC TEST PASS RULES TWO - not production legal copy.',
+    })
+    const invalidatingPolicy = legalPolicyFixture('test', {
+      qualification: `legal-policy-acceptance-two.${suffix}`,
+      refundVersion: 'synthetic-refund.2', contractualKind: 'material',
+      refundText: 'SYNTHETIC TEST PASS RULES TWO - not production legal copy.',
+    })
+    const invalidatingEvidence = legalQualificationFixture('test', invalidatingPolicy, { source: 'local-publication' })
+    await admin.db.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
+      values ('test', ${deploymentId}, ${`legal-policy-acceptance-two.${suffix}`}, ${JSON.stringify(invalidatingEvidence)}::jsonb)`)
+    await governance.publishSettings(actor(), {
+      requestId: randomUUID(),
+      proposal: { schemaVersion: 1, reason: 'Change the qualified pass legal document',
+        expectedActivePublication: { kind: 'published', publication: activePublication },
+        changes: [{ section: 'legal', values: invalidatingDraft }] },
+    })
+    const invalidatedBuyer = buyers[10]
+    assert.equal((await admitCheckout(invalidatedBuyer, activeSynthetic)).outcome, 'stale_policy')
+    await reAccept(invalidatedBuyer, 'pass.synthetic')
+    const { rows: gateOne } = await policyDb.execute<{ outcome: string }>(sql`
+      select outcome from policy_access.verify_purchase_admission('test', ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${invalidatedBuyer.identity.subject},
+        ${syntheticMarketA}, 'pass.synthetic')
+    `)
+    assert.equal(gateOne[0].outcome, 'admitted')
+    assert.equal((await resolvePrice(invalidatedBuyer, 'pass.synthetic')).outcome, 'offer_unavailable')
+    assert.equal((await admitCheckout(invalidatedBuyer, activeSynthetic)).outcome, 'offer_unavailable')
+    const { rows: deniedRows } = await admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.checkouts where account_id = ${invalidatedBuyer.account.id}
+    `)
+    assert.equal(deniedRows[0].count, buyerTenBefore[0].count)
+
+    const payment = await commitWitnessPayment(pending.checkout_id!, pinnedBuyer.account, 1000, 'txn-pinned-before-legal')
+    const { rows: settled } = await commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.activate_pass('test', ${payment}::uuid)
+    `)
+    assert.equal(settled[0].outcome, 'granted')
+    const { rows: policyRows } = await admin.db.execute<{ commerce: CommercePolicy; terms_version: string }>(sql`
+      select s.settings->'commerce' as commerce,
+        s.settings #>> '{legal,contractual,documents,refund-pass-terms,version}' as terms_version
+      from public.settings_versions s join public.config_publications p on p.environment = s.environment and p.settings_id = s.id
+      join public.active_config_publications a on a.environment = p.environment and a.publication_id = p.id
+      where a.environment = 'test'
+    `)
+    const { commerce, terms_version: termsVersion } = policyRows[0]
+    const validated = commercePolicySchema.parse({
+      ...commerce, offers: { ...commerce.offers!, offers: commerce.offers!.offers.map((offer) => ({
+        ...offer, refundTermsRef: termsVersion, expiryTermsRef: termsVersion,
+      })) },
+    })
+    await publishOffers(validated, commerce)
+    assert.equal((await resolvePrice(invalidatedBuyer, 'pass.synthetic')).outcome, 'available')
+    for (const buyer of [buyers[5], buyers[9], buyers[10]]) await reAccept(buyer, 'pass.synthetic')
+    for (const buyer of [buyers[7], buyers[8]]) await reAccept(buyer, 'pass.usd')
+
   })
 
-  await t.test('admission lock order: Gate 1 and the #6 qualification union precede the merchant/seller locks', async () => {
-    const buyer = buyers[5]
-    const priceRows = await frozenPrices()
-    const price = priceRows.find(({ sku }) => sku === 'pass.synthetic')!
-
-    // Stage 1: hold the buyer's identity row so the admission parks INSIDE Gate 1 (after
-    // the exclusive #2 account lock, at the verifier's identity FOR SHARE).
-    const stageOneReady = latch<void>()
-    const releaseStageOne = latch<void>()
-    const stageOne = admin.db.transaction(async (tx) => {
-      await tx.execute(sql`
-        select id from public.auth_identities where provider = 'clerk' and issuer = ${deployment.issuer}
-          and subject = ${buyer.identity.subject} for update
-      `)
-      stageOneReady.resolve()
-      await releaseStageOne.promise
+  async function holdFixtureLock(statement: ReturnType<typeof sql>) {
+    const ready = latch<number>()
+    const release = latch<void>()
+    const done = admin.db.transaction(async (tx) => {
+      await tx.execute(statement)
+      const { rows } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
+      ready.resolve(rows[0].pid)
+      await release.promise
     })
-    await stageOneReady.promise
-    const admission = admitCheckout(buyer, price)
-    let blockedInGateOne = false
-    let deadline = Date.now() + 4_000
+    return { pid: await Promise.race([ready.promise, done.then(() => { throw new Error('Fixture lock did not start') })]),
+      release: release.resolve, done }
+  }
+
+  async function waitOnFixturePid(blocker: number, routine: string, waiters = 1) {
+    const deadline = Date.now() + 4_000
     do {
-      const { rows } = await admin.db.execute<{ blocked: boolean }>(sql`
-        select exists (
-          select from pg_stat_activity where usename = ${logins.commerce} and wait_event_type = 'Lock'
-            and query ilike '%admit_checkout%'
-        ) as blocked
+      const { rows } = await admin.db.execute<{ count: number }>(sql`
+        select count(*)::int as count from pg_stat_activity a
+        where a.usename = ${logins.commerce} and a.query ilike ${`%${routine}%`}
+          and ${blocker} = any(pg_blocking_pids(a.pid))
       `)
-      blockedInGateOne = rows[0].blocked
-      if (blockedInGateOne) break
+      if (rows[0].count === waiters) return
       await delay(10)
     } while (Date.now() < deadline)
-    assert.ok(blockedInGateOne, 'the admission must park inside Gate 1 on the identity row lock')
-    // While Gate 1 is blocked, the quoted merchant row is still free: the merchant/seller
-    // locks are acquired only AFTER Gate 1, never before it.
-    await admin.db.execute(sql`select id from public.payment_merchant_accounts where id = ${merchant.id} for update nowait`)
+    assert.fail(`${routine} did not park ${waiters} backend(s) on fixture PID ${blocker}`)
+  }
 
-    // Stage 2: the control session holds the quoted route's qualification row BEFORE the
-    // identity row is released, so the released admission deterministically parks at the #6
-    // qualification union (Gate 1 completed, merchant stage not yet reached).
-    const stageTwoReady = latch<void>()
-    const releaseStageTwo = latch<void>()
-    const stageTwo = admin.db.transaction(async (tx) => {
-      await tx.execute(sql`
-        select evidence from public.identity_qualifications
-        where environment = 'test' and deployment_id = ${deploymentId} and id = ${route.qualification} for update
-      `)
-      stageTwoReady.resolve()
-      await releaseStageTwo.promise
-    })
-    await stageTwoReady.promise
-    releaseStageOne.resolve()
-    await stageOne
-    let blockedAtQualification = false
-    let deadlineTwo = Date.now() + 4_000
-    do {
-      const { rows } = await admin.db.execute<{ blocked: boolean }>(sql`
-        select exists (
-          select from pg_stat_activity where usename = ${logins.commerce} and wait_event_type = 'Lock'
-            and query ilike '%admit_checkout%'
-        ) as blocked
-      `)
-      blockedAtQualification = rows[0].blocked
-      if (blockedAtQualification) break
-      await delay(10)
-    } while (Date.now() < deadlineTwo)
-    assert.ok(blockedAtQualification, 'the admission must park at the #6 qualification union')
-    // While parked at #6, the merchant row is still free: the canonical merchant/seller
-    // locks are acquired only after the sorted qualification union, never before it.
-    await admin.db.execute(sql`select id from public.payment_merchant_accounts where id = ${merchant.id} for update nowait`)
-    releaseStageTwo.resolve()
-    await stageTwo
+  await t.test('acquires policy locks and the complete sorted qualification union before Gate 1', async () => {
+    const buyer = buyers[5]
+    const price = (await frozenPrices()).find(({ sku }) => sku === 'pass.synthetic')!
+    // The unquoted USD route sorts before the CAD quote and before the existing policy
+    // qualifications. Its merchant also sorts first, so an early quoted-merchant lock
+    // is observable while the actual canonical merchant scan is blocked.
+    const qual = (id: string) => sql`select id from public.identity_qualifications
+      where environment = 'test' and deployment_id = ${deploymentId} and id = ${id} for update`
+    const merchantLock = (id: string) => sql`select id from public.payment_merchant_accounts
+      where id = ${id} for update`
+    const policyLock = await holdFixtureLock(sql`select pg_advisory_xact_lock(
+      hashtextextended('resume-studio:policy:' || ${buyer.account.id}::text, 0))`)
+    const lowerQual = await holdFixtureLock(qual(route2.qualification))
+    const lowerMerchant = await holdFixtureLock(merchantLock(merchant2.id))
+    const admission = admitCheckout(buyer, price)
+    try {
+      await waitOnFixturePid(policyLock.pid, 'admit_checkout')
+      await admin.db.execute(sql`${qual(route.qualification)} nowait`)
+      policyLock.release()
+      await policyLock.done
+      await waitOnFixturePid(lowerQual.pid, 'admit_checkout')
+      await admin.db.execute(sql`${qual(route.qualification)} nowait`)
+      // 0009 would already hold the identity qualification if Gate 1 had run first.
+      await admin.db.execute(sql`${qual(runtimeContext.qualifications![0].id)} nowait`)
+      await admin.db.execute(sql`${merchantLock(merchant.id)} nowait`)
+      lowerQual.release()
+      await lowerQual.done
+      await waitOnFixturePid(lowerMerchant.pid, 'admit_checkout')
+      await admin.db.execute(sql`${merchantLock(merchant.id)} nowait`)
+    } finally {
+      policyLock.release()
+      lowerQual.release()
+      lowerMerchant.release()
+      await Promise.all([policyLock.done, lowerQual.done, lowerMerchant.done])
+      await admission.catch(() => {})
+    }
     const admitted = await admission
     assert.equal(admitted.outcome, 'admitted')
-    // The committed admission carries the quoted merchant and route pins.
-    const { rows: checkoutRows } = await admin.db.execute<{ merchant_account_id: string; route_version_id: string }>(sql`
-      select merchant_account_id::text as merchant_account_id, route_version_id::text as route_version_id
-      from public.checkouts where id = ${admitted.checkout_id}
-    `)
-    assert.equal(checkoutRows[0].merchant_account_id, merchant.id)
-    assert.equal(checkoutRows[0].route_version_id, routeVersionId)
+    assert.equal(admitted.merchant_account_id, merchant.id)
+    await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${admitted.checkout_id}`)
   })
 
   await t.test('pass duration is exactly 720 elapsed hours across both DST transitions and finite', async () => {
@@ -2530,12 +2608,14 @@ test('checkout admission, activation, restoration and revocation run through the
         values (${springGrant}, ${buyer.account.id}, ${payments[0]},
           '2026-03-08 01:30:00-05'::timestamptz, '2026-03-08 01:30:00-05'::timestamptz + interval '720 hours', 'granted')
       `)
+      await justGrantedFixtureEvent(tx, springGrant, buyer.account.id, payments[0])
       await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'insert:' + fallGrant}, true)`)
       await tx.execute(sql`
         insert into public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
         values (${fallGrant}, ${buyer.account.id}, ${payments[1]},
           '2026-11-01 01:30:00-04'::timestamptz, '2026-11-01 01:30:00-04'::timestamptz + interval '720 hours', 'granted')
       `)
+      await justGrantedFixtureEvent(tx, fallGrant, buyer.account.id, payments[1])
     })
     const { rows: elapsedRows } = await admin.db.execute<{ grant_id: string; seconds: string }>(sql`
       select id::text as grant_id, extract(epoch from (ends_at - starts_at))::text as seconds
@@ -2545,6 +2625,26 @@ test('checkout admission, activation, restoration and revocation run through the
     for (const { seconds } of elapsedRows) {
       assert.equal(Number(seconds), 2_592_000)
     }
+
+    const orphan = randomUUID()
+    await assert.rejects(admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'insert:' + orphan}, true)`)
+      await tx.execute(sql`
+        insert into public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
+        values (${orphan}, ${buyer.account.id}, ${payments[2]}, statement_timestamp() + interval '72 hours',
+          statement_timestamp() + interval '792 hours', 'granted')
+      `)
+    }), (error) => pgCode(error) === '23514' && /same transaction/.test(pgMessage(error)))
+    await assert.rejects(admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'update:' + springGrant}, true)`)
+      await tx.execute(sql`
+        update public.access_grants set state = 'revoked', revoked_at = clock_timestamp(), revoke_reason = 'Fixture only'
+        where id = ${springGrant}
+      `)
+    }), (error) => pgCode(error) === '23514' && /same transaction/.test(pgMessage(error)))
+    await assert.rejects(admin.db.transaction(async (tx) => {
+      await justGrantedFixtureEvent(tx, springGrant, buyer.account.id, payments[0])
+    }), (error) => pgCode(error) === '23514' && /matching pass transition/.test(pgMessage(error)))
 
     // A 30-day interval is NOT 720 elapsed hours across either transition and is rejected.
     const springProbe = randomUUID()
@@ -2581,68 +2681,48 @@ test('checkout admission, activation, restoration and revocation run through the
   })
 
   await t.test('pause and expiry after a lock wait and the forced final denial commit nothing', async () => {
-    const buyer = buyers[10]
+    const buyer = buyers[14]
+    await reAccept(buyer, 'pass.synthetic')
     const priceRows = await frozenPrices()
     const price = priceRows.find(({ sku }) => sku === 'pass.synthetic')!
     const { rows: grantsAtStart } = await admin.db.execute<{ count: number }>(sql`
       select count(*)::int as count from public.access_grants where account_id = ${buyer.account.id}
     `)
 
-    // Case 1 - pause after a lock wait: the operational controls pause while the activation
-    // waits on the held exclusive #2 account lock, so the first authority read denies with
-    // the typed authority_unavailable outcome and zero committed grant or ledger rows.
-    const pausedCheckout = await admitCheckout(buyer, price)
-    assert.equal(pausedCheckout.outcome, 'admitted')
-    const pausedPayment = await commitWitnessPayment(pausedCheckout.checkout_id!, buyer.account, 1000, 'txn-pause-wait')
-    await admin.db.execute(sql`
-      update commerce_fixture.activation_controls set state = 'paused'
-      where environment = 'test' and account_id = ${buyer.account.id} and key = 'pass_activation'
+    // A single uncommitted pause writer blocks activation for two different accounts.
+    const anotherBuyer = buyers[15]
+    await reAccept(anotherBuyer, 'pass.synthetic')
+    const subjects = [buyer, anotherBuyer]
+    const checkouts = await Promise.all(subjects.map((candidate) => admitCheckout(candidate, price)))
+    for (const checkout of checkouts) assert.equal(checkout.outcome, 'admitted')
+    const payments = await Promise.all(checkouts.map((checkout, index) =>
+      commitWitnessPayment(checkout.checkout_id!, subjects[index].account, 1000, `txn-env-pause-${index}`)))
+    const pause = await holdFixtureLock(sql`update commerce_fixture.environment_controls set state = 'paused'
+      where environment = 'test' and key = 'pass_activation'`)
+    const attempts = payments.map((payment) => commerceDb.execute<{ outcome: string }>(sql`
+      select outcome from commerce_access.activate_pass('test', ${payment}::uuid)
+    `).then((result) => result))
+    try {
+      await waitOnFixturePid(pause.pid, 'activate_pass', 2)
+    } finally {
+      pause.release()
+      await pause.done
+    }
+    for (const result of await Promise.all(attempts)) assert.equal(result.rows[0].outcome, 'authority_unavailable')
+    const { rows: pausedWrites } = await admin.db.execute<{ grants: number; ledger: number }>(sql`
+      select (select count(*)::int from public.access_grants where payment_id in (${sql.join(payments, sql`, `)})) as grants,
+        (select count(*)::int from public.access_grant_events where payment_id in (${sql.join(payments, sql`, `)})) as ledger
     `)
-    const pauseReady = latch<void>()
-    const releasePause = latch<void>()
-    const pauseHolder = admin.db.transaction(async (tx) => {
-      await tx.execute(sql`select id from public.accounts where id = ${buyer.account.id} for update`)
-      pauseReady.resolve()
-      await releasePause.promise
-    })
-    await pauseReady.promise
-    const pauseClient = await connectCommerceClient()
-    const pausedActivation = pauseClient.query<{ outcome: string }>(
-      'select outcome from commerce_access.activate_pass($1::public.governance_environment, $2::uuid)',
-      ['test', pausedPayment],
-    )
-    let pauseBlocked = false
-    let pauseDeadline = Date.now() + 4_000
-    do {
-      const { rows } = await admin.db.execute<{ blocked: boolean }>(sql`
-        select exists (
-          select from pg_stat_activity where usename = ${logins.commerce} and wait_event_type = 'Lock'
-            and query ilike '%activate_pass%'
-        ) as blocked
-      `)
-      pauseBlocked = rows[0].blocked
-      if (pauseBlocked) break
-      await delay(10)
-    } while (Date.now() < pauseDeadline)
-    assert.ok(pauseBlocked, 'the paused-case activation must wait on the held #2 account row lock')
-    releasePause.resolve()
-    await pauseHolder
-    const pausedResult = await pausedActivation
-    await pauseClient.end()
-    assert.equal(pausedResult.rows[0].outcome, 'authority_unavailable')
-    const { rows: pausedGrants } = await admin.db.execute<{ count: number }>(sql`
-      select count(*)::int as count from public.access_grants where account_id = ${buyer.account.id}
-    `)
-    assert.equal(pausedGrants[0].count, grantsAtStart[0].count)
-    await admin.db.execute(sql`
-      update commerce_fixture.activation_controls set state = 'running'
-      where environment = 'test' and account_id = ${buyer.account.id} and key = 'pass_activation'
-    `)
+    assert.deepEqual(pausedWrites[0], { grants: 0, ledger: 0 })
+    await admin.db.execute(sql`update commerce_fixture.environment_controls set state = 'running'
+      where environment = 'test' and key = 'pass_activation'`)
+    for (const checkout of checkouts) {
+      await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${checkout.checkout_id}`)
+    }
 
     // Case 2 - witness expiry after a lock wait: the verified settlement witness expires
     // while the activation waits on the held #2 account lock, so the settlement authority
     // read returns nothing and the typed denial commits zero rows.
-    await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${pausedCheckout.checkout_id}`)
     const expiryCheckout = await admitCheckout(buyer, price)
     assert.equal(expiryCheckout.outcome, 'admitted')
     const expiryPayment = await commitWitnessPayment(expiryCheckout.checkout_id!, buyer.account, 1000, 'txn-expiry-wait', 400)
@@ -2762,6 +2842,39 @@ test('checkout admission, activation, restoration and revocation run through the
     await admin.db.execute(sql`drop function commerce_fixture.trace_grant_insert()`)
   })
 
+  await t.test('a replay waiting on payment cannot use expired live controls', async () => {
+    const payment = state.witnessPayment!
+    const { rows: counts } = await admin.db.execute<{ ledger: number }>(sql`
+      select count(*)::int as ledger from public.access_grant_events where payment_id = ${payment}
+    `)
+    const { rows: expiry } = await admin.db.execute<{ at: Date }>(sql`
+      update commerce_fixture.activation_controls set valid_until = clock_timestamp() + interval '1100 milliseconds'
+      where environment = 'test' and account_id = ${buyers[0].account.id} and key = 'account_security'
+      returning valid_until as at
+    `)
+    const lock = await holdFixtureLock(sql`select id from public.payments where id = ${payment} for update`)
+    const replay = commerceDb.execute<{ outcome: string; grant_id: string | null }>(sql`
+      select outcome, grant_id from commerce_access.activate_pass('test', ${payment}::uuid)
+    `).then((result) => result)
+    try {
+      await waitOnFixturePid(lock.pid, 'activate_pass')
+      await admin.db.execute(sql`select pg_sleep(greatest(0, extract(epoch from
+        (${expiry[0].at}::timestamptz - clock_timestamp()))) + 0.02)`)
+    } finally {
+      lock.release()
+      await lock.done
+    }
+    assert.deepEqual((await replay).rows[0], { outcome: 'authority_unavailable', grant_id: null })
+    await admin.db.execute(sql`
+      update commerce_fixture.activation_controls set valid_until = clock_timestamp() + interval '1 hour'
+      where environment = 'test' and account_id = ${buyers[0].account.id} and key = 'account_security'
+    `)
+    const { rows: after } = await admin.db.execute<{ ledger: number }>(sql`
+      select count(*)::int as ledger from public.access_grant_events where payment_id = ${payment}
+    `)
+    assert.deepEqual(after, counts)
+  })
+
   await t.test('market mismatch and qualification expiry during a lock wait deny with zero inserts', async () => {
     // Both cases quote the second route's USD offer, whose buyers carry the usd acceptance
     // as their latest Gate 1 evidence (buyers seven and eight from the two-route race).
@@ -2769,9 +2882,19 @@ test('checkout admission, activation, restoration and revocation run through the
     const priceRows = await frozenPrices()
     const price = priceRows.find(({ sku }) => sku === 'pass.synthetic')!
     const usdPrice = priceRows.find(({ sku }) => sku === 'pass.usd')!
-    // A route/currency mismatch discovered after the account lock wait: the quoted price
-    // row belongs to the USD route while the requested quote binds the CAD route, so the
-    // locked quote re-resolution finds no matching active route.
+    // Both markets are qualified on the same USD route. Only the requested market
+    // differs from the frozen price row, after successful Gate 1 for market B.
+    const eligibilityDigest = createHash('sha256').update(JSON.stringify({
+      expectedMarketPolicyVersion: 'elig-mkt-beta.1', expectedStatementVersion: 'synthetic-stmt-b.1', market: syntheticMarketB,
+    })).digest('hex')
+    const { rows: eligible } = await eligibilityDb.execute<{ status: string }>(sql`
+      select status from eligibility_access.append_eligibility('test', ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${buyer.identity.subject}, 'attested',
+        ${syntheticMarketB}, 'elig-mkt-beta.1', 'synthetic-stmt-b.1', ${randomUUID()}::uuid, ${eligibilityDigest})
+    `)
+    assert.equal(eligible[0].status, 'recorded')
+    await reAccept(buyer, 'pass.usd', syntheticMarketB)
     const holderReady = latch<void>()
     const releaseHolder = latch<void>()
     const holder = admin.db.transaction(async (tx) => {
@@ -2780,7 +2903,7 @@ test('checkout admission, activation, restoration and revocation run through the
       await releaseHolder.promise
     })
     await holderReady.promise
-    const admission = admitCheckout(buyer, usdPrice, { currency: 'CAD' })
+    const admission = admitCheckout(buyer, usdPrice, { market: syntheticMarketB, currency: 'USD', merchantAccount: merchant2.id })
     let blocked = false
     const deadline = Date.now() + 4_000
     do {
@@ -2822,6 +2945,7 @@ test('checkout admission, activation, restoration and revocation run through the
     await holder2Ready.promise
     const admission2 = admitCheckout(buyer2, usdPrice, { merchantAccount: merchant2.id, currency: 'USD' })
     let blocked2 = false
+    const expiryDeadline = Date.now() + 4_000
     do {
       const { rows } = await admin.db.execute<{ blocked: boolean }>(sql`
         select exists (
@@ -2832,7 +2956,7 @@ test('checkout admission, activation, restoration and revocation run through the
       blocked2 = rows[0].blocked
       if (blocked2) break
       await delay(10)
-    } while (Date.now() < deadline)
+    } while (Date.now() < expiryDeadline)
     assert.ok(blocked2, 'the second admission must wait on the held account row lock')
     await admin.db.execute(sql`
       update public.identity_qualifications set evidence = jsonb_set(evidence, '{expiresAtMs}',
@@ -2854,7 +2978,6 @@ test('checkout admission, activation, restoration and revocation run through the
       select count(*)::int as count from public.checkouts where account_id = ${buyer2.account.id}
     `)
     assert.equal(stillZero[0].count, expiryBefore[0].count)
-    void price
   })
 
   await t.test('a second independently authorized environment denies cross-environment pass reads and revocation targets', async () => {

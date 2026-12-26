@@ -1377,6 +1377,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "commerce_approval_id": {
+          "name": "commerce_approval_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -1432,6 +1438,21 @@
           "onDelete": "no action",
           "onUpdate": "no action"
         },
+        "publication_commerce_approval": {
+          "name": "publication_commerce_approval",
+          "tableFrom": "config_publications",
+          "tableTo": "release_approvals",
+          "columnsFrom": [
+            "environment",
+            "commerce_approval_id"
+          ],
+          "columnsTo": [
+            "environment",
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
         "publication_audit": {
           "name": "publication_audit",
           "tableFrom": "config_publications",
@@ -1455,6 +1476,13 @@
           "nullsNotDistinct": false,
           "columns": [
             "audit_id"
+          ]
+        },
+        "config_publications_commerce_approval_id_unique": {
+          "name": "config_publications_commerce_approval_id_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "commerce_approval_id"
           ]
         },
         "publication_version_per_environment": {
