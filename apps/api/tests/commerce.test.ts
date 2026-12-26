@@ -6,6 +6,7 @@ import { publicOffersView } from '@resume-studio/api-contract/commerce'
 import { createClerkVerifier } from '@resume-studio/auth'
 import { AuthRateLimited } from '@resume-studio/rate-limit'
 import { routes } from '@resume-studio/config/routes'
+import type { PublicOffersProjection } from '@resume-studio/config/commerce-offers'
 import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { CommerceError } from '@resume-studio/db/commerce'
 import { ProtectedDomainError } from '@resume-studio/db/identity'
@@ -40,7 +41,7 @@ const purchasedTerms = {
 }
 
 test('public offers endpoint projects the allowlisted publication or nothing, with no caller input', async (t) => {
-  let projected: { version: string, offers: unknown[] } | undefined
+  let projected: PublicOffersProjection | undefined
   let fail = false
   const { app } = createApi(
     fixtureBindings,
@@ -160,7 +161,7 @@ test('account pass-status read serves the approved shape with typed denials and 
   t.after(() => app.close())
   assert.equal(readinessChecks, 1)
 
-  const read = (token = tokenA, url = routes.apiPassStatus) =>
+  const read = (token = tokenA, url: string = routes.apiPassStatus) =>
     app.inject({ method: 'GET', url, headers: { ...headers, cookie: `__session=${token}` } })
 
   // No effective pass yet: exactly the approved coverage state.
@@ -246,7 +247,10 @@ test('commerce HTTP composition fails closed on deployment mismatch and missing 
   const authDeps = {
     deployment,
     clerk,
-    store: { resolve: async () => ({ status: 'verified' as const, accountId }) },
+    store: {
+      resolve: async () => ({ status: 'verified' as const, accountId }),
+      provision: async () => { assert.fail('commerce routes must not provision') },
+    },
     limiter: { reserve: async () => () => undefined },
     runtimeContext,
     currentRuntime: () => verificationRuntimeFixture('test'),
