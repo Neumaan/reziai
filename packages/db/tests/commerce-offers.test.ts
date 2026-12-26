@@ -12,7 +12,8 @@ import { eligibilityPolicyFixture, eligibilityQualificationsFixture, syntheticMa
 import { legalPolicyFixture, legalQualificationFixture } from '../../config/tests/legal-fixture.ts'
 import { privacyPolicyFixture, privacyQualificationFixture } from '../../config/tests/privacy-fixture.ts'
 import { connectDatabase } from '../src/client.ts'
-import { createPublicationGovernance, GovernanceError } from '../src/governance.ts'
+import { createGovernanceAuthorityConnection, createPublicationGovernance, GovernanceError } from '../src/governance.ts'
+import { bindGovernanceLogins } from './governance-command-fixture.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import { createPrivacyStore } from '../src/privacy.ts'
 import { createPublicationPresentationRefresh } from '../src/refresh.ts'
@@ -41,7 +42,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
   const fixtureUrl = new URL(settings.connectionUrl)
   fixtureUrl.pathname = `/${database}`
   const fixtureSettings = { ...settings, connectionUrl: fixtureUrl.href }
-  const groups = ['bootstrap', 'governance', 'identity', 'privacy', 'commerce'] as const
+  const groups = ['bootstrap', 'governance', 'authority', 'identity', 'privacy', 'commerce'] as const
   const logins = Object.fromEntries(groups.map((group) => [group, `o_${group}_${suffix}`])) as Record<typeof groups[number], string>
   const closers: (() => Promise<unknown>)[] = []
   t.after(async () => {
@@ -59,8 +60,12 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
   const admin = connectDatabase(fixtureSettings)
   closers.push(admin.close)
   for (const group of groups) {
-    const role = group === 'bootstrap' ? 'resume_governance_bootstrap' : `resume_${group}_runtime`
+    const role = group === 'bootstrap' ? 'resume_governance_bootstrap'
+      : group === 'authority' ? 'resume_governance_authority' : `resume_${group}_runtime`
     await admin.db.execute(sql`create role ${sql.identifier(logins[group])} login password 'fixture-runtime' in role ${sql.identifier(role)}`)
+    if (group === 'governance') {
+      await admin.db.execute(sql`grant resume_governance_publish to ${sql.identifier(logins[group])}`)
+    }
   }
   function connect(group: typeof groups[number]) {
     const url = new URL(fixtureUrl)
@@ -86,14 +91,21 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
       'commerce.seller-routes' as const, 'commerce.offers' as const] },
   }
   const bootstrap = createPublicationGovernance(bootstrapDb, binding)
-  const governance = createPublicationGovernance(governanceDb, binding)
+  await bindGovernanceLogins(admin.db, logins, binding)
+  const authorityUrl = new URL(fixtureUrl)
+  authorityUrl.username = logins.authority
+  authorityUrl.password = 'fixture-runtime'
+  const authority = createGovernanceAuthorityConnection({ ...settings, connectionUrl: authorityUrl.href })
+  closers.push(authority.close)
+  const governance = createPublicationGovernance(governanceDb, binding, authority)
   const [owner, candidate] = await admin.db.insert(accounts).values([{}, {}]).returning()
   const identity = { provider: 'clerk' as const, issuer: deployment.issuer, subject: `user_founder${suffix}` }
   const candidateIdentity = { ...identity, subject: `user_candidate${suffix}` }
   await admin.db.insert(authIdentities).values([
     { ...identity, accountId: owner.id }, { ...candidateIdentity, accountId: candidate.id },
   ])
-  const actor = () => ({ ...context(), identity, accountId: owner.id })
+  const actor = () => ({ ...context(), identity, accountId: owner.id,
+    identityPolicyVersion: verificationRuntimeFixture('test').policies.identity!.policy.version, sessionExpiresAt: Date.now() + 5000 })
   const legal = legalPolicyFixture('test')
   const eligibility = eligibilityPolicyFixture('test')
   const privacy = privacyPolicyFixture('test')
@@ -102,6 +114,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     schemaVersion: 1, environment: 'test', version: 'governance.1', ownerRoles: ['founder'],
     roles: [{ id: 'founder', kind: 'founder', permissions: [
       { action: 'governance.policy.change' }, { action: 'governance.history.read' },
+      { action: 'commerce.seller.transition', section: 'commerce' },
       ...['commerce', 'presentation'].flatMap((section) => ['settings.validate', 'settings.publish', 'settings.rollback',
         'settings.history.read'].map((action) => ({ action, section }))),
     ] }],
@@ -205,6 +218,9 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
       routes: [routeOf], ...(offers ? { offers: { ...offers, version: 'offers.fixture' } } : {}),
     })
 
+  let replayRoutePublish: (() => ReturnType<typeof governance.publishSettings>) | undefined
+  let replayRouteRollback: (() => ReturnType<typeof governance.rollbackSettings>) | undefined
+
   async function publishCommerce(values: { activeSellerProfileId: string; routes: CommerceRoute[]; offers?: { schemaVersion: 1; offers: unknown[] } },
     previous?: CommercePolicy) {
     const active = await activeReference()
@@ -214,14 +230,16 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
         commercePolicyFor(values.offers, values.routes[0]), {}),
       reason: 'Approve synthetic commerce publication',
     })
-    return governance.publishSettings(actor(), {
+    const request = {
       requestId: randomUUID(),
       proposal: {
         schemaVersion: 1, reason: 'Publish synthetic commerce policy', expectedActivePublication: active,
         changes: [{ section: 'commerce', values }],
       },
       commerceTransition: { approvalId: release.targetId, reconciliations: {} },
-    })
+    }
+    replayRoutePublish ??= () => governance.publishSettings(actor(), request)
+    return governance.publishSettings(actor(), request)
   }
   const publishOffers = (offers: { schemaVersion: 1; offers: unknown[] }, previous?: CommercePolicy) =>
     publishCommerce({ activeSellerProfileId: route.sellerProfileId, routes: [route], offers }, previous)
@@ -301,7 +319,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
 
   await publishRoutesOnly()
   const [reconciliation] = await admin.db.insert(settlementReconciliations).values({
-    environment: 'test', merchantAccountId: merchant.id, routeVersionId: route.routeVersionId,
+    id: 'a589c335-0dad-42f2-8ab3-296d3f69c411', environment: 'test', merchantAccountId: merchant.id, routeVersionId: route.routeVersionId,
     coverageRef: 'fixture-coverage.1', balances: [], openObligationsDisposition: 'originating-merchant',
     state: 'verified', verifierAccountId: owner.id, evidenceRef: 'fixture-reconciliation.1',
   }).returning()
@@ -314,11 +332,17 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
         { [route.routeVersionId]: reconciliation.id }),
       reason: 'Approve synthetic route retirement',
     })
-    const rollback = await governance.rollbackSettings(actor(), {
+    const request = {
       requestId: randomUUID(), reason: 'Retire the seller route before offers were configured',
       expectedActivePublication: active, target: await publicationBy(1),
       commerceTransition: { approvalId: retirement.targetId, reconciliations: { [route.routeVersionId]: reconciliation.id } },
-    })
+    }
+    await assertGovernance(governance.rollbackSettings(actor(), { ...request, commerceTransition: undefined }), 'access_denied')
+    await assertGovernance(governance.rollbackSettings(actor(), {
+      ...request, commerceTransition: { approvalId: retirement.targetId, reconciliations: {} },
+    }), 'access_denied')
+    const rollback = await governance.rollbackSettings(actor(), request)
+    replayRouteRollback = () => governance.rollbackSettings(actor(), request)
     assert.ok(rollback)
     assert.equal((await store.current(governanceDb, true)).policies.commerce, undefined)
     // The route retirement is recorded in redacted settings history (commerce version pair, no offer content).
@@ -562,7 +586,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     const offersA = { schemaVersion: 1 as const, offers: [offerFor(1250)] }
     const offersB = { schemaVersion: 1 as const, offers: [offerFor(1500, second.route.routeVersionId)] }
     await (await cutover(second.route, offersB, commercePolicyFor(offersA),
-      { [route.routeVersionId]: reconciliation.id }))()
+      { [route.routeVersionId.toUpperCase()]: reconciliation.id.toUpperCase() }))()
     const versionA = await activeOffersVersion()
     assert.deepEqual(await publicOffersProjection(), expectedProjection(1500, second.route.sellerOfRecord.label, versionA!))
     // Eligible B: the third route, with distinct price, disclosure and offer version.
@@ -578,7 +602,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
       const projector = await sessionBlockedBy(merchantPid, /assert_registry_route/)
       // The approved writer queues behind the projector's shared advisory lock.
       const writer = publish()
-      const queued = await sessionBlockedBy(projector.pid, /pg_advisory_xact_lock/)
+      const queued = await sessionBlockedBy(projector.pid, /write_settings_publication/)
       assert.ok(queued.blockers.includes(projector.pid))
       // The shared authentication read is isolated from the qualification contention.
       const shared = await boundedSharedRead()
@@ -615,7 +639,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     const evidencePid = await hold.locked.promise
     try {
       const writer = publish()
-      const pausedWriter = await sessionBlockedBy(evidencePid, /lock_identity_qualification/)
+      const pausedWriter = await sessionBlockedBy(evidencePid, /write_settings_publication/)
       // The projector queues on the writer's exclusive advisory lock.
       const projection = publicOffersProjection()
       const queued = await sessionBlockedBy(pausedWriter.pid, /pg_advisory_xact_lock_shared/)
@@ -701,4 +725,21 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     assert.ok(finalShared.identity)
     assert.equal(finalShared.commerce, undefined)
   })
+  await t.test('route-only publish and rollback replays retain their original seller-transition scope', async () => {
+    assert.ok(replayRoutePublish && replayRouteRollback)
+    assert.ok(await replayRoutePublish())
+    assert.ok(await replayRouteRollback())
+    const { version: _version, environment: _environment, ...policy } = governancePolicy
+    await governance.publishGovernance(actor(), {
+      requestId: randomUUID(), reason: 'Withdraw only seller-transition authority', expectedActivePublication: await activeReference(),
+      policy: { ...policy, roles: policy.roles.map((role) => ({
+        ...role, permissions: role.permissions.filter(({ action }) => action !== 'commerce.seller.transition'),
+      })) },
+    })
+    const before = await activeReference()
+    await assertGovernance(replayRoutePublish(), 'access_denied')
+    await assertGovernance(replayRouteRollback(), 'access_denied')
+    assert.deepEqual(await activeReference(), before)
+  })
+
 })

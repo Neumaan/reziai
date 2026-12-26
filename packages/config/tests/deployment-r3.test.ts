@@ -26,6 +26,8 @@ test('R-3 readServerDatabaseDeployments validates per-role pools, distinct login
     APP_ENVIRONMENT: 'test',
     DATABASE_URL: identityUrl,
     GOVERNANCE_DATABASE_URL: governanceUrl,
+    GOVERNANCE_AUTHORITY_DATABASE_URL: 'postgresql://authority_role:pw@localhost:5432/resume_test',
+    GOVERNANCE_AUTHORITY_CONNECTION_BUDGET: JSON.stringify({ peakProcesses: 1, otherConnections: 4, reservedConnections: 3, connectionLimit: 100 }),
     PRIVACY_DATABASE_URL: privacyUrl,
     ELIGIBILITY_DATABASE_URL: eligibilityUrl,
     POLICY_DATABASE_URL: policyUrl,

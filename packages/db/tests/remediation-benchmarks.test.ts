@@ -17,6 +17,7 @@ import { deployment, fixtureBindings, providerSession, sessionToken } from '../.
 import { createConfiguredApiServer } from '../../../apps/api/src/runtime-server.ts'
 import { connectDatabase } from '../src/client.ts'
 import { createPublicationGovernance } from '../src/governance.ts'
+import { provisionGovernanceCommands } from './governance-command-fixture.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import { accounts, authIdentities } from '../src/schema.ts'
 import { settings } from './settings.ts'
@@ -49,6 +50,9 @@ test('R-1..R-4 local pool, hydration, outbox and protected-request benchmarks', 
   await setup.db.execute(sql`create role ${sql.identifier(identityRole)} login password 'fixture-runtime' in role resume_identity_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(governanceRole)} login password 'fixture-runtime' in role resume_governance_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
+  const commands = await provisionGovernanceCommands(t, setup.db, settings.connectionUrl, bootstrapRole, {
+    environment: 'test', deploymentId, issuer: deployment.issuer,
+  }, governanceRole)
   await setup.db.execute(sql`create role ${sql.identifier(privacyRole)} login password 'fixture-runtime' in role resume_privacy_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(eligibilityRole)} login password 'fixture-runtime' in role resume_eligibility_runtime`)
 
@@ -117,6 +121,7 @@ test('R-1..R-4 local pool, hydration, outbox and protected-request benchmarks', 
     ...fixtureBindings,
     DATABASE_URL: roleUrl(identityRole),
     GOVERNANCE_DATABASE_URL: roleUrl(governanceRole),
+    ...commands.bindings,
     PRIVACY_DATABASE_URL: roleUrl(privacyRole),
     ELIGIBILITY_DATABASE_URL: roleUrl(eligibilityRole),
     DEPLOYMENT_ID: deploymentId,

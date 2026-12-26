@@ -10,7 +10,7 @@ import { readRuntime, verificationRuntimeContext, verificationRuntimeFixture } f
 import { connectDatabase } from '@resume-studio/db'
 import { createCommerceStore } from '@resume-studio/db/commerce'
 import { createEligibilityStore } from '@resume-studio/db/eligibility'
-import { createPublicationGovernance } from '@resume-studio/db/governance'
+import { createGovernanceAuthorityConnection, createPublicationGovernance } from '@resume-studio/db/governance'
 import { createIdentityStore } from '@resume-studio/db/identity'
 import { createOutboxDelivery } from '@resume-studio/db/outbox'
 import { createPolicyStore } from '@resume-studio/db/policy'
@@ -45,6 +45,9 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
   const identityPool = connectDatabase(databases.identity)
   pools.push(identityPool)
   const governancePool = databases.governance ? connectDatabase(databases.governance) : undefined
+  const governanceAuthority = databases.authority
+    ? createGovernanceAuthorityConnection(databases.authority, databases.authorityBudget)
+    : undefined
   if (governancePool) pools.push(governancePool)
   const privacyPool = databases.privacy ? connectDatabase(databases.privacy) : undefined
   if (privacyPool) pools.push(privacyPool)
@@ -66,7 +69,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
     if (inFlightDrain) {
       await inFlightDrain.catch(() => undefined)
     }
-    await Promise.allSettled(pools.map((pool) => pool.close()))
+    await Promise.allSettled([...pools.map((pool) => pool.close()), governanceAuthority?.close()])
   }
 
   try {
@@ -102,7 +105,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
           } : runtimeContext,
           commerceCredentials,
         }
-        const governanceStore = createPublicationGovernance(governancePool.db, publicationConfig)
+        const governanceStore = createPublicationGovernance(governancePool.db, publicationConfig, governanceAuthority)
         readinessChecks.push(governanceStore.checkReadiness)
         if (env === 'test') {
           governance = governanceStore

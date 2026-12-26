@@ -16,7 +16,8 @@ import { legalPolicyFixture, legalQualificationFixture } from '../../config/test
 import { createConfiguredApiServer } from '../../../apps/api/src/runtime-server.ts'
 import { connectDatabase } from '../src/client.ts'
 import { createCommerceStore } from '../src/commerce.ts'
-import { createPublicationGovernance, GovernanceError } from '../src/governance.ts'
+import { createGovernanceAuthorityConnection, createPublicationGovernance, GovernanceError } from '../src/governance.ts'
+import { bindGovernanceLogins } from './governance-command-fixture.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import {
   accounts, authIdentities, activeConfigPublications, paymentMerchantAccounts, sellerProfiles,
@@ -41,7 +42,7 @@ test('publishes and replaces a qualified Merchant of Record route through restri
   const fixtureUrl = new URL(settings.connectionUrl)
   fixtureUrl.pathname = `/${database}`
   const fixtureSettings = { ...settings, connectionUrl: fixtureUrl.href }
-  const groups = ['bootstrap', 'governance', 'identity', 'privacy', 'eligibility', 'policy', 'commerce'] as const
+  const groups = ['bootstrap', 'governance', 'authority', 'identity', 'privacy', 'eligibility', 'policy', 'commerce'] as const
   const logins = Object.fromEntries(groups.map((group) => [group, `c_${group}_${suffix}`])) as Record<typeof groups[number], string>
   const closers: (() => Promise<unknown>)[] = []
   t.after(async () => {
@@ -59,8 +60,12 @@ test('publishes and replaces a qualified Merchant of Record route through restri
   const admin = connectDatabase(fixtureSettings)
   closers.push(admin.close)
   for (const group of groups) {
-    const role = group === 'bootstrap' ? 'resume_governance_bootstrap' : `resume_${group}_runtime`
+    const role = group === 'bootstrap' ? 'resume_governance_bootstrap'
+      : group === 'authority' ? 'resume_governance_authority' : `resume_${group}_runtime`
     await admin.db.execute(sql`create role ${sql.identifier(logins[group])} login password 'fixture-runtime' in role ${sql.identifier(role)}`)
+    if (group === 'governance') {
+      await admin.db.execute(sql`grant resume_governance_publish to ${sql.identifier(logins[group])}`)
+    }
   }
   function connectionUrl(group: typeof groups[number]) {
     const url = new URL(fixtureUrl)
@@ -89,7 +94,13 @@ test('publishes and replaces a qualified Merchant of Record route through restri
     runtimeContext: { ...runtime, supportedCapabilities: [...runtime.supportedCapabilities, 'commerce.seller-routes' as const] },
   }
   const bootstrap = createPublicationGovernance(bootstrapDb, binding)
-  const governance = createPublicationGovernance(governanceDb, binding)
+  await bindGovernanceLogins(admin.db, logins, binding)
+  const authorityUrl = new URL(fixtureUrl)
+  authorityUrl.username = logins.authority
+  authorityUrl.password = 'fixture-runtime'
+  const authority = createGovernanceAuthorityConnection({ ...settings, connectionUrl: authorityUrl.href })
+  closers.push(authority.close)
+  const governance = createPublicationGovernance(governanceDb, binding, authority)
   const commerce = createCommerceStore(commerceDb, binding, credentials)
   const [owner, successor] = await admin.db.insert(accounts).values([{}, {}]).returning()
   const identity = { provider: 'clerk' as const, issuer: deployment.issuer, subject: `user_founder${suffix}` }
@@ -97,7 +108,8 @@ test('publishes and replaces a qualified Merchant of Record route through restri
   await admin.db.insert(authIdentities).values([
     { ...identity, accountId: owner.id }, { ...successorIdentity, accountId: successor.id },
   ])
-  const actor = () => ({ ...context(), identity, accountId: owner.id })
+  const actor = () => ({ ...context(), identity, accountId: owner.id,
+    identityPolicyVersion: verificationRuntimeFixture('test').policies.identity!.policy.version, sessionExpiresAt: Date.now() + 5000 })
   const baseRuntime = verificationRuntimeFixture('test')
   const legal = legalPolicyFixture('test')
   const eligibility = eligibilityPolicyFixture('test')
@@ -120,7 +132,7 @@ test('publishes and replaces a qualified Merchant of Record route through restri
     runtime: { ...baseRuntime, policies: { ...baseRuntime.policies, legal, eligibility, governance: {
       schemaVersion: 1, environment: 'test', version: 'governance.1', ownerRoles: ['founder'],
       roles: [{ id: 'founder', kind: 'founder', permissions: [
-        { action: 'governance.policy.change' },
+        { action: 'governance.policy.change' }, { action: 'commerce.seller.transition', section: 'commerce' },
         ...['settings.publish', 'settings.rollback', 'settings.validate'].map((action) => ({ action, section: 'commerce' })),
       ] }],
     } } },
@@ -137,6 +149,9 @@ test('publishes and replaces a qualified Merchant of Record route through restri
   const serverBindings = {
     ...fixtureBindings, ...credentialBindings,
     DATABASE_URL: connectionUrl('identity'), GOVERNANCE_DATABASE_URL: connectionUrl('governance'),
+    GOVERNANCE_AUTHORITY_DATABASE_URL: connectionUrl('authority'),
+    DATABASE_POOL_MAX: '1',
+    GOVERNANCE_AUTHORITY_CONNECTION_BUDGET: JSON.stringify({ peakProcesses: 1, otherConnections: 5, reservedConnections: 3, connectionLimit: 100 }),
     PRIVACY_DATABASE_URL: connectionUrl('privacy'), ELIGIBILITY_DATABASE_URL: connectionUrl('eligibility'),
     POLICY_DATABASE_URL: connectionUrl('policy'), COMMERCE_DATABASE_URL: connectionUrl('commerce'), DEPLOYMENT_ID: deploymentId,
   }
@@ -193,7 +208,7 @@ test('publishes and replaces a qualified Merchant of Record route through restri
       const endpoint = `${origin}${routes.apiApproveCommerce}`
       const body = JSON.stringify(approval)
       assert.equal((await fetch(endpoint, { method: 'POST', headers, body })).status, 401)
-      await assert.rejects(governance.approveCommerce({ ...context(), identity: successorIdentity, accountId: successor.id }, approval),
+      await assert.rejects(governance.approveCommerce({ ...actor(), identity: successorIdentity, accountId: successor.id }, approval),
         (error) => error instanceof GovernanceError && error.status === 'access_denied')
       const response = await fetch(endpoint, { method: 'POST',
         headers: { ...headers, cookie: `__session=${sessionToken({ sub: identity.subject })}` }, body })
@@ -302,6 +317,24 @@ test('publishes and replaces a qualified Merchant of Record route through restri
     state: 'verified', verifierAccountId: owner.id, evidenceRef: 'fixture-reconciliation.1',
   }).returning()
   const cutover = await requestFor(next, { [first.route.routeVersionId]: reconciliation.id }, current)
+  const blockingSigner = latch<void>()
+  const unblockSigner = latch<void>()
+  const signerChange = admin.db.transaction(async (tx) => {
+    await tx.execute(sql`update public.accounts set state = 'blocked' where id = ${owner.id}`)
+    blockingSigner.resolve()
+    await unblockSigner.promise
+  })
+  await blockingSigner.promise
+  const staleSigner = assert.rejects(governance.publishSettings({
+    ...actor(), identity: successorIdentity, accountId: successor.id,
+  }, cutover), (error) => error instanceof GovernanceError && error.status === 'access_denied')
+  try { await waitForLock({ login: logins.governance }) }
+  finally { unblockSigner.resolve() }
+  await Promise.all([signerChange, staleSigner])
+  assert.equal(await currentPublication(), cutover.proposal.expectedActivePublication.publication.id)
+  assert.equal((await admin.db.select().from(sellerTransitions)).length, 1)
+  await admin.db.execute(sql`update public.accounts set state = 'active' where id = ${owner.id}`)
+
   const publicationRead = latch<void>()
   const readingBeforeCutover = commerceDb.transaction(async (tx) => {
     const store = createCommerceStore(tx, binding, credentials)

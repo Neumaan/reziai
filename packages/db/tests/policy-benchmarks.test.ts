@@ -23,6 +23,7 @@ import { connectDatabase } from '../src/client.ts'
 import { createEligibilityStore } from '../src/eligibility.ts'
 import { createPublicationGovernance } from '../src/governance.ts'
 import { createIdentityStore } from '../src/identity.ts'
+import { provisionGovernanceCommands } from './governance-command-fixture.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import { createPolicyStore } from '../src/policy.ts'
 import { accounts, authIdentities } from '../src/schema.ts'
@@ -57,6 +58,9 @@ test('Topic 3.2 PostgreSQL ledger, atomic purchase admission & Fastify loopback 
   await setup.db.execute(sql`create role ${sql.identifier(identityRole)} login password 'fixture-runtime' in role resume_identity_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(governanceRole)} login password 'fixture-runtime' in role resume_governance_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(bootstrapRole)} login password 'fixture-runtime' in role resume_governance_bootstrap`)
+  const commands = await provisionGovernanceCommands(t, setup.db, settings.connectionUrl, bootstrapRole, {
+    environment: 'test', deploymentId, issuer: deployment.issuer,
+  }, governanceRole)
   await setup.db.execute(sql`create role ${sql.identifier(privacyRole)} login password 'fixture-runtime' in role resume_privacy_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(eligibilityRole)} login password 'fixture-runtime' in role resume_eligibility_runtime`)
   await setup.db.execute(sql`create role ${sql.identifier(policyRole)} login password 'fixture-runtime' in role resume_policy_runtime`)
@@ -251,6 +255,7 @@ test('Topic 3.2 PostgreSQL ledger, atomic purchase admission & Fastify loopback 
     ...fixtureBindings,
     DATABASE_URL: roleUrl(identityRole),
     GOVERNANCE_DATABASE_URL: roleUrl(governanceRole),
+    ...commands.bindings,
     PRIVACY_DATABASE_URL: roleUrl(privacyRole),
     ELIGIBILITY_DATABASE_URL: roleUrl(eligibilityRole),
     POLICY_DATABASE_URL: roleUrl(policyRole),
@@ -360,7 +365,7 @@ test('Topic 3.2 PostgreSQL ledger, atomic purchase admission & Fastify loopback 
 
   const storeCfg = { environment: 'test' as const, issuer: deployment.issuer, deploymentId, runtimeContext }
   const policyStore = createPolicyStore(polPool.db, storeCfg)
-  const govService = createPublicationGovernance(rtPool.db, storeCfg)
+  const govService = createPublicationGovernance(commands.publisher.db, storeCfg, commands.authority)
   const eligStore = createEligibilityStore(eligPool.db, storeCfg)
   const clerk = createClerkVerifier(deployment, transport)
   const authDeps = {

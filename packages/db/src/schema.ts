@@ -1,6 +1,10 @@
 import { deploymentEnvironments } from '@resume-studio/config/deployment'
 import { sql } from 'drizzle-orm'
-import { check, foreignKey, index, integer, jsonb, pgEnum, pgTable, primaryKey, text, timestamp, unique, uniqueIndex, uuid } from 'drizzle-orm/pg-core'
+import {
+  bigint, char, check, customType, foreignKey, index, integer, jsonb, pgEnum, pgSchema, pgTable, primaryKey, text,
+  timestamp, unique, uniqueIndex, uuid,
+} from 'drizzle-orm/pg-core'
+import type { PgTableExtraConfigValue } from 'drizzle-orm/pg-core'
 
 export const accountState = pgEnum('account_state', ['active', 'blocked', 'deletion_pending', 'erased'])
 
@@ -34,6 +38,24 @@ export const authIdentities = pgTable('auth_identities', {
 ])
 
 export const governanceEnvironment = pgEnum('governance_environment', deploymentEnvironments)
+
+const governanceAccess = pgSchema('governance_access')
+const pgName = customType<{ data: string }>({ dataType: () => 'name' })
+
+export const governanceCommandLogins = governanceAccess.table('command_logins', {
+  loginName: pgName('login_name').primaryKey(),
+  environment: governanceEnvironment('environment').notNull(),
+  deploymentId: text('deployment_id').notNull(),
+  commandRole: text('command_role').notNull(),
+  issuer: text('issuer').notNull(),
+}, (table) => [
+  check('command_logins_environment_check', sql`${table.environment} IN ('test', 'development')`),
+  check('command_logins_deployment_id_check', sql`${table.deploymentId} ~ '^[a-z0-9][a-z0-9.-]{1,63}$'`),
+  check('command_logins_command_role_check', sql`${table.commandRole} IN (
+    'resume_governance_publish', 'resume_governance_authority', 'resume_governance_bootstrap'
+  )`),
+  check('command_logins_issuer_check', sql`length(${table.issuer}) > 0`),
+])
 
 export const privilegedRoleAssignments = pgTable('privileged_role_assignments', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -121,8 +143,9 @@ export const configPublications = pgTable('config_publications', {
   catalogId: uuid('catalog_id').notNull(),
   priorId: uuid('prior_id'),
   auditId: uuid('audit_id').notNull().unique(),
+  commerceApprovalId: uuid('commerce_approval_id').unique(),
   createdAt: createdAt(),
-}, (table) => [
+}, (table): PgTableExtraConfigValue[] => [
   unique('publication_version_per_environment').on(table.environment, table.version),
   unique('publication_id_per_environment').on(table.environment, table.id),
   foreignKey({ name: 'publication_settings', columns: [table.environment, table.settingsId],
@@ -132,6 +155,8 @@ export const configPublications = pgTable('config_publications', {
   foreignKey({ name: 'publication_prior', columns: [table.environment, table.priorId], foreignColumns: [table.environment, table.id] }),
   foreignKey({ name: 'publication_audit', columns: [table.environment, table.auditId],
     foreignColumns: [operatorActions.environment, operatorActions.id] }),
+  foreignKey({ name: 'publication_commerce_approval', columns: [table.environment, table.commerceApprovalId],
+    foreignColumns: [releaseApprovals.environment, releaseApprovals.id] }),
   check('publication_prior_required', sql`${table.version} > 0 and (${table.version} = 1) = (${table.priorId} is null)`),
 ])
 
@@ -464,6 +489,7 @@ export const releaseApprovals = pgTable('release_approvals', {
   catalogId: uuid('catalog_id').notNull(),
   purpose: text('purpose').notNull(),
   targetEvidenceDigest: text('target_evidence_digest').notNull(),
+  authorityIssuedAt: timestamp('authority_issued_at', { withTimezone: true }),
   approvedAt: timestamp('approved_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
   unique('release_approvals_environment_id_unique').on(table.environment, table.id),
@@ -615,4 +641,194 @@ export const sellerTransitions = pgTable('seller_transitions', {
   index('seller_transitions_actor_idx').on(table.actorId),
   check('seller_transitions_route_change', sql`${table.sourceRouteVersionId} is distinct from ${table.targetRouteVersionId}
     and (${table.sourceRouteVersionId} is null) = (${table.outgoingReconciliationId} is null)`),
+])
+
+// Topic 12.1 §3: the frozen catalog price rows, structural checkout and payment tables, the pass
+// access grants and the append-only lifecycle evidence ledger (migration 0012).
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() {
+    return 'bytea'
+  },
+})
+
+export const catalogPrices = pgTable('catalog_prices', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  catalogVersionId: uuid('catalog_version_id').notNull(),
+  routeVersionId: uuid('route_version_id').notNull(),
+  sku: text('sku').notNull(),
+  market: text('market').notNull(),
+  currency: char('currency', { length: 3 }).notNull(),
+  amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+  purchasedTerms: jsonb('purchased_terms').notNull(),
+  providerPriceRef: text('provider_price_ref').notNull(),
+}, (table) => [
+  unique('catalog_prices_catalog_sku_market_currency').on(table.catalogVersionId, table.sku, table.market, table.currency),
+  index('catalog_prices_route_idx').on(table.routeVersionId),
+  foreignKey({ name: 'catalog_prices_catalog_fk', columns: [table.catalogVersionId], foreignColumns: [catalogVersions.id] }),
+  foreignKey({ name: 'catalog_prices_route_fk', columns: [table.routeVersionId], foreignColumns: [settlementRouteVersions.id] }),
+  check('catalog_prices_amount_positive', sql`${table.amountMinor} > 0`),
+  check('catalog_prices_shape', sql`
+    ${table.sku} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    and char_length(${table.market}) between 2 and 32
+    and ${table.market} ~ '^[A-Z0-9]{2,16}(?:-[A-Z0-9]{1,16})*$'
+    and ${table.currency} ~ '^[A-Z]{3}$'
+    and ${table.providerPriceRef} ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'`),
+  check('catalog_prices_terms_shape', sql`
+    jsonb_typeof(${table.purchasedTerms}) = 'object'
+    and ${table.purchasedTerms} ?& array['durationDays', 'allowances', 'refundTermsRef', 'expiryTermsRef']
+    and coalesce(${table.purchasedTerms}->>'durationDays', '') = '30'
+    and coalesce(${table.purchasedTerms}->>'refundTermsRef', '') ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    and coalesce(${table.purchasedTerms}->>'expiryTermsRef', '') ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    and jsonb_typeof(${table.purchasedTerms}->'allowances') = 'object'
+    and (${table.purchasedTerms}->'allowances') ?& array['allowancesSchemaVersion', 'units']
+    and coalesce(${table.purchasedTerms}->'allowances'->>'allowancesSchemaVersion', '') = '1'
+    and jsonb_typeof(${table.purchasedTerms}->'allowances'->'units') = 'array'
+    and jsonb_array_length(${table.purchasedTerms}->'allowances'->'units') between 1 and 16
+    and octet_length(${table.purchasedTerms}::text) <= 4096`),
+])
+
+export const checkouts = pgTable('checkouts', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  accountId: uuid('account_id').notNull(),
+  catalogPriceId: uuid('catalog_price_id').notNull(),
+  routeVersionId: uuid('route_version_id').notNull(),
+  requestId: uuid('request_id').notNull(),
+  merchantAccountId: uuid('merchant_account_id').notNull(),
+  providerCheckoutRef: text('provider_checkout_ref'),
+  state: text('state').notNull(),
+  quotedAmountMinor: bigint('quoted_amount_minor', { mode: 'number' }).notNull(),
+  quotedCurrency: char('quoted_currency', { length: 3 }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  acceptanceId: uuid('acceptance_id').notNull(),
+  policyPublicationId: uuid('policy_publication_id').notNull(),
+  acceptedContractualVersion: text('accepted_contractual_version').notNull(),
+  acceptedMaterialVersion: text('accepted_material_version').notNull(),
+  acceptedBundleDigest: text('accepted_bundle_digest').notNull(),
+  acceptedDocumentVersions: jsonb('accepted_document_versions').notNull(),
+  acceptedNoticeVersion: text('accepted_notice_version'),
+  catalogId: uuid('catalog_id').notNull(),
+}, (table) => [
+  unique('checkouts_account_request_unique').on(table.accountId, table.requestId),
+  unique('checkouts_account_owner_unique').on(table.id, table.accountId),
+  unique('checkouts_merchant_owner_unique').on(table.id, table.merchantAccountId),
+  uniqueIndex('checkouts_merchant_provider_ref_unique').on(table.merchantAccountId, table.providerCheckoutRef)
+    .where(sql`${table.providerCheckoutRef} is not null`),
+  foreignKey({ name: 'checkouts_account_fk', columns: [table.accountId], foreignColumns: [accounts.id] }),
+  foreignKey({ name: 'checkouts_catalog_price_fk', columns: [table.catalogPriceId], foreignColumns: [catalogPrices.id] }),
+  foreignKey({ name: 'checkouts_route_fk', columns: [table.routeVersionId], foreignColumns: [settlementRouteVersions.id] }),
+  foreignKey({ name: 'checkouts_merchant_fk', columns: [table.merchantAccountId], foreignColumns: [paymentMerchantAccounts.id] }),
+  foreignKey({ name: 'checkouts_acceptance_fk', columns: [table.acceptanceId], foreignColumns: [policyAcceptanceEvents.id] }),
+  foreignKey({ name: 'checkouts_policy_publication_fk', columns: [table.policyPublicationId], foreignColumns: [policyBundleSnapshots.publicationId] }),
+  foreignKey({ name: 'checkouts_catalog_fk', columns: [table.catalogId], foreignColumns: [catalogVersions.id] }),
+  index('checkouts_account_idx').on(table.accountId),
+  index('checkouts_catalog_price_idx').on(table.catalogPriceId),
+  index('checkouts_route_idx').on(table.routeVersionId),
+  index('checkouts_merchant_idx').on(table.merchantAccountId),
+  index('checkouts_acceptance_idx').on(table.acceptanceId),
+  index('checkouts_policy_publication_idx').on(table.policyPublicationId),
+  index('checkouts_catalog_idx').on(table.catalogId),
+  check('checkouts_quote_shape', sql`
+    ${table.quotedAmountMinor} > 0
+    and ${table.quotedCurrency} ~ '^[A-Z]{3}$'`),
+  check('checkouts_gate_one_pins_shape', sql`
+    ${table.acceptedContractualVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    and ${table.acceptedMaterialVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$'
+    and ${table.acceptedBundleDigest} ~ '^[0-9a-f]{64}$'
+    and jsonb_typeof(${table.acceptedDocumentVersions}) = 'object'
+    and (${table.acceptedNoticeVersion} is null or ${table.acceptedNoticeVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$')`),
+])
+
+export const payments = pgTable('payments', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  checkoutId: uuid('checkout_id').notNull(),
+  accountId: uuid('account_id').notNull(),
+  merchantAccountId: uuid('merchant_account_id').notNull(),
+  providerTransactionRef: text('provider_transaction_ref').notNull(),
+  currency: char('currency', { length: 3 }).notNull(),
+  subtotalMinor: bigint('subtotal_minor', { mode: 'number' }).notNull(),
+  taxMinor: bigint('tax_minor', { mode: 'number' }).notNull(),
+  totalMinor: bigint('total_minor', { mode: 'number' }).notNull(),
+  refundMinor: bigint('refund_minor', { mode: 'number' }).notNull(),
+  status: text('status').notNull(),
+  providerUpdatedAt: timestamp('provider_updated_at', { withTimezone: true }).notNull(),
+  settledAt: timestamp('settled_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique('payments_account_owner_unique').on(table.id, table.accountId),
+  unique('payments_checkout_unique').on(table.checkoutId),
+  unique('payments_merchant_transaction_unique').on(table.merchantAccountId, table.providerTransactionRef),
+  foreignKey({ name: 'payments_checkout_account_fk', columns: [table.checkoutId, table.accountId],
+    foreignColumns: [checkouts.id, checkouts.accountId] }),
+  foreignKey({ name: 'payments_checkout_merchant_fk', columns: [table.checkoutId, table.merchantAccountId],
+    foreignColumns: [checkouts.id, checkouts.merchantAccountId] }),
+  foreignKey({ name: 'payments_account_fk', columns: [table.accountId], foreignColumns: [accounts.id] }),
+  foreignKey({ name: 'payments_merchant_fk', columns: [table.merchantAccountId], foreignColumns: [paymentMerchantAccounts.id] }),
+  index('payments_checkout_idx').on(table.checkoutId),
+  check('payments_amounts', sql`
+    ${table.subtotalMinor} >= 0
+    and ${table.taxMinor} >= 0
+    and ${table.totalMinor} >= 0
+    and ${table.refundMinor} >= 0
+    and ${table.refundMinor} <= ${table.totalMinor}`),
+  check('payments_shape', sql`
+    ${table.currency} ~ '^[A-Z]{3}$'
+    and ${table.providerTransactionRef} ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'`),
+])
+
+export const accessGrants = pgTable('access_grants', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  accountId: uuid('account_id').notNull(),
+  paymentId: uuid('payment_id').notNull(),
+  startsAt: timestamp('starts_at', { withTimezone: true }).notNull(),
+  endsAt: timestamp('ends_at', { withTimezone: true }).notNull(),
+  state: text('state').notNull(),
+  revokedAt: timestamp('revoked_at', { withTimezone: true }),
+  revokeReason: text('revoke_reason'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  unique('access_grants_payment_unique').on(table.paymentId),
+  unique('access_grants_account_owner_unique').on(table.id, table.accountId),
+  foreignKey({ name: 'access_grants_account_fk', columns: [table.accountId], foreignColumns: [accounts.id] }),
+  foreignKey({ name: 'access_grants_payment_owner_fk', columns: [table.paymentId, table.accountId],
+    foreignColumns: [payments.id, payments.accountId] }),
+  index('access_grants_account_window_idx').on(table.accountId, table.startsAt, table.endsAt),
+  check('access_grants_state', sql`${table.state} in ('granted', 'revoked')`),
+  check('access_grants_duration', sql`isfinite(${table.startsAt}) and isfinite(${table.endsAt})
+    and ${table.endsAt} = ${table.startsAt} + interval '720 hours'`),
+  check('access_grants_revoked_at_consistency', sql`(${table.state} = 'revoked') = (${table.revokedAt} is not null)`),
+  check('access_grants_revoke_reason_consistency', sql`${table.state} <> 'revoked' or ${table.revokeReason} is not null`),
+])
+
+export const accessGrantEvents = pgTable('access_grant_events', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  grantId: uuid('grant_id').notNull(),
+  accountId: uuid('account_id').notNull(),
+  paymentId: uuid('payment_id').notNull(),
+  eventType: text('event_type').notNull(),
+  authority: text('authority').notNull(),
+  caseRef: text('case_ref').notNull(),
+  eventRef: text('event_ref').notNull(),
+  reason: text('reason').notNull(),
+  evidenceDigest: bytea('evidence_digest').notNull(),
+  occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  foreignKey({ name: 'access_grant_events_grant_fk', columns: [table.grantId, table.accountId],
+    foreignColumns: [accessGrants.id, accessGrants.accountId] }),
+  foreignKey({ name: 'access_grant_events_account_fk', columns: [table.accountId], foreignColumns: [accounts.id] }),
+  foreignKey({ name: 'access_grant_events_payment_fk', columns: [table.paymentId, table.accountId],
+    foreignColumns: [payments.id, payments.accountId] }),
+  index('access_grant_events_grant_type_idx').on(table.grantId, table.eventType),
+  uniqueIndex('access_grant_events_restored_replay_unique').on(table.grantId, table.eventRef)
+    .where(sql`${table.eventType} = 'restored'`),
+  uniqueIndex('access_grant_events_granted_once_unique').on(table.grantId)
+    .where(sql`${table.eventType} = 'granted'`),
+  check('access_grant_events_type', sql`${table.eventType} in ('granted', 'revoked', 'restored')`),
+  check('access_grant_events_authority', sql`${table.authority} in ('settlement', 'refund', 'dispute')`),
+  check('access_grant_events_shape', sql`
+    ${table.caseRef} ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+    and ${table.eventRef} ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+    and char_length(${table.reason}) between 1 and 500
+    and octet_length(${table.evidenceDigest}) between 32 and 64`),
 ])

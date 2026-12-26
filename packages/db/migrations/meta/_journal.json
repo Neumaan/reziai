@@ -85,6 +85,13 @@
       "when": 1798093563872,
       "tag": "0011_commerce_sellers_routes",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1798216731708,
+      "tag": "0012_catalog_prices_access_grants",
+      "breakpoints": true
     }
   ]
 }

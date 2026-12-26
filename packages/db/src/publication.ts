@@ -324,17 +324,32 @@ export function createPublicationStore(db: Database, { environment, deploymentId
         .orderBy(desc(publications.version)).limit(100)
     },
 
-    async write(tx: Tx, next: PublishedSnapshot, previous: PublishedSnapshot | null, actorId: string, auditId: string) {
+    async write(tx: Tx, next: PublishedSnapshot, previous: PublishedSnapshot | null, actorId: string, auditId: string, commerceApprovalId?: string) {
       const { publication, settings: settingsVersion, catalog } = next.source
-      if (previous === null) {
+      const freshCatalog = previous === null || catalog.id !== previous.source.catalog.id
+      if (freshCatalog) {
+        // A new catalog version is created and activated together with the settings
+        // publication (Topic 12.1 §2.2): prior catalogs and their frozen rows are retained.
         await tx.insert(catalogs).values({ ...catalog, environment, createdBy: actorId })
+        const offers = next.policies.commerce?.offers
+        if (offers && (!next.policies.legal ||
+          !resolveCommerceOfferBindings(offers, next.policies.commerce?.routes ?? [], next.policies.legal))) {
+          throw new Error('Published offer set unavailable')
+        }
       }
       if (settingsVersion.version === publication.version) {
         await tx.insert(settings).values({ ...settingsVersion, environment, schemaVersion: next.schemaVersion,
           settings: next.policies, createdBy: actorId, supersedesId: previous?.source.settings.id })
       }
-      await tx.insert(publications).values({ ...publication, environment, settingsId: settingsVersion.id, catalogId: catalog.id,
-        priorId: previous?.source.publication.id, auditId })
+      const catalogApproval = freshCatalog ? commerceApprovalId : undefined
+      // Keep ordinary publication compatible with pre-0012 databases during populated upgrades.
+      const approvalColumn = catalogApproval ? sql`, commerce_approval_id` : sql.empty()
+      const approvalValue = catalogApproval ? sql`, ${catalogApproval}` : sql.empty()
+      await tx.execute(sql`
+        insert into public.config_publications (id, environment, version, settings_id, catalog_id, prior_id, audit_id${approvalColumn})
+        values (${publication.id}, ${environment}, ${publication.version}, ${settingsVersion.id}, ${catalog.id},
+          ${previous?.source.publication.id ?? null}, ${auditId}${approvalValue})
+      `)
       if (next.policies.legal) {
         const legal = next.policies.legal
         await tx.insert(policyBundleSnapshots).values({
@@ -355,10 +370,11 @@ export function createPublicationStore(db: Database, { environment, deploymentId
           .returning({ id: active.publicationId })
         if (!inserted) throw new Error('Active publication unavailable')
       } else {
-        const [updated] = await tx.update(active).set({ publicationId: publication.id }).where(and(
-          eq(active.environment, environment), eq(active.publicationId, previous.source.publication.id),
-        )).returning({ id: active.publicationId })
-        if (!updated) throw new Error('Active publication changed')
+        const { rows } = await tx.execute<{ activated: boolean }>(sql`
+          select governance_access.activate_next_publication(${environment}, ${previous.source.publication.id},
+            ${publication.id}) as activated
+        `)
+        if (rows[0]?.activated !== true) throw new Error('Active publication changed')
       }
       const [event] = await tx.insert(outbox).values({ environment, eventKind, aggregateId: publication.id,
         dedupeKey: `${eventKind}:${environment}:${publication.id}` }).returning({ id: outbox.id })
