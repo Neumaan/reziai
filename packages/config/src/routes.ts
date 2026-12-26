@@ -20,8 +20,6 @@ export const routes = Object.freeze({
   apiPublicLegal: '/api/legal',
   apiPublicCommerce: '/api/commerce/routes',
   apiApproveCommerce: '/api/ops/commerce/approve',
-  commerceOffers: '/api/commerce/offer',
-  commercePassStatus: '/api/commerce/pass',
   workspaceLegal: '/app/legal',
   policy: '/api/policy',
   policyAcceptance: '/api/policy/acceptance',
@@ -40,8 +38,7 @@ export function isAuthApiPath(pathname: string) {
   return pathname === routes.authSession || pathname === routes.authAccount ||
     pathname === routes.privacy || pathname === routes.privacyConsent ||
     pathname === routes.eligibility || pathname === routes.eligibilityAttestation ||
-    pathname === routes.policy || pathname === routes.policyAcceptance ||
-    pathname === routes.commerceOffers || pathname === routes.commercePassStatus
+    pathname === routes.policy || pathname === routes.policyAcceptance
 }
 
 export function isAuthShellPath(pathname: string) {

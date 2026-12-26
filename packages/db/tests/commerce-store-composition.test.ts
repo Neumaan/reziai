@@ -10,45 +10,74 @@ import { readCommerceCredentials } from '@resume-studio/config/commerce-deployme
 import {
   eligibilityQualificationsFixture, eligibilityPolicyFixture, syntheticMarketA,
 } from '../../config/tests/eligibility-fixture.ts'
-import { legalPolicyFixture, legalQualificationFixture, legalDraftFixture } from '../../config/tests/legal-fixture.ts'
+import { legalPolicyFixture, legalQualificationFixture } from '../../config/tests/legal-fixture.ts'
 import { privacyPolicyFixture, privacyQualificationFixture } from '../../config/tests/privacy-fixture.ts'
-import { deployment, fixtureBindings, providerSession, sessionToken } from '../../auth/tests/fixtures.ts'
+import { deployment, fixtureBindings, providerSession } from '../../auth/tests/fixtures.ts'
 import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { createConfiguredApiServer } from '../../../apps/api/src/runtime-server.ts'
 import { bindGovernanceLogins } from './governance-command-fixture.ts'
 import { connectDatabase } from '../src/client.ts'
 import { createGovernanceAuthorityConnection, createPublicationGovernance } from '../src/governance.ts'
+import { createCommerceStore, CommerceError } from '../src/commerce.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import {
   accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
 } from '../src/schema.ts'
-import { routes } from '@resume-studio/config/routes'
 import { settings } from './settings.ts'
 
 const context = (timeoutMs = 8_000) => ({ deadline: Date.now() + timeoutMs, signal: AbortSignal.timeout(timeoutMs) })
 
 // Checkpoint 12.1.3 acceptance (Topic 12.1 §5): multi-pool runtime-server composition with
-// the sixth commerce pool; typed error parity with PG rollback; the §1.4.9 pass-read
-// denial matrix through the normal entry points; offer-unavailable isolation (F2 §1.4.8)
-// blocking only new admissions while a pending settlement still activates on pinned terms.
-test('commerce pass reads and offer resolution run through the sixth pool with typed error parity', async (t) => {
+// the sixth commerce pool — startup validation and /readyz parity across the six-entry-point
+// grants plus private-reader denials, and the store seam (offer resolution, effective_pass)
+// exercised through the composed server's commerce pool. The public offer/pass HTTP
+// endpoints are #207-excluded scope (12.1.4 / #208): they are NOT served here, and the
+// composed server proves the sixth pool participates in the shared-role and missing-URL
+// negative wiring checks without exposing any unauthorized account-scoped surface.
+test('commerce store composition serves the sixth pool with readiness parity and no unauthorized HTTP surface', async (t) => {
   // Disposable database (the commerce-grants fixture pattern): genesis requires empty state
   // and the append-only commerce evidence stays behind, so the shared resume_test database
-  // is never polluted for the rest of the suite.
+  // is never polluted for the rest of the suite. Teardown is registered BEFORE any
+  // dependent resource is provisioned and tracks partially created state so setup
+  // failures remain recoverable.
   const suffix = randomUUID().replaceAll('-', '').slice(0, 12)
   const database = `resume_c13_${suffix}`
   const migrationOwner = `c13_owner_${suffix}`
   const adminUrl = new URL(settings.connectionUrl)
   adminUrl.pathname = '/postgres'
-  const cluster = connectDatabase({ ...settings, connectionUrl: adminUrl.href })
   const fixtureUrl = new URL(settings.connectionUrl)
   fixtureUrl.pathname = `/${database}`
-  const fixtureSettings = { ...settings, connectionUrl: fixtureUrl.href }
   const groups = ['bootstrap', 'governance', 'authority', 'identity', 'privacy', 'eligibility', 'policy', 'commerce'] as const
   const logins = Object.fromEntries(groups.map((group) => [group, `c13_${group}_${suffix}`])) as Record<typeof groups[number], string>
   const deploymentId = `srv-c13.${suffix}`
   const extraClosers: Array<() => Promise<unknown>> = []
 
+  const createdLogins: string[] = []
+  let databaseCreated = false
+  let ownerCreated = false
+  t.after(async () => {
+    // Cleanup executes on success, assertion failure, setup failure and timeout: every
+    // server and connection closes BEFORE the database and roles drop.
+    await Promise.allSettled(extraClosers.map((close) => close()))
+    try {
+      const cluster = connectDatabase({ ...settings, connectionUrl: adminUrl.href })
+      try {
+        if (databaseCreated) {
+          await cluster.db.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity
+            where datname = ${database} and pid <> pg_backend_pid()`)
+          await cluster.db.execute(sql`drop database if exists ${sql.identifier(database)} with (force)`)
+        }
+        if (ownerCreated) await cluster.db.execute(sql`drop role if exists ${sql.identifier(migrationOwner)}`)
+        for (const login of createdLogins) await cluster.db.execute(sql`drop role if exists ${sql.identifier(login)}`)
+      } finally {
+        await cluster.close()
+      }
+    } catch {
+      // Never mask the original test result with a failed cleanup connection.
+    }
+  })
+
+  const cluster = connectDatabase({ ...settings, connectionUrl: adminUrl.href })
   await cluster.db.execute(sql`do $$ begin
     if to_regrole('resume_governance_publish') is null then create role resume_governance_publish nologin; end if;
   end $$`)
@@ -58,13 +87,16 @@ test('commerce pass reads and offer resolution run through the sixth pool with t
     const { rows } = await cluster.db.execute(sql`select from pg_roles where rolname = ${role}`)
     if (!rows.length) await cluster.db.execute(sql`create role ${sql.identifier(role)} nologin noinherit`)
     await cluster.db.execute(sql`create role ${sql.identifier(logins[group])} login password 'fixture-runtime' in role ${sql.identifier(role)}`)
+    createdLogins.push(logins[group])
     if (group === 'governance') {
       await cluster.db.execute(sql`grant resume_governance_publish to ${sql.identifier(logins.governance)}`)
     }
   }
   await cluster.db.execute(sql`create role ${sql.identifier(migrationOwner)}
     login password 'fixture-runtime' nosuperuser nobypassrls in role pg_read_all_stats`)
+  ownerCreated = true
   await cluster.db.execute(sql`create database ${sql.identifier(database)} owner ${sql.identifier(migrationOwner)}`)
+  databaseCreated = true
 
   const ownerUrl = new URL(fixtureUrl)
   ownerUrl.username = migrationOwner
@@ -73,19 +105,6 @@ test('commerce pass reads and offer resolution run through the sixth pool with t
   await migrateDatabase(ownerSettings)
   const setup = connectDatabase(ownerSettings)
   extraClosers.push(setup.close)
-
-  t.after(async () => {
-    await Promise.allSettled(extraClosers.map((close) => close()))
-    try {
-      await cluster.db.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity
-        where datname = ${database} and pid <> pg_backend_pid()`)
-      await cluster.db.execute(sql`drop database if exists ${sql.identifier(database)} with (force)`)
-      await cluster.db.execute(sql`drop role if exists ${sql.identifier(migrationOwner)}`)
-      for (const login of Object.values(logins)) await cluster.db.execute(sql`drop role if exists ${sql.identifier(login)}`)
-    } finally {
-      await cluster.close()
-    }
-  })
 
   function roleUrl(login: string) {
     const url = new URL(fixtureUrl)
@@ -104,22 +123,17 @@ test('commerce pass reads and offer resolution run through the sixth pool with t
   const authority = createGovernanceAuthorityConnection({ ...settings, connectionUrl: authorityUrl.href })
   extraClosers.push(authority.close)
   const governanceDb = (() => {
-    const url = new URL(fixtureUrl)
-    url.username = logins.governance
-    url.password = 'fixture-runtime'
-    const pool = connectDatabase({ ...settings, connectionUrl: url.href })
+    const pool = connectDatabase({ ...settings, connectionUrl: roleUrl(logins.governance) })
     extraClosers.push(pool.close)
     return pool.db
   })()
   const bootstrapDb = (() => {
-    const url = new URL(fixtureUrl)
-    url.username = logins.bootstrap
-    url.password = 'fixture-runtime'
-    const pool = connectDatabase({ ...settings, connectionUrl: url.href })
+    const pool = connectDatabase({ ...settings, connectionUrl: roleUrl(logins.bootstrap) })
     extraClosers.push(pool.close)
     return pool.db
   })()
-
+  const commercePool = connectDatabase({ ...settings, connectionUrl: roleUrl(logins.commerce) })
+  extraClosers.push(commercePool.close)
 
   async function person(name: string) {
     const [account] = await setup.db.insert(accounts).values({}).returning({ id: accounts.id })
@@ -135,8 +149,6 @@ test('commerce pass reads and offer resolution run through the sixth pool with t
   }
 
   const [owner, alice] = await Promise.all([person('owner'), person('alice')])
-  const usersBySession = new Map([owner, alice].map((u) => [u.sessionId, u]))
-  const tokens = new Map([owner, alice].map((u) => [u.sessionId, sessionToken({ sub: u.identity.subject, sid: u.sessionId })]))
 
   const credentialJson = JSON.stringify({
     api: { 'key.1': { provider: 'dodo', value: `dodo_test_${'a'.repeat(40)}` } },
@@ -178,7 +190,10 @@ test('commerce pass reads and offer resolution run through the sixth pool with t
     (err: unknown) => err instanceof Error && err.name === 'DeploymentConfigError' && !err.message.includes('fixture-runtime'),
   )
 
-  // 2. Boot the real listening standalone server with six isolated PG pools.
+  // 2. Boot the real listening standalone server with six isolated PG pools. The account-
+  // scoped commerce surface (offer resolution, pass reads) stays INTERNAL to the store on
+  // the sixth pool — no GET /api/commerce/offer or /api/commerce/pass route is served
+  // (#207 exclusion; 12.1.4 owns the gateway surface).
   let providerCalls = 0
   const server = await createConfiguredApiServer(baseBindings, {
     host: '127.0.0.1',
@@ -190,7 +205,7 @@ test('commerce pass reads and offer resolution run through the sixth pool with t
     transport: async (url: RequestInfo | URL) => {
       providerCalls++
       const id = new URL(String(url)).pathname.split('/').at(-1)!
-      return Response.json(providerSession({ id, user_id: usersBySession.get(id)?.identity.subject, created_at: Date.now() - 60_000 }))
+      return Response.json(providerSession({ id, user_id: id.startsWith('sess_c13_alice') ? alice.identity.subject : owner.identity.subject, created_at: Date.now() - 60_000 }))
     },
   })
   let closed = false
@@ -204,20 +219,17 @@ test('commerce pass reads and offer resolution run through the sixth pool with t
   assert.equal(readyBefore.status, 200)
   assert.deepEqual(await readyBefore.json(), { status: 'ready' })
 
-  const headers = (personObj: typeof alice) => ({
-    [authIngress.gateway]: deployment.gatewaySecret,
-    [authIngress.clientIp]: '127.0.0.1',
-    origin: deployment.origin,
-    'sec-fetch-site': 'same-origin',
-    cookie: `__session=${tokens.get(personObj.sessionId)}`,
+  // The unauthorized account-scoped routes are absent from the composed server: every
+  // /api/commerce/offer and /api/commerce/pass request answers 404 — the surface stays
+  // unexposed at the HTTP boundary until 12.1.4 authorizes the gateway projection.
+  const offerProbe = await fetch(`${apiOrigin}/api/commerce/offer?market=${syntheticMarketA}&sku=pass.synthetic&currency=CAD`, {
+    headers: { [authIngress.gateway]: deployment.gatewaySecret, [authIngress.clientIp]: '127.0.0.1', origin: deployment.origin, 'sec-fetch-site': 'same-origin' },
   })
-  const commerceGet = async (personObj: typeof alice, path: string) =>
-    fetch(`${apiOrigin}${path}`, { headers: headers(personObj) })
-
-  // Before bootstrap, the authenticated pass read fails closed exactly like every other
-  // protected route (published runtime is authoritative; no fixture fallback): 503.
-  const preBootstrapPass = await commerceGet(alice, routes.commercePassStatus)
-  assert.equal(preBootstrapPass.status, 503)
+  assert.equal(offerProbe.status, 404)
+  const passProbe = await fetch(`${apiOrigin}/api/commerce/pass`, {
+    headers: { [authIngress.gateway]: deployment.gatewaySecret, [authIngress.clientIp]: '127.0.0.1', origin: deployment.origin, 'sec-fetch-site': 'same-origin' },
+  })
+  assert.equal(passProbe.status, 404)
 
   // 3. Bootstrap the environment with the full runtime (governance, legal, eligibility,
   // privacy), a qualified seller route and the offers section so Gate 1 and offer
@@ -393,56 +405,55 @@ test('commerce pass reads and offer resolution run through the sixth pool with t
     await bootPool.close()
   }
 
-  // 4. Offer resolution through the normal entry point on the sixth pool: the frozen
-  // catalog row serves the quote with pinned purchased terms (§3 item 6).
-  const resolvedOffer = await commerceGet(alice, `${routes.commerceOffers}?market=${syntheticMarketA}&sku=pass.synthetic&currency=CAD`)
-  assert.equal(resolvedOffer.status, 200)
-  assert.equal(resolvedOffer.headers.get('cache-control'), 'no-store')
-  assert.equal(resolvedOffer.headers.get('x-robots-tag'), 'noindex, nofollow')
-  assert.equal(resolvedOffer.headers.get('content-security-policy'), "frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
-  const quote = await resolvedOffer.json()
-  assert.equal(quote.status, 'available')
-  assert.equal(quote.amountMinor, 1000)
-  assert.equal(quote.currency, 'CAD')
-  assert.ok(quote.priceId)
-  assert.ok(quote.routeVersionId)
-  assert.ok(quote.merchantAccountId)
-  assert.equal(quote.purchasedTerms.durationDays, 30)
-  assert.equal(quote.purchasedTerms.allowances.allowancesSchemaVersion, 1)
-  assert.equal(quote.purchasedTerms.refundTermsRef, legal.contractual.documents['refund-pass-terms'].version)
+  // 4. The composed store seam on the sixth pool (the identical composition the runtime
+  // server builds): offer resolution returns the frozen catalog row's commercial identity
+  // with pinned purchased terms, and the typed denials keep the §3 item 6 vocabulary.
+  const storeBinding = {
+    environment: 'test' as const, issuer: deployment.issuer, deploymentId,
+    runtimeContext: { ...runtimeContext, supportedCapabilities: [...runtimeContext.supportedCapabilities,
+      'commerce.seller-routes' as const, 'commerce.offers' as const] },
+    commerceCredentials: readCommerceCredentials({ APP_ENVIRONMENT: 'test', COMMERCE_CREDENTIALS_JSON: credentialJson }),
+  }
+  const commerceStore = createCommerceStore(commercePool.db, storeBinding, storeBinding.commerceCredentials)
+  await commerceStore.checkReadiness()
 
-  // Unknown SKU resolves offer_unavailable (403) with zero quote fields.
-  const unknownSku = await commerceGet(alice, `${routes.commerceOffers}?market=${syntheticMarketA}&sku=pass.missing&currency=CAD`)
-  assert.equal(unknownSku.status, 403)
-  assert.deepEqual(await unknownSku.json(), { status: 'offer_unavailable' })
+  const aliceActor = () => ({ ...context(10_000), identity: alice.identity, accountId: alice.accountId })
+  const resolvedOffer = await commerceStore.resolveCatalogPrice(aliceActor(), context(), {
+    market: syntheticMarketA, sku: 'pass.synthetic', currency: 'CAD',
+  })
+  assert.equal(resolvedOffer.status, 'available')
+  assert.equal(resolvedOffer.amountMinor, 1000)
+  assert.equal(resolvedOffer.currency, 'CAD')
+  assert.ok(resolvedOffer.priceId)
+  assert.ok(resolvedOffer.routeVersionId)
+  assert.ok(resolvedOffer.merchantAccountId)
+  assert.equal((resolvedOffer.purchasedTerms as { durationDays: number }).durationDays, 30)
+  // The commerce publication is the second publication (genesis is version 1; the offers
+  // publication is version 2), so the frozen row resolves against version 2.
+  assert.equal(resolvedOffer.publicationVersion, 2)
 
-  // Invalid input discipline: 400 invalid_request for structurally invalid market,
-  // currency or a missing SKU parameter, with no quote fields.
-  const badMarket = await commerceGet(alice, `${routes.commerceOffers}?market=lower&sku=pass.synthetic&currency=CAD`)
-  assert.equal(badMarket.status, 400)
-  assert.deepEqual(await badMarket.json(), { status: 'invalid_request' })
-  const badCurrency = await commerceGet(alice, `${routes.commerceOffers}?market=${syntheticMarketA}&sku=pass.synthetic&currency=usd`)
-  assert.equal(badCurrency.status, 400)
-  assert.deepEqual(await badCurrency.json(), { status: 'invalid_request' })
-  const missingSku = await commerceGet(alice, `${routes.commerceOffers}?market=${syntheticMarketA}&currency=CAD`)
-  assert.equal(missingSku.status, 400)
-  assert.deepEqual(await missingSku.json(), { status: 'invalid_request' })
+  await assert.rejects(
+    () => commerceStore.resolveCatalogPrice(aliceActor(), context(), { market: syntheticMarketA, sku: 'pass.missing', currency: 'CAD' }),
+    (error: unknown) => error instanceof CommerceError && error.status === 'offer_unavailable',
+  )
+  await assert.rejects(
+    () => commerceStore.resolveCatalogPrice(aliceActor(), context(), { market: syntheticMarketA, sku: 'pass.synthetic', currency: 'usd' }),
+    (error: unknown) => error instanceof CommerceError && error.status === 'invalid_request',
+  )
 
-  // 5. The pass-read ownership binding matrix (F3, §1.4.9) through the normal entry
-  // point on the real commerce pool. The single consumed deployment serves the read;
-  // unconsumed/revoked/foreign-environment deployments deny with access_denied (403).
-  const effectiveNone = await commerceGet(alice, routes.commercePassStatus)
-  assert.equal(effectiveNone.status, 200)
-  assert.equal(effectiveNone.headers.get('cache-control'), 'no-store')
-  assert.deepEqual(await effectiveNone.json(), { status: 'no_effective_pass' })
+  // The §1.4.9 pass read through the composed store: no pass yet for the fixture account.
+  const effectiveNone = await commerceStore.effectivePass(aliceActor(), context())
+  assert.deepEqual(effectiveNone, { status: 'no_effective_pass' })
 
-  // Foreign-account denial: a valid session for alice requesting another account's id is
-  // not expressible through the HTTP seam (the store binds the verified claims only); the
-  // SQL-level denial is covered in commerce-grants.test.ts. Here the HTTP seam proves
-  // every denial surfaces as the typed 403 with zero pass fields.
+  // The ownership binding rejects a foreign-account actor at the store seam.
+  await assert.rejects(
+    () => commerceStore.effectivePass({ ...context(), identity: alice.identity, accountId: randomUUID() }, context()),
+    (error: unknown) => error instanceof CommerceError && error.status === 'access_denied',
+  )
 
-  // 6. Revoking the commerce pool grant degrades /readyz -> 503; restoring returns 200
-  // (readiness parity across the sixth pool).
+  // 5. Revoking the commerce pool grant degrades /readyz -> 503; restoring returns 200
+  // (readiness parity across the sixth pool). The /readyz probe exercises the composed
+  // server's sixth-pool readiness check — the only public surface the commerce pool has.
   await cluster.db.execute(sql`revoke resume_commerce_runtime from ${sql.identifier(logins.commerce)}`)
   try {
     assert.equal((await fetch(`${apiOrigin}/readyz`)).status, 503)

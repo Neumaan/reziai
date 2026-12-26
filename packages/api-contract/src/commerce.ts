@@ -1,6 +1,4 @@
-import { oc } from '@orpc/contract'
 import { z } from 'zod'
-import { routes } from '@resume-studio/config/routes'
 
 const canonicalMarketCode = z.string().min(2).max(32).regex(/^[A-Z0-9]{2,16}(?:-[A-Z0-9]{1,16})*$/)
 const componentVersion = z.string().max(64).regex(/^[a-z0-9][a-z0-9.-]{0,63}$/)
@@ -81,6 +79,12 @@ export const commercePassError = z.strictObject({
     'invalid_request',
     'access_denied',
     'stale_policy',
+    'acceptance_required',
+    'eligibility_required',
+    'market_unavailable',
+    'policy_unavailable',
+    'scope_unavailable',
+    'scope_mismatch',
     'offer_unavailable',
     'active_pass',
     'pending_checkout',
@@ -156,11 +160,3 @@ export const passTransitionReceipt = z.strictObject({
   grantId: uuid,
 })
 export type PassTransitionReceipt = z.output<typeof passTransitionReceipt>
-
-export const commerceOfferContract = {
-  resolve: oc.route({ method: 'GET', path: routes.commerceOffers }).output(offerQuote),
-}
-
-export const commercePassContract = {
-  status: oc.route({ method: 'GET', path: routes.commercePassStatus }).output(passStatus),
-}
