@@ -2743,7 +2743,6 @@ test('checkout admission, activation, restoration and revocation run through the
     }
     await forcedRendezvous
     await assert.rejects(forcedActivation, (error) => /final write boundary/i.test(pgMessage(error)))
-    await forcedClient.end()
     const { rows: grantsAfter } = await admin.db.execute<{ count: number }>(sql`
       select count(*)::int as count from public.access_grants where account_id = ${buyer.account.id}
     `)
@@ -2752,10 +2751,13 @@ test('checkout admission, activation, restoration and revocation run through the
       select count(*)::int as count from public.access_grant_events
     `)
     assert.equal(ledgerAfter[0].count, ledgerBefore[0].count)
+    // The trace lock still held by the live (not yet closed) connection proves the grant
+    // insert really executed before the whole transaction rolled back.
     const { rows: proofRows } = await admin.db.execute<{ count: number }>(sql`
       select count(*)::int as count from pg_locks where locktype = 'advisory' and objid = 6163001
     `)
     assert.equal(proofRows[0].count, 1)
+    await forcedClient.end()
     await admin.db.execute(sql`drop trigger grants_trace_insert on public.access_grants`)
     await admin.db.execute(sql`drop function commerce_fixture.trace_grant_insert()`)
   })
