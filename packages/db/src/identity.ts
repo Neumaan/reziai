@@ -93,7 +93,7 @@ export function isInfrastructureFailure(error: unknown, context: IdentityContext
   return false
 }
 
-export async function scopeTransaction<T>(db: Pick<Database, 'transaction'>, context: IdentityContext, callback: (tx: IdentityTransaction) => Promise<T>) {
+export async function scopeTransaction<T>(db: Database, context: IdentityContext, callback: (tx: IdentityTransaction) => Promise<T>) {
   return db.transaction(async (tx) => {
     context.signal.throwIfAborted()
     const remaining = context.deadline - Date.now()

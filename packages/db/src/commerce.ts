@@ -9,8 +9,9 @@ import type { Identity, IdentityContext } from './identity.ts'
 
 export { ProtectedDomainError } from './identity.ts'
 
-type Database = Pick<ReturnType<typeof connectDatabase>['db'], 'execute' | 'transaction'>
-type Transaction = Parameters<Parameters<Database['transaction']>[0]>[0]
+type CommerceDatabase = ReturnType<typeof connectDatabase>['db']
+type Transaction = Parameters<Parameters<CommerceDatabase['transaction']>[0]>[0]
+type Database = CommerceDatabase | Transaction
 type RouteRow = {
   route: unknown
   publication_version: number
@@ -128,6 +129,9 @@ export async function transactCommerce<T>(
   run: (tx: Transaction) => Promise<T>,
   preserveDomainError?: (error: unknown) => boolean,
 ) {
+  // Legacy route reads accept a parent transaction. The six lifecycle methods
+  // require the pool so they cannot mistake releasing a savepoint for COMMIT.
+  if (!('$client' in db)) throw new CommerceError('commerce_unavailable')
   let preservedError: { error: unknown } | undefined
   try {
     return await scopeTransaction(db, context, async (tx) => {

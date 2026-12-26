@@ -490,6 +490,15 @@ test('commerce store entry points serve admission, activation and pass reads wit
     assert.equal(await buyerCheckoutCount(fresh), 0)
   })
 
+  await t.test('lifecycle receipts require a store-owned transaction on the pool', async () => {
+    await commerceDb.transaction(async (tx) => {
+      const nested = createCommerceStore(tx, storeBinding, credentials)
+      await assert.rejects(nested.admitCheckout(actor(), context(), checkout()), hasStatus('commerce_unavailable'),
+        'a released savepoint cannot produce a checkout receipt before the owning transaction commits')
+    })
+    assert.equal(await buyerCheckoutCount(), 0)
+  })
+
   await t.test('step (9) rolls back an attempted checkout without returning a receipt', async () => {
     // As in the #206 final-probe fixture, change only the probe that can see the inserted row.
     await admin.db.execute(sql`
