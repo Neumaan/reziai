@@ -341,8 +341,15 @@ export function createPublicationStore(db: Database, { environment, deploymentId
         await tx.insert(settings).values({ ...settingsVersion, environment, schemaVersion: next.schemaVersion,
           settings: next.policies, createdBy: actorId, supersedesId: previous?.source.settings.id })
       }
-      await tx.insert(publications).values({ ...publication, environment, settingsId: settingsVersion.id, catalogId: catalog.id,
-        priorId: previous?.source.publication.id, auditId, commerceApprovalId: freshCatalog ? commerceApprovalId : undefined })
+      const catalogApproval = freshCatalog ? commerceApprovalId : undefined
+      // Keep ordinary publication compatible with pre-0012 databases during populated upgrades.
+      const approvalColumn = catalogApproval ? sql`, commerce_approval_id` : sql.empty()
+      const approvalValue = catalogApproval ? sql`, ${catalogApproval}` : sql.empty()
+      await tx.execute(sql`
+        insert into public.config_publications (id, environment, version, settings_id, catalog_id, prior_id, audit_id${approvalColumn})
+        values (${publication.id}, ${environment}, ${publication.version}, ${settingsVersion.id}, ${catalog.id},
+          ${previous?.source.publication.id ?? null}, ${auditId}${approvalValue})
+      `)
       if (next.policies.legal) {
         const legal = next.policies.legal
         await tx.insert(policyBundleSnapshots).values({
