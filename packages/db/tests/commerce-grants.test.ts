@@ -27,6 +27,7 @@ import {
 import { settings } from './settings.ts'
 import { bootstrapCommerceDevelopment } from './commerce-development-fixture.ts'
 import { commitCommerceWitnessPayment, installCommerceSettlementFixture } from './commerce-settlement-fixture.ts'
+import { COMMERCE_TEST_CLOCK_GUC, installCommerceClockSeam } from './commerce-clock-seam.ts'
 
 function pgCode(error: unknown) {
   let current = error as { code?: unknown; cause?: unknown } | undefined
@@ -2052,6 +2053,364 @@ test('checkout admission, activation, restoration and revocation run through the
     assert.equal(routeTwo.merchant_account_id, merchant2.id)
     await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${routeOne.checkout_id}`)
     await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${routeTwo.checkout_id}`)
+  })
+
+  // 12.1.5 audit remediation (§4 race matrix "Concurrent new-checkout admission vs.
+  // activation of an earlier verified payment"): actual same-account contention through the
+  // restricted entry points — both operations concurrently in flight, the lock winner
+  // parked INSIDE its exclusive-#2 critical section on a fixture row so the loser provably
+  // queues on the WINNING OPERATION's backend (pg_blocking_pids), in both commit orders and
+  // at the exact expiry instant (§4 F4: "both commit orders and the boundary instant").
+  function boundedLatch<T>(deadlineMs = 10_000) {
+    let resolve!: (value: T) => void
+    let reject!: (error: Error) => void
+    const timer = setTimeout(() => reject(new Error('fixture latch deadline exceeded')), deadlineMs)
+    timer.unref?.()
+    const promise = new Promise<T>((done, fail) => {
+      resolve = (value) => { clearTimeout(timer); done(value) }
+      reject = (error) => { clearTimeout(timer); fail(error) }
+    })
+    return { promise, resolve, fail: reject }
+  }
+  type GrantsAdminTx = Parameters<Parameters<typeof admin.db.transaction>[0]>[0]
+  function grantsRowHold(execute: (tx: GrantsAdminTx) => Promise<unknown>, acquireDeadlineMs = 10_000) {
+    const locked = boundedLatch<number>(acquireDeadlineMs)
+    const release = boundedLatch<void>()
+    const held = admin.db.transaction(async (tx) => {
+      const { rows } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
+      await execute(tx)
+      locked.resolve(rows[0]!.pid)
+      await release.promise
+    })
+    held.then(() => {}, (error) => {
+      locked.fail(error instanceof Error ? error : new Error('fixture holder transaction failed', { cause: error }))
+    })
+    return { locked, release, held }
+  }
+  async function grantsSessionBlockedBy(blocker: number, pattern: RegExp, limitMs = 5_000) {
+    const deadline = Date.now() + limitMs
+    for (;;) {
+      const { rows } = await admin.db.execute<{ pid: number; blockers: number[]; query: string }>(sql`
+        select pid, pg_blocking_pids(pid) as blockers, query from pg_stat_activity
+        where cardinality(pg_blocking_pids(pid)) > 0 and pid <> pg_backend_pid()`)
+      const hit = rows.find(({ blockers, query }) => blockers.includes(blocker) && pattern.test(query))
+      if (hit) return hit
+      if (Date.now() > deadline) return undefined
+      await delay(25)
+    }
+  }
+  // The dedicated backend's pid (pg maintains it at runtime; the typings omit it).
+  const backendPid = (client: PgClient) => (client as unknown as { processID: number }).processID
+  async function stageAuditRacer(name: string) {
+    const [account] = await admin.db.insert(accounts).values({}).returning()
+    const racer = { account, identity: { provider: 'clerk' as const, issuer: deployment.issuer, subject: `user_buyer_${name}_${suffix}` } }
+    await admin.db.insert(authIdentities).values({ ...racer.identity, accountId: account.id })
+    for (const key of ['account_security', 'account_privacy']) {
+      await admin.db.execute(sql`insert into commerce_fixture.activation_controls
+        (environment, account_id, key, state, valid_until)
+        values ('test', ${account.id}, ${key}, 'clear', clock_timestamp() + interval '2 hours')`)
+    }
+    const eligDigest = createHash('sha256').update(JSON.stringify({
+      expectedMarketPolicyVersion: 'elig-mkt-alpha.1',
+      expectedStatementVersion: 'synthetic-stmt-a.1',
+      market: syntheticMarketA,
+    })).digest('hex')
+    const { rows: eligRows } = await eligibilityDb.execute<{ status: string }>(sql`
+      select status from eligibility_access.append_eligibility(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${racer.identity.subject},
+        'attested', ${syntheticMarketA}, 'elig-mkt-alpha.1', 'synthetic-stmt-a.1',
+        ${randomUUID()}::uuid, ${eligDigest})
+    `)
+    assert.equal(eligRows[0].status, 'recorded')
+    await reAccept(racer, 'pass.synthetic')
+    return racer
+  }
+  const raceAdmitSql = `select outcome, checkout_id from commerce_access.admit_checkout(
+    $1::public.governance_environment, $2, $3, $4::bigint, $5, $6::bigint, $7, $8, $9,
+    $10::uuid, $11::uuid, $12::uuid, $13::uuid, $14::bigint, 'CAD', $15)`
+  const raceActivateSql = 'select outcome, grant_id from commerce_access.activate_pass($1::public.governance_environment, $2::uuid)'
+  const raceAdmitArgs = (buyer: { account: { id: string }; identity: { subject: string } },
+    priceId: string, amountMinor: number, requestId: string, quotedExpiresAt: string) =>
+    ['test', deploymentId, deployment.issuer, identityDeployment.providerMaxSessionAgeMs,
+      identityDeployment.providerActivityQualified, identityDeployment.providerTokenLifetimeMs,
+      buyer.identity.subject, syntheticMarketA, 'pass.synthetic', buyer.account.id,
+      priceId, requestId, merchant.id, amountMinor, quotedExpiresAt]
+  const grantsCheckoutStates = async (accountId: string) => (await admin.db.execute<{ state: string }>(sql`
+    select state from public.checkouts where account_id = ${accountId}::uuid order by state, id
+  `)).rows.map(({ state }) => state)
+  const grantsGrantLedger = async (accountId: string) => (await admin.db.execute<{ event_type: string }>(sql`
+    select event_type from public.access_grant_events where account_id = ${accountId}::uuid
+  `)).rows.map(({ event_type }) => event_type)
+
+  await t.test('same-account admission and activation contend on #2 in both commit orders', async () => {
+    const priceRow = (await frozenPrices()).find(({ sku }) => sku === 'pass.synthetic')!
+
+    // Order one — the activation wins #2: it is parked inside its critical section on the
+    // fixture activation controls (read FOR SHARE immediately after #2), so the racing
+    // admission queues on the ACTIVATION backend holding the account lock.
+    const racerOne = await stageAuditRacer('racerone')
+    const stagedOne = await admitCheckout(racerOne, priceRow)
+    assert.equal(stagedOne.outcome, 'admitted')
+    const paymentOne = await commitWitnessPayment(stagedOne.checkout_id!, racerOne.account, 1000, `txn-race-one-${suffix}`)
+    await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${stagedOne.checkout_id}`)
+
+    const controlsHold = grantsRowHold((tx) => tx.execute(sql`update commerce_fixture.activation_controls
+      set state = state where environment = 'test' and account_id = ${racerOne.account.id}
+        and key in ('account_security', 'account_privacy')`))
+    const controlsHolderPid = await controlsHold.locked.promise
+    const activationOne = await connectCommerceClient()
+    const admissionOne = await connectCommerceClient()
+    let activationPromise: Promise<{ rows: Array<{ outcome: string; grant_id: string }> }> | undefined
+    let admissionPromise: Promise<{ rows: Array<{ outcome: string; checkout_id: string }> }> | undefined
+    try {
+      activationPromise = activationOne.query(raceActivateSql, ['test', paymentOne])
+      const parkedActivation = await grantsSessionBlockedBy(controlsHolderPid, /activate_pass/)
+      assert.ok(parkedActivation, 'the activation must park inside its #2 critical section on the fixture controls')
+      assert.equal(parkedActivation.pid, backendPid(activationOne), 'the parked activation backend is the dispatched client')
+      admissionPromise = admissionOne.query(raceAdmitSql,
+        raceAdmitArgs(racerOne, priceRow.id, 1000, randomUUID(), await quoteWindow() as unknown as string))
+      try {
+        const queuedAdmission = await grantsSessionBlockedBy(backendPid(activationOne), /admit_checkout/)
+        assert.ok(queuedAdmission, 'the racing admission must be blocked by the activation backend holding #2')
+        assert.equal(queuedAdmission.pid, backendPid(admissionOne), 'the racing admission backend is the dispatched client')
+        assert.ok(queuedAdmission.blockers.includes(backendPid(activationOne)),
+          'pg_blocking_pids proves the admission waits on the activation backend')
+        // Both operations are now concurrently in flight on the same account.
+      } finally {
+        controlsHold.release.resolve()
+      }
+      await controlsHold.held
+      const activationRows = (await activationPromise).rows
+      const admissionRows = (await admissionPromise).rows
+      assert.equal(activationRows[0].outcome, 'granted', 'the activation-first order grants the pass')
+      assert.equal(admissionRows[0].outcome, 'active_pass',
+        'the racing admission rejects active_pass after the activation commits')
+      const { rows: oneGrantRows } = await admin.db.execute<{ count: number }>(sql`
+        select count(*)::int as count from public.access_grants where account_id = ${racerOne.account.id}::uuid`)
+      assert.equal(oneGrantRows[0].count, 1, 'exactly one grant survives the race')
+      const { rows: oneWindow } = await admin.db.execute<{ starts_at: string; ends_at: string }>(sql`
+        select starts_at::text, ends_at::text from public.access_grants where account_id = ${racerOne.account.id}::uuid`)
+      assert.equal(Date.parse(oneWindow[0].ends_at) - Date.parse(oneWindow[0].starts_at), 30 * 86_400_000,
+        'the surviving grant spans exactly 30 days (I2)')
+      assert.deepEqual(await grantsGrantLedger(racerOne.account.id), ['granted'],
+        'exactly one granted ledger row survives the race (I8)')
+      assert.deepEqual(await grantsCheckoutStates(racerOne.account.id), ['succeeded'],
+        'the denied admission leaves zero checkout rows')
+    } finally {
+      await activationPromise?.catch(() => {})
+      await admissionPromise?.catch(() => {})
+      await activationOne.end().catch(() => {})
+      await admissionOne.end().catch(() => {})
+    }
+
+    // Order two — the admission wins #2: it is parked inside its critical section on the
+    // active route qualification row (the sorted FOR SHARE union read right after #2), so
+    // the racing activation queues on the ADMISSION backend. A pending checkout alone
+    // never blocks a verified payment's activation (§4).
+    const racerTwo = await stageAuditRacer('racertwo')
+    const stagedTwo = await admitCheckout(racerTwo, priceRow)
+    assert.equal(stagedTwo.outcome, 'admitted')
+    const paymentTwo = await commitWitnessPayment(stagedTwo.checkout_id!, racerTwo.account, 1000, `txn-race-two-${suffix}`)
+    await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${stagedTwo.checkout_id}`)
+
+    const qualificationHold = grantsRowHold((tx) => tx.execute(sql`update public.identity_qualifications
+      set evidence = evidence where environment = 'test' and deployment_id = ${deploymentId} and id = ${qualification}`))
+    const qualificationHolderPid = await qualificationHold.locked.promise
+    const admissionTwo = await connectCommerceClient()
+    const activationTwo = await connectCommerceClient()
+    let admissionTwoPromise: Promise<{ rows: Array<{ outcome: string; checkout_id: string }> }> | undefined
+    let activationTwoPromise: Promise<{ rows: Array<{ outcome: string; grant_id: string }> }> | undefined
+    try {
+      admissionTwoPromise = admissionTwo.query(raceAdmitSql,
+        raceAdmitArgs(racerTwo, priceRow.id, 1000, randomUUID(), await quoteWindow() as unknown as string))
+      const parkedAdmission = await grantsSessionBlockedBy(qualificationHolderPid, /admit_checkout/)
+      assert.ok(parkedAdmission, 'the admission must park inside its #2 critical section on the qualification union')
+      assert.equal(parkedAdmission.pid, backendPid(admissionTwo), 'the parked admission backend is the dispatched client')
+      activationTwoPromise = activationTwo.query(raceActivateSql, ['test', paymentTwo])
+      try {
+        const queuedActivation = await grantsSessionBlockedBy(backendPid(admissionTwo), /activate_pass/)
+        assert.ok(queuedActivation, 'the racing activation must be blocked by the admission backend holding #2')
+        assert.equal(queuedActivation.pid, backendPid(activationTwo), 'the racing activation backend is the dispatched client')
+        assert.ok(queuedActivation.blockers.includes(backendPid(admissionTwo)),
+          'pg_blocking_pids proves the activation waits on the admission backend')
+      } finally {
+        qualificationHold.release.resolve()
+      }
+      await qualificationHold.held
+      const admissionRows = (await admissionTwoPromise).rows
+      const activationRows = (await activationTwoPromise).rows
+      assert.equal(admissionRows[0].outcome, 'admitted', 'the admission-first order commits the new checkout')
+      assert.equal(activationRows[0].outcome, 'granted',
+        'the racing activation still grants after the admission commits')
+      const { rows: twoGrantRows } = await admin.db.execute<{ count: number }>(sql`
+        select count(*)::int as count from public.access_grants where account_id = ${racerTwo.account.id}::uuid`)
+      assert.equal(twoGrantRows[0].count, 1, 'exactly one grant survives the race')
+      assert.deepEqual(await grantsGrantLedger(racerTwo.account.id), ['granted'],
+        'exactly one granted ledger row survives the race (I8)')
+      assert.deepEqual(await grantsCheckoutStates(racerTwo.account.id), ['pending', 'succeeded'],
+        'the committed admission leaves exactly one pending checkout row')
+    } finally {
+      await admissionTwoPromise?.catch(() => {})
+      await activationTwoPromise?.catch(() => {})
+      await admissionTwo.end().catch(() => {})
+      await activationTwo.end().catch(() => {})
+    }
+  })
+
+  await t.test('the same-account race at the exact expiry instant resolves deterministically in both commit orders', async () => {
+    // §4 F4: at now_ts = ends_at the old pass no longer covers, a new grant may start, and
+    // the admission is no longer blocked by the expired pass. The boundary instant is
+    // captured once from the database and pinned through the disposable clock seam on both
+    // racing backends, so both orders are observed at the exact instant, deterministically.
+    const priceRow = (await frozenPrices()).find(({ sku }) => sku === 'pass.synthetic')!
+    const { rows: instantRows } = await admin.db.execute<{ boundary: string; quote_expiry: string }>(sql`
+      select t.ends_at::text as boundary, (t.ends_at + interval '10 minutes')::text as quote_expiry
+      from (select clock_timestamp() - interval '1 hour' as ends_at) t
+    `)
+    const boundary = instantRows[0].boundary
+    const quoteExpiry = instantRows[0].quote_expiry
+    const stageBoundaryRacer = async (name: string) => {
+      const racer = await stageAuditRacer(name)
+      const stagedOld = await admitCheckout(racer, priceRow)
+      assert.equal(stagedOld.outcome, 'admitted')
+      const oldPayment = await commitWitnessPayment(stagedOld.checkout_id!, racer.account, 1000, `txn-race-bx-old-${name}-${suffix}`)
+      await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${stagedOld.checkout_id}`)
+      const stagedNew = await admitCheckout(racer, priceRow)
+      assert.equal(stagedNew.outcome, 'admitted')
+      const newPayment = await commitWitnessPayment(stagedNew.checkout_id!, racer.account, 1000, `txn-race-bx-new-${name}-${suffix}`)
+      await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${stagedNew.checkout_id}`)
+      return { racer, oldPayment, newPayment }
+    }
+    const insertExpiredPassFixture = async (racer: Awaited<ReturnType<typeof stageAuditRacer>>, paymentId: string) => {
+      const oldGrantId = randomUUID()
+      await admin.db.transaction(async (tx) => {
+        await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'insert:' + oldGrantId}, true)`)
+        await tx.execute(sql`
+          insert into public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
+          values (${oldGrantId}, ${racer.account.id}, ${paymentId},
+            ${boundary}::timestamptz - interval '720 hours', ${boundary}::timestamptz, 'granted')
+        `)
+        await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${oldGrantId}, true)`)
+        await tx.execute(sql`
+          insert into public.access_grant_events
+            (id, grant_id, account_id, payment_id, event_type, authority, case_ref, event_ref, reason, evidence_digest)
+          values (${randomUUID()}, ${oldGrantId}, ${racer.account.id}, ${paymentId},
+            'granted', 'settlement', ${`case-race-bx-${suffix}`}, ${`txn-race-bx-${suffix}`},
+            'Test-only expired-pass race fixture evidence', decode(repeat('ab', 32), 'hex'))
+        `)
+      })
+      return oldGrantId
+    }
+    const pinned = async <Row extends Record<string, unknown>>(client: Awaited<ReturnType<typeof connectCommerceClient>>,
+      instant: string, text: string, params: unknown[]) => {
+      await client.query('begin')
+      await client.query('select set_config($1, $2, true)', [COMMERCE_TEST_CLOCK_GUC, instant])
+      const result = await client.query<Row>(text, params)
+      await client.query('commit')
+      return result.rows
+    }
+
+    const racerBoundaryA = await stageBoundaryRacer('racerbxone')
+    await insertExpiredPassFixture(racerBoundaryA.racer, racerBoundaryA.oldPayment)
+    const racerBoundaryB = await stageBoundaryRacer('racerbxtwo')
+    await insertExpiredPassFixture(racerBoundaryB.racer, racerBoundaryB.oldPayment)
+
+    const restoreSeam = await installCommerceClockSeam(admin.db)
+    try {
+      // Order one at the exact instant — the admission wins #2 (parked on the qualification
+      // union) while the activation queues on the admission backend.
+      const qualificationHold = grantsRowHold((tx) => tx.execute(sql`update public.identity_qualifications
+        set evidence = evidence where environment = 'test' and deployment_id = ${deploymentId} and id = ${qualification}`))
+      const qualificationHolderPid = await qualificationHold.locked.promise
+      const admissionOne = await connectCommerceClient()
+      const activationOne = await connectCommerceClient()
+      let admissionOnePromise: Promise<Array<{ outcome: string; checkout_id: string }>> | undefined
+      let activationOnePromise: Promise<Array<{ outcome: string; grant_id: string }>> | undefined
+      try {
+        admissionOnePromise = pinned(admissionOne, boundary, raceAdmitSql,
+          raceAdmitArgs(racerBoundaryA.racer, priceRow.id, 1000, randomUUID(), quoteExpiry))
+        const parkedAdmission = await grantsSessionBlockedBy(qualificationHolderPid, /admit_checkout/)
+        assert.ok(parkedAdmission, 'the pinned admission must park inside its #2 critical section on the qualification union')
+        activationOnePromise = pinned(activationOne, boundary, raceActivateSql, ['test', racerBoundaryA.newPayment])
+        try {
+          const queuedActivation = await grantsSessionBlockedBy(backendPid(admissionOne), /activate_pass/)
+          assert.ok(queuedActivation, 'at the exact expiry instant the activation queues behind the admission on #2')
+        } finally {
+          qualificationHold.release.resolve()
+        }
+        await qualificationHold.held
+        const admittedAtBoundary = await admissionOnePromise
+        const grantedAtBoundary = await activationOnePromise
+        assert.equal(admittedAtBoundary[0].outcome, 'admitted',
+          'admission at the exact expiry instant is not blocked by the expired pass')
+        assert.equal(grantedAtBoundary[0].outcome, 'granted',
+          'activation at the exact expiry instant may start a new grant')
+        const { rows: exactStartOne } = await admin.db.execute<{ exact_start: boolean }>(sql`
+          select starts_at = ${boundary}::timestamptz as exact_start
+          from public.access_grants where id = ${grantedAtBoundary[0].grant_id}::uuid`)
+        assert.equal(exactStartOne[0].exact_start, true,
+          'the order-one boundary grant starts at exactly the old ends_at instant')
+        assert.deepEqual(await grantsCheckoutStates(racerBoundaryA.racer.account.id),
+          ['pending', 'succeeded', 'succeeded'], 'the boundary admission leaves exactly one pending checkout')
+        assert.equal((await grantsGrantLedger(racerBoundaryA.racer.account.id)).filter((type) => type === 'granted').length, 2,
+          'I8: the fixture grant and the boundary activation each leave one ledger row')
+      } finally {
+        await admissionOnePromise?.catch(() => {})
+        await activationOnePromise?.catch(() => {})
+        await admissionOne.end().catch(() => {})
+        await activationOne.end().catch(() => {})
+      }
+
+      // Order two at the exact instant — the activation wins #2 (parked on the fixture
+      // controls) while the admission queues on the activation backend and then rejects
+      // active_pass on the new boundary grant.
+      const controlsHold = grantsRowHold((tx) => tx.execute(sql`update commerce_fixture.activation_controls
+        set state = state where environment = 'test' and account_id = ${racerBoundaryB.racer.account.id}
+          and key in ('account_security', 'account_privacy')`))
+      const controlsHolderPid = await controlsHold.locked.promise
+      const activationTwo = await connectCommerceClient()
+      const admissionTwo = await connectCommerceClient()
+      let activationTwoPromise: Promise<Array<{ outcome: string; grant_id: string }>> | undefined
+      let admissionTwoPromise: Promise<Array<{ outcome: string; checkout_id: string }>> | undefined
+      try {
+        activationTwoPromise = pinned(activationTwo, boundary, raceActivateSql, ['test', racerBoundaryB.newPayment])
+        const parkedActivation = await grantsSessionBlockedBy(controlsHolderPid, /activate_pass/)
+        assert.ok(parkedActivation, 'the pinned activation must park inside its #2 critical section on the fixture controls')
+        admissionTwoPromise = pinned(admissionTwo, boundary, raceAdmitSql,
+          raceAdmitArgs(racerBoundaryB.racer, priceRow.id, 1000, randomUUID(), quoteExpiry))
+        try {
+          const queuedAdmission = await grantsSessionBlockedBy(backendPid(activationTwo), /admit_checkout/)
+          assert.ok(queuedAdmission, 'at the exact expiry instant the admission queues behind the activation on #2')
+        } finally {
+          controlsHold.release.resolve()
+        }
+        await controlsHold.held
+        const grantedAtBoundary = await activationTwoPromise
+        const deniedAtBoundary = await admissionTwoPromise
+        assert.equal(grantedAtBoundary[0].outcome, 'granted',
+          'activation at the exact expiry instant may start a new grant')
+        assert.equal(deniedAtBoundary[0].outcome, 'active_pass',
+          'the admission at the exact expiry instant rejects active_pass on the new grant')
+        const { rows: exactStartTwo } = await admin.db.execute<{ exact_start: boolean }>(sql`
+          select starts_at = ${boundary}::timestamptz as exact_start
+          from public.access_grants where id = ${grantedAtBoundary[0].grant_id}::uuid`)
+        assert.equal(exactStartTwo[0].exact_start, true,
+          'the order-two boundary grant starts at exactly the old ends_at instant')
+        assert.deepEqual(await grantsCheckoutStates(racerBoundaryB.racer.account.id),
+          ['succeeded', 'succeeded'], 'the denied boundary admission leaves zero new checkout rows')
+        assert.equal((await grantsGrantLedger(racerBoundaryB.racer.account.id)).filter((type) => type === 'granted').length, 2,
+          'I8: the fixture grant and the boundary activation each leave one ledger row')
+      } finally {
+        await activationTwoPromise?.catch(() => {})
+        await admissionTwoPromise?.catch(() => {})
+        await activationTwo.end().catch(() => {})
+        await admissionTwo.end().catch(() => {})
+      }
+    } finally {
+      await restoreSeam()
+    }
   })
 
   await t.test('competing payments on distinct admitted checkouts serialize with one grant and immutable payments', async () => {

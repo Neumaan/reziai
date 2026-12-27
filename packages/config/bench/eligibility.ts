@@ -9,7 +9,10 @@ import { assessEligibilityRead, readRuntime, verificationRuntimeContext, verific
 import type { RuntimeContext } from '../src/runtime.ts'
 
 // Reproducible RS-002 Topic 8.1 eligibility CPU benchmark using synthetic multi-market fixtures.
-// Records observed local p50/p95/p99 microseconds without defining acceptance thresholds.
+// Local CPU microbenchmark (single-threaded, concurrency 1): no acceptance thresholds, not a
+// production performance measurement and not executed by CI. Percentiles use the
+// nearest-rank convention — the p-th percentile of n ascending samples is the ceil(p·n)-th
+// value — matching the PG16 benchmark family in packages/db/tests.
 
 const deployment = {
   environment: 'test',
@@ -165,11 +168,14 @@ function measure(name: string, run: () => unknown) {
     name,
     warmup: warmupCount,
     samples: sampleCount,
+    concurrency: 1,
     unit: 'microseconds',
+    percentile: 'nearest-rank',
+    environment: `node ${process.version} ${process.platform}`,
     errors: 0,
-    p50: Number(samples[Math.floor(sampleCount * 0.50)].toFixed(2)),
-    p95: Number(samples[Math.floor(sampleCount * 0.95)].toFixed(2)),
-    p99: Number(samples[Math.floor(sampleCount * 0.99)].toFixed(2)),
+    p50: Number(samples[Math.ceil(sampleCount * 0.50) - 1].toFixed(2)),
+    p95: Number(samples[Math.ceil(sampleCount * 0.95) - 1].toFixed(2)),
+    p99: Number(samples[Math.ceil(sampleCount * 0.99) - 1].toFixed(2)),
   }))
 }
 

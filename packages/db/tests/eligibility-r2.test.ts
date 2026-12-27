@@ -415,7 +415,13 @@ test('R-2 preserves typed domain errors with PG rollback while failing closed to
   const driverRes = await callAs(alice, '/api/r2/unexpected-driver', {})
   assert.equal(driverRes.statusCode, 503)
   assert.equal(driverRes.json().status, 'eligibility_unavailable')
-  assert.doesNotMatch(driverRes.body, /top_secret_pw|dbuser|5432/)
+  // The credential/port leak scan must exclude the random `trace` UUID: a randomUUID whose
+  // hex digits happen to contain the substring '5432' (~1 in 10,000 draws) must never fail
+  // the port check (#217). The trace keeps its own UUID-format assertion, and the leak
+  // regex runs against the remaining response fields only.
+  assert.match(driverRes.json().trace, /^[a-f\d-]{36}$/)
+  const { trace: _redactedTrace, ...driverFields } = driverRes.json()
+  assert.doesNotMatch(JSON.stringify(driverFields), /top_secret_pw|dbuser|5432/)
   assert.equal(driverRes.headers['x-r2-staged'], undefined)
   assert.equal(await probeRowCount(), 0)
 

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
 const commerce = 'packages/db/src/commerce.ts'
+const publication = 'packages/db/src/publication.ts'
 const migration = 'packages/db/migrations/0012_catalog_prices_access_grants.sql'
 const controls = [
   {
@@ -60,6 +61,97 @@ const controls = [
     ]],
     assertion: 'final offer probe must reject admission after INSERT',
   },
+  {
+    // #211: hoisting the projector clock read above the lock waits lets a route whose
+    // expiresAtMs passes during a lock wait still project on the stale pre-wait clock.
+    name: 'Projector clock freshness', file: publication, tests: ['tests/commerce-offers.test.ts'],
+    edits: [
+      [
+        "        // 2. Load the evidence for that snapshot with the existing context() locks in sorted\n        //    qualification-ID order, then assert the authoritative route registry in canonical\n        //    commerce order; only affirmative assertions are retained.\n        const verified = await registryContext(tx, snapshot.policies.identity?.qualification,",
+        "        const { rows } = await tx.execute<{ now_ms: string }>(sql`\n          select floor(extract(epoch from clock_timestamp()) * 1000)::bigint::text as now_ms\n        `)\n        // 2. Load the evidence for that snapshot with the existing context() locks in sorted\n        //    qualification-ID order, then assert the authoritative route registry in canonical\n        //    commerce order; only affirmative assertions are retained.\n        const verified = await registryContext(tx, snapshot.policies.identity?.qualification,",
+      ],
+      [
+        "        // 3. Read the clock after the last lock wait so expiries are judged freshly, and\n        //    project only if dependencies and offers remain qualified.\n        const { rows } = await tx.execute<{ now_ms: string }>(sql`\n          select floor(extract(epoch from clock_timestamp()) * 1000)::bigint::text as now_ms\n        `)",
+        '        // 3. Read the clock after the last lock wait so expiries are judged freshly, and\n        //    project only if dependencies and offers remain qualified.',
+      ],
+    ],
+    assertion: 'a route expiring during the projector lock wait must not project',
+  },
+  {
+    // #212: without the holder-failure propagation, a holder-query rejection before
+    // signalling readiness leaves the caller waiting for the latch deadline instead of the
+    // holder's error. The site is the rowHold holder (the rowHoldRollback variant repeats
+    // the propagation contract with a different release tail).
+    name: 'Fixture holder failure propagation', file: 'packages/db/tests/commerce-offers.test.ts',
+    tests: ['tests/commerce-offers.test.ts'],
+    edits: [[
+      "      locked.resolve(rows[0]!.pid)\n      await release.promise\n    })\n    held.then(() => {}, (error) => {\n      locked.fail(error instanceof Error ? error : new Error('fixture holder transaction failed', { cause: error }))\n    })",
+      "      locked.resolve(rows[0]!.pid)\n      await release.promise\n    })\n    held.then(() => {}, () => {})",
+    ]],
+    assertion: 'the readiness latch must reject with the holder failure',
+  },
+  {
+    // 12.1.5 audit remediation: an inclusive end comparison (<= ends_at) in the shipped
+    // effective_pass predicate makes the pinned equality instant read as covered.
+    name: 'Half-open coverage end boundary (read path)',
+    file: migration,
+    tests: ['tests/commerce-lifecycle.test.ts'],
+    edits: [[
+      'AND g.starts_at <= clock_timestamp() AND clock_timestamp() < g.ends_at;',
+      'AND g.starts_at <= clock_timestamp() AND clock_timestamp() <= g.ends_at;',
+    ]],
+    assertion: 'the exact equality instant ends_at is not covered',
+  },
+  {
+    // 12.1.5 audit remediation: the same inclusive-end mutation in activate_pass's
+    // one-active-pass recheck makes the boundary activation deny active_pass.
+    name: 'Half-open activation recheck boundary',
+    file: migration,
+    tests: ['tests/commerce-lifecycle.test.ts'],
+    edits: [[
+      "      WHERE g.account_id = chain.account_id AND g.state = 'granted'\n        AND g.starts_at <= now_ts AND now_ts < g.ends_at",
+      "      WHERE g.account_id = chain.account_id AND g.state = 'granted'\n        AND g.starts_at <= now_ts AND now_ts <= g.ends_at",
+    ]],
+    assertion: 'activation at the exact expiry instant may start a new grant',
+  },
+  {
+    // 12.1.5 audit remediation: the same inclusive-end mutation in admit_checkout's
+    // account-wide recheck makes the boundary admission deny active_pass.
+    name: 'Half-open admission recheck boundary',
+    file: migration,
+    tests: ['tests/commerce-lifecycle.test.ts'],
+    edits: [[
+      "    WHERE g.account_id = resolved_account AND g.state = 'granted'\n      AND g.starts_at <= now_ts AND now_ts < g.ends_at",
+      "    WHERE g.account_id = resolved_account AND g.state = 'granted'\n      AND g.starts_at <= now_ts AND now_ts <= g.ends_at",
+    ]],
+    assertion: 'admission at the exact expiry instant is not blocked by the expired pass',
+  },
+  {
+    // 12.1.5 audit remediation: without the activation-side exclusive #2 account-row lock,
+    // the racing admission no longer queues on the activation backend and the same-account
+    // contention proof fails.
+    name: 'Activation exclusive #2 account lock',
+    file: migration,
+    tests: ['tests/commerce-grants.test.ts'],
+    edits: [[
+      "  PERFORM a.id FROM public.accounts a\n    WHERE a.id = chain.account_id AND a.state = 'active' AND a.deleted_at IS NULL\n    FOR UPDATE;",
+      '  PERFORM 1;',
+    ]],
+    assertion: 'the racing admission must be blocked by the activation backend holding #2',
+  },
+  {
+    // 12.1.5 audit remediation: a restoration that fabricates success without the absent
+    // downstream authority must fail the fail-closed denial assertion against the
+    // structurally valid revoked grant.
+    name: 'Restore fail-closed authority',
+    file: migration,
+    tests: ['tests/commerce-lifecycle.test.ts'],
+    edits: [[
+      "  -- Fail-closed (Topic 12.1 §1.4.6 and §6): the durable verified billing authority records\n  -- owned by Topics 12.5/13.1 do not exist yet, so every restoration attempt denies with a\n  -- typed outcome, zero grant changes and zero 'restored' ledger rows.\n  RETURN QUERY SELECT 'authority_unavailable'::text, NULL::uuid;",
+      "  -- Fail-closed (Topic 12.1 §1.4.6 and §6): the durable verified billing authority records\n  -- owned by Topics 12.5/13.1 do not exist yet, so every restoration attempt denies with a\n  -- typed outcome, zero grant changes and zero 'restored' ledger rows.\n  RETURN QUERY SELECT 'restored'::text, restore_pass.grant_id;",
+    ]],
+    assertion: 'restoration of a structurally valid revoked grant denies fail-closed on the absent downstream authority',
+  },
 ]
 
 assert.ok(process.env.TEST_DATABASE_URL, 'Provide TEST_DATABASE_URL for a disposable PostgreSQL test cluster')
@@ -69,20 +161,22 @@ const temporary = mkdtempSync(join(tmpdir(), 'rezi-commerce-mutations-'))
 const checkout = join(temporary, 'worktree')
 let added = false
 
-function test() {
+function test(files = ['tests/commerce-store-entrypoints.test.ts']) {
   const { status, stdout, stderr, error } = spawnSync(process.execPath,
-    ['--test', 'tests/commerce-store-entrypoints.test.ts'],
-    { cwd: join(checkout, 'packages/db'), encoding: 'utf8', timeout: 90_000 })
+    ['--disable-warning=ExperimentalWarning', '--test', ...files],
+    { cwd: join(checkout, 'packages/db'), encoding: 'utf8', timeout: 150_000 })
   if (error) throw error
   return { status, output: stdout + stderr }
 }
+
+const baselineFiles = [...new Set(controls.flatMap((control) => control.tests ?? ['tests/commerce-store-entrypoints.test.ts']))]
 
 try {
   execFileSync('git', ['worktree', 'add', '--quiet', '--detach', checkout, ref], { cwd: repo })
   added = true
   execFileSync('pnpm', ['install', '--offline', '--frozen-lockfile', '--ignore-scripts'],
     { cwd: checkout, env: { ...process.env, CI: 'true' }, stdio: 'inherit', timeout: 120_000 })
-  const baseline = test()
+  const baseline = test(baselineFiles)
   assert.equal(baseline.status, 0, baseline.output)
   console.log(`Baseline ${ref}: pass`)
 
@@ -96,12 +190,16 @@ try {
     }
     try {
       writeFileSync(file, mutated)
-      const result = test()
+      const result = test(control.tests)
+      // Accept both the Node 22 structured detail (`error: '<message>'` inside a `---` block)
+      // and the Node 24 failure header (`AssertionError [ERR_ASSERTION]: <message>`), so the
+      // controls run under either toolchain.
+      const headerPattern = new RegExp(`AssertionError \\[ERR_ASSERTION\\]: (?:Missing expected rejection: )?${control.assertion.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)}\n`)
       const assertion = result.output.split('  ---\n').some(block => {
         const lines = block.split('\n').map(line => line.trim())
         return lines.includes("code: 'ERR_ASSERTION'") &&
           ['', 'Missing expected rejection: '].some(prefix => lines.includes(`error: '${prefix}${control.assertion}'`))
-      })
+      }) || headerPattern.test(result.output)
       assert.equal(result.status, 1, `${control.name} must fail an assertion\n${result.output}`)
       assert.ok(assertion,
         `${control.name} did not reach the intended assertion\n${result.output}`)

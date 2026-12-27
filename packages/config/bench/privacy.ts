@@ -6,8 +6,11 @@ import { privacyPolicySchema } from '../src/privacy-policy.ts'
 import { readRuntime, verificationRuntimeContext, verificationRuntimeFixture } from '../src/runtime.ts'
 import type { RuntimeContext } from '../src/runtime.ts'
 
-// Reproducible Topic 15.1 privacy benchmark. It uses in-memory fixtures and
-// records local CPU time only; no acceptance threshold is defined here.
+// Reproducible Topic 15.1 privacy benchmark. It uses in-memory fixtures and records local
+// CPU time only (single-threaded, concurrency 1); no acceptance threshold is defined here,
+// it is not a production performance measurement and it is not executed by CI. Percentiles
+// use the nearest-rank convention — the p-th percentile of n ascending samples is the
+// ceil(p·n)-th value — matching the PG16 benchmark family in packages/db/tests.
 
 const deployment = {
   environment: 'test',
@@ -91,10 +94,11 @@ function measure(name: string, run: () => unknown) {
     return (performance.now() - started) * 1000
   }).sort((left, right) => left - right)
   console.log(JSON.stringify({
-    name, samples: sampleCount, unit: 'microseconds',
-    p50: Number(samples[Math.floor(sampleCount * 0.50)].toFixed(2)),
-    p95: Number(samples[Math.floor(sampleCount * 0.95)].toFixed(2)),
-    p99: Number(samples[Math.floor(sampleCount * 0.99)].toFixed(2)),
+    name, samples: sampleCount, concurrency: 1, unit: 'microseconds',
+    percentile: 'nearest-rank', environment: `node ${process.version} ${process.platform}`,
+    p50: Number(samples[Math.ceil(sampleCount * 0.50) - 1].toFixed(2)),
+    p95: Number(samples[Math.ceil(sampleCount * 0.95) - 1].toFixed(2)),
+    p99: Number(samples[Math.ceil(sampleCount * 0.99) - 1].toFixed(2)),
   }))
 }
 

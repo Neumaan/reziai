@@ -38,6 +38,11 @@ assert.equal(validateDraft(atLimit, context).status, 'valid')
 assert.equal(validateDraft(invalid, context).status, 'invalid')
 
 const sampleCount = 20_000
+// Reproducible runtime CPU benchmark on the verification fixtures. Local microbenchmark
+// (single-threaded, concurrency 1): no acceptance thresholds, not a production performance
+// measurement and not executed by CI. Percentiles use the nearest-rank convention — the
+// p-th percentile of n ascending samples is the ceil(p·n)-th value — matching the PG16
+// benchmark family in packages/db/tests.
 function measure(name: string, run: () => unknown) {
   for (let index = 0; index < 5_000; index++) run()
   const samples = Array.from({ length: sampleCount }, () => {
@@ -46,10 +51,11 @@ function measure(name: string, run: () => unknown) {
     return (performance.now() - started) * 1000
   }).sort((left, right) => left - right)
   console.log(JSON.stringify({
-    name, samples: sampleCount, unit: 'microseconds',
-    p50: Number(samples[Math.floor(sampleCount * 0.50)].toFixed(2)),
-    p95: Number(samples[Math.floor(sampleCount * 0.95)].toFixed(2)),
-    p99: Number(samples[Math.floor(sampleCount * 0.99)].toFixed(2)),
+    name, samples: sampleCount, concurrency: 1, unit: 'microseconds',
+    percentile: 'nearest-rank', environment: `node ${process.version} ${process.platform}`,
+    p50: Number(samples[Math.ceil(sampleCount * 0.50) - 1].toFixed(2)),
+    p95: Number(samples[Math.ceil(sampleCount * 0.95) - 1].toFixed(2)),
+    p99: Number(samples[Math.ceil(sampleCount * 0.99) - 1].toFixed(2)),
   }))
 }
 
