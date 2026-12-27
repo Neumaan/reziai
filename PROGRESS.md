@@ -87,4 +87,40 @@ All three controls failed their intended assertions in isolated copies at `ffc2e
 | In `billing_capture_problem`, omit the stored total-to-quote comparison. | Invalid monetary tuple test expects `financial_conflict` and observes `settled`. |
 | In `billing_live_lease`, omit the current attempt equality. | Live-lease test expects `lost` on a stale completion attempt and observes `not_ready`. |
 
-**Next gate.** Independently review the exact #227 implementation head before #228. The specified claim ABI returns an internal receipt ID and fence. Application calls require the merchant/event identity and, for refund/dispute, the exact stored facts. Confirm a bounded read by claimed ID before wiring autonomous worker recovery in #228. The existing ledger-comparison date scan exposes comparison references and dispositions. It lacks a keyed, fenced read of the normalized application facts. Keep direct table reads denied and obtain approval before adding a SQL entry point or changing an ABI. The store/readiness work, the complete race and mutation matrix, benchmarks and deep audit remain in #228–229. Provider verification, market tax qualification and genuine RS-022 live controls remain external production gates.
+### #227 independent-review remediation (in progress)
+
+On top of the reviewed head, migration `0014` now adds immutable same-transaction payment-creation provenance before a receipt can bind a capture; activation authority reads require that provenance, so a matching later receipt cannot adopt a historical payment. Final activation stores the account, control and witness predicates once before classifying denial; only an observed account/control denial gets its own narrow SQLSTATE and exact-message check, while unrelated `40001` errors still propagate. Invalid expected-payment hints return `invalid_request` before legacy-payment quarantine and without consuming the lease. Deferred transaction-ID witnesses prevent completion and re-drive from consuming application or delivery state staged in the same transaction, including when constraints are forced immediate. Dispatch locks the pinned merchant and seller after the account/checkout locks, rechecks quote expiry after lock waits, and rejects new dispatch after retirement.
+
+Regression coverage was added for legacy attachment attempts through both `activation_settlement` and restricted `activate_pass`, wrong hints against both new and legacy payments with receipt and lease-fence immutability, same-transaction application/completion and delivery/re-drive (including forced-immediate deferred triggers), post-migration checkout admission, actual commerce-login retry/backoff/dead-letter, final live-control denial versus witness failure—including simultaneous failure preserving `40001`—both merchant-retirement lock orders, and expiry crossing a merchant-lock wait under a fixture-pinned clock seam. Route-qualification revocation now runs after all fixture admissions and never attempts the prohibited `revoked`→`current` transition. The four private evidence tables are included in actual-login access denial checks. `schema.ts` and snapshot `0014` track the four new internal evidence tables; migrations `0000`–`0013` and the configuration outbox are unchanged. No configuration policy, deployment input, secret source, or feature-local default changed; the RS-005 coverage row and #227 ticket record these validation boundaries.
+
+**Local verification.** The loopback-only PostgreSQL 16.16 fixture was restored. Fresh and populated replay, the billing and HTTP regressions, and Drizzle drift passed the focused gate (25/25). The earlier source-text replacement of `activate_pass` failed migration replay and was replaced by a forward `CREATE OR REPLACE FUNCTION` with the same signature and grants. `pnpm check` passed all typecheck, test, build and boundary tasks. Browser verification passed 34/34 and `pnpm audit --prod` found no known vulnerabilities. The full integration run passed 146 of 152 tests while concurrent mutation runs exhausted the disposable cluster's connection slots. Both affected files then passed serially (46/46). Exact-head CI verifies the complete suite in one run.
+
+**Isolated remediation controls.** Eight single SQL mutations were run in separate archive copies against the same disposable PostgreSQL fixture. In each case the expected assertion failed in `node --test packages/db/tests/commerce-api.test.ts`.
+
+| Control in migration 0014 | Discriminating failure |
+| --- | --- |
+| Remove the provenance join in `billing_original_capture`. | The private reader returns authority for the untouched historical `settled` payment. |
+| Raise `40001` for the affirmative final live-control denial. | The application rejects with `40001` instead of returning `requires_resolution`. |
+| Remove the `expected_payment_id` denial in the `received` branch. | An invalid hint produces `legacy_payment` and quarantines the original instead of returning `invalid_request`. |
+| Omit the application transaction ID inequality in `complete_billing_outbox`. | Forced-immediate completion observes its own application and returns `delivered` instead of `not_ready`. |
+| Omit the delivery transaction ID inequality in settlement re-drive. | Forced-immediate re-drive returns `settled` before delivery commits. |
+| Remove the active merchant predicate while keeping the dispatch lock. | Retirement-first permits `recorded` instead of leaving `not_dispatched`. |
+| Remove the checkout-insert dispatch trigger while retaining backfill. | Post-upgrade admission lacks the asserted `not_dispatched` row. |
+| Set the first retry backoff to zero minutes. | The actual-login failure no longer schedules delivery in the future. |
+
+**Unapproved downstream ABI proposal — not implemented.** Add owner-defined
+`commerce_access.read_claimed_billing_event(environment, receipt_id uuid, attempt integer)`,
+`SECURITY DEFINER` with fixed safe `search_path`, executable only by `resume_commerce_runtime`.
+It resolves the receipt through its originating merchant and accepts only a committed, current,
+unexpired matching billing lease. Its typed result returns immutable event/merchant/transaction
+identity, digest, occurrence time and attempt, plus only the normalized fields needed for the
+applicable capture (`provider_checkout_ref`, subtotal/tax/total, currency, tax treatment,
+provider update time), refund (amount/currency/case/update time), or dispute (case/update time).
+For an already-terminal receipt it returns only a terminal disposition after checking committed
+application evidence. `invalid_request`, `not_found` and `lost` return no protected fields; no raw
+payload, caller-supplied verified facts, or generic table access is exposed. Application must
+revalidate the fence and immutable evidence, with lookup and application on separate committed
+boundaries. #227 owns the approved SQL ABI and actual-login SQL tests; #228 owns store/readiness
+integration and worker use. Do not implement this amendment without explicit product-owner approval.
+
+**Next gate.** Independently review the committed remediation and confirm exact-head PostgreSQL CI. The claimed-event lookup still needs explicit approval before changing the approved SQL allowlist. The remaining #228–229 store/readiness work, full race and mutation matrix, benchmarks and deep audit stay gated. Provider verification, market tax qualification and genuine RS-022 live controls remain external production gates.

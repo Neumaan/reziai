@@ -86,6 +86,57 @@ ALTER TABLE "billing_outbox_events" ADD CONSTRAINT "billing_outbox_events_webhoo
 ALTER TABLE "checkout_dispatch_state" ADD CONSTRAINT "checkout_dispatch_state_checkout_id_checkouts_id_fk" FOREIGN KEY ("checkout_id") REFERENCES "public"."checkouts"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "webhook_events" ADD CONSTRAINT "webhook_events_merchant_account_id_payment_merchant_accounts_id_fk" FOREIGN KEY ("merchant_account_id") REFERENCES "public"."payment_merchant_accounts"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "webhook_events" ADD CONSTRAINT "webhook_events_payment_id_payments_id_fk" FOREIGN KEY ("payment_id") REFERENCES "public"."payments"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+CREATE TABLE public.billing_payment_creations (
+  payment_id uuid PRIMARY KEY,
+  created_txid bigint NOT NULL
+);
+--> statement-breakpoint
+ALTER TABLE public.billing_payment_creations
+  ADD CONSTRAINT billing_payment_creations_payment_id_payments_id_fk
+  FOREIGN KEY (payment_id) REFERENCES public.payments(id) ON DELETE RESTRICT;
+--> statement-breakpoint
+CREATE TABLE public.billing_settlement_provenance (
+  payment_id uuid PRIMARY KEY,
+  webhook_event_id uuid NOT NULL,
+  application_txid bigint NOT NULL
+);
+--> statement-breakpoint
+ALTER TABLE public.billing_settlement_provenance
+  ADD CONSTRAINT billing_settlement_provenance_payment_id_payments_id_fk
+  FOREIGN KEY (payment_id) REFERENCES public.payments(id) ON DELETE RESTRICT,
+  ADD CONSTRAINT billing_settlement_provenance_webhook_event_id_webhook_events_id_fk
+  FOREIGN KEY (webhook_event_id) REFERENCES public.webhook_events(id) ON DELETE RESTRICT,
+  ADD CONSTRAINT billing_settlement_provenance_webhook_event_id_key UNIQUE (webhook_event_id);
+--> statement-breakpoint
+CREATE TABLE public.billing_event_application_commits (
+  webhook_event_id uuid NOT NULL,
+  attempts integer NOT NULL,
+  processing_state text NOT NULL,
+  committed_txid bigint NOT NULL,
+  PRIMARY KEY (webhook_event_id, attempts),
+  CONSTRAINT billing_event_application_commits_terminal CHECK (processing_state IN ('processed', 'ignored', 'quarantined'))
+);
+--> statement-breakpoint
+ALTER TABLE public.billing_event_application_commits
+  ADD CONSTRAINT billing_event_application_commits_webhook_event_id_webhook_events_id_fk
+  FOREIGN KEY (webhook_event_id) REFERENCES public.webhook_events(id) ON DELETE RESTRICT;
+--> statement-breakpoint
+CREATE TABLE public.billing_outbox_delivery_commits (
+  webhook_event_id uuid PRIMARY KEY,
+  attempts integer NOT NULL,
+  committed_txid bigint NOT NULL
+);
+--> statement-breakpoint
+ALTER TABLE public.billing_outbox_delivery_commits
+  ADD CONSTRAINT billing_outbox_delivery_commits_webhook_event_id_webhook_events_id_fk
+  FOREIGN KEY (webhook_event_id) REFERENCES public.webhook_events(id) ON DELETE RESTRICT;
+--> statement-breakpoint
+REVOKE ALL ON public.billing_payment_creations, public.billing_settlement_provenance,
+  public.billing_event_application_commits, public.billing_outbox_delivery_commits
+  FROM PUBLIC, resume_commerce_runtime, resume_governance_runtime, resume_governance_publish,
+  resume_governance_authority, resume_governance_bootstrap, resume_identity_runtime,
+  resume_privacy_runtime, resume_eligibility_runtime, resume_policy_runtime;
+--> statement-breakpoint
 CREATE INDEX "billing_event_conflicts_received_idx" ON "billing_event_conflicts" USING btree ("received_at","id");--> statement-breakpoint
 CREATE INDEX "billing_outbox_available_idx" ON "billing_outbox_events" USING btree ("state","available_at","created_at","webhook_event_id");--> statement-breakpoint
 CREATE INDEX "billing_outbox_leases_idx" ON "billing_outbox_events" USING btree ("state","lease_until");--> statement-breakpoint
@@ -202,6 +253,15 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'Billing receipt identity and terminal evidence are immutable' USING ERRCODE = '23514';
   END IF;
+  IF OLD.event_type = 'payment.captured' AND NEW.processing_state = 'processed'
+    AND NOT EXISTS (
+      SELECT 1 FROM public.billing_settlement_provenance provenance
+      WHERE provenance.payment_id = NEW.payment_id AND provenance.webhook_event_id = NEW.id
+        AND provenance.application_txid = txid_current()
+    )
+  THEN
+    RAISE EXCEPTION 'Capture receipt lacks same-transaction payment provenance' USING ERRCODE = '23514';
+  END IF;
   RETURN NEW;
 END
 $$;
@@ -225,6 +285,63 @@ $$;
 --> statement-breakpoint
 CREATE TRIGGER billing_outbox_guard BEFORE UPDATE ON public.billing_outbox_events
   FOR EACH ROW EXECUTE FUNCTION commerce_access.billing_guard_queue();
+--> statement-breakpoint
+CREATE FUNCTION commerce_access.billing_record_payment_creation()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  INSERT INTO public.billing_payment_creations (payment_id, created_txid)
+    VALUES (NEW.id, txid_current());
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER billing_payment_creation AFTER INSERT ON public.payments
+  FOR EACH ROW EXECUTE FUNCTION commerce_access.billing_record_payment_creation();
+--> statement-breakpoint
+CREATE FUNCTION commerce_access.billing_record_application_commit()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  INSERT INTO public.billing_event_application_commits
+    (webhook_event_id, attempts, processing_state, committed_txid)
+  VALUES (NEW.id, NEW.attempts, NEW.processing_state, txid_current());
+  RETURN NULL;
+END
+$$;
+--> statement-breakpoint
+CREATE CONSTRAINT TRIGGER billing_receipt_application_commit
+  AFTER UPDATE ON public.webhook_events DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW WHEN (OLD.processing_state = 'received' AND NEW.processing_state <> 'received')
+  EXECUTE FUNCTION commerce_access.billing_record_application_commit();
+--> statement-breakpoint
+CREATE FUNCTION commerce_access.billing_record_delivery_commit()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  INSERT INTO public.billing_outbox_delivery_commits (webhook_event_id, attempts, committed_txid)
+  VALUES (NEW.webhook_event_id, NEW.attempts, txid_current());
+  RETURN NULL;
+END
+$$;
+--> statement-breakpoint
+CREATE CONSTRAINT TRIGGER billing_outbox_delivery_commit
+  AFTER UPDATE ON public.billing_outbox_events DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW WHEN (OLD.state <> 'delivered' AND NEW.state = 'delivered')
+  EXECUTE FUNCTION commerce_access.billing_record_delivery_commit();
+--> statement-breakpoint
+DO $$
+DECLARE
+  table_name text;
+BEGIN
+  FOREACH table_name IN ARRAY ARRAY[
+    'billing_payment_creations', 'billing_settlement_provenance',
+    'billing_event_application_commits', 'billing_outbox_delivery_commits'
+  ] LOOP
+    EXECUTE format('CREATE TRIGGER %I_no_update_delete BEFORE UPDATE OR DELETE ON public.%I
+      FOR EACH ROW EXECUTE FUNCTION commerce_access.billing_reject_mutation()', table_name, table_name);
+    EXECUTE format('CREATE TRIGGER %I_no_truncate BEFORE TRUNCATE ON public.%I
+      FOR EACH STATEMENT EXECUTE FUNCTION commerce_access.billing_reject_mutation()', table_name, table_name);
+  END LOOP;
+END
+$$;
 --> statement-breakpoint
 CREATE FUNCTION commerce_access.record_verified_event(
   bound_environment public.governance_environment, merchant_account_id uuid, provider_event_id text,
@@ -353,7 +470,11 @@ BEGIN
   IF NOT commerce_access.billing_live_lease(queue, $3) THEN RETURN 'lost'; END IF;
   IF NOT EXISTS (
     SELECT 1 FROM public.webhook_events event
+    JOIN public.billing_event_application_commits committed
+      ON committed.webhook_event_id = event.id AND committed.attempts = event.attempts
+      AND committed.processing_state = event.processing_state
     WHERE event.id = $2 AND event.processing_state IN ('processed', 'ignored', 'quarantined')
+      AND committed.committed_txid <> txid_current()
   ) THEN RETURN 'not_ready'; END IF;
   UPDATE public.billing_outbox_events q SET state = 'delivered', delivered_at = clock_timestamp(),
     lease_until = NULL, failure_code = NULL WHERE q.webhook_event_id = $2;
@@ -440,6 +561,7 @@ CREATE FUNCTION commerce_access.record_dispatch_transition(
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   owner_id uuid;
+  merchant_id uuid;
   purchase public.checkouts;
   evidence public.checkout_dispatch_state;
   at_time timestamptz;
@@ -450,7 +572,7 @@ BEGIN
     OR ($4 IS NOT NULL AND octet_length($4) NOT BETWEEN 1 AND 256)
   THEN RETURN QUERY SELECT 'invalid_request'::text, NULL::text; RETURN; END IF;
 
-  SELECT c.account_id INTO owner_id FROM public.checkouts c
+  SELECT c.account_id, c.merchant_account_id INTO owner_id, merchant_id FROM public.checkouts c
   JOIN public.payment_merchant_accounts m ON m.id = c.merchant_account_id
   WHERE c.id = $2 AND m.environment = $1;
   IF NOT FOUND THEN RETURN QUERY SELECT 'access_denied'::text, NULL::text; RETURN; END IF;
@@ -483,6 +605,21 @@ BEGIN
   IF $3 = 'dispatched' AND evidence.dispatch_state = 'dispatched'
     AND evidence.provider_checkout_ref = $4 AND purchase.provider_checkout_ref = $4
   THEN RETURN QUERY SELECT 'duplicate'::text, evidence.dispatch_state; RETURN; END IF;
+
+  IF $3 = 'dispatch_started_uncertain' THEN
+    PERFORM 1
+    FROM public.payment_merchant_accounts merchant
+    JOIN public.seller_profiles seller
+      ON seller.environment = merchant.environment AND seller.id = merchant.seller_id
+    JOIN public.settlement_route_versions route
+      ON route.environment = merchant.environment AND route.merchant_account_id = merchant.id
+      AND route.seller_id = seller.id AND route.id = purchase.route_version_id
+    WHERE merchant.environment = $1 AND merchant.id = merchant_id
+      AND merchant.state = 'active' AND seller.state = 'active'
+    FOR SHARE OF merchant, seller;
+    IF NOT FOUND THEN RETURN QUERY SELECT 'checkout_unresolved'::text, evidence.dispatch_state; RETURN; END IF;
+    at_time := clock_timestamp();
+  END IF;
 
   IF purchase.state <> 'pending' OR purchase.provider_checkout_ref IS NOT NULL
     OR ($3 = 'dispatch_started_uncertain' AND (evidence.dispatch_state <> 'not_dispatched' OR purchase.expires_at <= at_time
@@ -539,12 +676,62 @@ BEGIN
 END
 $$;
 --> statement-breakpoint
+CREATE FUNCTION commerce_access.billing_guard_settlement_provenance()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  payment public.payments;
+  event public.webhook_events;
+  facts jsonb;
+  purchase public.checkouts;
+  queue public.billing_outbox_events;
+  env public.governance_environment;
+BEGIN
+  IF NEW.application_txid <> txid_current()
+    OR NOT EXISTS (
+      SELECT 1 FROM public.billing_payment_creations created
+      WHERE created.payment_id = NEW.payment_id AND created.created_txid = NEW.application_txid
+    )
+  THEN RAISE EXCEPTION 'Settlement provenance must bind a payment created in this transaction' USING ERRCODE = '23514'; END IF;
+
+  SELECT p.* INTO payment FROM public.payments p WHERE p.id = NEW.payment_id;
+  SELECT e.* INTO event FROM public.webhook_events e WHERE e.id = NEW.webhook_event_id;
+  SELECT f.event_fields INTO facts FROM public.billing_event_facts f WHERE f.webhook_event_id = NEW.webhook_event_id;
+  IF payment.id IS NULL OR event.id IS NULL OR event.processing_state <> 'received'
+    OR event.event_type <> 'payment.captured' OR event.payment_id IS NOT NULL
+    OR event.merchant_account_id <> payment.merchant_account_id
+    OR event.provider_transaction_ref IS DISTINCT FROM payment.provider_transaction_ref
+    OR event.attempts >= coalesce((SELECT q.attempts FROM public.billing_outbox_events q
+      WHERE q.webhook_event_id = event.id), 0)
+  THEN RAISE EXCEPTION 'Settlement provenance does not match a received capture' USING ERRCODE = '23514'; END IF;
+
+  SELECT m.environment INTO env FROM public.payment_merchant_accounts m WHERE m.id = event.merchant_account_id;
+  SELECT c.* INTO purchase FROM commerce_access.billing_capture_checkout(
+    env, event.merchant_account_id, facts->>'provider_checkout_ref') c;
+  SELECT q.* INTO queue FROM public.billing_outbox_events q WHERE q.webhook_event_id = event.id;
+  IF purchase.id IS DISTINCT FROM payment.checkout_id OR purchase.account_id IS DISTINCT FROM payment.account_id
+    OR payment.currency IS DISTINCT FROM purchase.quoted_currency
+    OR payment.subtotal_minor IS DISTINCT FROM purchase.quoted_amount_minor
+    OR payment.tax_minor <> 0 OR payment.total_minor IS DISTINCT FROM purchase.quoted_amount_minor
+    OR payment.provider_updated_at IS DISTINCT FROM (facts->>'provider_updated_at')::timestamptz
+    OR payment.refund_minor <> 0 OR payment.status NOT IN ('settled', 'requires_resolution')
+    OR commerce_access.billing_capture_problem(purchase, facts, event.provider_transaction_ref) IS NOT NULL
+    OR NOT commerce_access.billing_live_lease(queue, queue.attempts)
+  THEN RAISE EXCEPTION 'Settlement provenance fails frozen capture validation' USING ERRCODE = '23514'; END IF;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER billing_settlement_provenance_guard BEFORE INSERT ON public.billing_settlement_provenance
+  FOR EACH ROW EXECUTE FUNCTION commerce_access.billing_guard_settlement_provenance();
+--> statement-breakpoint
 CREATE FUNCTION commerce_access.billing_original_capture(
   environment public.governance_environment, payment public.payments
 ) RETURNS public.webhook_events LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   SELECT event.*
   FROM public.webhook_events event
   JOIN public.billing_event_facts facts ON facts.webhook_event_id = event.id
+  JOIN public.billing_settlement_provenance provenance
+    ON provenance.payment_id = $2.id AND provenance.webhook_event_id = event.id
   CROSS JOIN LATERAL commerce_access.billing_capture_checkout($1, $2.merchant_account_id,
     facts.event_fields->>'provider_checkout_ref') purchase
   WHERE $2.status IN ('settled', 'requires_resolution', 'disputed', 'refunded')
@@ -694,6 +881,194 @@ BEGIN
 END
 $$;
 --> statement-breakpoint
+-- Preserve the 0012 ABI and privileges while classifying the final activation check.
+CREATE OR REPLACE FUNCTION commerce_access.activate_pass(
+  bound_environment public.governance_environment, payment_id uuid
+) RETURNS TABLE (
+  outcome text,
+  grant_id uuid,
+  account_id uuid,
+  starts_at timestamptz,
+  ends_at timestamptz
+)
+LANGUAGE plpgsql SECURITY DEFINER
+-- The payment_id parameter name collides with the access_grants.payment_id and
+-- access_grant_events.payment_id columns. No superuser-only plpgsql.variable_conflict
+-- setting is used: every colliding reference is qualified with the function name, so
+-- unqualified references stay unambiguous and ambiguity errors are preserved.
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  chain record;
+  chain_locked record;
+  existing record;
+  witness record;
+  new_grant_id uuid;
+  now_ts timestamptz;
+  replay boolean;
+  final_account_allowed boolean;
+  final_controls_allowed boolean;
+  final_witness_matches boolean;
+BEGIN
+  IF bound_environment IS NULL OR bound_environment NOT IN ('test', 'development')
+    OR payment_id IS NULL THEN
+    RETURN QUERY SELECT 'invalid_request'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz;
+    RETURN;
+  END IF;
+
+  SELECT p.id AS payment_row, p.account_id, p.merchant_account_id, p.currency, p.total_minor,
+      p.subtotal_minor, p.provider_transaction_ref, c.id AS checkout_row, c.catalog_price_id, c.route_version_id,
+      c.quoted_amount_minor, c.quoted_currency, cv.environment AS catalog_environment
+    INTO chain
+    FROM public.payments p
+    INNER JOIN public.checkouts c ON c.id = p.checkout_id AND c.account_id = p.account_id
+      AND c.merchant_account_id = p.merchant_account_id
+    INNER JOIN public.catalog_prices cp ON cp.id = c.catalog_price_id
+    INNER JOIN public.catalog_versions cv ON cv.id = cp.catalog_version_id
+    WHERE p.id = activate_pass.payment_id AND cv.environment = bound_environment;
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT 'not_found'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz;
+    RETURN;
+  END IF;
+
+  -- Zero-tax frozen quote binding (Topic 12.1 §1.4.8, Gate 2): the verified payment's
+  -- pre-tax subtotal is exactly the locked checkout's frozen quote; a payment that
+  -- disagrees with its checkout's pinned quote never activates.
+  IF chain.subtotal_minor IS DISTINCT FROM chain.quoted_amount_minor
+    OR chain.currency IS DISTINCT FROM chain.quoted_currency THEN
+    RETURN QUERY SELECT 'conflict'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz;
+    RETURN;
+  END IF;
+
+  -- Activation lock order (Topic 12.1 §1.4.10): exclusive #2 account row only, no #1.
+  PERFORM a.id FROM public.accounts a
+    WHERE a.id = chain.account_id AND a.state = 'active' AND a.deleted_at IS NULL
+    FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT 'access_denied'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz;
+    RETURN;
+  END IF;
+
+  -- Lock live account and environment controls immediately after exclusive #2.
+  IF NOT EXISTS (
+    SELECT 1 FROM commerce_access.activation_controls_allow(bound_environment, chain.account_id) ctl
+    WHERE ctl.allowed IS TRUE
+  ) THEN
+    RETURN QUERY SELECT 'authority_unavailable'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz;
+    RETURN;
+  END IF;
+
+  -- Re-read the locked payment and its pinned chain under the held #2 lock and match exactly.
+  SELECT p.id AS payment_row, p.account_id, p.merchant_account_id, p.currency, p.total_minor,
+      p.subtotal_minor, p.provider_transaction_ref, c.id AS checkout_row, c.catalog_price_id, c.route_version_id,
+      c.quoted_amount_minor, c.quoted_currency
+    INTO chain_locked
+    FROM public.payments p
+    INNER JOIN public.checkouts c ON c.id = p.checkout_id AND c.account_id = p.account_id
+      AND c.merchant_account_id = p.merchant_account_id
+    INNER JOIN public.catalog_prices cp ON cp.id = c.catalog_price_id
+    INNER JOIN public.catalog_versions cv ON cv.id = cp.catalog_version_id
+    WHERE p.id = activate_pass.payment_id AND cv.environment = bound_environment FOR SHARE OF p, c;
+  IF NOT FOUND
+    OR chain_locked.payment_row IS DISTINCT FROM chain.payment_row
+    OR chain_locked.checkout_row IS DISTINCT FROM chain.checkout_row
+    OR chain_locked.account_id IS DISTINCT FROM chain.account_id
+    OR chain_locked.merchant_account_id IS DISTINCT FROM chain.merchant_account_id
+    OR chain_locked.currency IS DISTINCT FROM chain.currency
+    OR chain_locked.total_minor IS DISTINCT FROM chain.total_minor
+    OR chain_locked.subtotal_minor IS DISTINCT FROM chain.subtotal_minor
+    OR chain_locked.quoted_amount_minor IS DISTINCT FROM chain.quoted_amount_minor
+    OR chain_locked.quoted_currency IS DISTINCT FROM chain.quoted_currency
+    OR chain_locked.provider_transaction_ref IS DISTINCT FROM chain.provider_transaction_ref
+    OR chain_locked.catalog_price_id IS DISTINCT FROM chain.catalog_price_id
+    OR chain_locked.route_version_id IS DISTINCT FROM chain.route_version_id THEN
+    RETURN QUERY SELECT 'conflict'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz;
+    RETURN;
+  END IF;
+
+  SELECT settlement.event_ref, settlement.evidence_digest, settlement.verified_at
+    INTO witness
+    FROM commerce_access.activation_settlement(bound_environment, activate_pass.payment_id) settlement;
+  IF NOT FOUND OR witness.event_ref IS NULL OR witness.evidence_digest IS NULL OR witness.verified_at IS NULL THEN
+    RETURN QUERY SELECT 'authority_unavailable'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz;
+    RETURN;
+  END IF;
+
+  SELECT g.id, g.account_id, g.starts_at, g.ends_at, g.state INTO existing
+    FROM public.access_grants g WHERE g.payment_id = activate_pass.payment_id;
+  replay := FOUND;
+  IF replay AND existing.state IS DISTINCT FROM 'granted' THEN
+    RETURN QUERY SELECT 'conflict'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz;
+    RETURN;
+  END IF;
+
+  IF NOT replay THEN
+    -- One-active-pass recheck immediately before the write, with fresh database time (I1).
+    now_ts := clock_timestamp();
+    IF EXISTS (
+      SELECT 1 FROM public.access_grants g
+      WHERE g.account_id = chain.account_id AND g.state = 'granted'
+        AND g.starts_at <= now_ts AND now_ts < g.ends_at
+    ) THEN
+      RETURN QUERY SELECT 'active_pass'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz;
+      RETURN;
+    END IF;
+
+    -- The grant and its granted ledger event commit together or neither does (I8).
+    new_grant_id := gen_random_uuid();
+    now_ts := clock_timestamp();
+    PERFORM set_config('resume_studio.commerce_grant_transition', 'insert:' || new_grant_id::text, true);
+    PERFORM set_config('resume_studio.commerce_ledger_insert', new_grant_id::text, true);
+    INSERT INTO public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
+      VALUES (new_grant_id, chain.account_id, activate_pass.payment_id, now_ts,
+        now_ts + interval '720 hours', 'granted');
+    INSERT INTO public.access_grant_events (
+        id, grant_id, account_id, payment_id, event_type, authority, case_ref, event_ref,
+        reason, evidence_digest, occurred_at)
+      VALUES (
+        gen_random_uuid(), new_grant_id, chain.account_id, activate_pass.payment_id,
+        'granted', 'settlement', activate_pass.payment_id::text, activate_pass.payment_id::text,
+        'Verified payment settlement activated the pass',
+        witness.evidence_digest, clock_timestamp());
+
+  END IF;
+
+  -- Final write boundary: locked payment evidence, account state and controls are rechecked
+  -- with fresh database time, and the settlement witness is compared for exact equality
+  -- with the frozen pins - never mere existence - so any denial or drift aborts the whole
+  -- transaction with zero committed grant or ledger rows (I8).
+  final_account_allowed := EXISTS (
+    SELECT 1 FROM public.accounts a
+    WHERE a.id = chain.account_id AND a.state = 'active' AND a.deleted_at IS NULL
+  );
+  final_witness_matches := EXISTS (
+    SELECT 1 FROM commerce_access.activation_settlement(bound_environment, activate_pass.payment_id) settlement
+    WHERE settlement.event_ref IS NOT DISTINCT FROM witness.event_ref
+      AND settlement.evidence_digest IS NOT DISTINCT FROM witness.evidence_digest
+      AND settlement.verified_at IS NOT DISTINCT FROM witness.verified_at
+  );
+  final_controls_allowed := EXISTS (
+    SELECT 1 FROM commerce_access.activation_controls_allow(bound_environment, chain.account_id) ctl
+    WHERE ctl.allowed IS TRUE
+  );
+  IF replay AND (NOT final_account_allowed OR NOT final_controls_allowed OR NOT final_witness_matches) THEN
+    RETURN QUERY SELECT 'authority_unavailable'::text, NULL::uuid, NULL::uuid, NULL::timestamptz, NULL::timestamptz;
+    RETURN;
+  END IF;
+  IF NOT final_witness_matches THEN
+    RAISE EXCEPTION 'Pass activation failed at the final write boundary' USING ERRCODE = '40001';
+  END IF;
+  IF NOT final_account_allowed OR NOT final_controls_allowed THEN
+    RAISE EXCEPTION 'Pass activation denied by final live controls' USING ERRCODE = 'P6603';
+  END IF;
+
+  IF replay THEN
+    RETURN QUERY SELECT 'granted'::text, existing.id, existing.account_id, existing.starts_at, existing.ends_at;
+    RETURN;
+  END IF;
+  RETURN QUERY SELECT 'granted'::text, new_grant_id, chain.account_id, now_ts, now_ts + interval '720 hours';
+END
+$$;
+--> statement-breakpoint
 CREATE FUNCTION commerce_access.settle_verified_event(
   bound_environment public.governance_environment, merchant_account_id uuid, provider_event_id text,
   expected_payment_id uuid DEFAULT NULL, delivery_attempt integer DEFAULT NULL
@@ -713,6 +1088,7 @@ DECLARE
   activated record;
   problem text;
   deferred_activation boolean := false;
+  activation_error text;
 BEGIN
   IF NOT commerce_access.billing_local($1) OR $2 IS NULL OR (octet_length($3) BETWEEN 1 AND 256) IS NOT TRUE THEN
     RETURN QUERY SELECT 'invalid_request'::text, NULL::uuid, NULL::uuid, NULL::text; RETURN;
@@ -771,14 +1147,18 @@ BEGIN
       RETURN QUERY SELECT 'lost'::text, NULL::uuid, NULL::uuid, NULL::text; RETURN;
     END IF;
 
+    IF $4 IS NOT NULL THEN
+      RETURN QUERY SELECT 'invalid_request'::text, NULL::uuid, NULL::uuid, NULL::text; RETURN;
+    END IF;
+
     problem := commerce_access.billing_capture_problem(purchase, facts, receipt.provider_transaction_ref);
     IF existing.id IS NOT NULL AND original_id IS NULL THEN
       problem := 'legacy_payment';
-    ELSIF $4 IS NOT NULL OR (existing.id IS NOT NULL AND (
+    ELSIF existing.id IS NOT NULL AND (
       existing.checkout_id IS DISTINCT FROM purchase.id OR existing.merchant_account_id IS DISTINCT FROM $2
       OR existing.provider_transaction_ref IS DISTINCT FROM receipt.provider_transaction_ref
       OR (same_checkout IS NOT NULL AND same_transaction IS NOT NULL AND same_checkout <> same_transaction)
-    )) THEN
+    ) THEN
       problem := 'binding_conflict';
     END IF;
 
@@ -815,7 +1195,11 @@ BEGIN
       RETURN QUERY SELECT 'conflict'::text, NULL::uuid, NULL::uuid, NULL::text; RETURN;
     END IF;
     queue := commerce_access.billing_lock_queue($1, receipt.id);
-    IF $4 IS DISTINCT FROM payment_key OR queue.state IS DISTINCT FROM 'delivered' THEN
+    IF $4 IS DISTINCT FROM payment_key OR queue.state IS DISTINCT FROM 'delivered' OR NOT EXISTS (
+      SELECT 1 FROM public.billing_outbox_delivery_commits committed
+      WHERE committed.webhook_event_id = receipt.id AND committed.attempts = queue.attempts
+        AND committed.committed_txid <> txid_current()
+    ) THEN
       RETURN QUERY SELECT 'requires_resolution'::text, payment_key, NULL::uuid, purchase.state; RETURN;
     END IF;
   END IF;
@@ -827,11 +1211,20 @@ BEGIN
       VALUES (payment_key, purchase.id, purchase.account_id, $2, receipt.provider_transaction_ref,
         purchase.quoted_currency, purchase.quoted_amount_minor, 0, purchase.quoted_amount_minor, 0,
         'settled', (facts->>'provider_updated_at')::timestamptz, clock_timestamp());
+      INSERT INTO public.billing_settlement_provenance (payment_id, webhook_event_id, application_txid)
+        VALUES (payment_key, receipt.id, txid_current());
       PERFORM commerce_access.billing_finish_receipt(receipt.id, $5, 'processed', NULL, payment_key);
     ELSE
       UPDATE public.payments p SET status = 'settled', settled_at = clock_timestamp() WHERE p.id = payment_key;
     END IF;
-    SELECT grant_result.* INTO STRICT activated FROM commerce_access.activate_pass($1, payment_key) grant_result;
+    BEGIN
+      SELECT grant_result.* INTO STRICT activated FROM commerce_access.activate_pass($1, payment_key) grant_result;
+    EXCEPTION WHEN SQLSTATE 'P6603' THEN
+      GET STACKED DIAGNOSTICS activation_error = MESSAGE_TEXT;
+      IF activation_error IS DISTINCT FROM 'Pass activation denied by final live controls' THEN RAISE; END IF;
+      deferred_activation := true;
+      RAISE EXCEPTION 'Billing activation deferred' USING ERRCODE = 'P6601';
+    END;
     IF activated.outcome IN ('active_pass', 'access_denied', 'authority_unavailable') THEN
       deferred_activation := true;
       RAISE EXCEPTION 'Billing activation deferred' USING ERRCODE = 'P6601';
@@ -851,6 +1244,8 @@ BEGIN
       VALUES (payment_key, purchase.id, purchase.account_id, $2, receipt.provider_transaction_ref,
         purchase.quoted_currency, purchase.quoted_amount_minor, 0, purchase.quoted_amount_minor, 0,
         'requires_resolution', (facts->>'provider_updated_at')::timestamptz);
+      INSERT INTO public.billing_settlement_provenance (payment_id, webhook_event_id, application_txid)
+        VALUES (payment_key, receipt.id, txid_current());
       PERFORM commerce_access.billing_finish_receipt(receipt.id, $5, 'processed', NULL, payment_key);
     END IF;
     IF receipt.processing_state = 'received' THEN PERFORM commerce_access.billing_assert_live_lease(queue, $5); END IF;

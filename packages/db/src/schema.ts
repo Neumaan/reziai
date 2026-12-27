@@ -869,6 +869,35 @@ export const webhookEvents = pgTable('webhook_events', {
     and (${table.lastErrorCode} is null or ${table.lastErrorCode} in ('unsupported_tax', 'financial_conflict', 'binding_conflict', 'legacy_payment', 'checkout_unresolved', 'authority_unavailable'))`),
 ])
 
+export const billingPaymentCreations = pgTable('billing_payment_creations', {
+  paymentId: uuid('payment_id').primaryKey().references(() => payments.id, { onDelete: 'restrict' }),
+  createdTxid: bigint('created_txid', { mode: 'bigint' }).notNull(),
+})
+
+export const billingSettlementProvenance = pgTable('billing_settlement_provenance', {
+  paymentId: uuid('payment_id').primaryKey().references(() => payments.id, { onDelete: 'restrict' }),
+  webhookEventId: uuid('webhook_event_id').notNull().references(() => webhookEvents.id, { onDelete: 'restrict' }),
+  applicationTxid: bigint('application_txid', { mode: 'bigint' }).notNull(),
+}, (table) => [
+  unique('billing_settlement_provenance_webhook_event_id_key').on(table.webhookEventId),
+])
+
+export const billingEventApplicationCommits = pgTable('billing_event_application_commits', {
+  webhookEventId: uuid('webhook_event_id').notNull().references(() => webhookEvents.id, { onDelete: 'restrict' }),
+  attempts: integer('attempts').notNull(),
+  processingState: text('processing_state').notNull(),
+  committedTxid: bigint('committed_txid', { mode: 'bigint' }).notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.webhookEventId, table.attempts], name: 'billing_event_application_commits_pkey' }),
+  check('billing_event_application_commits_terminal', sql`${table.processingState} in ('processed', 'ignored', 'quarantined')`),
+])
+
+export const billingOutboxDeliveryCommits = pgTable('billing_outbox_delivery_commits', {
+  webhookEventId: uuid('webhook_event_id').primaryKey().references(() => webhookEvents.id, { onDelete: 'restrict' }),
+  attempts: integer('attempts').notNull(),
+  committedTxid: bigint('committed_txid', { mode: 'bigint' }).notNull(),
+})
+
 export const billingEventFacts = pgTable('billing_event_facts', {
   webhookEventId: uuid('webhook_event_id').primaryKey().references(() => webhookEvents.id, { onDelete: 'restrict' }),
   eventFields: jsonb('event_fields').notNull(),

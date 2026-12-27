@@ -7,6 +7,7 @@ import { migrateDatabase } from '../src/migrate.ts'
 import { createOutboxDelivery } from '../src/outbox.ts'
 
 type Database = ReturnType<typeof connectDatabase>['db']
+type Executor = Pick<Database, 'execute'>
 type Checkout = { id: string; account: string; amount: number }
 type Receipt = { outcome: string; event_id: string | null; conflict_id: string | null }
 type Settlement = { outcome: string; payment_id: string | null; grant_id: string | null; checkout_state: string | null }
@@ -25,7 +26,7 @@ function pgCode(error: unknown): string | undefined {
   if (error instanceof Error) return (error as Error & { code?: string }).code ?? pgCode(error.cause)
 }
 
-async function single<T extends Record<string, unknown>>(database: Database, query: SQL): Promise<T> {
+async function single<T extends Record<string, unknown>>(database: Executor, query: SQL): Promise<T> {
   const { rows } = await database.execute<T>(query)
   assert.equal(rows.length, 1)
   return rows[0] as T
@@ -98,6 +99,9 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
   assert.deepEqual((await owner.execute(sql`select dispatch_state from public.checkout_dispatch_state
     where checkout_id = ${zeroTax.id}`)).rows, [{ dispatch_state: 'not_dispatched' }])
   assert.deepEqual((await owner.execute(sql`select * from public.billing_outbox_events`)).rows, [])
+  const admittedAfterUpgrade = await admit()
+  assert.deepEqual((await owner.execute(sql`select dispatch_state from public.checkout_dispatch_state
+    where checkout_id = ${admittedAfterUpgrade.id}`)).rows, [{ dispatch_state: 'not_dispatched' }])
 
   function facts(checkout: Checkout, overrides = {}) {
     return {
@@ -138,13 +142,32 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
       (select count(*)::int from public.payments p where p.checkout_id = c.id) as payments,
       (select count(*)::int from public.access_grants g where g.account_id = c.account_id) as grants
     from public.checkouts c where c.id = ${checkout.id}`)
+  const waitForBlocker = async (waiterPid: number, blockerPid: number) => {
+    const deadline = Date.now() + 10_000
+    while (Date.now() < deadline) {
+      const { rows } = await owner.execute<{ blocked: boolean }>(sql`
+        select ${blockerPid} = any(pg_blocking_pids(${waiterPid})) as blocked`)
+      if (rows[0]?.blocked) return
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+    assert.fail(`backend ${waiterPid} did not queue on ${blockerPid}`)
+  }
+  const latch = <T = void>() => {
+    let resolve!: (value: T) => void
+    const promise = new Promise<T>((complete) => { resolve = complete })
+    return { promise, resolve }
+  }
 
   await t.test('actual logins keep configuration and billing authority separate', async () => {
     for (const db of [commerce, governance]) {
       await assert.rejects(db.execute(ingressQuery('denied', 'denied', facts(zeroTax))), (error) => pgCode(error) === '42501')
       await assert.rejects(db.execute(sql`select * from commerce_access.activation_settlement(${env}, null::uuid)`),
         (error) => pgCode(error) === '42501')
-      for (const name of ['webhook_events', 'billing_event_facts', 'billing_event_conflicts', 'billing_outbox_events', 'checkout_dispatch_state']) {
+      for (const name of [
+        'webhook_events', 'billing_event_facts', 'billing_event_conflicts', 'billing_outbox_events',
+        'checkout_dispatch_state', 'billing_payment_creations', 'billing_settlement_provenance',
+        'billing_event_application_commits', 'billing_outbox_delivery_commits',
+      ]) {
         await assert.rejects(db.execute(sql`select 1 from public.${sql.identifier(name)}`), (error) => pgCode(error) === '42501')
         await assert.rejects(db.execute(sql`delete from public.${sql.identifier(name)} where false`), (error) => pgCode(error) === '42501')
       }
@@ -198,7 +221,53 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
       assert.deepEqual(await dispatch(sample.checkout.id, 'not_dispatched'), { outcome: 'checkout_unresolved', dispatch_state: null })
       await owner.execute(sql`insert into public.checkout_dispatch_state
         (checkout_id, dispatch_state, provider_checkout_ref) values (${sample.checkout.id}, 'dispatched', ${sample.ref})`)
-      if (sample.status !== 'settled') {
+      if (sample === historical[0]) {
+        const event = `legacy-hint-${sample.checkout.id}`
+        const received = await ingress(event, sample.transaction, facts(sample.checkout))
+        const work = await claim()
+        assert.equal(work.webhook_event_id, received.event_id)
+        const receiptBefore = await single<{ row: unknown }>(owner,
+          sql`select to_jsonb(e) as row from public.webhook_events e where id = ${received.event_id}`)
+        const fenceBefore = await single<{ row: unknown }>(owner,
+          sql`select to_jsonb(q) as row from public.billing_outbox_events q where webhook_event_id = ${received.event_id}`)
+        assert.equal((await settle(event, work.attempt, randomUUID())).outcome, 'invalid_request')
+        assert.deepEqual(await single<{ row: unknown }>(owner,
+          sql`select to_jsonb(e) as row from public.webhook_events e where id = ${received.event_id}`), receiptBefore)
+        assert.deepEqual(await single<{ row: unknown }>(owner,
+          sql`select to_jsonb(q) as row from public.billing_outbox_events q where webhook_event_id = ${received.event_id}`), fenceBefore)
+        assert.equal((await settle(event, work.attempt)).outcome, 'legacy_payment')
+        assert.equal((await complete(work.webhook_event_id, work.attempt)).outcome, 'delivered')
+      }
+      if (sample.status === 'settled') {
+        await owner.execute(sql`insert into commerce_fixture.activation_controls
+          (environment, account_id, key, state, valid_until) values
+          ('test', ${sample.checkout.account}, 'account_security', 'clear', clock_timestamp() + interval '1 hour'),
+          ('test', ${sample.checkout.account}, 'account_privacy', 'clear', clock_timestamp() + interval '1 hour')`)
+        const eventRef = `legacy-bound-${sample.checkout.id}`
+        const received = await ingress(eventRef, sample.transaction, facts(sample.checkout))
+        assert.equal(received.outcome, 'recorded')
+        await assert.rejects(owner.execute(sql`update public.webhook_events set processing_state = 'processed',
+          attempts = 1, payment_id = ${sample.payment}, processed_at = clock_timestamp()
+          where id = ${received.event_id}`), (error) => pgCode(error) === '23514')
+        try {
+          await owner.transaction(async (tx) => {
+            await tx.execute(sql`alter table public.webhook_events disable trigger billing_receipts_guard`)
+            await tx.execute(sql`update public.webhook_events set processing_state = 'processed',
+              attempts = 1, payment_id = ${sample.payment}, processed_at = clock_timestamp()
+              where id = ${received.event_id}`)
+          })
+        } finally {
+          await owner.execute(sql`alter table public.webhook_events enable trigger billing_receipts_guard`)
+        }
+        assert.deepEqual((await owner.execute(sql`select * from commerce_access.activation_settlement(
+          ${env}, ${sample.payment}::uuid)`)).rows, [])
+        assert.deepEqual(await single<{ outcome: string }>(commerce, sql`select outcome from commerce_access.activate_pass(
+          ${env}, ${sample.payment}::uuid)`), { outcome: 'authority_unavailable' })
+        const work = await claim()
+        assert.equal(work.webhook_event_id, received.event_id)
+        assert.equal((await settle(eventRef, work.attempt)).outcome, 'legacy_payment')
+        assert.equal((await complete(work.webhook_event_id, work.attempt)).outcome, 'delivered')
+      } else {
         const eventId = randomUUID()
         const eventRef = `legacy-bound-${sample.checkout.id}`
         await owner.transaction(async (tx) => {
@@ -220,6 +289,10 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
       assert.equal(received.outcome, 'recorded')
       const work = await claim()
       assert.equal(work.webhook_event_id, received.event_id)
+      assert.equal((await settle(event, work.attempt, randomUUID())).outcome, 'invalid_request')
+      assert.equal((await settle(event, work.attempt, sample.payment)).outcome, 'invalid_request')
+      assert.deepEqual((await owner.execute(sql`select processing_state, attempts, payment_id from public.webhook_events
+        where id = ${received.event_id}`)).rows, [{ processing_state: 'received', attempts: 0, payment_id: null }])
       assert.deepEqual(await settle(event, work.attempt), {
         outcome: 'legacy_payment', payment_id: null, grant_id: null, checkout_state: null,
       })
@@ -279,9 +352,56 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
     assert.deepEqual((await commerce.execute(sql`select commerce_access.fail_billing_outbox(
       ${env}, ${current.webhook_event_id}::uuid, 1) as outcome`)).rows, [{ outcome: 'lost' }])
     assert.equal((await settle(event, 1)).outcome, 'lost')
+    assert.equal((await settle(event, 2, randomUUID())).outcome, 'invalid_request')
+    assert.deepEqual((await owner.execute(sql`select processing_state, attempts, payment_id from public.webhook_events
+      where id = ${current.webhook_event_id}`)).rows, [{ processing_state: 'received', attempts: 0, payment_id: null }])
     assert.equal((await settle(event, 2)).outcome, 'binding_conflict')
     assert.equal((await complete(current.webhook_event_id, 2)).outcome, 'delivered')
     assert.deepEqual(await stored(uncertain), { state: 'pending', payments: 0, grants: 0 })
+
+    const retryEvent = 'delivery-retry-backoff'
+    const retryReceipt = await ingress(retryEvent, `txn-${expired.id}`, facts(expired))
+    const firstClaim = await claim()
+    assert.equal(firstClaim.webhook_event_id, retryReceipt.event_id)
+    assert.deepEqual(await single<{ outcome: string }>(commerce, sql`select commerce_access.fail_billing_outbox(
+      ${env}, ${firstClaim.webhook_event_id}::uuid, ${firstClaim.attempt}::integer) as outcome`),
+    { outcome: 'retrying' })
+    assert.deepEqual((await owner.execute(sql`select state, attempts, failure_code,
+      available_at > clock_timestamp() as delayed from public.billing_outbox_events
+      where webhook_event_id = ${retryReceipt.event_id}`)).rows,
+    [{ state: 'pending', attempts: 1, failure_code: 'delivery_failed', delayed: true }])
+    assert.deepEqual((await commerce.execute(sql`select * from commerce_access.claim_billing_outbox(${env}, 1)`)).rows, [])
+    await owner.transaction(async (tx) => {
+      await tx.execute(sql`alter table public.billing_outbox_events disable trigger billing_outbox_guard`)
+      await tx.execute(sql`update public.billing_outbox_events set available_at = clock_timestamp() - interval '1 second'
+        where webhook_event_id = ${retryReceipt.event_id}`)
+      await tx.execute(sql`alter table public.billing_outbox_events enable trigger billing_outbox_guard`)
+    })
+    const secondClaim = await claim()
+    assert.equal(secondClaim.webhook_event_id, retryReceipt.event_id)
+    assert.equal(secondClaim.attempt, 2)
+    assert.deepEqual(await single<{ outcome: string }>(commerce, sql`select commerce_access.fail_billing_outbox(
+      ${env}, ${secondClaim.webhook_event_id}::uuid, ${secondClaim.attempt}::integer) as outcome`),
+    { outcome: 'retrying' })
+    assert.deepEqual((await owner.execute(sql`select state, attempts, failure_code,
+      available_at > clock_timestamp() as delayed from public.billing_outbox_events
+      where webhook_event_id = ${retryReceipt.event_id}`)).rows,
+    [{ state: 'pending', attempts: 2, failure_code: 'delivery_failed', delayed: true }])
+    await owner.transaction(async (tx) => {
+      await tx.execute(sql`alter table public.billing_outbox_events disable trigger billing_outbox_guard`)
+      await tx.execute(sql`update public.billing_outbox_events set attempts = 9,
+        available_at = clock_timestamp() - interval '1 second'
+        where webhook_event_id = ${retryReceipt.event_id}`)
+      await tx.execute(sql`alter table public.billing_outbox_events enable trigger billing_outbox_guard`)
+    })
+    const finalClaim = await claim()
+    assert.equal(finalClaim.webhook_event_id, retryReceipt.event_id)
+    assert.equal(finalClaim.attempt, 10)
+    assert.deepEqual(await single<{ outcome: string }>(commerce, sql`select commerce_access.fail_billing_outbox(
+      ${env}, ${finalClaim.webhook_event_id}::uuid, ${finalClaim.attempt}::integer) as outcome`), { outcome: 'dead' })
+    assert.deepEqual((await owner.execute(sql`select state, attempts, failure_code from public.billing_outbox_events
+      where webhook_event_id = ${retryReceipt.event_id}`)).rows,
+    [{ state: 'dead', attempts: 10, failure_code: 'delivery_failed' }])
   })
 
   await t.test('committed capture, replay, quarantine and activation share the same frozen evidence', async () => {
@@ -298,11 +418,29 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
     assert.deepEqual(await ingress(originalEvent, transaction, facts(zeroTax, { tax_minor: 25 })), variant)
     const work = await claim()
     assert.equal(work.webhook_event_id, received.event_id)
-    const applied = await settle(originalEvent, work.attempt)
+    assert.equal((await settle(originalEvent, work.attempt, randomUUID())).outcome, 'invalid_request')
+    assert.deepEqual((await owner.execute(sql`select processing_state, attempts, payment_id from public.webhook_events
+      where id = ${received.event_id}`)).rows, [{ processing_state: 'received', attempts: 0, payment_id: null }])
+    const applied = await commerce.transaction(async (tx) => {
+      const result = await single<Settlement>(tx, sql`select * from commerce_access.settle_verified_event(
+        ${env}, ${merchantId}::uuid, ${originalEvent}, null, ${work.attempt}::integer)`)
+      await tx.execute(sql`set constraints billing_receipt_application_commit immediate`)
+      assert.deepEqual(await single<{ outcome: string }>(tx, sql`select commerce_access.complete_billing_outbox(
+        ${env}, ${work.webhook_event_id}::uuid, ${work.attempt}::integer) as outcome`), { outcome: 'not_ready' })
+      return result
+    })
     assert.equal(applied.outcome, 'settled')
     assert.ok(applied.grant_id && applied.payment_id)
     assert.deepEqual(await stored(zeroTax), { state: 'resolved', payments: 1, grants: 1 })
+    assert.deepEqual((await owner.execute(sql`select processing_state,
+      committed_txid <> txid_current() as independently_committed
+      from public.billing_event_application_commits where webhook_event_id = ${received.event_id}`)).rows,
+    [{ processing_state: 'processed', independently_committed: true }])
     assert.equal((await complete(work.webhook_event_id, work.attempt)).outcome, 'delivered')
+    assert.deepEqual((await owner.execute(sql`select attempts,
+      committed_txid <> txid_current() as independently_committed
+      from public.billing_outbox_delivery_commits where webhook_event_id = ${received.event_id}`)).rows,
+    [{ attempts: work.attempt, independently_committed: true }])
     const capture = () => owner.execute(sql`select to_jsonb(e) as receipt from public.webhook_events e where id = ${received.event_id}`)
     const original = (await capture()).rows
     const later = await ingress(originalEvent, transaction, facts(zeroTax, { total_minor: 10 }))
@@ -407,12 +545,258 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
       ${env}, ${paused.payment_id}::uuid)`)).rows, [])
     await owner.execute(sql`update commerce_fixture.environment_controls set state = 'running' where environment = 'test'`)
     assert.deepEqual(await settle(event, null, paused.payment_id), paused)
-    assert.equal((await complete(work.webhook_event_id, work.attempt)).outcome, 'delivered')
+    await commerce.transaction(async (tx) => {
+      assert.deepEqual(await single<{ outcome: string }>(tx, sql`select commerce_access.complete_billing_outbox(
+        ${env}, ${work.webhook_event_id}::uuid, ${work.attempt}::integer) as outcome`), { outcome: 'delivered' })
+      await tx.execute(sql`set constraints billing_outbox_delivery_commit immediate`)
+      assert.deepEqual(await single<Settlement>(tx, sql`select * from commerce_access.settle_verified_event(
+        ${env}, ${merchantId}::uuid, ${event}, ${paused.payment_id}::uuid, null)`), paused)
+    })
+    assert.deepEqual(await stored(pending), { state: 'pending', payments: 1, grants: 0 })
     assert.deepEqual(await settle(event, null), paused)
     const applied = await settle(event, null, paused.payment_id)
     assert.equal(applied.outcome, 'settled')
     assert.equal(applied.payment_id, paused.payment_id)
     assert.ok(applied.grant_id)
     assert.deepEqual(await stored(pending), { state: 'resolved', payments: 1, grants: 1 })
+
+    const finalControlCheckout = await admit()
+    await expectDispatch(finalControlCheckout)
+    await owner.execute(sql`insert into commerce_fixture.activation_controls
+      (environment, account_id, key, state, valid_until) values
+      ('test', ${finalControlCheckout.account}, 'account_security', 'clear', clock_timestamp() + interval '1 hour'),
+      ('test', ${finalControlCheckout.account}, 'account_privacy', 'clear', clock_timestamp() + interval '1 hour')`)
+    const finalControlEvent = `final-control-${finalControlCheckout.id}`
+    const finalControlReceipt = await ingress(finalControlEvent, `txn-${finalControlCheckout.id}`, facts(finalControlCheckout))
+    const finalControlWork = await claim()
+    assert.equal(finalControlWork.webhook_event_id, finalControlReceipt.event_id)
+    const controlsSignature = 'commerce_access.activation_controls_allow(public.governance_environment,uuid)'
+    const { rows: [{ definition: originalControls }] } = await owner.execute<{ definition: string }>(sql`
+      select pg_get_functiondef(${controlsSignature}::regprocedure) as definition`)
+    const finalControlProbe = `
+      CREATE OR REPLACE FUNCTION commerce_access.activation_controls_allow(
+        bound_environment public.governance_environment, account_id uuid
+      ) RETURNS TABLE (allowed boolean)
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fixture$
+      DECLARE calls integer;
+      BEGIN
+        IF current_setting('commerce_fixture.final_deny_account', true) = account_id::text THEN
+          calls := coalesce(nullif(current_setting('commerce_fixture.final_deny_calls', true), ''), '0')::integer;
+          PERFORM set_config('commerce_fixture.final_deny_calls', (calls + 1)::text, true);
+          RETURN QUERY SELECT calls = 0;
+          RETURN;
+        END IF;
+        IF bound_environment <> 'test' OR bound_environment IS NULL OR account_id IS NULL THEN
+          RETURN QUERY SELECT false::boolean;
+          RETURN;
+        END IF;
+        PERFORM 1 FROM commerce_fixture.environment_controls ec
+          WHERE ec.environment = bound_environment AND ec.key = 'pass_activation'
+            AND ec.state = 'running' AND ec.valid_until > clock_timestamp() FOR SHARE;
+        IF NOT FOUND THEN RETURN QUERY SELECT false::boolean; RETURN; END IF;
+        RETURN QUERY SELECT count(*) = 2 FROM commerce_fixture.activation_controls ec
+          WHERE ec.environment = bound_environment AND ec.account_id = activation_controls_allow.account_id
+            AND ec.key IN ('account_security', 'account_privacy') AND ec.state = 'clear'
+            AND ec.valid_until > clock_timestamp();
+      END
+      $fixture$`
+    await owner.execute(sql.raw(finalControlProbe))
+    try {
+      const denied = await commerce.transaction(async (tx) => {
+        await tx.execute(sql`select set_config('commerce_fixture.final_deny_account',
+          ${finalControlCheckout.account}, true), set_config('commerce_fixture.final_deny_calls', '0', true)`)
+        return single<Settlement>(tx, sql`select * from commerce_access.settle_verified_event(
+          ${env}, ${merchantId}::uuid, ${finalControlEvent}, null, ${finalControlWork.attempt}::integer)`)
+      })
+      assert.equal(denied.outcome, 'requires_resolution')
+      assert.ok(denied.payment_id)
+      assert.equal(denied.grant_id, null)
+      assert.deepEqual(await stored(finalControlCheckout), { state: 'pending', payments: 1, grants: 0 })
+      assert.deepEqual((await owner.execute(sql`select * from commerce_access.activation_settlement(
+        ${env}, ${denied.payment_id}::uuid)`)).rows, [])
+    } finally {
+      await owner.execute(sql.raw(originalControls))
+    }
+
+    const witnessCheckout = await admit()
+    await expectDispatch(witnessCheckout)
+    await owner.execute(sql`insert into commerce_fixture.activation_controls
+      (environment, account_id, key, state, valid_until) values
+      ('test', ${witnessCheckout.account}, 'account_security', 'clear', clock_timestamp() + interval '1 hour'),
+      ('test', ${witnessCheckout.account}, 'account_privacy', 'clear', clock_timestamp() + interval '1 hour')`)
+    const witnessEvent = `final-witness-${witnessCheckout.id}`
+    const witnessReceipt = await ingress(witnessEvent, `txn-${witnessCheckout.id}`, facts(witnessCheckout))
+    const witnessWork = await claim()
+    assert.equal(witnessWork.webhook_event_id, witnessReceipt.event_id)
+    const settlementSignature = 'commerce_access.activation_settlement(public.governance_environment,uuid)'
+    const { rows: [{ definition: originalSettlement }] } = await owner.execute<{ definition: string }>(sql`
+      select pg_get_functiondef(${settlementSignature}::regprocedure) as definition`)
+    const finalWitnessProbe = `
+      CREATE OR REPLACE FUNCTION commerce_access.activation_settlement(
+        bound_environment public.governance_environment, payment_id uuid
+      ) RETURNS TABLE (event_ref text, evidence_digest bytea, verified_at timestamptz)
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fixture$
+      DECLARE calls integer;
+      BEGIN
+        IF current_setting('commerce_fixture.final_witness_account', true) = (
+          SELECT c.account_id::text FROM public.payments p JOIN public.checkouts c ON c.id = p.checkout_id
+          WHERE p.id = activation_settlement.payment_id
+        ) THEN
+          calls := coalesce(nullif(current_setting('commerce_fixture.final_witness_calls', true), ''), '0')::integer;
+          PERFORM set_config('commerce_fixture.final_witness_calls', (calls + 1)::text, true);
+          IF calls > 0 THEN RETURN; END IF;
+        END IF;
+        RETURN QUERY
+          SELECT event.provider_event_id, event.payload_digest, event.processed_at
+          FROM public.payments payment
+          CROSS JOIN LATERAL commerce_access.billing_original_capture(bound_environment, payment) event
+          WHERE payment.id = activation_settlement.payment_id AND payment.status = 'settled';
+      END
+      $fixture$`
+    await owner.execute(sql.raw(finalControlProbe))
+    await owner.execute(sql.raw(finalWitnessProbe))
+    try {
+      await assert.rejects(commerce.transaction(async (tx) => {
+        await tx.execute(sql`select set_config('commerce_fixture.final_witness_account',
+          ${witnessCheckout.account}, true), set_config('commerce_fixture.final_witness_calls', '0', true),
+          set_config('commerce_fixture.final_deny_account', ${witnessCheckout.account}, true),
+          set_config('commerce_fixture.final_deny_calls', '0', true)`)
+        await tx.execute(sql`select * from commerce_access.settle_verified_event(
+          ${env}, ${merchantId}::uuid, ${witnessEvent}, null, ${witnessWork.attempt}::integer)`)
+      }), (error) => pgCode(error) === '40001')
+    } finally {
+      await owner.execute(sql.raw(originalSettlement))
+      await owner.execute(sql.raw(originalControls))
+    }
+    assert.deepEqual(await stored(witnessCheckout), { state: 'pending', payments: 0, grants: 0 })
+    assert.deepEqual((await owner.execute(sql`select processing_state, attempts, payment_id from public.webhook_events
+      where id = ${witnessReceipt.event_id}`)).rows,
+    [{ processing_state: 'received', attempts: 0, payment_id: null }])
+  })
+
+  await t.test('dispatch rechecks quote expiry after waiting for the merchant lock', async () => {
+    const checkout = await admit()
+    const signature = 'commerce_access.record_dispatch_transition(public.governance_environment,uuid,text,text)'
+    const { rows: [{ definition: original }] } = await owner.execute<{ definition: string }>(sql`
+      select pg_get_functiondef(${signature}::regprocedure) as definition`)
+    assert.equal(original.split('clock_timestamp()').length - 1, 2)
+    await owner.execute(sql.raw(`
+      create function commerce_fixture.dispatch_test_clock() returns timestamptz
+      language plpgsql volatile as $fixture$
+      declare calls integer; base timestamptz;
+      begin
+        calls := coalesce(nullif(current_setting('commerce_fixture.dispatch_test_clock_calls', true), ''), '0')::integer;
+        base := nullif(current_setting('commerce_fixture.dispatch_test_clock_base', true), '')::timestamptz;
+        perform set_config('commerce_fixture.dispatch_test_clock_calls', (calls + 1)::text, true);
+        return base + calls * interval '1 second';
+      end
+      $fixture$`))
+    const seam = original.split('clock_timestamp()').join('commerce_fixture.dispatch_test_clock()')
+    assert.equal(seam.split('commerce_fixture.dispatch_test_clock()').join('clock_timestamp()'), original)
+    await owner.execute(sql.raw(seam))
+
+    const { rows: [{ base }] } = await owner.execute<{ base: string }>(sql`
+      select (clock_timestamp() + interval '10 seconds')::text as base`)
+    await owner.execute(sql`update public.checkouts
+      set expires_at = ${base}::timestamptz + interval '500 milliseconds' where id = ${checkout.id}`)
+    const releaseMerchant = latch()
+    const merchantLocked = latch<number>()
+    const holder = owner.transaction(async (tx) => {
+      await tx.execute(sql`select id from public.payment_merchant_accounts where id = ${merchantId} for update`)
+      const { rows: [{ pid }] } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
+      merchantLocked.resolve(pid)
+      await releaseMerchant.promise
+    })
+    const holderPid = await merchantLocked.promise
+    const dispatchStarted = latch<number>()
+    const dispatchTransaction = commerce.transaction(async (tx) => {
+      const { rows: [{ pid }] } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
+      dispatchStarted.resolve(pid)
+      await tx.execute(sql`select
+        set_config('commerce_fixture.dispatch_test_clock_base', ${base}, true),
+        set_config('commerce_fixture.dispatch_test_clock_calls', '0', true)`)
+      return single<{ outcome: string; dispatch_state: string }>(tx,
+        transitionQuery(checkout.id, 'dispatch_started_uncertain'))
+    })
+    const dispatchPid = await dispatchStarted.promise
+    let result: { outcome: string; dispatch_state: string } | undefined
+    try {
+      await waitForBlocker(dispatchPid, holderPid)
+      releaseMerchant.resolve(undefined)
+      result = await dispatchTransaction
+    } finally {
+      releaseMerchant.resolve(undefined)
+      await Promise.allSettled([holder, dispatchTransaction])
+      await owner.execute(sql.raw(original))
+      await owner.execute(sql`drop function commerce_fixture.dispatch_test_clock()`)
+    }
+    assert.deepEqual(result, { outcome: 'checkout_unresolved', dispatch_state: 'not_dispatched' })
+    assert.deepEqual((await owner.execute(sql`select dispatch_state from public.checkout_dispatch_state
+      where checkout_id = ${checkout.id}`)).rows, [{ dispatch_state: 'not_dispatched' }])
+  })
+
+  await t.test('dispatch serializes with merchant retirement in either lock order', async () => {
+    const dispatchFirst = await admit()
+    const dispatchReady = latch<number>()
+    const allowDispatchCommit = latch()
+    const dispatchTransaction = commerce.transaction(async (tx) => {
+      const result = await single<{ outcome: string; dispatch_state: string }>(tx,
+        transitionQuery(dispatchFirst.id, 'dispatch_started_uncertain'))
+      const { rows: [{ pid }] } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
+      dispatchReady.resolve(pid)
+      await allowDispatchCommit.promise
+      return { ...result, pid }
+    })
+    const dispatchPid = await dispatchReady.promise
+    const retirementStarted = latch<number>()
+    const retireAfterDispatch = owner.transaction(async (tx) => {
+      const { rows: [{ pid }] } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
+      retirementStarted.resolve(pid)
+      await tx.execute(sql`update public.payment_merchant_accounts set state = 'retired' where id = ${merchantId}`)
+    })
+    const retirementPid = await retirementStarted.promise
+    try {
+      await waitForBlocker(retirementPid, dispatchPid)
+    } finally {
+      allowDispatchCommit.resolve(undefined)
+    }
+    assert.deepEqual(await dispatchTransaction, { outcome: 'recorded', dispatch_state: 'dispatch_started_uncertain', pid: dispatchPid })
+    await retireAfterDispatch
+
+    await owner.transaction(async (tx) => {
+      await tx.execute(sql`alter table public.payment_merchant_accounts disable trigger commerce_guard_state`)
+      await tx.execute(sql`update public.payment_merchant_accounts set state = 'active' where id = ${merchantId}`)
+      await tx.execute(sql`alter table public.payment_merchant_accounts enable trigger commerce_guard_state`)
+    })
+
+    const retirementFirst = await admit()
+    const allowRetirementCommit = latch()
+    const retirementLocked = latch<number>()
+    const retirementTransaction = owner.transaction(async (tx) => {
+      const { rows: [{ pid }] } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
+      await tx.execute(sql`update public.payment_merchant_accounts set state = 'retired' where id = ${merchantId}`)
+      retirementLocked.resolve(pid)
+      await allowRetirementCommit.promise
+    })
+    const retirementPid2 = await retirementLocked.promise
+    const dispatchStarted = latch<number>()
+    const deniedDispatch = commerce.transaction(async (tx) => {
+      const { rows: [{ pid }] } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
+      dispatchStarted.resolve(pid)
+      return { result: await single<{ outcome: string; dispatch_state: string }>(tx,
+        transitionQuery(retirementFirst.id, 'dispatch_started_uncertain')), pid }
+    })
+    const deniedPid = await dispatchStarted.promise
+    try {
+      await waitForBlocker(deniedPid, retirementPid2)
+    } finally {
+      allowRetirementCommit.resolve(undefined)
+    }
+    await retirementTransaction
+    const denied = await deniedDispatch
+    assert.deepEqual(denied.result, { outcome: 'checkout_unresolved', dispatch_state: 'not_dispatched' })
+    assert.deepEqual((await owner.execute(sql`select dispatch_state from public.checkout_dispatch_state
+      where checkout_id = ${retirementFirst.id}`)).rows, [{ dispatch_state: 'not_dispatched' }])
+    assert.deepEqual(await stored(retirementFirst), { state: 'pending', payments: 0, grants: 0 })
   })
 }

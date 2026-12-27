@@ -582,6 +582,70 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.billing_event_application_commits": {
+      "name": "billing_event_application_commits",
+      "schema": "",
+      "columns": {
+        "webhook_event_id": {
+          "name": "webhook_event_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "attempts": {
+          "name": "attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "processing_state": {
+          "name": "processing_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "committed_txid": {
+          "name": "committed_txid",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "billing_event_application_commits_webhook_event_id_webhook_events_id_fk": {
+          "name": "billing_event_application_commits_webhook_event_id_webhook_events_id_fk",
+          "tableFrom": "billing_event_application_commits",
+          "tableTo": "webhook_events",
+          "columnsFrom": [
+            "webhook_event_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "billing_event_application_commits_pkey": {
+          "name": "billing_event_application_commits_pkey",
+          "columns": [
+            "webhook_event_id",
+            "attempts"
+          ]
+        }
+      },
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "billing_event_application_commits_terminal": {
+          "name": "billing_event_application_commits_terminal",
+          "value": "\"billing_event_application_commits\".\"processing_state\" in ('processed', 'ignored', 'quarantined')"
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.billing_event_conflicts": {
       "name": "billing_event_conflicts",
       "schema": "",
@@ -742,6 +806,51 @@
       },
       "isRLSEnabled": false
     },
+    "public.billing_outbox_delivery_commits": {
+      "name": "billing_outbox_delivery_commits",
+      "schema": "",
+      "columns": {
+        "webhook_event_id": {
+          "name": "webhook_event_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "attempts": {
+          "name": "attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "committed_txid": {
+          "name": "committed_txid",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "billing_outbox_delivery_commits_webhook_event_id_webhook_events_id_fk": {
+          "name": "billing_outbox_delivery_commits_webhook_event_id_webhook_events_id_fk",
+          "tableFrom": "billing_outbox_delivery_commits",
+          "tableTo": "webhook_events",
+          "columnsFrom": [
+            "webhook_event_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.billing_outbox_events": {
       "name": "billing_outbox_events",
       "schema": "",
@@ -883,6 +992,111 @@
           "value": "\n    (\"billing_outbox_events\".\"state\" = 'leased' and \"billing_outbox_events\".\"lease_until\" is not null and \"billing_outbox_events\".\"delivered_at\" is null and \"billing_outbox_events\".\"failure_code\" is null)\n    or (\"billing_outbox_events\".\"state\" = 'delivered' and \"billing_outbox_events\".\"lease_until\" is null and \"billing_outbox_events\".\"delivered_at\" is not null and \"billing_outbox_events\".\"failure_code\" is null)\n    or (\"billing_outbox_events\".\"state\" = 'pending' and \"billing_outbox_events\".\"lease_until\" is null and \"billing_outbox_events\".\"delivered_at\" is null)\n    or (\"billing_outbox_events\".\"state\" = 'dead' and \"billing_outbox_events\".\"lease_until\" is null and \"billing_outbox_events\".\"delivered_at\" is null and \"billing_outbox_events\".\"failure_code\" is not null)"
         }
       },
+      "isRLSEnabled": false
+    },
+    "public.billing_payment_creations": {
+      "name": "billing_payment_creations",
+      "schema": "",
+      "columns": {
+        "payment_id": {
+          "name": "payment_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "created_txid": {
+          "name": "created_txid",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "billing_payment_creations_payment_id_payments_id_fk": {
+          "name": "billing_payment_creations_payment_id_payments_id_fk",
+          "tableFrom": "billing_payment_creations",
+          "tableTo": "payments",
+          "columnsFrom": [
+            "payment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.billing_settlement_provenance": {
+      "name": "billing_settlement_provenance",
+      "schema": "",
+      "columns": {
+        "payment_id": {
+          "name": "payment_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "webhook_event_id": {
+          "name": "webhook_event_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "application_txid": {
+          "name": "application_txid",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "billing_settlement_provenance_payment_id_payments_id_fk": {
+          "name": "billing_settlement_provenance_payment_id_payments_id_fk",
+          "tableFrom": "billing_settlement_provenance",
+          "tableTo": "payments",
+          "columnsFrom": [
+            "payment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "no action"
+        },
+        "billing_settlement_provenance_webhook_event_id_webhook_events_id_fk": {
+          "name": "billing_settlement_provenance_webhook_event_id_webhook_events_id_fk",
+          "tableFrom": "billing_settlement_provenance",
+          "tableTo": "webhook_events",
+          "columnsFrom": [
+            "webhook_event_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "restrict",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "billing_settlement_provenance_webhook_event_id_key": {
+          "name": "billing_settlement_provenance_webhook_event_id_key",
+          "nullsNotDistinct": false,
+          "columns": [
+            "webhook_event_id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.config_bootstrap_approvals": {

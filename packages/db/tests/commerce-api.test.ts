@@ -712,14 +712,10 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
         return { id: checkout.checkoutId, account: account.id, amount: Number(price.amount_minor) }
       },
       prepareForUpgrade: async () => {
-        await admin.db.execute(sql`
-          update public.identity_qualifications set evidence = jsonb_set(evidence, '{status}', '"revoked"'::jsonb)
-          where environment = 'test' and deployment_id = ${deploymentId} and id = ${qualification}
-        `)
-        assert.deepEqual(await (await offersRead()).json(), { status: 'unavailable' })
         const view = await (await passRead(buyerHeaders)).json()
         assert.equal(view.status, 'effective')
         assert.equal(view.purchasedTerms.refundTermsRef, terms.version)
+        assert.equal((await offersRead()).status, 200)
         // Stop the configuration outbox worker before taking its migration snapshot.
         for (const close of httpServers) {
           await close()
@@ -727,5 +723,21 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
         }
       },
     })
+    const postMigrationServer = await createConfiguredApiServer(serverBindings, {
+      ...serverOptions, listen: true, host: '127.0.0.1', port: 0,
+    })
+    closers.push(postMigrationServer.close)
+    const postMigrationOrigin = `http://127.0.0.1:${(postMigrationServer.app.server.address() as AddressInfo).port}`
+    assert.equal((await fetch(`${postMigrationOrigin}/readyz`)).status, 200)
+    await admin.db.execute(sql`
+      update public.identity_qualifications set evidence = jsonb_set(evidence, '{status}', '"revoked"'::jsonb)
+      where environment = 'test' and deployment_id = ${deploymentId} and id = ${qualification}
+    `)
+    assert.deepEqual(await (await fetch(`${postMigrationOrigin}${routes.apiPublicOffers}`)).json(),
+      { status: 'unavailable' })
+    const passAfterRouteRevocation = await (await fetch(`${postMigrationOrigin}${routes.apiPassStatus}`,
+      { headers: buyerHeaders })).json()
+    assert.equal(passAfterRouteRevocation.status, 'effective')
+    assert.equal(passAfterRouteRevocation.purchasedTerms.refundTermsRef, terms.version)
   })
 })
