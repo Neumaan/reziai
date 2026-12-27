@@ -174,6 +174,9 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
     await expectDispatch(pending)
     assert.deepEqual(await dispatch(uncertain.id, 'dispatch_started_uncertain'),
       { outcome: 'recorded', dispatch_state: 'dispatch_started_uncertain' })
+    await assert.rejects(owner.execute(sql`update public.checkout_dispatch_state
+      set dispatch_state = 'dispatched', provider_checkout_ref = 'unpaired-reference', updated_at = clock_timestamp()
+      where checkout_id = ${uncertain.id}`), (error) => pgCode(error) === '23514')
     for (const checkout of [uncertain, expired]) await expire(checkout.id)
     assert.deepEqual(await dispatch(uncertain.id, 'not_dispatched'),
       { outcome: 'provider_unavailable', dispatch_state: 'dispatch_started_uncertain' })

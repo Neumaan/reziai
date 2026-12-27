@@ -414,6 +414,20 @@ $$;
 CREATE TRIGGER billing_dispatch_guard BEFORE UPDATE ON public.checkout_dispatch_state
   FOR EACH ROW EXECUTE FUNCTION commerce_access.guard_dispatch_evidence();
 --> statement-breakpoint
+CREATE FUNCTION commerce_access.billing_assert_dispatch_reference()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM public.checkout_dispatch_state d JOIN public.checkouts c ON c.id = d.checkout_id
+    WHERE d.checkout_id = NEW.checkout_id AND d.provider_checkout_ref IS NOT DISTINCT FROM c.provider_checkout_ref
+  ) THEN RAISE EXCEPTION 'Checkout and dispatch references must commit together' USING ERRCODE = '23514'; END IF;
+  RETURN NULL;
+END
+$$;
+--> statement-breakpoint
+CREATE CONSTRAINT TRIGGER billing_dispatch_checkout_reference AFTER INSERT OR UPDATE ON public.checkout_dispatch_state
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION commerce_access.billing_assert_dispatch_reference();
+--> statement-breakpoint
 CREATE TRIGGER billing_dispatch_no_delete BEFORE DELETE ON public.checkout_dispatch_state
   FOR EACH ROW EXECUTE FUNCTION commerce_access.billing_reject_mutation();
 --> statement-breakpoint
