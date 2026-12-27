@@ -11,6 +11,17 @@ type Executor = Pick<Database, 'execute'>
 type Checkout = { id: string; account: string; amount: number }
 type Receipt = { outcome: string; event_id: string | null; conflict_id: string | null }
 type Settlement = { outcome: string; payment_id: string | null; grant_id: string | null; checkout_state: string | null }
+type ClaimedLookup = {
+  outcome: string
+  terminal_disposition: string | null
+  merchant_account_id: string | null
+  provider_event_id: string | null
+  event_type: string | null
+  refund_amount_minor: string | null
+  refund_currency: string | null
+  case_ref: string | null
+  provider_updated_at_utc: string | null
+}
 
 interface Fixture {
   owner: Database
@@ -122,6 +133,9 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
   const settle = (event: string, attempt: number | null, payment: string | null = null) =>
     single<Settlement>(commerce, sql`select * from commerce_access.settle_verified_event(
       ${env}, ${merchantId}::uuid, ${event}, ${payment}::uuid, ${attempt}::integer)`)
+  const lookupClaimed = (eventId: string, attempt: number) =>
+    single<ClaimedLookup>(commerce, sql`select * from commerce_access.read_claimed_billing_event(
+      ${env}, ${eventId}::uuid, ${attempt}::integer)`)
   const complete = (id: string, attempt: number) =>
     single<{ outcome: string }>(commerce, sql`select commerce_access.complete_billing_outbox(
       ${env}, ${id}::uuid, ${attempt}::integer) as outcome`)
@@ -336,6 +350,12 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
         select * from commerce_access.claim_billing_outbox(${env}, 1)`)
       assert.equal(rows[0].webhook_event_id, received.event_id)
       assert.equal(rows[0].attempt, 1)
+      assert.deepEqual(await single<ClaimedLookup>(tx, sql`select * from commerce_access.read_claimed_billing_event(
+        ${env}, ${received.event_id}::uuid, 1)`), {
+        outcome: 'lost', terminal_disposition: null, merchant_account_id: null,
+        provider_event_id: null, event_type: null, refund_amount_minor: null,
+        refund_currency: null, case_ref: null, provider_updated_at_utc: null,
+      })
       assert.deepEqual((await tx.execute(sql`select outcome from commerce_access.settle_verified_event(
         ${env}, ${merchantId}::uuid, ${event}, null, 1)`)).rows, [{ outcome: 'lost' }])
     })
@@ -348,6 +368,9 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
     const current = await claim()
     assert.equal(current.webhook_event_id, received.event_id)
     assert.equal(current.attempt, 2)
+    assert.deepEqual((await owner.execute(sql`select claim_txid is not null as committed_claim
+      from public.billing_outbox_events where webhook_event_id = ${received.event_id}`)).rows,
+    [{ committed_claim: true }])
     assert.equal((await complete(current.webhook_event_id, 1)).outcome, 'lost')
     assert.deepEqual((await commerce.execute(sql`select commerce_access.fail_billing_outbox(
       ${env}, ${current.webhook_event_id}::uuid, 1) as outcome`)).rows, [{ outcome: 'lost' }])
@@ -357,6 +380,9 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
       where id = ${current.webhook_event_id}`)).rows, [{ processing_state: 'received', attempts: 0, payment_id: null }])
     assert.equal((await settle(event, 2)).outcome, 'binding_conflict')
     assert.equal((await complete(current.webhook_event_id, 2)).outcome, 'delivered')
+    assert.deepEqual((await owner.execute(sql`select claim_txid is null as claim_cleared
+      from public.billing_outbox_events where webhook_event_id = ${received.event_id}`)).rows,
+    [{ claim_cleared: true }])
     assert.deepEqual(await stored(uncertain), { state: 'pending', payments: 0, grants: 0 })
 
     const retryEvent = 'delivery-retry-backoff'
@@ -416,8 +442,20 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
     assert.equal(variant.event_id, null)
     assert.ok(variant.conflict_id)
     assert.deepEqual(await ingress(originalEvent, transaction, facts(zeroTax, { tax_minor: 25 })), variant)
+    assert.ok(received.event_id)
     const work = await claim()
     assert.equal(work.webhook_event_id, received.event_id)
+    assert.deepEqual(await lookupClaimed(received.event_id, work.attempt), {
+      outcome: 'ready',
+      terminal_disposition: null,
+      merchant_account_id: merchantId,
+      provider_event_id: originalEvent,
+      event_type: 'payment.captured',
+      refund_amount_minor: null,
+      refund_currency: null,
+      case_ref: null,
+      provider_updated_at_utc: null,
+    })
     assert.equal((await settle(originalEvent, work.attempt, randomUUID())).outcome, 'invalid_request')
     assert.deepEqual((await owner.execute(sql`select processing_state, attempts, payment_id from public.webhook_events
       where id = ${received.event_id}`)).rows, [{ processing_state: 'received', attempts: 0, payment_id: null }])
@@ -431,6 +469,17 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
     })
     assert.equal(applied.outcome, 'settled')
     assert.ok(applied.grant_id && applied.payment_id)
+    assert.deepEqual(await lookupClaimed(received.event_id, work.attempt), {
+      outcome: 'terminal',
+      terminal_disposition: 'processed',
+      merchant_account_id: null,
+      provider_event_id: null,
+      event_type: null,
+      refund_amount_minor: null,
+      refund_currency: null,
+      case_ref: null,
+      provider_updated_at_utc: null,
+    })
     assert.deepEqual(await stored(zeroTax), { state: 'resolved', payments: 1, grants: 1 })
     assert.deepEqual((await owner.execute(sql`select processing_state,
       committed_txid <> txid_current() as independently_committed
@@ -493,8 +542,20 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
       const input = await single<Receipt>(owner, sql`select * from commerce_access.record_verified_event(
         ${env}, ${merchantId}::uuid, ${event}, 'payment.refunded', ${transaction}, ${updated}::timestamptz,
         decode(${digest}, 'hex'), ${JSON.stringify(refundFacts)}::jsonb)`)
+      assert.ok(input.event_id)
       const delivery = await claim()
       assert.equal(delivery.webhook_event_id, input.event_id)
+      assert.deepEqual(await lookupClaimed(input.event_id, delivery.attempt), {
+        outcome: 'ready',
+        terminal_disposition: null,
+        merchant_account_id: merchantId,
+        provider_event_id: event,
+        event_type: 'payment.refunded',
+        refund_amount_minor: String(amount),
+        refund_currency: 'CAD',
+        case_ref: 'refund-case',
+        provider_updated_at_utc: updated.replace('Z', '.000000Z'),
+      })
       const outcome = await single<{ outcome: string }>(commerce, sql`select outcome from commerce_access.apply_verified_refund_state(
         ${env}, ${merchantId}::uuid, ${event}, ${amount}::bigint, 'CAD'::char(3), ${updated}::timestamptz,
         'refund-case', ${delivery.attempt}::integer)`)
@@ -515,6 +576,89 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
       from commerce_access.read_ledger_comparison(${env}, '2026-01-01T00:00:00Z'::timestamptz)
       where provider_event_id = ${originalEvent}`)).rows,
     [{ provider_transaction_ref: transaction, event_type: 'payment.captured', payment_id: applied.payment_id, disposition: 'refunded' }])
+  })
+
+  await t.test('won dispute authority is durably deferred without lease retries', async () => {
+    const winEvent = `dispute-won-${pending.id}`
+    const winTransaction = `txn-${pending.id}`
+    const winFacts = {
+      case_ref: 'dispute-case',
+      provider_updated_at: '2026-01-05T00:00:00Z',
+    }
+    const winReceipt = await single<Receipt>(owner, sql`select * from commerce_access.record_verified_event(
+      ${env}, ${merchantId}::uuid, ${winEvent}, 'dispute.won', ${winTransaction}, ${winFacts.provider_updated_at}::timestamptz,
+      decode(${digest}, 'hex'), ${JSON.stringify(winFacts)}::jsonb)`)
+    assert.equal(winReceipt.outcome, 'recorded')
+    assert.deepEqual((await owner.execute(sql`select state, attempts, lease_until, claim_txid, failure_code
+      from public.billing_outbox_events where webhook_event_id = ${winReceipt.event_id}`)).rows,
+    [{ state: 'pending', attempts: 0, lease_until: null, claim_txid: null, failure_code: null }])
+    const winWork = await claim()
+    assert.equal(winWork.webhook_event_id, winReceipt.event_id)
+    assert.deepEqual(await lookupClaimed(winReceipt.event_id!, winWork.attempt), {
+      outcome: 'ready',
+      terminal_disposition: null,
+      merchant_account_id: merchantId,
+      provider_event_id: winEvent,
+      event_type: 'dispute.won',
+      refund_amount_minor: null,
+      refund_currency: null,
+      case_ref: 'dispute-case',
+      provider_updated_at_utc: '2026-01-05T00:00:00.000000Z',
+    })
+    assert.deepEqual(await single<{ outcome: string }>(commerce, sql`
+      select outcome from commerce_access.apply_verified_dispute_state(
+        ${env}, ${merchantId}::uuid, ${winEvent}, 'won',
+        ${winFacts.provider_updated_at}::timestamptz, 'dispute-case', ${winWork.attempt}::integer)`),
+    { outcome: 'authority_unavailable' })
+    assert.deepEqual((await owner.execute(sql`select processing_state, attempts, last_error_code, payment_id
+      from public.webhook_events where id = ${winReceipt.event_id}`)).rows,
+    [{ processing_state: 'received', attempts: 1, last_error_code: 'authority_unavailable', payment_id: null }])
+    assert.deepEqual((await owner.execute(sql`select state, attempts, lease_until, claim_txid,
+      failure_code from public.billing_outbox_events where webhook_event_id = ${winReceipt.event_id}`)).rows,
+    [{ state: 'pending', attempts: 1, lease_until: null, claim_txid: null, failure_code: null }])
+    assert.deepEqual((await commerce.execute(sql`select * from commerce_access.claim_billing_outbox(${env}, 100)`)).rows, [])
+    assert.deepEqual(await lookupClaimed(winReceipt.event_id!, winWork.attempt), {
+      outcome: 'lost',
+      terminal_disposition: null,
+      merchant_account_id: null,
+      provider_event_id: null,
+      event_type: null,
+      refund_amount_minor: null,
+      refund_currency: null,
+      case_ref: null,
+      provider_updated_at_utc: null,
+    })
+    assert.equal((await complete(winReceipt.event_id!, winWork.attempt)).outcome, 'lost')
+    assert.deepEqual(await single<{ outcome: string }>(commerce, sql`select commerce_access.fail_billing_outbox(
+      ${env}, ${winReceipt.event_id}::uuid, ${winWork.attempt}::integer) as outcome`),
+    { outcome: 'lost' })
+
+    const finalWinEvent = `dispute-won-attempt10-${pending.id}`
+    const finalWinFacts = {
+      case_ref: 'dispute-case-final',
+      provider_updated_at: '2026-01-06T00:00:00Z',
+    }
+    const finalWinReceipt = await single<Receipt>(owner, sql`select * from commerce_access.record_verified_event(
+      ${env}, ${merchantId}::uuid, ${finalWinEvent}, 'dispute.won', ${winTransaction}, ${finalWinFacts.provider_updated_at}::timestamptz,
+      decode(${digest}, 'hex'), ${JSON.stringify(finalWinFacts)}::jsonb)`)
+    await owner.transaction(async (tx) => {
+      await tx.execute(sql`alter table public.billing_outbox_events disable trigger billing_outbox_guard`)
+      await tx.execute(sql`update public.billing_outbox_events set attempts = 9,
+        available_at = clock_timestamp() - interval '1 second'
+        where webhook_event_id = ${finalWinReceipt.event_id}`)
+      await tx.execute(sql`alter table public.billing_outbox_events enable trigger billing_outbox_guard`)
+    })
+    const finalWinWork = await claim()
+    assert.equal(finalWinWork.attempt, 10)
+    assert.deepEqual(await single<{ outcome: string }>(commerce, sql`
+      select outcome from commerce_access.apply_verified_dispute_state(
+        ${env}, ${merchantId}::uuid, ${finalWinEvent}, 'won',
+        ${finalWinFacts.provider_updated_at}::timestamptz, 'dispute-case-final', 10)`),
+    { outcome: 'authority_unavailable' })
+    assert.deepEqual((await owner.execute(sql`select state, attempts, lease_until, claim_txid, failure_code
+      from public.billing_outbox_events where webhook_event_id = ${finalWinReceipt.event_id}`)).rows,
+    [{ state: 'pending', attempts: 10, lease_until: null, claim_txid: null, failure_code: null }])
+    assert.deepEqual((await commerce.execute(sql`select * from commerce_access.claim_billing_outbox(${env}, 100)`)).rows, [])
   })
 
   await t.test('paused activation holds the pending obligation until delivered capture re-drive', async () => {

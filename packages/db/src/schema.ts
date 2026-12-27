@@ -931,6 +931,7 @@ export const billingOutboxEvents = pgTable('billing_outbox_events', {
   attempts: integer('attempts').notNull(),
   availableAt: timestamp('available_at', { withTimezone: true }).notNull(),
   leaseUntil: timestamp('lease_until', { withTimezone: true }),
+  claimTxid: bigint('claim_txid', { mode: 'bigint' }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
   deliveredAt: timestamp('delivered_at', { withTimezone: true }),
   failureCode: text('failure_code'),
@@ -940,10 +941,10 @@ export const billingOutboxEvents = pgTable('billing_outbox_events', {
   check('billing_outbox_attempt_bounds', sql`${table.attempts} between 0 and 10`),
   check('billing_outbox_failure_code', sql`${table.failureCode} is null or ${table.failureCode} = 'delivery_failed'`),
   check('billing_outbox_state_shape', sql`
-    (${table.state} = 'leased' and ${table.leaseUntil} is not null and ${table.deliveredAt} is null and ${table.failureCode} is null)
-    or (${table.state} = 'delivered' and ${table.leaseUntil} is null and ${table.deliveredAt} is not null and ${table.failureCode} is null)
-    or (${table.state} = 'pending' and ${table.leaseUntil} is null and ${table.deliveredAt} is null)
-    or (${table.state} = 'dead' and ${table.leaseUntil} is null and ${table.deliveredAt} is null and ${table.failureCode} is not null)`),
+    (${table.state} = 'leased' and ${table.leaseUntil} is not null and ${table.claimTxid} is not null and ${table.deliveredAt} is null and ${table.failureCode} is null)
+    or (${table.state} = 'delivered' and ${table.leaseUntil} is null and ${table.claimTxid} is null and ${table.deliveredAt} is not null and ${table.failureCode} is null)
+    or (${table.state} = 'pending' and ${table.leaseUntil} is null and ${table.claimTxid} is null and ${table.deliveredAt} is null)
+    or (${table.state} = 'dead' and ${table.leaseUntil} is null and ${table.claimTxid} is null and ${table.deliveredAt} is null and ${table.failureCode} is not null)`),
 ])
 
 export const checkoutDispatchState = pgTable('checkout_dispatch_state', {

@@ -108,19 +108,8 @@ Regression coverage was added for legacy attachment attempts through both `activ
 | Remove the checkout-insert dispatch trigger while retaining backfill. | Post-upgrade admission lacks the asserted `not_dispatched` row. |
 | Set the first retry backoff to zero minutes. | The actual-login failure no longer schedules delivery in the future. |
 
-**Unapproved downstream ABI proposal — not implemented.** Add owner-defined
-`commerce_access.read_claimed_billing_event(environment, receipt_id uuid, attempt integer)`,
-`SECURITY DEFINER` with fixed safe `search_path`, executable only by `resume_commerce_runtime`.
-It resolves the receipt through its originating merchant and accepts only a committed, current,
-unexpired matching billing lease. Its typed result returns immutable event/merchant/transaction
-identity, digest, occurrence time and attempt, plus only the normalized fields needed for the
-applicable capture (`provider_checkout_ref`, subtotal/tax/total, currency, tax treatment,
-provider update time), refund (amount/currency/case/update time), or dispute (case/update time).
-For an already-terminal receipt it returns only a terminal disposition after checking committed
-application evidence. `invalid_request`, `not_found` and `lost` return no protected fields; no raw
-payload, caller-supplied verified facts, or generic table access is exposed. Application must
-revalidate the fence and immutable evidence, with lookup and application on separate committed
-boundaries. #227 owns the approved SQL ABI and actual-login SQL tests; #228 owns store/readiness
-integration and worker use. Do not implement this amendment without explicit product-owner approval.
+**Exact-head CI.** PR and push verification at `b94c002cce7fb9440cece3e6aa0ba8f082bc53af968de000a020d53c6674d09f` passed, each with 152/152 PostgreSQL tests. [PR CI 52175216011](https://github.com/Neumaan/reziai/actions/runs/52175216011) · [Push CI 52175212588](https://github.com/Neumaan/reziai/actions/runs/52175212588).
 
-**Next gate.** Independently review the committed remediation and confirm exact-head PostgreSQL CI. The claimed-event lookup still needs explicit approval before changing the approved SQL allowlist. The remaining #228–229 store/readiness work, full race and mutation matrix, benchmarks and deep audit stay gated. Provider verification, market tax qualification and genuine RS-022 live controls remain external production gates.
+**Approved amendment implementation.** The [claimed billing event lookup amendment](docs/specs/commercial/part-c/06/6.6.md#31-proposed-amendment-for-claimed-billing-event-lookup) now includes SQL `claim_txid` evidence, the exact claim/terminal/command-specific projections, cumulative-refund normalization, and durable won-dispute deferral. PostgreSQL fixture coverage passed the focused billing/HTTP suite **24/24**. SQL, migration and database tests belong to #227. Store, worker and readiness changes remain in #228; Topic 7.8 owns provider refund evidence normalization and Topic 13.1 owns controlled restoration resumption.
+
+**Next gate.** Independently review the committed remediation. The claimed-event lookup still needs explicit approval before changing the approved SQL allowlist. The remaining #228–229 store/readiness work, full race and mutation matrix, benchmarks and deep audit stay gated. Provider verification, market tax qualification and genuine RS-022 live controls remain external production gates.

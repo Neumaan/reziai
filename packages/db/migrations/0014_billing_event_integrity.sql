@@ -27,16 +27,17 @@ CREATE TABLE "billing_outbox_events" (
 	"attempts" integer NOT NULL,
 	"available_at" timestamp with time zone NOT NULL,
 	"lease_until" timestamp with time zone,
+	"claim_txid" bigint,
 	"created_at" timestamp with time zone NOT NULL,
 	"delivered_at" timestamp with time zone,
 	"failure_code" text,
 	CONSTRAINT "billing_outbox_attempt_bounds" CHECK ("billing_outbox_events"."attempts" between 0 and 10),
 	CONSTRAINT "billing_outbox_failure_code" CHECK ("billing_outbox_events"."failure_code" is null or "billing_outbox_events"."failure_code" = 'delivery_failed'),
 	CONSTRAINT "billing_outbox_state_shape" CHECK (
-    ("billing_outbox_events"."state" = 'leased' and "billing_outbox_events"."lease_until" is not null and "billing_outbox_events"."delivered_at" is null and "billing_outbox_events"."failure_code" is null)
-    or ("billing_outbox_events"."state" = 'delivered' and "billing_outbox_events"."lease_until" is null and "billing_outbox_events"."delivered_at" is not null and "billing_outbox_events"."failure_code" is null)
-    or ("billing_outbox_events"."state" = 'pending' and "billing_outbox_events"."lease_until" is null and "billing_outbox_events"."delivered_at" is null)
-    or ("billing_outbox_events"."state" = 'dead' and "billing_outbox_events"."lease_until" is null and "billing_outbox_events"."delivered_at" is null and "billing_outbox_events"."failure_code" is not null))
+    ("billing_outbox_events"."state" = 'leased' and "billing_outbox_events"."lease_until" is not null and "billing_outbox_events"."claim_txid" is not null and "billing_outbox_events"."delivered_at" is null and "billing_outbox_events"."failure_code" is null)
+    or ("billing_outbox_events"."state" = 'delivered' and "billing_outbox_events"."lease_until" is null and "billing_outbox_events"."claim_txid" is null and "billing_outbox_events"."delivered_at" is not null and "billing_outbox_events"."failure_code" is null)
+    or ("billing_outbox_events"."state" = 'pending' and "billing_outbox_events"."lease_until" is null and "billing_outbox_events"."claim_txid" is null and "billing_outbox_events"."delivered_at" is null)
+    or ("billing_outbox_events"."state" = 'dead' and "billing_outbox_events"."lease_until" is null and "billing_outbox_events"."claim_txid" is null and "billing_outbox_events"."delivered_at" is null and "billing_outbox_events"."failure_code" is not null))
 );
 --> statement-breakpoint
 CREATE TABLE "checkout_dispatch_state" (
@@ -275,8 +276,11 @@ BEGIN
   IF OLD.webhook_event_id IS DISTINCT FROM NEW.webhook_event_id OR OLD.created_at IS DISTINCT FROM NEW.created_at
     OR OLD.state IN ('delivered', 'dead')
     OR (NEW.state = 'leased' AND (
-      NEW.attempts <> OLD.attempts + 1 OR (OLD.state = 'leased' AND OLD.lease_until > clock_timestamp())))
+      NEW.attempts <> OLD.attempts + 1 OR NEW.claim_txid IS NULL
+      OR (OLD.state = 'leased' AND OLD.lease_until > clock_timestamp())))
     OR (NEW.state <> 'leased' AND NEW.attempts <> OLD.attempts)
+    OR (NEW.state <> 'leased' AND NEW.claim_txid IS NOT NULL)
+    OR (NEW.state = 'leased' AND NEW.claim_txid IS NULL)
     OR (OLD.state = 'pending' AND NEW.state NOT IN ('leased', 'dead'))
   THEN RAISE EXCEPTION 'Invalid billing delivery transition' USING ERRCODE = '23514'; END IF;
   RETURN NEW;
@@ -417,11 +421,14 @@ BEGIN
     JOIN public.webhook_events event ON event.id = queue.webhook_event_id
     JOIN public.payment_merchant_accounts merchant ON merchant.id = event.merchant_account_id
     WHERE merchant.environment = bound_environment AND queue.attempts = 10
+      AND NOT (event.event_type = 'dispute.won' AND event.processing_state = 'received'
+        AND event.last_error_code IS NOT DISTINCT FROM 'authority_unavailable')
       AND (queue.state = 'pending' OR (queue.state = 'leased' AND queue.lease_until <= clock_timestamp()))
     ORDER BY queue.available_at, queue.created_at, queue.webhook_event_id
     LIMIT batch_limit FOR UPDATE OF queue SKIP LOCKED
   )
   UPDATE public.billing_outbox_events queue SET state = 'dead', lease_until = NULL, failure_code = 'delivery_failed'
+    , claim_txid = NULL
   FROM expired WHERE queue.webhook_event_id = expired.webhook_event_id;
 
   RETURN QUERY WITH due AS (
@@ -429,13 +436,16 @@ BEGIN
     JOIN public.webhook_events event ON event.id = queue.webhook_event_id
     JOIN public.payment_merchant_accounts merchant ON merchant.id = event.merchant_account_id
     WHERE merchant.environment = bound_environment AND queue.attempts < 10
+      AND NOT (event.event_type = 'dispute.won' AND event.processing_state = 'received'
+        AND event.last_error_code IS NOT DISTINCT FROM 'authority_unavailable')
       AND ((queue.state = 'pending' AND queue.available_at <= clock_timestamp())
         OR (queue.state = 'leased' AND queue.lease_until <= clock_timestamp()))
     ORDER BY queue.available_at, queue.created_at, queue.webhook_event_id
     LIMIT batch_limit FOR UPDATE OF queue SKIP LOCKED
   ), claimed AS (
     UPDATE public.billing_outbox_events queue SET state = 'leased', attempts = queue.attempts + 1,
-      lease_until = clock_timestamp() + interval '30 seconds', failure_code = NULL
+      lease_until = clock_timestamp() + interval '30 seconds', failure_code = NULL,
+      claim_txid = txid_current()
     FROM due WHERE queue.webhook_event_id = due.webhook_event_id
     RETURNING queue.*
   )
@@ -457,7 +467,141 @@ $$;
 CREATE FUNCTION commerce_access.billing_live_lease(queue public.billing_outbox_events, expected_attempt integer)
 RETURNS boolean LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
   SELECT ($1.state = 'leased' AND $1.attempts = $2 AND $1.lease_until > clock_timestamp()
+    AND $1.claim_txid IS NOT NULL AND $1.claim_txid <> txid_current()
     AND $1.lease_until - interval '30 seconds' < transaction_timestamp()) IS TRUE
+$$;
+--> statement-breakpoint
+CREATE FUNCTION commerce_access.read_claimed_billing_event(
+  environment public.governance_environment, receipt_id uuid, attempt integer
+) RETURNS TABLE (
+  outcome text,
+  terminal_disposition text,
+  merchant_account_id uuid,
+  provider_event_id text,
+  event_type text,
+  refund_amount_minor bigint,
+  refund_currency char(3),
+  case_ref text,
+  provider_updated_at_utc text
+) LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  queue public.billing_outbox_events;
+  receipt public.webhook_events;
+  facts jsonb;
+  normalized jsonb;
+  witness public.billing_event_application_commits;
+BEGIN
+  IF $1 IS NULL OR $2 IS NULL OR $3 IS NULL
+    OR NOT commerce_access.billing_local($1)
+    OR $3 NOT BETWEEN 1 AND 10
+    OR current_setting('transaction_isolation') IS DISTINCT FROM 'read committed'
+  THEN
+    RETURN QUERY SELECT 'invalid_request'::text, NULL::text, NULL::uuid, NULL::text, NULL::text,
+      NULL::bigint, NULL::char(3), NULL::text, NULL::text;
+    RETURN;
+  END IF;
+
+  SELECT queue_row.* INTO queue
+  FROM public.billing_outbox_events queue_row
+  JOIN public.webhook_events event ON event.id = queue_row.webhook_event_id
+  JOIN public.payment_merchant_accounts merchant ON merchant.id = event.merchant_account_id
+  WHERE queue_row.webhook_event_id = $2 AND merchant.environment = $1
+    AND commerce_access.billing_local($1);
+  IF NOT FOUND THEN
+    RETURN QUERY SELECT 'not_found'::text, NULL::text, NULL::uuid, NULL::text, NULL::text,
+      NULL::bigint, NULL::char(3), NULL::text, NULL::text;
+    RETURN;
+  END IF;
+
+  SELECT event.* INTO STRICT receipt FROM public.webhook_events event
+  WHERE event.id = $2 AND EXISTS (
+    SELECT 1 FROM public.payment_merchant_accounts merchant
+    WHERE merchant.id = event.merchant_account_id AND merchant.environment = $1
+  );
+  SELECT facts_row.event_fields INTO facts FROM public.billing_event_facts facts_row
+  WHERE facts_row.webhook_event_id = receipt.id;
+
+  IF queue.state IS DISTINCT FROM 'leased'
+    OR queue.attempts IS DISTINCT FROM $3
+    OR queue.claim_txid IS NULL
+    OR queue.claim_txid = txid_current()
+    OR queue.lease_until IS NULL
+    OR queue.lease_until <= clock_timestamp()
+  THEN
+    RETURN QUERY SELECT 'lost'::text, NULL::text, NULL::uuid, NULL::text, NULL::text,
+      NULL::bigint, NULL::char(3), NULL::text, NULL::text;
+    RETURN;
+  END IF;
+
+  IF receipt.processing_state IN ('processed', 'ignored', 'quarantined') THEN
+    IF receipt.attempts BETWEEN 1 AND $3 THEN
+      SELECT witness_row.* INTO witness FROM public.billing_event_application_commits witness_row
+      WHERE witness_row.webhook_event_id = receipt.id
+        AND witness_row.attempts = receipt.attempts
+        AND witness_row.processing_state = receipt.processing_state
+        AND witness_row.committed_txid <> txid_current();
+      IF FOUND THEN
+        RETURN QUERY SELECT 'terminal'::text, receipt.processing_state, NULL::uuid, NULL::text, NULL::text,
+          NULL::bigint, NULL::char(3), NULL::text, NULL::text;
+      ELSE
+        RETURN QUERY SELECT 'not_ready'::text, NULL::text, NULL::uuid, NULL::text, NULL::text,
+          NULL::bigint, NULL::char(3), NULL::text, NULL::text;
+      END IF;
+    ELSE
+      RETURN QUERY SELECT 'not_ready'::text, NULL::text, NULL::uuid, NULL::text, NULL::text,
+        NULL::bigint, NULL::char(3), NULL::text, NULL::text;
+    END IF;
+    RETURN;
+  END IF;
+
+  IF receipt.processing_state IS DISTINCT FROM 'received'
+    OR (receipt.event_type = 'dispute.won' AND receipt.processing_state = 'received'
+      AND receipt.last_error_code = 'authority_unavailable')
+  THEN
+    RETURN QUERY SELECT 'lost'::text, NULL::text, NULL::uuid, NULL::text, NULL::text,
+      NULL::bigint, NULL::char(3), NULL::text, NULL::text;
+    RETURN;
+  END IF;
+
+  IF receipt.attempts > $3 THEN
+    RETURN QUERY SELECT 'authority_unavailable'::text, NULL::text, NULL::uuid, NULL::text, NULL::text,
+      NULL::bigint, NULL::char(3), NULL::text, NULL::text;
+    RETURN;
+  END IF;
+  IF receipt.attempts = $3 THEN
+    RETURN QUERY SELECT 'retry_required'::text, NULL::text, NULL::uuid, NULL::text, NULL::text,
+      NULL::bigint, NULL::char(3), NULL::text, NULL::text;
+    RETURN;
+  END IF;
+
+  normalized := commerce_access.billing_fields(receipt.event_type, facts);
+  IF normalized IS NULL THEN
+    RETURN QUERY SELECT 'authority_unavailable'::text, NULL::text, NULL::uuid, NULL::text, NULL::text,
+      NULL::bigint, NULL::char(3), NULL::text, NULL::text;
+    RETURN;
+  END IF;
+
+  IF receipt.event_type = 'payment.captured' THEN
+    RETURN QUERY SELECT 'ready'::text, NULL::text, receipt.merchant_account_id,
+      receipt.provider_event_id, receipt.event_type, NULL::bigint, NULL::char(3), NULL::text, NULL::text;
+  ELSIF receipt.event_type = 'payment.refunded' THEN
+    RETURN QUERY SELECT 'ready'::text, NULL::text, receipt.merchant_account_id,
+      receipt.provider_event_id, receipt.event_type,
+      (normalized->>'refund_amount_minor')::bigint,
+      (normalized->>'currency')::char(3),
+      normalized->>'case_ref',
+      normalized->>'provider_updated_at';
+  ELSIF receipt.event_type IN ('dispute.opened', 'dispute.won', 'dispute.lost') THEN
+    RETURN QUERY SELECT 'ready'::text, NULL::text, receipt.merchant_account_id,
+      receipt.provider_event_id, receipt.event_type,
+      NULL::bigint, NULL::char(3),
+      normalized->>'case_ref',
+      normalized->>'provider_updated_at';
+  ELSE
+    RETURN QUERY SELECT 'authority_unavailable'::text, NULL::text, NULL::uuid, NULL::text, NULL::text,
+      NULL::bigint, NULL::char(3), NULL::text, NULL::text;
+  END IF;
+END
 $$;
 --> statement-breakpoint
 CREATE FUNCTION commerce_access.complete_billing_outbox(
@@ -477,7 +621,7 @@ BEGIN
       AND committed.committed_txid <> txid_current()
   ) THEN RETURN 'not_ready'; END IF;
   UPDATE public.billing_outbox_events q SET state = 'delivered', delivered_at = clock_timestamp(),
-    lease_until = NULL, failure_code = NULL WHERE q.webhook_event_id = $2;
+    lease_until = NULL, claim_txid = NULL, failure_code = NULL WHERE q.webhook_event_id = $2;
   RETURN 'delivered';
 END
 $$;
@@ -492,12 +636,13 @@ BEGIN
   queue := commerce_access.billing_lock_queue($1, $2);
   IF NOT commerce_access.billing_live_lease(queue, $3) THEN RETURN 'lost'; END IF;
   IF queue.attempts = 10 THEN
-    UPDATE public.billing_outbox_events q SET state = 'dead', lease_until = NULL, failure_code = 'delivery_failed'
+    UPDATE public.billing_outbox_events q SET state = 'dead', lease_until = NULL, claim_txid = NULL,
+      failure_code = 'delivery_failed'
       WHERE q.webhook_event_id = $2;
     RETURN 'dead';
   END IF;
   UPDATE public.billing_outbox_events q SET state = 'pending', lease_until = NULL, failure_code = 'delivery_failed',
-    available_at = clock_timestamp() + make_interval(mins => backoff_minutes[queue.attempts])
+    claim_txid = NULL, available_at = clock_timestamp() + make_interval(mins => backoff_minutes[queue.attempts])
     WHERE q.webhook_event_id = $2;
   RETURN 'retrying';
 END
@@ -1320,6 +1465,12 @@ BEGIN
   END IF;
 
   IF payment.id IS NULL THEN
+    IF $4 = 'dispute.won' THEN
+      PERFORM commerce_access.billing_finish_receipt(receipt.id, $9, 'received', 'authority_unavailable', NULL);
+      UPDATE public.billing_outbox_events q SET state = 'pending', lease_until = NULL, claim_txid = NULL,
+        delivered_at = NULL, failure_code = NULL WHERE q.webhook_event_id = receipt.id;
+      RETURN QUERY SELECT 'authority_unavailable'::text, NULL::uuid, NULL::bigint, NULL::text; RETURN;
+    END IF;
     -- No account was locked. Even if a capture arrived concurrently, defer to
     -- the next attempt rather than acquiring #2 after the receipt or delivery.
     PERFORM commerce_access.billing_finish_receipt(receipt.id, $9, 'received', 'checkout_unresolved', NULL);
@@ -1351,6 +1502,11 @@ BEGIN
     ELSIF payment.status = 'disputed' THEN disposition := 'ignored';
     ELSE problem := 'binding_conflict';
     END IF;
+  ELSIF $4 = 'dispute.won' THEN
+    PERFORM commerce_access.billing_finish_receipt(receipt.id, $9, 'received', 'authority_unavailable', NULL);
+    UPDATE public.billing_outbox_events q SET state = 'pending', lease_until = NULL, claim_txid = NULL,
+      delivered_at = NULL, failure_code = NULL WHERE q.webhook_event_id = receipt.id;
+    RETURN QUERY SELECT 'authority_unavailable'::text, NULL::uuid, NULL::bigint, NULL::text; RETURN;
   ELSIF $4 = 'dispute.lost' THEN
     target_status := 'refunded';
     target_refund := payment.total_minor;
@@ -1458,7 +1614,8 @@ BEGIN
     WHERE n.nspname = 'commerce_access' AND (starts_with(p.proname, 'billing_')
       OR p.proname IN ('guard_dispatch_evidence','guard_checkout_resolution','record_verified_event',
         'settle_verified_event','apply_verified_refund_state','apply_verified_dispute_state','record_dispatch_transition',
-        'claim_billing_outbox','complete_billing_outbox','fail_billing_outbox','read_billing_obligations','read_ledger_comparison'))
+        'claim_billing_outbox','read_claimed_billing_event','complete_billing_outbox','fail_billing_outbox',
+        'read_billing_obligations','read_ledger_comparison'))
   LOOP
     EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, resume_commerce_runtime, resume_governance_runtime,
       resume_governance_bootstrap, resume_governance_publish, resume_governance_authority,
@@ -1473,6 +1630,7 @@ GRANT EXECUTE ON FUNCTION
   commerce_access.apply_verified_dispute_state(public.governance_environment, uuid, text, text, timestamptz, text, integer),
   commerce_access.record_dispatch_transition(public.governance_environment, uuid, text, text),
   commerce_access.claim_billing_outbox(public.governance_environment, integer),
+  commerce_access.read_claimed_billing_event(public.governance_environment, uuid, integer),
   commerce_access.complete_billing_outbox(public.governance_environment, uuid, integer),
   commerce_access.fail_billing_outbox(public.governance_environment, uuid, integer),
   commerce_access.read_billing_obligations(public.governance_environment, integer),

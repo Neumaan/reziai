@@ -885,6 +885,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "claim_txid": {
+          "name": "claim_txid",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -989,7 +995,7 @@
         },
         "billing_outbox_state_shape": {
           "name": "billing_outbox_state_shape",
-          "value": "\n    (\"billing_outbox_events\".\"state\" = 'leased' and \"billing_outbox_events\".\"lease_until\" is not null and \"billing_outbox_events\".\"delivered_at\" is null and \"billing_outbox_events\".\"failure_code\" is null)\n    or (\"billing_outbox_events\".\"state\" = 'delivered' and \"billing_outbox_events\".\"lease_until\" is null and \"billing_outbox_events\".\"delivered_at\" is not null and \"billing_outbox_events\".\"failure_code\" is null)\n    or (\"billing_outbox_events\".\"state\" = 'pending' and \"billing_outbox_events\".\"lease_until\" is null and \"billing_outbox_events\".\"delivered_at\" is null)\n    or (\"billing_outbox_events\".\"state\" = 'dead' and \"billing_outbox_events\".\"lease_until\" is null and \"billing_outbox_events\".\"delivered_at\" is null and \"billing_outbox_events\".\"failure_code\" is not null)"
+          "value": "\n    (\"billing_outbox_events\".\"state\" = 'leased' and \"billing_outbox_events\".\"lease_until\" is not null and \"billing_outbox_events\".\"claim_txid\" is not null and \"billing_outbox_events\".\"delivered_at\" is null and \"billing_outbox_events\".\"failure_code\" is null)\n    or (\"billing_outbox_events\".\"state\" = 'delivered' and \"billing_outbox_events\".\"lease_until\" is null and \"billing_outbox_events\".\"claim_txid\" is null and \"billing_outbox_events\".\"delivered_at\" is not null and \"billing_outbox_events\".\"failure_code\" is null)\n    or (\"billing_outbox_events\".\"state\" = 'pending' and \"billing_outbox_events\".\"lease_until\" is null and \"billing_outbox_events\".\"claim_txid\" is null and \"billing_outbox_events\".\"delivered_at\" is null)\n    or (\"billing_outbox_events\".\"state\" = 'dead' and \"billing_outbox_events\".\"lease_until\" is null and \"billing_outbox_events\".\"claim_txid\" is null and \"billing_outbox_events\".\"delivered_at\" is null and \"billing_outbox_events\".\"failure_code\" is not null)"
         }
       },
       "isRLSEnabled": false
