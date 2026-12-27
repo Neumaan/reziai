@@ -20,8 +20,11 @@ const deployment = {
 } as const
 
 // Reproducible RS-005 Topic 12.1 commerce offers CPU benchmark using the synthetic fixture
-// shapes. Records observed local p50/p95/p99 microseconds without defining acceptance
-// thresholds.
+// shapes. Local CPU microbenchmark of pure functions (single-threaded, concurrency 1):
+// it defines no acceptance thresholds, is not a production performance measurement and is
+// not executed by CI. Percentiles use the nearest-rank convention — the p-th percentile
+// of n ascending samples is the ceil(p·n)-th value — matching the PG16 benchmark family
+// in packages/db/tests.
 
 const legal = legalPolicyFixture('test')
 const terms = legal.contractual.documents['refund-pass-terms']
@@ -113,15 +116,20 @@ function measure(name: string, run: () => unknown) {
     run()
     return (performance.now() - start) * 1000
   }).sort((a, b) => a - b)
+  // Nearest rank: the p-th percentile of n ascending samples is the ceil(p*n)-th value.
+  const percentile = (fraction: number) => Number(samples[Math.ceil(sampleCount * fraction) - 1].toFixed(2))
   console.log(JSON.stringify({
     name,
     warmup: warmupCount,
     samples: sampleCount,
+    concurrency: 1,
     unit: 'microseconds',
+    percentile: 'nearest-rank',
+    environment: `node ${process.version} ${process.platform}`,
     errors: 0,
-    p50: Number(samples[Math.floor(sampleCount * 0.50)].toFixed(2)),
-    p95: Number(samples[Math.floor(sampleCount * 0.95)].toFixed(2)),
-    p99: Number(samples[Math.floor(sampleCount * 0.99)].toFixed(2)),
+    p50: percentile(0.50),
+    p95: percentile(0.95),
+    p99: percentile(0.99),
   }))
 }
 

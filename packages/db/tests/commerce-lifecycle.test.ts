@@ -24,6 +24,8 @@ import {
   accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
 } from '../src/schema.ts'
 import { settings } from './settings.ts'
+import { Client as PgClient } from 'pg'
+import { COMMERCE_TEST_CLOCK_GUC, installCommerceClockSeam } from './commerce-clock-seam.ts'
 
 const hasStatus = (status: string) => (error: unknown) => error instanceof CommerceError && error.status === status
 const context = (timeoutMs = 10_000) => ({ deadline: Date.now() + timeoutMs, signal: AbortSignal.timeout(timeoutMs) })
@@ -370,6 +372,80 @@ test('the pass lifecycle runs end-to-end through the store with pinned terms and
   const checkoutCount = async (who: typeof buyer) => (await admin.db.execute<{ count: number }>(sql`
     select count(*)::int as count from public.checkouts where account_id = ${who.account.id}::uuid
   `)).rows[0].count
+
+  // 12.1.5 audit-remediation harness: dedicated commerce-login backends, pg_blocking_pids
+  // observation and bounded row holds (#212 latch discipline) for the exact-boundary and
+  // restore-authority races below.
+  async function connectCommerceClient() {
+    const bound = new URL(roleUrl(logins.commerce))
+    const client = new PgClient({ host: bound.hostname, port: Number(bound.port || 5432),
+      user: logins.commerce, password: 'fixture-runtime', database: bound.pathname.slice(1) })
+    await client.connect()
+    return client
+  }
+  // The dedicated backend's pid (pg maintains it at runtime; the typings omit it).
+  const backendPid = (client: PgClient) => (client as unknown as { processID: number }).processID
+  // Resolve the session whose wait chain — direct or through the row-lock queue — is caused
+  // by `blocker` (pg_blocking_pids), and whose current statement matches `pattern`; bounded
+  // by `limitMs`, resolving undefined on timeout so callers assert the named outcome
+  // themselves. Later waiters on the same tuple block on the first waiter's tuple lock, so
+  // the proof walks pg_blocking_pids transitively with a bounded, cycle-safe traversal.
+  async function sessionQueuedBehind(blocker: number, pattern: RegExp, limitMs = 5_000) {
+    const deadline = Date.now() + limitMs
+    for (;;) {
+      const { rows } = await admin.db.execute<{ pid: number; blockers: number[]; query: string }>(sql`
+        select pid, pg_blocking_pids(pid) as blockers, query from pg_stat_activity
+        where cardinality(pg_blocking_pids(pid)) > 0 and pid <> pg_backend_pid()`)
+      const behind = (waiter: { blockers: number[] }) => {
+        const seen = new Set<number>()
+        const frontier = [...waiter.blockers]
+        while (frontier.length) {
+          const current = frontier.pop()!
+          if (seen.has(current)) continue
+          seen.add(current)
+          if (current === blocker) return true
+          const next = rows.find(({ pid }) => pid === current)
+          if (next) frontier.push(...next.blockers)
+        }
+        return false
+      }
+      const hit = rows.find(({ blockers, query }) => pattern.test(query) && behind({ blockers }))
+      if (hit) return hit
+      if (Date.now() > deadline) return undefined
+      await new Promise((done) => setTimeout(done, 25))
+    }
+  }
+  type AdminTx = Parameters<Parameters<typeof admin.db.transaction>[0]>[0]
+  function rowHold(execute: (tx: AdminTx) => Promise<unknown>, acquireDeadlineMs = 10_000) {
+    const locked = latch<number>(acquireDeadlineMs)
+    const release = latch<void>()
+    const held = admin.db.transaction(async (tx) => {
+      const { rows } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
+      await execute(tx)
+      locked.resolve(rows[0].pid)
+      await release.promise
+    })
+    held.then(() => {}, (error) => {
+      locked.fail(error instanceof Error ? error : new Error('fixture holder transaction failed', { cause: error }))
+    })
+    return { locked, release, held }
+  }
+  // A pinned call runs inside one explicit transaction on a dedicated commerce backend:
+  // the disposable clock-seam GUC pins the boundary instant for that transaction only.
+  async function pinnedQuery<Row extends Record<string, unknown>>(client: PgClient, instant: string, text: string, params: unknown[]) {
+    await client.query('begin')
+    await client.query('select set_config($1, $2, true)', [COMMERCE_TEST_CLOCK_GUC, instant])
+    const result = await client.query<Row>(text, params)
+    await client.query('commit')
+    return result.rows
+  }
+  async function installRacerControls(accountId: string) {
+    for (const key of ['account_security', 'account_privacy']) {
+      await admin.db.execute(sql`insert into commerce_fixture.activation_controls
+        (environment, account_id, key, state, valid_until)
+        values ('test', ${accountId}, ${key}, 'clear', clock_timestamp() + interval '2 hours')`)
+    }
+  }
 
   await installCommerceSettlementFixture(admin.db,
     [buyer, second, third, boundary, racerA, revoker, racerB, racerC, racerD, racerE].map(({ account }) => account))
@@ -735,6 +811,289 @@ test('the pass lifecycle runs end-to-end through the store with pinned terms and
       select count(*)::int as count from public.access_grant_events
     `)
     assert.equal(allLedger[0].count, 9, 'I8: every grant has exactly one matching ledger row')
+  })
+
+  await t.test('the exact boundary instant now_ts = ends_at decides deterministically through the restricted entry points', async () => {
+    // 12.1.5 audit remediation (§4 F4): the half-open boundary must be verified at the exact
+    // equality instant, not from two separate wall-clock observations. A fresh account is
+    // staged with two real witnessed checkout chains — the old pass's provenance and the
+    // pre-witnessed activation payment — and a fixture grant whose window is exactly the
+    // past interval [T - 720 hours, T). The disposable clock seam then pins now_ts to T and
+    // T - 1 microsecond through the actual restricted SQL entry points on the actual
+    // commerce login; the seam bodies are runtime-derived from the shipped definitions, so
+    // an inclusive end-boundary regression in migration 0012 fails these assertions.
+    const [exactAccount] = await admin.db.insert(accounts).values({}).returning()
+    const exact = person(exactAccount, 'exact')
+    await admin.db.insert(authIdentities).values({ ...exact.identity, accountId: exact.account.id })
+    await installRacerControls(exact.account.id)
+    await attest(exact)
+    await accept(exact)
+    const oldQuote = await resolve(exact)
+    assert.equal(oldQuote.status, 'available')
+    const oldAdmitted = await admit(exact, oldQuote)
+    assert.equal(oldAdmitted.status, 'admitted')
+    const oldPayment = await settle(exact, oldAdmitted.checkoutId, 1000, `txn-c15e-exact-old-${suffix}`)
+    await succeedCheckout(oldAdmitted.checkoutId)
+    const newQuote = await resolve(exact)
+    assert.equal(newQuote.status, 'available')
+    const newAdmitted = await admit(exact, newQuote)
+    assert.equal(newAdmitted.status, 'admitted')
+    const newPayment = await settle(exact, newAdmitted.checkoutId, 1000, `txn-c15e-exact-new-${suffix}`)
+    await succeedCheckout(newAdmitted.checkoutId)
+    assert.equal(await checkoutCount(exact), 2)
+
+    // One captured database instant is BOTH the old window's ends_at and the pinned clock
+    // value, so equality is exact by construction (past instant: the real-clock staging
+    // above never saw a covering pass).
+    const { rows: instantRows } = await admin.db.execute<{ boundary: string; before: string; quote_expiry: string }>(sql`
+      select t.ends_at::text as boundary, (t.ends_at - interval '1 microsecond')::text as before,
+        (t.ends_at + interval '10 minutes')::text as quote_expiry
+      from (select clock_timestamp() - interval '1 hour' as ends_at) t
+    `)
+    const boundary = instantRows[0].boundary
+    const beforeBoundary = instantRows[0].before
+    const quoteExpiry = instantRows[0].quote_expiry
+    const oldGrantId = randomUUID()
+    await admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'insert:' + oldGrantId}, true)`)
+      await tx.execute(sql`
+        insert into public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
+        values (${oldGrantId}, ${exact.account.id}, ${oldPayment},
+          ${boundary}::timestamptz - interval '720 hours', ${boundary}::timestamptz, 'granted')
+      `)
+      await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${oldGrantId}, true)`)
+      await tx.execute(sql`
+        insert into public.access_grant_events
+          (id, grant_id, account_id, payment_id, event_type, authority, case_ref, event_ref, reason, evidence_digest)
+        values (${randomUUID()}, ${oldGrantId}, ${exact.account.id}, ${oldPayment},
+          'granted', 'settlement', ${`case-c15e-exact-old-${suffix}`}, ${`txn-c15e-exact-old-${suffix}`},
+          'Test-only boundary grant fixture evidence', decode(repeat('ab', 32), 'hex'))
+      `)
+    })
+    const oldWindow = await grantWindow(oldGrantId)
+    assert.equal(oldWindow.state, 'granted')
+
+    const readSql = 'select outcome, grant_id from commerce_access.effective_pass($1::public.governance_environment, $2, $3, $4, $5::uuid)'
+    const statusSql = 'select outcome, pending_checkout from commerce_access.read_pass_status($1::public.governance_environment, $2, $3, $4, $5::uuid)'
+    const admitSql = `select outcome, checkout_id from commerce_access.admit_checkout(
+      $1::public.governance_environment, $2, $3, $4::bigint, $5, $6::bigint, $7, $8, $9,
+      $10::uuid, $11::uuid, $12::uuid, $13::uuid, $14::bigint, 'CAD', $15)`
+    const activateSql = 'select outcome, grant_id, starts_at, ends_at from commerce_access.activate_pass($1::public.governance_environment, $2::uuid)'
+    const readArgs = ['test', deploymentId, deployment.issuer, exact.identity.subject, exact.account.id]
+    const admitArgs = (requestId: string) => ['test', deploymentId, deployment.issuer,
+      identityDeployment.providerMaxSessionAgeMs, identityDeployment.providerActivityQualified,
+      identityDeployment.providerTokenLifetimeMs, exact.identity.subject, syntheticMarketA,
+      'pass.synthetic', exact.account.id, oldQuote.priceId, requestId, oldQuote.merchantAccountId,
+      oldQuote.amountMinor, quoteExpiry]
+
+    const restoreSeam = await installCommerceClockSeam(admin.db)
+    let client: PgClient | undefined
+    try {
+      client = await connectCommerceClient()
+      // (1) The microsecond before the boundary is still covered, and both writer rechecks
+      // deny active_pass on it.
+      const covering = await pinnedQuery<{ outcome: string; grant_id: string }>(client, beforeBoundary, readSql, readArgs)
+      assert.equal(covering[0].outcome, 'effective', 'the microsecond before ends_at is still covered')
+      assert.equal(covering[0].grant_id, oldGrantId)
+      const coveringStatus = await pinnedQuery<{ outcome: string; pending_checkout: boolean }>(client, beforeBoundary, statusSql, readArgs)
+      assert.equal(coveringStatus[0].outcome, 'effective')
+      assert.equal(coveringStatus[0].pending_checkout, false)
+      const deniedBefore = await pinnedQuery<{ outcome: string }>(client, beforeBoundary, admitSql, admitArgs(randomUUID()))
+      assert.equal(deniedBefore[0].outcome, 'active_pass', 'admission at the microsecond before expiry rejects active_pass')
+      const deniedActivationBefore = await pinnedQuery<{ outcome: string }>(client, beforeBoundary, activateSql, ['test', newPayment])
+      assert.equal(deniedActivationBefore[0].outcome, 'active_pass', 'activation at the microsecond before expiry rejects active_pass')
+      assert.equal(await checkoutCount(exact), 2, 'the active_pass denials leave zero new checkout rows')
+
+      // (2) The exact equality instant: the read paths no longer cover, the admission
+      // proceeds, and the activation may start a new grant at exactly the old ends_at.
+      const atBoundary = await pinnedQuery<{ outcome: string }>(client, boundary, readSql, readArgs)
+      assert.equal(atBoundary[0].outcome, 'no_effective_pass', 'the exact equality instant ends_at is not covered')
+      const statusAtBoundary = await pinnedQuery<{ outcome: string; pending_checkout: boolean }>(client, boundary, statusSql, readArgs)
+      assert.equal(statusAtBoundary[0].outcome, 'no_effective_pass')
+      assert.equal(statusAtBoundary[0].pending_checkout, false)
+      const admittedAtBoundary = await pinnedQuery<{ outcome: string; checkout_id: string }>(client, boundary, admitSql, admitArgs(randomUUID()))
+      assert.equal(admittedAtBoundary[0].outcome, 'admitted', 'admission at the exact expiry instant is not blocked by the expired pass')
+      const activatedAtBoundary = await pinnedQuery<{ outcome: string; grant_id: string }>(client, boundary, activateSql, ['test', newPayment])
+      assert.equal(activatedAtBoundary[0].outcome, 'granted', 'activation at the exact expiry instant may start a new grant')
+
+      // The new window starts at exactly the pinned equality instant, spans exactly 30 days
+      // (I2), never overlaps the old window (I1 — the exclusion constraint accepted it), and
+      // the old window is never rewritten.
+      const { rows: boundaryGrantRows } = await admin.db.execute<{ exact_start: boolean; exact_end: boolean }>(sql`
+        select starts_at = ${boundary}::timestamptz as exact_start,
+          ends_at = ${boundary}::timestamptz + interval '720 hours' as exact_end
+        from public.access_grants where id = ${activatedAtBoundary[0].grant_id}::uuid
+      `)
+      assert.equal(boundaryGrantRows[0].exact_start, true, 'the new grant starts at exactly the old ends_at instant')
+      assert.equal(boundaryGrantRows[0].exact_end, true)
+      const { rows: overlapRows } = await admin.db.execute<{ overlapping: boolean }>(sql`
+        select exists (
+          select 1 from public.access_grants a
+          join public.access_grants b on b.id <> a.id and b.account_id = a.account_id
+          where a.account_id = ${exact.account.id}::uuid
+            and tstzrange(a.starts_at, a.ends_at, '[)') && tstzrange(b.starts_at, b.ends_at, '[)')
+        ) as overlapping
+      `)
+      assert.equal(overlapRows[0].overlapping, false, 'the old and new granted windows never overlap')
+      assert.deepEqual(await grantWindow(oldGrantId), oldWindow, 'the old grant window is never rewritten')
+      const exactLedger = (await admin.db.execute<{ payment_id: string; event_type: string }>(sql`
+        select payment_id::text, event_type from public.access_grant_events
+        where account_id = ${exact.account.id}::uuid
+      `)).rows
+      assert.equal(exactLedger.length, 2, 'I8: exactly one ledger row per executed transition')
+      assert.ok(exactLedger.every(({ event_type }) => event_type === 'granted'))
+      assert.deepEqual(new Set(exactLedger.map(({ payment_id }) => payment_id)), new Set([oldPayment, newPayment]))
+      assert.equal(await checkoutCount(exact), 3)
+    } finally {
+      await client?.end().catch(() => {})
+      await restoreSeam()
+    }
+  })
+
+  await t.test('a structurally valid revoked grant races admission and revocation under the held #2 lock and still denies restoration fail-closed', async () => {
+    // 12.1.5 audit remediation (§4 race matrix, §1.4.6): the restore side must reach the
+    // authority_unavailable branch against a grant that carries the full revocation
+    // evidence — state 'revoked' with revoked_at/revoke_reason, its 'granted' and 'revoked'
+    // ledger rows and the real payment/checkout/catalog chain — while the applicable
+    // admission and revocation operations contend under the named #2 account-lock holder.
+    const [revokedAccount] = await admin.db.insert(accounts).values({}).returning()
+    const revokedRacer = person(revokedAccount, 'revokedracer')
+    await admin.db.insert(authIdentities).values({ ...revokedRacer.identity, accountId: revokedRacer.account.id })
+    await installRacerControls(revokedRacer.account.id)
+    await attest(revokedRacer)
+    await accept(revokedRacer)
+    const revokedQuote = await resolve(revokedRacer)
+    assert.equal(revokedQuote.status, 'available')
+    const revokedAdmitted = await admit(revokedRacer, revokedQuote)
+    assert.equal(revokedAdmitted.status, 'admitted')
+    const revokedPayment = await settle(revokedRacer, revokedAdmitted.checkoutId, 1000, `txn-c15e-revrace-${suffix}`)
+    await succeedCheckout(revokedAdmitted.checkoutId)
+    const revokedCaseRef = `case-c15e-revrace-${suffix}`
+
+    const { rows: revokedWindowRows } = await admin.db.execute<{ starts_at: string; ends_at: string }>(sql`
+      select t.starts_at::text as starts_at, (t.starts_at + interval '720 hours')::text as ends_at
+      from (select clock_timestamp() - interval '719 hours' as starts_at) t
+    `)
+    // The revoked-grant fixture through the migration's seams, exactly as a durable
+    // revocation would have left it: born granted, its granted and revoked ledger rows, then
+    // the guarded transition to 'revoked' with revoked_at and revoke_reason set.
+    const revokedGrantId = randomUUID()
+    const revokedEventId = randomUUID()
+    await admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'insert:' + revokedGrantId}, true)`)
+      await tx.execute(sql`
+        insert into public.access_grants (id, account_id, payment_id, starts_at, ends_at, state)
+        values (${revokedGrantId}, ${revokedRacer.account.id}, ${revokedPayment},
+          ${revokedWindowRows[0].starts_at}::timestamptz, ${revokedWindowRows[0].ends_at}::timestamptz, 'granted')
+      `)
+      await tx.execute(sql`select set_config('resume_studio.commerce_ledger_insert', ${revokedGrantId}, true)`)
+      await tx.execute(sql`
+        insert into public.access_grant_events
+          (id, grant_id, account_id, payment_id, event_type, authority, case_ref, event_ref, reason, evidence_digest)
+        values (${randomUUID()}, ${revokedGrantId}, ${revokedRacer.account.id}, ${revokedPayment},
+          'granted', 'settlement', ${revokedCaseRef}, ${`txn-c15e-revrace-${suffix}`},
+          'Test-only revoked-grant fixture evidence', decode(repeat('ab', 32), 'hex'))
+      `)
+      await tx.execute(sql`
+        insert into public.access_grant_events
+          (id, grant_id, account_id, payment_id, event_type, authority, case_ref, event_ref, reason, evidence_digest)
+        values (${revokedEventId}, ${revokedGrantId}, ${revokedRacer.account.id}, ${revokedPayment},
+          'revoked', 'dispute', ${revokedCaseRef}, ${`event-c15e-revocation-${suffix}`},
+          'Test-only revoked-grant fixture evidence', decode(repeat('ab', 32), 'hex'))
+      `)
+      await tx.execute(sql`select set_config('resume_studio.commerce_grant_transition', ${'update:' + revokedGrantId}, true)`)
+      await tx.execute(sql`
+        update public.access_grants set state = 'revoked',
+          revoked_at = ${revokedWindowRows[0].ends_at}::timestamptz - interval '1 hour',
+          revoke_reason = 'Test-only dispute revocation fixture'
+        where id = ${revokedGrantId}::uuid
+      `)
+    })
+    const originalRevokedWindow = (await admin.db.execute<{
+      state: string; starts_at: string; ends_at: string; revoked_at: string; revoke_reason: string
+    }>(sql`select state, starts_at::text, ends_at::text, revoked_at::text, revoke_reason
+      from public.access_grants where id = ${revokedGrantId}::uuid`)).rows[0]
+    assert.equal(originalRevokedWindow.state, 'revoked')
+
+    // Hold the exclusive #2 account lock with a named backend; every participating
+    // operation — restore, revoke and admission — must queue behind that exact holder.
+    const holder = rowHold((tx) => tx.execute(sql`select id from public.accounts
+      where id = ${revokedRacer.account.id} for update`))
+    const holderPid = await holder.locked.promise
+    const restoreSql = 'select outcome, grant_id from commerce_access.restore_pass($1::public.governance_environment, $2, $3::uuid, $4::uuid, $5::uuid, $6::uuid)'
+    const revokeSql = 'select outcome, grant_id from commerce_access.revoke_pass($1::public.governance_environment, $2, $3::uuid, $4::uuid, $5::uuid, $6)'
+    const admitSql = `select outcome, checkout_id from commerce_access.admit_checkout(
+      $1::public.governance_environment, $2, $3, $4::bigint, $5, $6::bigint, $7, $8, $9,
+      $10::uuid, $11::uuid, $12::uuid, $13::uuid, $14::bigint, 'CAD', $15)`
+    const { rows: quoteExpiryRows } = await admin.db.execute<{ at: string }>(sql`
+      select (clock_timestamp() + interval '10 minutes')::text as at
+    `)
+    const admitArgs = ['test', deploymentId, deployment.issuer, identityDeployment.providerMaxSessionAgeMs,
+      identityDeployment.providerActivityQualified, identityDeployment.providerTokenLifetimeMs,
+      revokedRacer.identity.subject, syntheticMarketA, 'pass.synthetic', revokedRacer.account.id,
+      revokedQuote.priceId, randomUUID(), revokedQuote.merchantAccountId, revokedQuote.amountMinor,
+      quoteExpiryRows[0].at]
+
+    const restoreClient = await connectCommerceClient()
+    const revokeClient = await connectCommerceClient()
+    const admitClient = await connectCommerceClient()
+    try {
+      const restorePromise = restoreClient.query<{ outcome: string }>(restoreSql,
+        ['test', deploymentId, revokedPayment, revokedGrantId, revokedEventId, randomUUID()])
+      const revokePromise = revokeClient.query<{ outcome: string }>(revokeSql,
+        ['test', deploymentId, revokedPayment, revokedGrantId, randomUUID(), revokedCaseRef])
+      const admissionPromise = admitClient.query<{ outcome: string; checkout_id: string }>(admitSql, admitArgs)
+      try {
+        const restoreQueued = await sessionQueuedBehind(holderPid, /restore_pass/)
+        assert.ok(restoreQueued, 'the restoration backend must be blocked by the named #2 account-lock holder')
+        assert.equal(restoreQueued.pid, backendPid(restoreClient), 'the restoration participant backend is the dispatched client')
+        const revokeQueued = await sessionQueuedBehind(holderPid, /revoke_pass/)
+        assert.ok(revokeQueued, 'the revocation backend must be blocked by the named #2 account-lock holder')
+        assert.equal(revokeQueued.pid, backendPid(revokeClient), 'the revocation participant backend is the dispatched client')
+        const admissionQueued = await sessionQueuedBehind(holderPid, /admit_checkout/)
+        assert.ok(admissionQueued, 'the admission backend must be blocked by the named #2 account-lock holder')
+        assert.equal(admissionQueued.pid, backendPid(admitClient), 'the admission participant backend is the dispatched client')
+      } finally {
+        holder.release.resolve()
+      }
+      await holder.held
+      const [restoreResult, revokeResult, admissionResult] =
+        await Promise.all([restorePromise, revokePromise, admissionPromise])
+      const restoreRows = restoreResult.rows
+      const revokeRows = revokeResult.rows
+      const admittedRows = admissionResult.rows
+      // All three outcomes are order-independent: the absent 12.5/13.1 authority denies the
+      // restoration fail-closed, the already-revoked target denies revocation conflict, and
+      // the revoked pass never blocks the new purchase (§4 "Restoration vs. concurrent new
+      // purchase after revocation").
+      assert.equal(restoreRows[0].outcome, 'authority_unavailable',
+        'restoration of a structurally valid revoked grant denies fail-closed on the absent downstream authority')
+      assert.equal(revokeRows[0].outcome, 'conflict', 'revocation of the already-revoked grant denies conflict after the lock')
+      assert.equal(admittedRows[0].outcome, 'admitted', 'the concurrent new purchase on the revoked-pass account admits')
+      const unchanged = (await admin.db.execute<{
+        state: string; starts_at: string; ends_at: string; revoked_at: string; revoke_reason: string
+      }>(sql`select state, starts_at::text, ends_at::text, revoked_at::text, revoke_reason
+        from public.access_grants where id = ${revokedGrantId}::uuid`)).rows[0]
+      assert.deepEqual(unchanged, originalRevokedWindow, 'the revoked grant keeps its original state, window and revocation evidence')
+      const revocationLedger = (await admin.db.execute<{ event_type: string }>(sql`
+        select event_type from public.access_grant_events
+        where account_id = ${revokedRacer.account.id}::uuid order by event_type
+      `)).rows
+      assert.deepEqual(revocationLedger, [{ event_type: 'granted' }, { event_type: 'revoked' }],
+        'zero restored ledger rows are introduced by the race')
+      const { rows: revokedGrantCount } = await admin.db.execute<{ count: number }>(sql`
+        select count(*)::int as count from public.access_grants where account_id = ${revokedRacer.account.id}::uuid
+      `)
+      assert.equal(revokedGrantCount[0].count, 1, 'no new grant state is created')
+      const { rows: admittedCheckout } = await admin.db.execute<{ state: string }>(sql`
+        select state from public.checkouts where id = ${admittedRows[0].checkout_id}::uuid
+      `)
+      assert.equal(admittedCheckout[0].state, 'pending')
+    } finally {
+      await restoreClient.end().catch(() => {})
+      await revokeClient.end().catch(() => {})
+      await admitClient.end().catch(() => {})
+    }
   })
 
   async function grantTerms(grantId: string) {

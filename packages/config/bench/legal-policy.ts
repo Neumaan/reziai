@@ -6,7 +6,10 @@ import { assessLegalRead, readRuntime, verificationRuntimeContext, verificationR
 import { legalDraftFixture, legalPolicyFixture, legalQualificationFixture } from '../tests/legal-fixture.ts'
 
 // Reproducible RS-004 Topic 3.2 legal policy CPU benchmark using synthetic fixtures.
-// Records observed local p50/p95/p99 microseconds without defining acceptance thresholds.
+// Local CPU microbenchmark (single-threaded, concurrency 1): no acceptance thresholds, not a
+// production performance measurement and not executed by CI. Percentiles use the
+// nearest-rank convention — the p-th percentile of n ascending samples is the ceil(p·n)-th
+// value — matching the PG16 benchmark family in packages/db/tests.
 
 const deployment = {
   environment: 'test',
@@ -66,12 +69,15 @@ function measure(name: string, warmup: number, samples: number, fn: (iteration: 
     timings[i] = (performance.now() - start) * 1000
   }
   timings.sort()
-  const percentile = (p: number) => Number(timings[Math.min(samples - 1, Math.floor(samples * p))].toFixed(2))
+  const percentile = (p: number) => Number(timings[Math.ceil(samples * p) - 1].toFixed(2))
   console.log(JSON.stringify({
     name,
     warmup,
     samples,
+    concurrency: 1,
     unit: 'microseconds',
+    percentile: 'nearest-rank',
+    environment: `node ${process.version} ${process.platform}`,
     p50: percentile(0.5),
     p95: percentile(0.95),
     p99: percentile(0.99),
