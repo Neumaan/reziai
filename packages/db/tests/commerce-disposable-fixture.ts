@@ -92,9 +92,9 @@ export function commerceDisposableFixture(t: TestContext, prefix: string) {
     return { ...settings, connectionUrl: roleUrl(migrationOwner) }
   }
 
-  async function setup() {
+  async function setup(migrate = migrateDatabase) {
     const ownerSettings = await provision()
-    await migrateDatabase(ownerSettings)
+    await migrate(ownerSettings)
     const owner = connectDatabase(ownerSettings)
     closers.push(owner.close)
     return owner

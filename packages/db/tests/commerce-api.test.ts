@@ -21,6 +21,8 @@ import { createGovernanceAuthorityConnection, createPublicationGovernance } from
 import { bindGovernanceLogins } from './governance-command-fixture.ts'
 import { bootstrapCommerceDevelopment } from './commerce-development-fixture.ts'
 import { commerceDisposableFixture } from './commerce-disposable-fixture.ts'
+import { migrateThrough0013 } from './commerce-baseline-migrations.ts'
+import { verifyBillingMigration } from './billing-migration-fixture.ts'
 import { commitCommerceWitnessPayment, installCommerceSettlementFixture } from './commerce-settlement-fixture.ts'
 import { accounts, authIdentities, activeConfigPublications, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions } from '../src/schema.ts'
 import { settings } from './settings.ts'
@@ -38,8 +40,8 @@ const context = (timeoutMs = 10_000) => ({ deadline: Date.now() + timeoutMs, sig
 // purchased terms across offer republication, and the offers projection's publication-cutover
 // behavior.
 test('12.1.4 API serves the allowlisted public offers projection and the account pass status over real HTTP', async (t) => {
-  const { suffix, logins, deploymentId, closers, roleUrl, createLogin, setup } = commerceDisposableFixture(t, 'c14a')
-  const admin = await setup()
+  const { suffix, logins, deploymentId, closers, roleUrl, createLogin, setup, migrationOwner } = commerceDisposableFixture(t, 'c14a')
+  const admin = await setup(migrateThrough0013)
 
   function connect(group: keyof typeof logins) {
     const pool = connectDatabase({ ...settings, connectionUrl: roleUrl(logins[group]) })
@@ -217,6 +219,7 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     },
   }
   const server = await createConfiguredApiServer(serverBindings, { ...serverOptions, listen: true, host: '127.0.0.1', port: 0 })
+  const httpServers = [server.close]
   closers.push(server.close)
   const origin = `http://127.0.0.1:${(server.app.server.address() as AddressInfo).port}`
   const gatewayHeaders = {
@@ -554,6 +557,7 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     const rogue = await createConfiguredApiServer({ ...serverBindings, DEPLOYMENT_ID: unconsumedDeployment },
       { ...serverOptions, listen: true, host: '127.0.0.1', port: 0 })
     closers.push(rogue.close)
+    httpServers.push(rogue.close)
     const rogueOrigin = `http://127.0.0.1:${(rogue.app.server.address() as AddressInfo).port}`
     assert.equal((await fetch(`${rogueOrigin}/readyz`)).status, 200)
     assert.equal((await fetch(`${rogueOrigin}${routes.authSession}`, { headers: buyerHeaders })).status, 503)
@@ -616,6 +620,7 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
       { ...serverOptions, listen: true, host: '127.0.0.1', port: 0 },
     )
     closers.push(dev.close)
+    httpServers.push(dev.close)
     devOrigin = `http://127.0.0.1:${(dev.app.server.address() as AddressInfo).port}`
     const ownerHeaders = session({ account: ownerAccount, identity: ownerIdentity })
     const own = await gatewayPassRead(ownerHeaders, devOrigin, 'development')
@@ -687,17 +692,40 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     assert.deepEqual(await foreignResolved.json(), { status: 'no_effective_pass', pendingCheckout: false })
   })
 
-  await t.test('offers endpoint: qualification revocation closes new-checkout offers only', async () => {
-    await admin.db.execute(sql`
-      update public.identity_qualifications set evidence = jsonb_set(evidence, '{status}', '"revoked"'::jsonb)
-      where environment = 'test' and deployment_id = ${deploymentId} and id = ${qualification}
-    `)
-    assert.deepEqual(await (await offersRead()).json(), { status: 'unavailable' })
-    // The effective pass and its pinned terms survive the offers closing (§2.3 isolation:
-    // revoking offers disables only new-checkout resolution). The revocation is monotonic —
-    // a re-qualified route ships as a new route version (Topic 2.2), never by restoring.
-    const view = await (await passRead(buyerHeaders)).json()
-    assert.equal(view.status, 'effective')
-    assert.equal(view.purchasedTerms.refundTermsRef, terms.version)
+  await t.test('6.6.1 upgrades populated 0013 ledgers and exercises real billing SQL under restricted logins', async (subtest) => {
+    await verifyBillingMigration(subtest, {
+      owner: admin.db, commerce: commerceDb, governance: governanceDb,
+      ownerSettings: { ...settings, connectionUrl: roleUrl(migrationOwner) }, merchantId: merchant.id,
+      admit: async () => {
+        const [account] = await admin.db.insert(accounts).values({}).returning()
+        const identity = { ...buyer.identity, subject: `billing_test_${randomUUID()}` }
+        await admin.db.insert(authIdentities).values({ ...identity, accountId: account.id })
+        const person = { account, identity }
+        const price = await frozenPriceId()
+        await attest(person)
+        await accept(person)
+        const checkout = await store.admitCheckout(actor(person), context(), {
+          market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: price.id,
+          requestId: randomUUID(), merchantAccountId: merchant.id, quotedAmountMinor: Number(price.amount_minor),
+          quotedCurrency: 'CAD', quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
+        })
+        return { id: checkout.checkoutId, account: account.id, amount: Number(price.amount_minor) }
+      },
+      prepareForUpgrade: async () => {
+        await admin.db.execute(sql`
+          update public.identity_qualifications set evidence = jsonb_set(evidence, '{status}', '"revoked"'::jsonb)
+          where environment = 'test' and deployment_id = ${deploymentId} and id = ${qualification}
+        `)
+        assert.deepEqual(await (await offersRead()).json(), { status: 'unavailable' })
+        const view = await (await passRead(buyerHeaders)).json()
+        assert.equal(view.status, 'effective')
+        assert.equal(view.purchasedTerms.refundTermsRef, terms.version)
+        // Stop the configuration outbox worker before taking its migration snapshot.
+        for (const close of httpServers) {
+          await close()
+          closers.splice(closers.indexOf(close), 1)
+        }
+      },
+    })
   })
 })

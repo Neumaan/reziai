@@ -19,6 +19,7 @@ import { createGovernanceAuthorityConnection, createPublicationGovernance } from
 import { commitCommerceWitnessPayment, installCommerceSettlementFixture, recordCommerceSettlementWitness } from './commerce-settlement-fixture.ts'
 import { bootstrapCommerceDevelopment } from './commerce-development-fixture.ts'
 import { commerceDisposableFixture } from './commerce-disposable-fixture.ts'
+import { migrateThrough0013 } from './commerce-baseline-migrations.ts'
 import {
   accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
 } from '../src/schema.ts'
@@ -64,7 +65,7 @@ const context = (timeoutMs = 8_000) => ({ deadline: Date.now() + timeoutMs, sign
 // unknown outcomes and unexpected cardinality.
 test('commerce store entry points serve admission, activation and pass reads with typed parity', async (t) => {
   const { suffix, logins, deploymentId, closers, roleUrl, createLogin, setup } = commerceDisposableFixture(t, 'c13s')
-  const admin = await setup()
+  const admin = await setup(migrateThrough0013)
 
   function connect(group: keyof typeof logins) {
     const pool = connectDatabase({ ...settings, connectionUrl: roleUrl(logins[group]) })

@@ -772,6 +772,7 @@ export const payments = pgTable('payments', {
     and ${table.totalMinor} >= 0
     and ${table.refundMinor} >= 0
     and ${table.refundMinor} <= ${table.totalMinor}`),
+  check('payments_status_state', sql`${table.status} in ('settled', 'requires_resolution', 'disputed', 'refunded')`),
   check('payments_shape', sql`
     ${table.currency} ~ '^[A-Z]{3}$'
     and ${table.providerTransactionRef} ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'`),
@@ -831,4 +832,100 @@ export const accessGrantEvents = pgTable('access_grant_events', {
     and ${table.eventRef} ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
     and char_length(${table.reason}) between 1 and 500
     and octet_length(${table.evidenceDigest}) between 32 and 64`),
+])
+
+// Topic 6.6.1. Operational billing lives alongside the immutable 12.1 purchase records.
+export const webhookEvents = pgTable('webhook_events', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  merchantAccountId: uuid('merchant_account_id').notNull().references(() => paymentMerchantAccounts.id),
+  providerEventId: text('provider_event_id').notNull(),
+  eventType: text('event_type').notNull(),
+  providerTransactionRef: text('provider_transaction_ref'),
+  paymentId: uuid('payment_id').references(() => payments.id),
+  occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull(),
+  receivedAt: timestamp('received_at', { withTimezone: true }).notNull(),
+  processingState: text('processing_state').notNull(),
+  attempts: integer('attempts').notNull(),
+  lastErrorCode: text('last_error_code'),
+  processedAt: timestamp('processed_at', { withTimezone: true }),
+  payloadDigest: bytea('payload_digest').notNull(),
+}, (table) => [
+  unique('webhook_events_merchant_event').on(table.merchantAccountId, table.providerEventId),
+  index('webhook_events_processing_idx').on(table.processingState, table.receivedAt),
+  index('webhook_events_transaction_idx').on(table.merchantAccountId, table.providerTransactionRef),
+  uniqueIndex('webhook_events_original_capture').on(table.paymentId)
+    .where(sql`${table.eventType} = 'payment.captured' and ${table.processingState} = 'processed'`),
+  check('webhook_events_type', sql`${table.eventType} in ('payment.captured', 'payment.refunded', 'dispute.opened', 'dispute.won', 'dispute.lost')`),
+  check('webhook_events_identity', sql`octet_length(${table.providerEventId}) between 1 and 256
+    and (${table.providerTransactionRef} is null or octet_length(${table.providerTransactionRef}) between 1 and 256)
+    and isfinite(${table.occurredAt}) and isfinite(${table.receivedAt}) and octet_length(${table.payloadDigest}) = 32`),
+  check('webhook_events_processing', sql`${table.processingState} in ('received', 'processed', 'ignored', 'quarantined')
+    and ${table.attempts} between 0 and 10
+    and (${table.processingState} = 'processed') = (${table.paymentId} is not null)
+    and (${table.processingState} = 'processed') = (${table.processedAt} is not null)
+    and (${table.processedAt} is null or isfinite(${table.processedAt}))
+    and (${table.processingState} <> 'quarantined' or ${table.lastErrorCode} is not null)
+    and (${table.processingState} not in ('processed', 'ignored') or ${table.lastErrorCode} is null)
+    and (${table.lastErrorCode} is null or ${table.lastErrorCode} in ('unsupported_tax', 'financial_conflict', 'binding_conflict', 'legacy_payment', 'checkout_unresolved', 'authority_unavailable'))`),
+])
+
+export const billingEventFacts = pgTable('billing_event_facts', {
+  webhookEventId: uuid('webhook_event_id').primaryKey().references(() => webhookEvents.id, { onDelete: 'restrict' }),
+  eventFields: jsonb('event_fields').notNull(),
+}, (table) => [
+  check('billing_event_facts_shape', sql`jsonb_typeof(${table.eventFields}) = 'object'
+    and octet_length(${table.eventFields}::text) <= 1024`),
+])
+
+export const billingEventConflicts = pgTable('billing_event_conflicts', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  originalEventId: uuid('original_event_id').notNull().references(() => webhookEvents.id, { onDelete: 'restrict' }),
+  eventType: text('event_type').notNull(),
+  providerTransactionRef: text('provider_transaction_ref'),
+  occurredAt: timestamp('occurred_at', { withTimezone: true }).notNull(),
+  payloadDigest: bytea('payload_digest').notNull(),
+  eventFields: jsonb('event_fields').notNull(),
+  receivedAt: timestamp('received_at', { withTimezone: true }).notNull(),
+}, (table) => [
+  unique('billing_event_conflicts_variant').on(table.originalEventId, table.eventType, table.providerTransactionRef,
+    table.occurredAt, table.payloadDigest, table.eventFields).nullsNotDistinct(),
+  index('billing_event_conflicts_received_idx').on(table.receivedAt, table.id),
+  check('billing_event_conflicts_shape', sql`${table.eventType} in ('payment.captured', 'payment.refunded', 'dispute.opened', 'dispute.won', 'dispute.lost')
+    and (${table.providerTransactionRef} is null or octet_length(${table.providerTransactionRef}) between 1 and 256)
+    and isfinite(${table.occurredAt}) and isfinite(${table.receivedAt}) and octet_length(${table.payloadDigest}) = 32
+    and jsonb_typeof(${table.eventFields}) = 'object' and octet_length(${table.eventFields}::text) <= 1024`),
+])
+
+export const billingOutboxEvents = pgTable('billing_outbox_events', {
+  webhookEventId: uuid('webhook_event_id').primaryKey().references(() => webhookEvents.id, { onDelete: 'restrict' }),
+  state: text('state').notNull(),
+  attempts: integer('attempts').notNull(),
+  availableAt: timestamp('available_at', { withTimezone: true }).notNull(),
+  leaseUntil: timestamp('lease_until', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  deliveredAt: timestamp('delivered_at', { withTimezone: true }),
+  failureCode: text('failure_code'),
+}, (table) => [
+  index('billing_outbox_available_idx').on(table.state, table.availableAt, table.createdAt, table.webhookEventId),
+  index('billing_outbox_leases_idx').on(table.state, table.leaseUntil),
+  check('billing_outbox_attempt_bounds', sql`${table.attempts} between 0 and 10`),
+  check('billing_outbox_failure_code', sql`${table.failureCode} is null or ${table.failureCode} = 'delivery_failed'`),
+  check('billing_outbox_state_shape', sql`
+    (${table.state} = 'leased' and ${table.leaseUntil} is not null and ${table.deliveredAt} is null and ${table.failureCode} is null)
+    or (${table.state} = 'delivered' and ${table.leaseUntil} is null and ${table.deliveredAt} is not null and ${table.failureCode} is null)
+    or (${table.state} = 'pending' and ${table.leaseUntil} is null and ${table.deliveredAt} is null)
+    or (${table.state} = 'dead' and ${table.leaseUntil} is null and ${table.deliveredAt} is null and ${table.failureCode} is not null)`),
+])
+
+export const checkoutDispatchState = pgTable('checkout_dispatch_state', {
+  checkoutId: uuid('checkout_id').primaryKey().references(() => checkouts.id),
+  dispatchState: text('dispatch_state').notNull(),
+  providerCheckoutRef: text('provider_checkout_ref'),
+  recordedAt: timestamp('recorded_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  check('checkout_dispatch_state_shape', sql`${table.dispatchState} in ('not_dispatched', 'dispatch_started_uncertain', 'dispatched')
+    and (${table.dispatchState} = 'dispatched') = (${table.providerCheckoutRef} is not null)
+    and (${table.providerCheckoutRef} is null or octet_length(${table.providerCheckoutRef}) between 1 and 256)
+    and isfinite(${table.recordedAt}) and isfinite(${table.updatedAt}) and ${table.updatedAt} >= ${table.recordedAt}`),
 ])
