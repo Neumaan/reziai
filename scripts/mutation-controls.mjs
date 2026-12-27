@@ -90,6 +90,68 @@ const controls = [
     ]],
     assertion: 'the readiness latch must reject with the holder failure',
   },
+  {
+    // 12.1.5 audit remediation: an inclusive end comparison (<= ends_at) in the shipped
+    // effective_pass predicate makes the pinned equality instant read as covered.
+    name: 'Half-open coverage end boundary (read path)',
+    file: migration,
+    tests: ['tests/commerce-lifecycle.test.ts'],
+    edits: [[
+      'AND g.starts_at <= clock_timestamp() AND clock_timestamp() < g.ends_at;',
+      'AND g.starts_at <= clock_timestamp() AND clock_timestamp() <= g.ends_at;',
+    ]],
+    assertion: 'the exact equality instant ends_at is not covered',
+  },
+  {
+    // 12.1.5 audit remediation: the same inclusive-end mutation in activate_pass's
+    // one-active-pass recheck makes the boundary activation deny active_pass.
+    name: 'Half-open activation recheck boundary',
+    file: migration,
+    tests: ['tests/commerce-lifecycle.test.ts'],
+    edits: [[
+      "      WHERE g.account_id = chain.account_id AND g.state = 'granted'\n        AND g.starts_at <= now_ts AND now_ts < g.ends_at",
+      "      WHERE g.account_id = chain.account_id AND g.state = 'granted'\n        AND g.starts_at <= now_ts AND now_ts <= g.ends_at",
+    ]],
+    assertion: 'activation at the exact expiry instant may start a new grant',
+  },
+  {
+    // 12.1.5 audit remediation: the same inclusive-end mutation in admit_checkout's
+    // account-wide recheck makes the boundary admission deny active_pass.
+    name: 'Half-open admission recheck boundary',
+    file: migration,
+    tests: ['tests/commerce-lifecycle.test.ts'],
+    edits: [[
+      "    WHERE g.account_id = resolved_account AND g.state = 'granted'\n      AND g.starts_at <= now_ts AND now_ts < g.ends_at",
+      "    WHERE g.account_id = resolved_account AND g.state = 'granted'\n      AND g.starts_at <= now_ts AND now_ts <= g.ends_at",
+    ]],
+    assertion: 'admission at the exact expiry instant is not blocked by the expired pass',
+  },
+  {
+    // 12.1.5 audit remediation: without the activation-side exclusive #2 account-row lock,
+    // the racing admission no longer queues on the activation backend and the same-account
+    // contention proof fails.
+    name: 'Activation exclusive #2 account lock',
+    file: migration,
+    tests: ['tests/commerce-grants.test.ts'],
+    edits: [[
+      "  PERFORM a.id FROM public.accounts a\n    WHERE a.id = chain.account_id AND a.state = 'active' AND a.deleted_at IS NULL\n    FOR UPDATE;",
+      '  PERFORM 1;',
+    ]],
+    assertion: 'the racing admission must be blocked by the activation backend holding #2',
+  },
+  {
+    // 12.1.5 audit remediation: a restoration that fabricates success without the absent
+    // downstream authority must fail the fail-closed denial assertion against the
+    // structurally valid revoked grant.
+    name: 'Restore fail-closed authority',
+    file: migration,
+    tests: ['tests/commerce-lifecycle.test.ts'],
+    edits: [[
+      "  -- Fail-closed (Topic 12.1 §1.4.6 and §6): the durable verified billing authority records\n  -- owned by Topics 12.5/13.1 do not exist yet, so every restoration attempt denies with a\n  -- typed outcome, zero grant changes and zero 'restored' ledger rows.\n  RETURN QUERY SELECT 'authority_unavailable'::text, NULL::uuid;",
+      "  -- Fail-closed (Topic 12.1 §1.4.6 and §6): the durable verified billing authority records\n  -- owned by Topics 12.5/13.1 do not exist yet, so every restoration attempt denies with a\n  -- typed outcome, zero grant changes and zero 'restored' ledger rows.\n  RETURN QUERY SELECT 'restored'::text, restore_pass.grant_id;",
+    ]],
+    assertion: 'restoration of a structurally valid revoked grant denies fail-closed on the absent downstream authority',
+  },
 ]
 
 assert.ok(process.env.TEST_DATABASE_URL, 'Provide TEST_DATABASE_URL for a disposable PostgreSQL test cluster')
