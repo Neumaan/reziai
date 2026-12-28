@@ -100,7 +100,7 @@ const controls = [
       "      if (wonDispute) {\n        return { webhookEventId: work.webhookEventId, attempt: work.attempt, status: 'deferred' }\n      }\n      return failItem(work, 'authority_unavailable')",
       "      return failItem(work, 'authority_unavailable')",
     ]],
-    assertion: 'a deferred won dispute must not schedule a retry',
+    assertion: 'the won dispute must defer without acknowledgment',
   },
   {
     // #228: a receipt whose application committed in another top-level transaction must
