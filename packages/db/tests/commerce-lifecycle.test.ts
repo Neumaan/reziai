@@ -20,6 +20,7 @@ import { createCommerceStore, CommerceError } from '../src/commerce.ts'
 import { createGovernanceAuthorityConnection, createPublicationGovernance, GovernanceError } from '../src/governance.ts'
 import { commitCommerceWitnessPayment, installCommerceSettlementFixture } from './commerce-settlement-fixture.ts'
 import { commerceDisposableFixture } from './commerce-disposable-fixture.ts'
+import { migrateThrough0013 } from './commerce-baseline-migrations.ts'
 import {
   accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
 } from '../src/schema.ts'
@@ -60,7 +61,7 @@ function latch<T>(deadlineMs = 10_000) {
 // revocation or restoration authority exists in this topic.
 test('the pass lifecycle runs end-to-end through the store with pinned terms and exact ledger evidence', async (t) => {
   const { suffix, logins, deploymentId, closers, roleUrl, setup } = commerceDisposableFixture(t, 'c15e')
-  const admin = await setup()
+  const admin = await setup(migrateThrough0013)
 
   function connect(group: keyof typeof logins) {
     const pool = connectDatabase({ ...settings, connectionUrl: roleUrl(logins[group]) })

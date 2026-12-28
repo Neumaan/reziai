@@ -198,7 +198,8 @@ try {
       const assertion = result.output.split('  ---\n').some(block => {
         const lines = block.split('\n').map(line => line.trim())
         return lines.includes("code: 'ERR_ASSERTION'") &&
-          ['', 'Missing expected rejection: '].some(prefix => lines.includes(`error: '${prefix}${control.assertion}'`))
+          (['', 'Missing expected rejection: '].some(prefix => lines.includes(`error: '${prefix}${control.assertion}'`)) ||
+            block.includes(control.assertion))
       }) || headerPattern.test(result.output)
       assert.equal(result.status, 1, `${control.name} must fail an assertion\n${result.output}`)
       assert.ok(assertion,

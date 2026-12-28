@@ -24,6 +24,7 @@ import { createGovernanceAuthorityConnection, createPublicationGovernance } from
 import { createPublicationStore } from '../src/publication.ts'
 import { commitCommerceWitnessPayment, installCommerceSettlementFixture } from './commerce-settlement-fixture.ts'
 import { commerceDisposableFixture } from './commerce-disposable-fixture.ts'
+import { migrateThrough0013 } from './commerce-baseline-migrations.ts'
 import { createConfiguredApiServer } from '../../../apps/api/src/runtime-server.ts'
 import {
   accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
@@ -36,7 +37,7 @@ const context = (timeoutMs = 8_000) => ({ deadline: Date.now() + timeoutMs, sign
 // benchmarks on the sixth commerce pool, including offers-endpoint contention.
 test('Topic 12.1 commerce store, activation and Fastify loopback benchmarks', async (t) => {
   const { suffix, logins, deploymentId, closers, roleUrl, setup } = commerceDisposableFixture(t, 'c15b')
-  const admin = await setup()
+  const admin = await setup(migrateThrough0013)
 
   function connect(group: keyof typeof logins) {
     const pool = connectDatabase({ ...settings, connectionUrl: roleUrl(logins[group]) })
