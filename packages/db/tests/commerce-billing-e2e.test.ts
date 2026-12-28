@@ -383,7 +383,8 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
     // A stale (older-timestamped) larger cumulative total is a monotonic no-op.
     await world.ingressKind(`ref-s-${checkoutId}`, checkoutId, 'refund', 45, '900')
     batch = await world.worker.processBatch()
-    assert.equal(batch.results[0].reason, 'ignored')
+    assert.equal(batch.results[0].reason, 'ignored',
+      'a stale refund delivery must never change the recorded refund state')
     payment = await world.paymentRow(checkoutId)
     assert.ok(payment)
     assert.equal(payment.refund_minor, '400',
