@@ -288,9 +288,13 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
     await world.dispatch(checkoutId)
     const original = await world.ingressCapture(`cap-${checkoutId}`, checkoutId, 40)
     const originalId = world.recordedEventId(original)
+    const originalEvidence = () => world.admin.db.execute<{ row: unknown }>(sql`
+      select to_jsonb(e) as row from public.webhook_events e where e.id = ${originalId}`)
+    const beforeVariant = (await originalEvidence()).rows[0].row
 
     // A conflicting variant arrives while the original is still received: it appends
-    // durable conflict evidence and leaves the original untouched.
+    // durable conflict evidence and leaves the original untouched — the full original
+    // row, including its identity, digest, facts binding, attempts and error fields.
     const variant = await world.ownerStore.recordVerifiedEvent(context(), {
       merchantAccountId: world.merchantId, providerEventId: `cap-${checkoutId}`,
       eventFields: {
@@ -304,7 +308,7 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
     assert.equal(variant.status, 'conflict', 'a mismatching redelivery must return a durable conflict variant')
     assert.ok(variant.conflictId, 'a mismatching redelivery must return a durable conflict variant')
     assert.equal(variant.eventId, null)
-    assert.equal((await world.receiptRow(originalId)).processing_state, 'received',
+    assert.deepEqual((await originalEvidence()).rows[0].row, beforeVariant,
       'a conflicting redelivery must never modify the original receipt')
 
     // The original still settles with its own evidence and the grant commits.
