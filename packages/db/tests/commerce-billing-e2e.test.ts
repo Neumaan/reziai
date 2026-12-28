@@ -301,7 +301,7 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
       providerTransactionRef: `txn-${checkoutId}`, occurredAt: new Date(Date.UTC(2026, 2, 1)),
       payloadDigestHex: world.digestHex(`variant-${checkoutId}`),
     })
-    assert.equal(variant.status, 'conflict')
+    assert.equal(variant.status, 'conflict', 'a mismatching redelivery must return a durable conflict variant')
     assert.ok(variant.conflictId, 'a mismatching redelivery must return a durable conflict variant')
     assert.equal(variant.eventId, null)
     assert.equal((await world.receiptRow(originalId)).processing_state, 'received',
