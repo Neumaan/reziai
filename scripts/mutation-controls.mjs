@@ -62,6 +62,97 @@ const controls = [
     assertion: 'final offer probe must reject admission after INSERT',
   },
   {
+    // #228: a payload-carrying denied lookup outcome must fail closed instead of
+    // releasing the command fields to the worker.
+    name: 'Claimed lookup payload discipline', file: commerce, tests: ['tests/commerce-billing-store.test.ts'],
+    edits: [[
+      "    for (const [key, value] of Object.entries(row)) {\n      if (key !== 'outcome' && !permitted.includes(key) && value != null) {\n        throw new CommerceError('commerce_unavailable')\n      }\n    }",
+      "    for (const [key, value] of Object.entries(row)) {\n      void key\n      void value\n      void permitted\n    }",
+    ]],
+    assertion: 'lost outcome carrying command fields',
+  },
+  {
+    // #228: a ready refund command without its stored cumulative total must fail closed
+    // rather than defaulting the money binding.
+    name: 'Claimed lookup money binding', file: commerce, tests: ['tests/commerce-billing-store.test.ts'],
+    edits: [[
+      "const refundAmountMinor = requireMinorUnits(row.refund_amount_minor ?? '')",
+      "const refundAmountMinor = requireMinorUnits(row.refund_amount_minor ?? '0')",
+    ]],
+    assertion: 'ready refund without money',
+  },
+  {
+    // #228: the claimed lookup must bind the exact six-digit UTC instant, not accept a
+    // microsecond-truncated provider timestamp.
+    name: 'Claimed lookup timestamp binding', file: commerce, tests: ['tests/commerce-billing-store.test.ts'],
+    edits: [[
+      "const providerTimestampPattern = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}Z$/",
+      "const providerTimestampPattern = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?Z$/",
+    ]],
+    assertion: 'ready with a microsecond-truncated instant',
+  },
+  {
+    name: 'Mandatory billing readiness', file: commerce, tests: ['tests/commerce-billing-store.test.ts'],
+    edits: [[
+      "where has_function_privilege(current_user, to_regprocedure(required.signature), 'EXECUTE') is not true",
+      "where to_regprocedure(required.signature) is not null\n            and has_function_privilege(current_user, to_regprocedure(required.signature), 'EXECUTE') is not true",
+    ]],
+    assertion: 'billing readiness rejects an absent lookup signature',
+  },
+  ...[1, 10].map(attempt => ({
+    name: `Deferred won-dispute failure at attempt ${attempt}`,
+    file: 'packages/db/migrations/0015_guard_deferred_billing_failure.sql', tests: ['tests/commerce-billing-store.test.ts'],
+    edits: [[
+      "AND event.processing_state = 'received' AND event.last_error_code = 'authority_unavailable'",
+      `AND $3 <> ${attempt} AND event.processing_state = 'received' AND event.last_error_code = 'authority_unavailable'`,
+    ]],
+    assertion: 'live failure cannot reschedule a deferred won dispute',
+  })),
+  ...[['refund', 'payment.refunded'], ['dispute', 'dispute.won']].map(([name, eventType]) => ({
+    name: `Ready ${name} terminal payload`, file: commerce, tests: ['tests/commerce-billing-store.test.ts'],
+    edits: [[
+      'if (row.terminal_disposition !== null || !row.merchant_account_id',
+      `if ((row.event_type !== '${eventType}' && row.terminal_disposition !== null) || !row.merchant_account_id`,
+    ]],
+    assertion: `ready ${name} carrying a terminal disposition`,
+  })),
+  {
+    name: 'Billing contract bigint ceiling', file: 'packages/api-contract/src/billing.ts',
+    tests: ['../api-contract/tests/billing.test.ts'],
+    edits: [[
+      "\n  .refine((value) => value.length < 19 || value <= '9223372036854775807', 'Amount exceeds PostgreSQL bigint')",
+      '',
+    ]],
+    assertion: 'billing money rejects bigint overflow',
+  },
+  {
+    name: 'Billing store bigint ceiling', file: commerce, tests: ['tests/commerce-billing-store.test.ts'],
+    edits: [[' || BigInt(value) > bigintMax', '']],
+    assertion: 'billing store rejects bigint overflow before SQL',
+  },
+  {
+    // #228: a committed won-dispute deferral must not schedule a delivery retry while
+    // the Topic 13.1 restoration authority is unavailable.
+    name: 'Won-dispute deferral without retry', file: 'packages/db/src/billing-worker.ts',
+    tests: ['tests/commerce-billing-store.test.ts'],
+    edits: [[
+      "      if (wonDispute) {\n        return { webhookEventId: work.webhookEventId, attempt: work.attempt, status: 'deferred' }\n      }\n      return failItem(work, 'authority_unavailable')",
+      "      return failItem(work, 'authority_unavailable')",
+    ]],
+    assertion: 'the won dispute must defer without acknowledgment',
+  },
+  {
+    // #228: a receipt whose application committed in another top-level transaction must
+    // complete delivery on the next claim instead of skipping it.
+    name: 'Terminal disposition completion', file: 'packages/db/src/billing-worker.ts',
+    tests: ['tests/commerce-billing-store.test.ts'],
+    edits: [[
+      "        case 'terminal':\n          // Recovery: the application committed in a different top-level transaction\n          // (a crashed worker's claim); complete with zero repeated financial effects.\n          return await completeItem(work, lookup.terminalDisposition)",
+      "        case 'terminal':\n          return { webhookEventId: work.webhookEventId, attempt: work.attempt, status: 'skipped', reason: 'terminal' }",
+    ]],
+    assertion: 'the committed terminal application must complete delivery',
+  },
+  {
     // #211: hoisting the projector clock read above the lock waits lets a route whose
     // expiresAtMs passes during a lock wait still project on the stale pre-wait clock.
     name: 'Projector clock freshness', file: publication, tests: ['tests/commerce-offers.test.ts'],
@@ -163,7 +254,7 @@ let added = false
 
 function test(files = ['tests/commerce-store-entrypoints.test.ts']) {
   const { status, stdout, stderr, error } = spawnSync(process.execPath,
-    ['--disable-warning=ExperimentalWarning', '--test', ...files],
+    ['--disable-warning=ExperimentalWarning', '--test', '--test-concurrency=1', ...files],
     { cwd: join(checkout, 'packages/db'), encoding: 'utf8', timeout: 150_000 })
   if (error) throw error
   return { status, output: stdout + stderr }

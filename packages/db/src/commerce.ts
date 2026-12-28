@@ -52,6 +52,19 @@ export type CommerceStatus =
   | 'authority_unavailable'
   | 'not_found'
   | 'commerce_unavailable'
+  // Topic 6.6 §3 item 9: the extended billing vocabulary. These surface through the
+  // billing store methods below and never broaden the 12.1 admission surface.
+  | 'duplicate'
+  | 'provider_unavailable'
+  | 'event_quarantined'
+  | 'checkout_unresolved'
+  | 'legacy_payment'
+  | 'unsupported_tax'
+  | 'financial_conflict'
+  | 'binding_conflict'
+  // The claimed billing fence is gone (reclaimed, expired or foreign): the caller
+  // holds no authority and must neither complete, fail nor reapply (§3.1).
+  | 'lost'
 
 // SQL-to-domain outcome translation tables (authoritative sources: migration 0012
 // resolve_catalog_price / admit_checkout / activate_pass / revoke_pass / restore_pass /
@@ -98,6 +111,34 @@ const transitionErrorMap: Readonly<Record<string, CommerceStatus>> = Object.free
 })
 
 const effectivePassErrorMap = Object.freeze({ access_denied: 'access_denied' } as const)
+
+// Topic 6.6 §3 item 7 / §3.1: SQL-to-domain translation tables for the billing entry
+// points. Only outcomes that commit no durable receipt state throw; every committed
+// application disposition (including typed quarantine and the won-dispute deferral)
+// returns as a typed result so the worker can complete, retry or defer delivery from
+// the same discriminated vocabulary the SQL emitted. Exported for the vocabulary
+// consistency assertion in the store tests.
+export const billingReceiptErrorMap: Readonly<Record<string, CommerceStatus>> = Object.freeze({
+  invalid_request: 'invalid_request',
+  access_denied: 'access_denied',
+})
+export const billingApplicationErrorMap: Readonly<Record<string, CommerceStatus>> = Object.freeze({
+  invalid_request: 'invalid_request',
+  not_found: 'not_found',
+  access_denied: 'access_denied',
+  lost: 'lost',
+})
+export const billingSettlementErrorMap: Readonly<Record<string, CommerceStatus>> = Object.freeze({
+  ...billingApplicationErrorMap,
+  conflict: 'conflict',
+  active_pass: 'active_pass',
+  authority_unavailable: 'authority_unavailable',
+  checkout_unresolved: 'checkout_unresolved',
+})
+export const billingDispatchErrorMap: Readonly<Record<string, CommerceStatus>> = Object.freeze({
+  invalid_request: 'invalid_request',
+  access_denied: 'access_denied',
+})
 
 function hasOutcomePayload(row: Record<string, unknown>): boolean {
   return Object.entries(row).some(([key, value]) => key !== 'outcome' && value != null)
@@ -200,6 +241,116 @@ export type PassTransitionReceipt = {
   grantId: string
 }
 
+// Topic 6.6 §3 item 7 / §3.1: typed billing facts and results. These mirror the SQL
+// entry points exactly; every unknown outcome, malformed row and unexpected cardinality
+// fails closed. Money is canonical decimal text (§3.1 — never a JavaScript Number) and
+// provider instants are exact UTC text with microsecond precision.
+export type BillingCaptureEventFields = {
+  eventType: 'payment.captured'
+  providerCheckoutRef: string | null
+  subtotalMinor: string
+  taxMinor: string
+  totalMinor: string
+  currency: string
+  providerUpdatedAt: string
+  taxTreatment: 'zero_tax' | 'additive' | 'inclusive' | 'unqualified'
+}
+
+export type BillingRefundEventFields = {
+  eventType: 'payment.refunded'
+  refundAmountMinor: string
+  currency: string
+  caseRef: string
+  providerUpdatedAt: string
+}
+
+export type BillingDisputeEventFields = {
+  eventType: 'dispute.opened' | 'dispute.won' | 'dispute.lost'
+  caseRef: string
+  providerUpdatedAt: string
+}
+
+export type BillingEventFields = BillingCaptureEventFields | BillingRefundEventFields | BillingDisputeEventFields
+
+export type VerifiedBillingEventReceipt =
+  | { status: 'recorded'; eventId: string; conflictId: null }
+  // §3 item 9: an exact replay is an idempotent success — the original receipt, facts
+  // and queue row already exist, so the caller acknowledges on the original identity.
+  | { status: 'duplicate'; eventId: string; conflictId: null }
+  | { status: 'conflict'; eventId: null; conflictId: string }
+
+export type ClaimedBillingCommand =
+  | { type: 'payment.captured'; merchantAccountId: string; providerEventId: string }
+  | {
+      type: 'payment.refunded'; merchantAccountId: string; providerEventId: string
+      refundAmountMinor: string; refundCurrency: string; caseRef: string; providerUpdatedAt: string
+    }
+  | {
+      type: 'dispute.opened' | 'dispute.won' | 'dispute.lost'
+      merchantAccountId: string; providerEventId: string; caseRef: string; providerUpdatedAt: string
+    }
+
+export type ClaimedBillingEvent =
+  | { outcome: 'invalid_request' }
+  | { outcome: 'not_found' }
+  | { outcome: 'lost' }
+  | { outcome: 'not_ready' }
+  | { outcome: 'retry_required' }
+  | { outcome: 'authority_unavailable' }
+  | { outcome: 'terminal'; terminalDisposition: 'processed' | 'ignored' | 'quarantined' }
+  | { outcome: 'ready'; command: ClaimedBillingCommand }
+
+export type VerifiedSettlementResult =
+  | { status: 'settled'; paymentId: string; grantId: string; checkoutState: 'resolved' }
+  | { status: 'requires_resolution'; paymentId: string; grantId: null; checkoutState: 'pending' | 'resolved' }
+  | { status: 'ignored' }
+  | { status: 'event_quarantined' | 'financial_conflict' | 'unsupported_tax' | 'legacy_payment' | 'binding_conflict' }
+
+export type VerifiedRefundStateResult =
+  | { status: 'processed'; paymentId: string; refundMinor: string; paymentStatus: string }
+  | { status: 'duplicate'; paymentId: string; refundMinor: string; paymentStatus: string }
+  | { status: 'ignored' }
+  | { status: 'checkout_unresolved' }
+  | { status: 'authority_unavailable' }
+  | { status: 'event_quarantined' | 'financial_conflict' | 'binding_conflict' | 'legacy_payment' }
+
+export type VerifiedDisputeStateResult =
+  | { status: 'processed'; paymentId: string; paymentStatus: string }
+  | { status: 'duplicate'; paymentId: string; paymentStatus: string }
+  | { status: 'ignored' }
+  | { status: 'checkout_unresolved' }
+  // §3.1 won-dispute deferral: the application committed the fence, kept the receipt
+  // `received` with last_error_code authority_unavailable and released the lease. The
+  // worker issues neither completion nor failure and consumes no further attempts.
+  | { status: 'authority_unavailable' }
+  | { status: 'event_quarantined' | 'financial_conflict' | 'binding_conflict' | 'legacy_payment' }
+
+export type BillingDispatchTransitionResult =
+  | { status: 'recorded' | 'duplicate' | 'unfulfilled' | 'provider_unavailable' | 'checkout_unresolved'; dispatchState: string }
+
+export type ClaimedBillingWork = { webhookEventId: string; attempt: number; leaseUntil: string }
+
+export type BillingDeliveryCompletion = { status: 'delivered' | 'not_ready' | 'lost' }
+export type BillingDeliveryFailure = { status: 'retrying' | 'dead' | 'lost' }
+
+export type BillingObligation = {
+  kind: 'payment' | 'receipt' | 'conflict' | 'delivery' | 'checkout'
+  recordId: string
+  firstObservedAt: string
+  reason: string
+}
+
+export type BillingLedgerComparisonRow = {
+  merchantAccountId: string
+  eventId: string
+  providerEventId: string
+  providerTransactionRef: string | null
+  eventType: string
+  paymentId: string | null
+  observedAt: string
+  disposition: string
+}
+
 type ResolveRow = {
   outcome: string
   price_id: string | null
@@ -240,6 +391,109 @@ type EffectiveRow = {
   ends_at: Date | null
   purchased_terms: unknown
 }
+
+// Topic 6.6 §3 item 7 / §3.1 row shapes (exact SQL signatures delivered by 0014).
+type BillingReceiptRow = {
+  outcome: string
+  event_id: string | null
+  conflict_id: string | null
+}
+
+type BillingSettlementRow = {
+  outcome: string
+  payment_id: string | null
+  grant_id: string | null
+  checkout_state: string | null
+}
+
+type BillingProviderStateRow = {
+  outcome: string
+  payment_id: string | null
+  refund_minor: string | null
+  status: string | null
+}
+
+type BillingDispatchRow = {
+  outcome: string
+  dispatch_state: string | null
+}
+
+type BillingClaimRow = {
+  webhook_event_id: string
+  attempt: number
+  lease_until: Date | null
+}
+
+type ClaimedLookupRow = {
+  outcome: string
+  terminal_disposition: string | null
+  merchant_account_id: string | null
+  provider_event_id: string | null
+  event_type: string | null
+  refund_amount_minor: string | null
+  refund_currency: string | null
+  case_ref: string | null
+  provider_updated_at_utc: string | null
+}
+
+type BillingDeliveryRow = { outcome: string }
+
+type BillingObligationRow = {
+  kind: string
+  record_id: string
+  first_observed_at: Date | null
+  reason: string
+}
+
+type LedgerComparisonRow = {
+  merchant_account_id: string
+  event_id: string
+  provider_event_id: string
+  provider_transaction_ref: string | null
+  event_type: string
+  payment_id: string | null
+  observed_at: Date | null
+  disposition: string
+}
+
+// §3.1: exact integer minor units as canonical decimal text, bounded to the PostgreSQL
+// bigint range. The billing store never converts money through a JavaScript Number, so
+// values above the safe-integer range survive the database round trip losslessly.
+const minorUnitsPattern = /^(?:0|[1-9][0-9]{0,18})$/
+const bigintMax = 9223372036854775807n
+
+function requireMinorUnits(value: string, status: CommerceStatus = 'commerce_unavailable'): string {
+  if (typeof value !== 'string' || !minorUnitsPattern.test(value) || BigInt(value) > bigintMax) {
+    throw new CommerceError(status)
+  }
+  return value
+}
+
+// §3.1: provider update instants normalized by the SQL evidence layer to exact UTC text
+// with always six fractional digits. The store binds the text back to timestamptz at the
+// apply ABI, preserving microseconds — it never converts through a JavaScript Date.
+const providerTimestampPattern = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$/
+// Ingress accepts the SQL evidence layer's full input shape (optional 1–6 fraction
+// digits); the SQL normalizes to the canonical six-digit form on storage.
+const providerIngressTimestampPattern = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?Z$/
+
+function requireProviderTimestamp(value: string): string {
+  if (typeof value !== 'string' || !providerTimestampPattern.test(value)) {
+    throw new CommerceError('commerce_unavailable')
+  }
+  return value
+}
+
+const billingEventTypeValues = new Set([
+  'payment.captured', 'payment.refunded', 'dispute.opened', 'dispute.won', 'dispute.lost',
+])
+const billingTerminalDispositions = new Set(['processed', 'ignored', 'quarantined'])
+const billingPaymentStatuses = new Set(['settled', 'requires_resolution', 'disputed', 'refunded'])
+const billingQuarantineOutcomes = new Set([
+  'event_quarantined', 'financial_conflict', 'unsupported_tax', 'legacy_payment', 'binding_conflict',
+])
+const billingDispatchStates = new Set(['not_dispatched', 'dispatch_started_uncertain', 'dispatched'])
+const billingObligationKinds = new Set(['payment', 'receipt', 'conflict', 'delivery', 'checkout'])
 
 const offerIdPattern = /^[a-z0-9][a-z0-9.-]{0,63}$/
 const currencyPattern = /^[A-Z]{3}$/
@@ -301,6 +555,122 @@ function readEffectiveRow(row: EffectiveRow, actor: Pick<CommerceActor, 'account
     startsAt,
     endsAt,
     purchasedTerms: parsePurchasedTerms(row.purchased_terms),
+  }
+}
+
+// Topic 6.6 §3 item 7: the shared refund/dispute application-row parser. Committed
+// dispositions (processed, duplicate, ignored, quarantine, checkout_unresolved and the
+// won-dispute authority_unavailable deferral) become typed results; outcomes that
+// commit nothing throw through billingApplicationErrorMap. `refundMinor` is carried as
+// canonical decimal text — never converted through a JavaScript Number.
+function readProviderStateRow(rows: BillingProviderStateRow[], kind: 'refund'): VerifiedRefundStateResult
+function readProviderStateRow(rows: BillingProviderStateRow[], kind: 'dispute'): VerifiedDisputeStateResult
+function readProviderStateRow(rows: BillingProviderStateRow[], kind: 'refund' | 'dispute'):
+  VerifiedRefundStateResult | VerifiedDisputeStateResult {
+  if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
+  const row = rows[0]
+  const denial = typedDenial(billingApplicationErrorMap, row)
+  if (denial) throw denial
+  if (row.outcome === 'processed' || row.outcome === 'duplicate') {
+    if (!row.payment_id || !billingPaymentStatuses.has(row.status ?? '')) {
+      throw new CommerceError('commerce_unavailable')
+    }
+    const paymentStatus = row.status as string
+    const paymentId = row.payment_id
+    if (kind === 'refund') {
+      if (row.refund_minor == null) throw new CommerceError('commerce_unavailable')
+      const refundMinor = requireMinorUnits(row.refund_minor)
+      return row.outcome === 'processed'
+        ? { status: 'processed' as const, paymentId, refundMinor, paymentStatus }
+        : { status: 'duplicate' as const, paymentId, refundMinor, paymentStatus }
+    }
+    // The dispute wrapper omits the refund column entirely (absent key, not SQL NULL).
+    if (row.refund_minor != null) throw new CommerceError('commerce_unavailable')
+    return row.outcome === 'processed'
+      ? { status: 'processed' as const, paymentId, paymentStatus }
+      : { status: 'duplicate' as const, paymentId, paymentStatus }
+  }
+  if (row.outcome === 'ignored' || row.outcome === 'checkout_unresolved' ||
+      row.outcome === 'authority_unavailable') {
+    if (hasOutcomePayload(row)) throw new CommerceError('commerce_unavailable')
+    return { status: row.outcome as 'ignored' | 'checkout_unresolved' | 'authority_unavailable' }
+  }
+  if (billingQuarantineOutcomes.has(row.outcome)) {
+    if (hasOutcomePayload(row)) throw new CommerceError('commerce_unavailable')
+    return { status: row.outcome as 'event_quarantined' | 'financial_conflict' |
+      'binding_conflict' | 'legacy_payment' }
+  }
+  throw new CommerceError('commerce_unavailable')
+}
+
+// §3.1: the strict discriminated parser for read_claimed_billing_event. Each outcome
+// binds exactly the fields the approved table lists; any unexpected outcome, missing
+// field, foreign payload or malformed money/timestamp fails closed.
+function readClaimedLookupRow(row: ClaimedLookupRow): ClaimedBillingEvent {
+  const payloadFree = (row: ClaimedLookupRow, permitted: readonly string[] = []) => {
+    for (const [key, value] of Object.entries(row)) {
+      if (key !== 'outcome' && !permitted.includes(key) && value != null) {
+        throw new CommerceError('commerce_unavailable')
+      }
+    }
+  }
+  switch (row.outcome) {
+    case 'invalid_request':
+    case 'not_found':
+    case 'lost':
+    case 'not_ready':
+    case 'retry_required':
+    case 'authority_unavailable':
+      payloadFree(row)
+      return { outcome: row.outcome }
+    case 'terminal': {
+      // terminal_disposition is the one permitted payload field for this outcome.
+      payloadFree(row, ['terminal_disposition'])
+      if (!billingTerminalDispositions.has(row.terminal_disposition ?? '')) {
+        throw new CommerceError('commerce_unavailable')
+      }
+      if (row.terminal_disposition === null) throw new CommerceError('commerce_unavailable')
+      return { outcome: 'terminal' as const,
+        terminalDisposition: row.terminal_disposition as 'processed' | 'ignored' | 'quarantined' }
+    }
+    case 'ready': {
+      if (row.terminal_disposition !== null || !row.merchant_account_id || !uuidPattern.test(row.merchant_account_id) ||
+          typeof row.provider_event_id !== 'string' || row.provider_event_id.length < 1 ||
+          !billingEventTypeValues.has(row.event_type ?? '')) {
+        throw new CommerceError('commerce_unavailable')
+      }
+      const merchantAccountId = row.merchant_account_id
+      const providerEventId = row.provider_event_id
+      const eventType = row.event_type as NonNullable<ClaimedLookupRow['event_type']>
+      if (eventType === 'payment.captured') {
+        if (row.refund_amount_minor !== null || row.refund_currency !== null ||
+            row.case_ref !== null || row.provider_updated_at_utc !== null) {
+          throw new CommerceError('commerce_unavailable')
+        }
+        return { outcome: 'ready' as const,
+          command: { type: 'payment.captured' as const, merchantAccountId, providerEventId } }
+      }
+      const providerUpdatedAt = requireProviderTimestamp(row.provider_updated_at_utc ?? '')
+      const caseRef = row.case_ref ?? ''
+      if (typeof caseRef !== 'string' || caseRef.length < 1 || caseRef.length > 256) {
+        throw new CommerceError('commerce_unavailable')
+      }
+      if (eventType === 'payment.refunded') {
+        const refundAmountMinor = requireMinorUnits(row.refund_amount_minor ?? '')
+        const refundCurrency = row.refund_currency ?? ''
+        if (!currencyPattern.test(refundCurrency)) throw new CommerceError('commerce_unavailable')
+        return { outcome: 'ready' as const, command: { type: 'payment.refunded' as const,
+          merchantAccountId, providerEventId, refundAmountMinor, refundCurrency, caseRef, providerUpdatedAt } }
+      }
+      if (row.refund_amount_minor !== null || row.refund_currency !== null) {
+        throw new CommerceError('commerce_unavailable')
+      }
+      return { outcome: 'ready' as const, command: { type: eventType as
+        'dispute.opened' | 'dispute.won' | 'dispute.lost',
+        merchantAccountId, providerEventId, caseRef, providerUpdatedAt } }
+    }
+    default:
+      throw new CommerceError('commerce_unavailable')
   }
 }
 
@@ -383,6 +753,32 @@ export function createCommerceStore(db: Database, deployment: {
             'commerce_access.activation_controls_allow(public.governance_environment, uuid)', 'EXECUTE') as restricted
       `)
       if (rows[0]?.restricted !== true) throw new Error('Commerce database role unavailable or overprivileged')
+      // Topic 6.6 §3.1 requires every billing entry point on the sixth pool.
+      const { rows: billing } = await db.execute<{ restricted: boolean }>(sql`
+        select not exists (
+          select from unnest(array[
+            'commerce_access.settle_verified_event(public.governance_environment, uuid, text, uuid, integer)',
+            'commerce_access.apply_verified_refund_state(public.governance_environment, uuid, text, bigint, char, timestamptz, text, integer)',
+            'commerce_access.apply_verified_dispute_state(public.governance_environment, uuid, text, text, timestamptz, text, integer)',
+            'commerce_access.record_dispatch_transition(public.governance_environment, uuid, text, text)',
+            'commerce_access.claim_billing_outbox(public.governance_environment, integer)',
+            'commerce_access.read_claimed_billing_event(public.governance_environment, uuid, integer)',
+            'commerce_access.complete_billing_outbox(public.governance_environment, uuid, integer)',
+            'commerce_access.fail_billing_outbox(public.governance_environment, uuid, integer)',
+            'commerce_access.read_billing_obligations(public.governance_environment, integer)',
+            'commerce_access.read_ledger_comparison(public.governance_environment, timestamptz)'
+          ]) as required(signature)
+          where has_function_privilege(current_user, to_regprocedure(required.signature), 'EXECUTE') is not true
+        ) and to_regprocedure('commerce_access.record_verified_event(public.governance_environment, uuid, text, text, text, timestamptz, bytea, jsonb)') is not null
+        and not exists (
+          select from pg_proc p
+          where p.pronamespace = 'commerce_access'::regnamespace
+            and (starts_with(p.proname, 'billing_') or p.proname in
+              ('record_verified_event', 'guard_checkout_resolution', 'guard_dispatch_evidence'))
+            and has_function_privilege(current_user, p.oid, 'EXECUTE')
+        ) as restricted
+      `)
+      if (billing[0]?.restricted !== true) throw new Error('Commerce database role unavailable or overprivileged')
       const { rows: required } = await db.execute<Pick<MerchantRow, 'provider' | 'api_credential_ref' | 'webhook_secret_ref'>>(sql`
         select * from commerce_access.required_credentials(${environment}, ${deploymentId})
       `)
@@ -672,6 +1068,413 @@ export function createCommerceStore(db: Database, deployment: {
           throw new CommerceError('commerce_unavailable')
         }
         return { status: 'restored' as const, grantId: row.grant_id }
+      })
+    },
+
+    // ---------------------------------------------------------------------------------
+    // Topic 6.6 §3 items 7/9 + the approved §3.1 amendment (#228): the internal billing
+    // seam on the sixth pool. These entry points are worker/adapter seams, not user
+    // surfaces — there is no verified actor and no public HTTP route. Every method runs
+    // inside transactCommerce with commit-buffered results, deadline-bounded lock waits
+    // and ProtectedDomainError parity (F-02). Money is canonical decimal text and
+    // provider instants exact UTC text (§3.1), never converted through Number or Date.
+    // ---------------------------------------------------------------------------------
+
+    // §3 item 7: verified-evidence receipt ingress. Owner-only until the Topic 7.8
+    // verified ingress contract is approved: the sixth-pool login lacks EXECUTE, so a
+    // call through this store fails closed as commerce_unavailable (permission denied
+    // is an infrastructure failure at this seam, F-02 discipline).
+    async recordVerifiedEvent(context: IdentityContext, request: {
+      merchantAccountId: string
+      providerEventId: string
+      eventFields: BillingEventFields
+      providerTransactionRef: string | null
+      occurredAt: Date
+      payloadDigestHex: string
+    }): Promise<VerifiedBillingEventReceipt> {
+      let checked: {
+        merchantAccountId: string; providerEventId: string; eventFields: BillingEventFields
+        providerTransactionRef: string | null; occurredAt: Date; payloadDigestHex: string
+      }
+      try {
+        checked = {
+          ...request,
+          merchantAccountId: requireUuid(request.merchantAccountId, invalidRequest),
+        }
+      } catch (error) {
+        return Promise.reject(error)
+      }
+      const fields = checked.eventFields
+      if (typeof checked.providerEventId !== 'string' || checked.providerEventId.length < 1 ||
+          checked.providerEventId.length > 256 || !billingEventTypeValues.has(fields.eventType) ||
+          (checked.providerTransactionRef !== null &&
+            (typeof checked.providerTransactionRef !== 'string' ||
+              checked.providerTransactionRef.length < 1 || checked.providerTransactionRef.length > 256)) ||
+          !(checked.occurredAt instanceof Date) || !Number.isFinite(checked.occurredAt.getTime()) ||
+          typeof checked.payloadDigestHex !== 'string' || !/^[0-9a-f]{64}$/.test(checked.payloadDigestHex)) {
+        return Promise.reject(new CommerceError('invalid_request'))
+      }
+      // The normalized facts are built server-side (jsonb_build_object with ::numeric
+      // casts) so amounts above the JavaScript safe-integer range never round-trip
+      // through a JavaScript Number (§3.1 lossless binding).
+      let evidence: ReturnType<typeof sql>
+      try {
+        evidence = (() => {
+          if (fields.eventType === 'payment.captured') {
+            if (typeof fields.providerCheckoutRef === 'string' &&
+                (fields.providerCheckoutRef.length < 1 || fields.providerCheckoutRef.length > 256)) {
+              throw invalidRequest()
+            }
+            if (!currencyPattern.test(fields.currency) ||
+                !['zero_tax', 'additive', 'inclusive', 'unqualified'].includes(fields.taxTreatment) ||
+                !providerIngressTimestampPattern.test(fields.providerUpdatedAt)) throw invalidRequest()
+            requireMinorUnits(fields.subtotalMinor, 'invalid_request')
+            requireMinorUnits(fields.taxMinor, 'invalid_request')
+            requireMinorUnits(fields.totalMinor, 'invalid_request')
+            return sql`jsonb_build_object(
+              'provider_checkout_ref', to_jsonb(${fields.providerCheckoutRef}::text),
+              'subtotal_minor', to_jsonb(${fields.subtotalMinor}::numeric),
+              'tax_minor', to_jsonb(${fields.taxMinor}::numeric),
+              'total_minor', to_jsonb(${fields.totalMinor}::numeric),
+              'currency', to_jsonb(${fields.currency}::text),
+              'provider_updated_at', to_jsonb(${fields.providerUpdatedAt}::text),
+              'tax_treatment', to_jsonb(${fields.taxTreatment}::text))`
+          }
+          if (fields.eventType === 'payment.refunded') {
+            if (!currencyPattern.test(fields.currency) || !caseRefPattern.test(fields.caseRef) ||
+                !providerIngressTimestampPattern.test(fields.providerUpdatedAt)) throw invalidRequest()
+            requireMinorUnits(fields.refundAmountMinor, 'invalid_request')
+            return sql`jsonb_build_object(
+              'refund_amount_minor', to_jsonb(${fields.refundAmountMinor}::numeric),
+              'currency', to_jsonb(${fields.currency}::text),
+              'case_ref', to_jsonb(${fields.caseRef}::text),
+              'provider_updated_at', to_jsonb(${fields.providerUpdatedAt}::text))`
+          }
+          if (!caseRefPattern.test(fields.caseRef) ||
+              !providerIngressTimestampPattern.test(fields.providerUpdatedAt)) {
+            throw invalidRequest()
+          }
+          return sql`jsonb_build_object(
+            'case_ref', to_jsonb(${fields.caseRef}::text),
+            'provider_updated_at', to_jsonb(${fields.providerUpdatedAt}::text))`
+        })()
+      } catch (error) {
+        return Promise.reject(error)
+      }
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<BillingReceiptRow>(sql`
+          select * from commerce_access.record_verified_event(
+            ${environment}, ${checked.merchantAccountId}::uuid, ${checked.providerEventId},
+            ${fields.eventType}, ${checked.providerTransactionRef}, ${checked.occurredAt},
+            decode(${checked.payloadDigestHex}, 'hex'), ${evidence})
+        `)
+        if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
+        const row = rows[0]
+        const denial = typedDenial(billingReceiptErrorMap, row)
+        if (denial) throw denial
+        if (row.outcome === 'recorded' || row.outcome === 'duplicate') {
+          if (!row.event_id || !uuidPattern.test(row.event_id) || row.conflict_id !== null) {
+            throw new CommerceError('commerce_unavailable')
+          }
+          return { status: row.outcome, eventId: row.event_id, conflictId: null }
+        }
+        if (row.outcome === 'conflict') {
+          if (!row.conflict_id || !uuidPattern.test(row.conflict_id) || row.event_id !== null) {
+            throw new CommerceError('commerce_unavailable')
+          }
+          return { status: 'conflict' as const, eventId: null, conflictId: row.conflict_id }
+        }
+        throw new CommerceError('commerce_unavailable')
+      })
+    },
+
+    // §3 item 7: settlement composition through activate_pass. Committed dispositions
+    // (including typed quarantine) return as results; outcomes that commit nothing
+    // throw the typed billing vocabulary.
+    async settleVerifiedEvent(context: IdentityContext, request: {
+      merchantAccountId: string
+      providerEventId: string
+      expectedPaymentId: string | null
+      deliveryAttempt: number | null
+    }): Promise<VerifiedSettlementResult> {
+      const merchantAccountId = requireUuid(request.merchantAccountId, invalidRequest)
+      if (typeof request.providerEventId !== 'string' || request.providerEventId.length < 1 ||
+          request.providerEventId.length > 256 ||
+          (request.expectedPaymentId !== null && typeof request.expectedPaymentId !== 'string') ||
+          (request.deliveryAttempt !== null &&
+            (!Number.isInteger(request.deliveryAttempt) || request.deliveryAttempt < 1 ||
+              request.deliveryAttempt > 10))) {
+        throw invalidRequest()
+      }
+      const expectedPaymentId = request.expectedPaymentId === null
+        ? null
+        : requireUuid(request.expectedPaymentId, invalidRequest)
+      const providerEventId = request.providerEventId
+      const deliveryAttempt = request.deliveryAttempt
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<BillingSettlementRow>(sql`
+          select * from commerce_access.settle_verified_event(
+            ${environment}, ${merchantAccountId}::uuid, ${providerEventId},
+            ${expectedPaymentId}::uuid, ${deliveryAttempt}::integer)
+        `)
+        if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
+        const row = rows[0]
+        const denial = typedDenial(billingSettlementErrorMap, row)
+        if (denial) throw denial
+        if (row.outcome === 'settled') {
+          if (!row.payment_id || !row.grant_id || row.checkout_state !== 'resolved') {
+            throw new CommerceError('commerce_unavailable')
+          }
+          return { status: 'settled' as const, paymentId: row.payment_id, grantId: row.grant_id,
+            checkoutState: 'resolved' as const }
+        }
+        if (row.outcome === 'requires_resolution') {
+          if (!row.payment_id || row.grant_id !== null ||
+              (row.checkout_state !== 'pending' && row.checkout_state !== 'resolved')) {
+            throw new CommerceError('commerce_unavailable')
+          }
+          return { status: 'requires_resolution' as const, paymentId: row.payment_id, grantId: null,
+            checkoutState: row.checkout_state as 'pending' | 'resolved' }
+        }
+        if (row.outcome === 'ignored') {
+          if (hasOutcomePayload(row)) throw new CommerceError('commerce_unavailable')
+          return { status: 'ignored' as const }
+        }
+        if (billingQuarantineOutcomes.has(row.outcome)) {
+          if (hasOutcomePayload(row)) throw new CommerceError('commerce_unavailable')
+          return { status: row.outcome as 'event_quarantined' | 'financial_conflict' |
+            'unsupported_tax' | 'legacy_payment' | 'binding_conflict' }
+        }
+        throw new CommerceError('commerce_unavailable')
+      })
+    },
+
+    // §3 item 7 / §3.1 cumulative refunds: `refundAmountMinor` is the verified
+    // cumulative refunded total, carried losslessly as canonical decimal text.
+    async applyVerifiedRefundState(context: IdentityContext, request: {
+      merchantAccountId: string
+      providerEventId: string
+      refundAmountMinor: string
+      currency: string
+      providerUpdatedAt: string
+      caseRef: string
+      deliveryAttempt: number
+    }): Promise<VerifiedRefundStateResult> {
+      const merchantAccountId = requireUuid(request.merchantAccountId, invalidRequest)
+      if (typeof request.providerEventId !== 'string' || request.providerEventId.length < 1 ||
+          request.providerEventId.length > 256 || !currencyPattern.test(request.currency) ||
+          !caseRefPattern.test(request.caseRef) ||
+          !Number.isInteger(request.deliveryAttempt) || request.deliveryAttempt < 1 ||
+          request.deliveryAttempt > 10) {
+        throw invalidRequest()
+      }
+      const refundAmountMinor = requireMinorUnits(request.refundAmountMinor, 'invalid_request')
+      const providerUpdatedAt = requireProviderTimestamp(request.providerUpdatedAt)
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<BillingProviderStateRow>(sql`
+          select * from commerce_access.apply_verified_refund_state(
+            ${environment}, ${merchantAccountId}::uuid, ${request.providerEventId},
+            ${refundAmountMinor}::bigint, ${request.currency}, ${providerUpdatedAt}::timestamptz,
+            ${request.caseRef}, ${request.deliveryAttempt}::integer)
+        `)
+        return readProviderStateRow(rows, 'refund')
+      })
+    },
+
+    // §3 item 7 / §3.1 won-dispute deferral: `authority_unavailable` is a committed
+    // deferral result — the lease is released and the obligation preserved for Topic 13.1.
+    async applyVerifiedDisputeState(context: IdentityContext, request: {
+      merchantAccountId: string
+      providerEventId: string
+      disputeOutcome: 'opened' | 'won' | 'lost'
+      providerUpdatedAt: string
+      caseRef: string
+      deliveryAttempt: number
+    }): Promise<VerifiedDisputeStateResult> {
+      const merchantAccountId = requireUuid(request.merchantAccountId, invalidRequest)
+      if (typeof request.providerEventId !== 'string' || request.providerEventId.length < 1 ||
+          request.providerEventId.length > 256 ||
+          !['opened', 'won', 'lost'].includes(request.disputeOutcome) ||
+          !caseRefPattern.test(request.caseRef) ||
+          !Number.isInteger(request.deliveryAttempt) || request.deliveryAttempt < 1 ||
+          request.deliveryAttempt > 10) {
+        throw invalidRequest()
+      }
+      const providerUpdatedAt = requireProviderTimestamp(request.providerUpdatedAt)
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<BillingProviderStateRow>(sql`
+          select * from commerce_access.apply_verified_dispute_state(
+            ${environment}, ${merchantAccountId}::uuid, ${request.providerEventId},
+            ${request.disputeOutcome}, ${providerUpdatedAt}::timestamptz,
+            ${request.caseRef}, ${request.deliveryAttempt}::integer)
+        `)
+        return readProviderStateRow(rows, 'dispute')
+      })
+    },
+
+    // §3 item 7: the only writer of checkout_dispatch_state after seeding. Topic 12.3
+    // owns dispatch behavior; durable answers (including the provider_unavailable
+    // fail-closed reset) return as typed results.
+    async recordDispatchTransition(context: IdentityContext, request: {
+      checkoutId: string
+      targetState: 'not_dispatched' | 'dispatch_started_uncertain' | 'dispatched'
+      providerCheckoutRef: string | null
+    }): Promise<BillingDispatchTransitionResult> {
+      const checkoutId = requireUuid(request.checkoutId, invalidRequest)
+      if (!billingDispatchStates.has(request.targetState) ||
+          (request.providerCheckoutRef !== null &&
+            (typeof request.providerCheckoutRef !== 'string' ||
+              request.providerCheckoutRef.length < 1 || request.providerCheckoutRef.length > 256))) {
+        throw invalidRequest()
+      }
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<BillingDispatchRow>(sql`
+          select * from commerce_access.record_dispatch_transition(
+            ${environment}, ${checkoutId}::uuid, ${request.targetState}, ${request.providerCheckoutRef})
+        `)
+        if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
+        const row = rows[0]
+        const denial = typedDenial(billingDispatchErrorMap, row)
+        if (denial) throw denial
+        if (row.outcome === 'recorded' || row.outcome === 'duplicate' || row.outcome === 'unfulfilled' ||
+            row.outcome === 'provider_unavailable' || row.outcome === 'checkout_unresolved') {
+          if (!row.dispatch_state || !billingDispatchStates.has(row.dispatch_state)) {
+            throw new CommerceError('commerce_unavailable')
+          }
+          return { status: row.outcome as 'recorded' | 'duplicate' | 'unfulfilled' |
+            'provider_unavailable' | 'checkout_unresolved', dispatchState: row.dispatch_state }
+        }
+        throw new CommerceError('commerce_unavailable')
+      })
+    },
+
+    // §3 item 2 / §3.1: billing-only claim fencing. The claim transaction commits and
+    // releases the connection before any lookup or application.
+    async claimBillingOutbox(context: IdentityContext, batchLimit: number): Promise<ClaimedBillingWork[]> {
+      if (!Number.isInteger(batchLimit) || batchLimit < 1 || batchLimit > 100) {
+        throw invalidRequest()
+      }
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<BillingClaimRow>(sql`
+          select * from commerce_access.claim_billing_outbox(${environment}, ${batchLimit}::integer)
+        `)
+        return rows.map((row) => {
+          if (!uuidPattern.test(row.webhook_event_id) ||
+              !Number.isInteger(row.attempt) || row.attempt < 1 || row.attempt > 10 ||
+              !row.lease_until || !Number.isFinite(new Date(row.lease_until).getTime())) {
+            throw new CommerceError('commerce_unavailable')
+          }
+          return { webhookEventId: row.webhook_event_id, attempt: row.attempt,
+            leaseUntil: new Date(row.lease_until).toISOString() }
+        })
+      })
+    },
+
+    // §3.1: the restricted claimed-receipt lookup — strict discriminated result
+    // parsing with exact money and timestamp bindings. The lookup supplies no
+    // settlement or re-drive authority and changes no rows.
+    async readClaimedBillingEvent(
+      context: IdentityContext, receiptId: string, attempt: number,
+    ): Promise<ClaimedBillingEvent> {
+      const eventId = requireUuid(receiptId, invalidRequest)
+      if (!Number.isInteger(attempt) || attempt < 1 || attempt > 10) throw invalidRequest()
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<ClaimedLookupRow>(sql`
+          select * from commerce_access.read_claimed_billing_event(
+            ${environment}, ${eventId}::uuid, ${attempt}::integer)
+        `)
+        if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
+        return readClaimedLookupRow(rows[0])
+      })
+    },
+
+    // §3 item 2: fenced completion — requires the durable terminal application
+    // committed by a different top-level transaction.
+    async completeBillingOutbox(
+      context: IdentityContext, webhookEventId: string, attempt: number,
+    ): Promise<BillingDeliveryCompletion> {
+      const eventId = requireUuid(webhookEventId, invalidRequest)
+      if (!Number.isInteger(attempt) || attempt < 1 || attempt > 10) throw invalidRequest()
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<BillingDeliveryRow>(sql`
+          select commerce_access.complete_billing_outbox(
+            ${environment}, ${eventId}::uuid, ${attempt}::integer) as outcome
+        `)
+        if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
+        const outcome = rows[0].outcome
+        if (outcome !== 'delivered' && outcome !== 'not_ready' && outcome !== 'lost') {
+          throw new CommerceError('commerce_unavailable')
+        }
+        return { status: outcome }
+      })
+    },
+
+    // §3 item 2: fenced failure — schedules the bounded §1.4.5 backoff or dead-letters.
+    async failBillingOutbox(
+      context: IdentityContext, webhookEventId: string, attempt: number,
+    ): Promise<BillingDeliveryFailure> {
+      const eventId = requireUuid(webhookEventId, invalidRequest)
+      if (!Number.isInteger(attempt) || attempt < 1 || attempt > 10) throw invalidRequest()
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<BillingDeliveryRow>(sql`
+          select commerce_access.fail_billing_outbox(
+            ${environment}, ${eventId}::uuid, ${attempt}::integer) as outcome
+        `)
+        if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
+        const outcome = rows[0].outcome
+        if (outcome !== 'retrying' && outcome !== 'dead' && outcome !== 'lost') {
+          throw new CommerceError('commerce_unavailable')
+        }
+        return { status: outcome }
+      })
+    },
+
+    // §3 item 7: the read-only unresolved-obligation surface (internal only).
+    async readBillingObligations(context: IdentityContext, rowLimit: number): Promise<BillingObligation[]> {
+      if (!Number.isInteger(rowLimit) || rowLimit < 1 || rowLimit > 100) throw invalidRequest()
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<BillingObligationRow>(sql`
+          select * from commerce_access.read_billing_obligations(${environment}, ${rowLimit}::integer)
+        `)
+        return rows.map((row) => {
+          if (!billingObligationKinds.has(row.kind) || !uuidPattern.test(row.record_id) ||
+              !row.first_observed_at || !Number.isFinite(new Date(row.first_observed_at).getTime()) ||
+              typeof row.reason !== 'string' || row.reason.length < 1 || row.reason.length > 64) {
+            throw new CommerceError('commerce_unavailable')
+          }
+          return { kind: row.kind as BillingObligation['kind'], recordId: row.record_id,
+            firstObservedAt: new Date(row.first_observed_at).toISOString(), reason: row.reason }
+        })
+      })
+    },
+
+    // §3 item 7: the read-only provider-to-ledger comparison query (internal only).
+    async readLedgerComparison(context: IdentityContext, since: Date): Promise<BillingLedgerComparisonRow[]> {
+      if (!(since instanceof Date) || !Number.isFinite(since.getTime())) throw invalidRequest()
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<LedgerComparisonRow>(sql`
+          select * from commerce_access.read_ledger_comparison(${environment}, ${since})
+        `)
+        return rows.map((row) => {
+          if (!uuidPattern.test(row.merchant_account_id) || !uuidPattern.test(row.event_id) ||
+              !billingEventTypeValues.has(row.event_type) ||
+              (row.payment_id !== null && !uuidPattern.test(row.payment_id)) ||
+              typeof row.provider_event_id !== 'string' || row.provider_event_id.length < 1 ||
+              !row.observed_at || !Number.isFinite(new Date(row.observed_at).getTime()) ||
+              typeof row.disposition !== 'string' || row.disposition.length < 1 || row.disposition.length > 64) {
+            throw new CommerceError('commerce_unavailable')
+          }
+          return {
+            merchantAccountId: row.merchant_account_id,
+            eventId: row.event_id,
+            providerEventId: row.provider_event_id,
+            providerTransactionRef: row.provider_transaction_ref,
+            eventType: row.event_type,
+            paymentId: row.payment_id,
+            observedAt: new Date(row.observed_at).toISOString(),
+            disposition: row.disposition,
+          }
+        })
       })
     },
   }

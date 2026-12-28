@@ -113,3 +113,45 @@ Regression coverage was added for legacy attachment attempts through both `activ
 **Approved amendment implementation.** The [claimed billing event lookup amendment](docs/specs/commercial/part-c/06/6.6.md#31-proposed-amendment-for-claimed-billing-event-lookup) now includes SQL `claim_txid` evidence, the exact claim/terminal/command-specific projections, cumulative-refund normalization, and durable won-dispute deferral. PostgreSQL fixture coverage passed the focused billing/HTTP suite **24/24**. SQL, migration and database tests belong to #227. Store, worker and readiness changes remain in #228; Topic 7.8 owns provider refund evidence normalization and Topic 13.1 owns controlled restoration resumption.
 
 **Merged checkpoint.** PR #231 squash-merged #227 at `cb10b788371da8a9a6bf82e5c6d917815c5ee44d3e6bfe2584ffcd4410123522` from exact head `6dc14fcc061c6267e04d807a55af13ce49664da349f8fd6c8f18ddea17adc648`. Exact-head PR/push CI 52237775046 and 52237767625 passed, all 13 mutation controls passed, and the independent implementation review approved. Post-merge CI must remain green before continuation. The #228–229 store/readiness, full race and deep-audit work stays gated. Provider verification, market tax qualification and genuine RS-022 live controls remain external production gates.
+
+## Checkpoint 6.6.2 verification record
+
+[#228](https://github.com/Neumaan/reziai/issues/228) · `glm/rs005-topic-6-6-2` · development baseline `69f78723e2526a80ee9d026ecc415b4ab1b720e04c1d9162e4b0fe82150238ed` (PR #231 merge + handoff #232, baseline CI [52243640502](https://github.com/Neumaan/reziai/actions/runs/52243640502)). Independent review and merge approval are pending.
+
+| Boundary | Verified evidence |
+| --- | --- |
+| Store seam | `createCommerceStore` gains `recordVerifiedEvent`, `settleVerifiedEvent`, `applyVerifiedRefundState`, `applyVerifiedDisputeState`, `recordDispatchTransition`, `claimBillingOutbox`, `readClaimedBillingEvent`, `completeBillingOutbox`, `failBillingOutbox`, `readBillingObligations` and `readLedgerComparison`, each inside `transactCommerce` with commit-buffered results, deadline-bounded lock waits and the extended typed `CommerceStatus` vocabulary. Committed application dispositions (including typed quarantine and the won-dispute deferral) return as discriminated results; outcomes that commit nothing throw typed errors. |
+| Money and time | Billing money binds as canonical decimal text through the full lookup → worker → apply round trip, including a stored cumulative refund total above the JavaScript safe-integer range (`9007199254740993`) carried losslessly to quarantine. Provider instants bind as exact six-digit UTC text cast to `timestamptz` at the apply ABI. The store never converts billing money through a JavaScript `Number`. |
+| Worker | Claim, lookup, application and completion/failure run as separate short transactions on the size-one commerce pool. The lifecycle covers settled capture with grant + ledger + resolved checkout, crash-after-committed-application recovery with zero repeated effects, completion failure followed by terminal recovery, expired/stale fence losses with `not_ready` before application, bounded `checkout_unresolved` retries to the dead letter plus obligation surface, paused-activation `requires_resolution` with the monitored re-drive settling it, and duplicate second-capture `ignored`. |
+| Won-dispute deferral | A valid `dispute.won` returns the committed `authority_unavailable` result: the worker issues neither completion nor failure, the receipt stays `received` with `last_error_code = 'authority_unavailable'`, the lease releases to `pending` with the attempt count retained, repeated claims and the exhaustion sweep exclude the row even at attempt 10, and the obligation read exposes the reason. A win before its capture defers under the same rule with no payment. |
+| Fail-closed discipline | The sixth pool denies ingress as `commerce_unavailable` with zero rows written; malformed stored facts return `authority_unavailable` without a guessed command and dead-letter through bounded retries; malformed lookup rows (payload-carrying denials, foreign money, non-currency codes, truncated instants, unknown classes, missing and multiple rows) fail closed before releasing fields; queue- and variant-write failures roll the whole ingress back with no receipt, facts, variant or acknowledgment. |
+| Readiness | `checkReadiness` requires all ten billing `EXECUTE` grants and denies access to owner-only ingress, private billing helpers and tables. Missing migration 0014, a missing exact function signature or a revoked grant fails readiness. Historical 0013 HTTP fixtures explicitly compose the read routes, while the configured server is exercised after migration. |
+| Contracts | `@resume-studio/api-contract` gains the internal billing shapes (event classes, ingress, receipt outcomes, claimed commands, application results, obligations, comparison rows) with no gateway registration — `scripts/boundaries.test.mjs` and the gateway route assertions prove no new public HTTP surface. |
+
+**Local verification.** The focused suite [commerce-billing-store.test.ts](packages/db/tests/commerce-billing-store.test.ts) passed **19/19** on the disposable PostgreSQL 16 cluster through the actual store on a size-one commerce pool. The full serial PostgreSQL run passed **172/172** (`0` fail, `0` skipped), including the 12.1 baseline regressions, configuration outbox delivery, publication, lifecycle and composition coverage. Uncached `pnpm turbo run typecheck test build --force` passed **22/22** tasks; `scripts/boundaries.test.mjs` and `scripts/dependency-overrides.test.mjs` passed **4/4**; browser verification passed **34/34**.
+
+**Mutation controls.** Five negative controls joined [scripts/mutation-controls.mjs](scripts/mutation-controls.mjs) for the store/worker seam; all **18** controls (13 prior + 5 new) failed their designated assertions in isolated worktree copies at the feature head.
+
+| Isolated control | Expected failure |
+| --- | --- |
+| Remove the claimed-lookup payload discipline. | `lost outcome carrying command fields` must reject. |
+| Default the lookup money binding to `'0'`. | `ready refund without money` must reject. |
+| Accept a truncated provider instant. | `ready with a microsecond-truncated instant` must reject. |
+| Retry a committed won-dispute deferral. | `the won dispute must defer without acknowledgment`. |
+| Skip terminal-disposition completion. | `the committed terminal application must complete delivery`. |
+
+Exact-head CI verifies the complete suite in one run. Topic 7.8 owns provider evidence normalization and ingress; Topic 13.1 owns authorized restoration resumption; Topic 12.3 owns dispatch behavior; the full race matrix, reconciliation driver, benchmarks and the deep-audit gate belong to #229.
+
+
+### #228 independent-review remediation
+
+PR [#233](https://github.com/Neumaan/reziai/pull/233) addresses the four findings at reviewed head `91dc94f14dc638c98a0f2021e09dac99d16e92c2b2ecb9e6c78d487c264fc183`.
+
+| Finding | Regression |
+| --- | --- |
+| Mandatory readiness | Configured startup on historical 0013 rejects. On a migrated database, removing either the exact claimed-lookup signature or its grant denies readiness. Historical HTTP and benchmark fixtures compose the existing read routes without going through deployed startup. |
+| Won-dispute failure fence | Forward migration `0015` checks the authoritative deferral after taking the queue lock. Restricted SQL calls with a genuinely live committed lease at attempts 1 and 10 return `lost` and preserve the receipt, queue and displayed obligation. Migrations `0000`–`0014` and the configuration outbox are unchanged. The Drizzle snapshot has the same table schema. |
+| Strict lookup decoding | Ready refund and dispute rows with valid command arguments and a terminal disposition both deny. The existing capture and denial checks remain. |
+| Exact monetary ceiling | The shared API contract accepts `9223372036854775807` and denies the next integer. The store denies the same overflow before SQL. Both use canonical decimal text without `Number` conversion. |
+
+Focused PostgreSQL HTTP/store and Drizzle tests passed **45/45**, and API contract tests passed **4/4**. The mutation runner exercises each remediation, including both lease attempts and both ready command classes. Full verification and independent review of the remediation are tracked on PR #233.

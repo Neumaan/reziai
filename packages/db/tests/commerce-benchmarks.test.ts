@@ -25,7 +25,7 @@ import { createPublicationStore } from '../src/publication.ts'
 import { commitCommerceWitnessPayment, installCommerceSettlementFixture } from './commerce-settlement-fixture.ts'
 import { commerceDisposableFixture } from './commerce-disposable-fixture.ts'
 import { migrateThrough0013 } from './commerce-baseline-migrations.ts'
-import { createConfiguredApiServer } from '../../../apps/api/src/runtime-server.ts'
+import { startCommerceBaselineApi } from './commerce-baseline-api-fixture.ts'
 import {
   accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
 } from '../src/schema.ts'
@@ -258,7 +258,6 @@ test('Topic 12.1 commerce store, activation and Fastify loopback benchmarks', as
     await accept(who)
   }
   await installCommerceSettlementFixture(admin.db, buyers.map(({ account }) => account))
-  await store.checkReadiness()
 
   const actor = (who: (typeof buyers)[number]) => ({ ...context(), accountId: who.account.id, identity: who.identity })
   async function resolve(who: (typeof buyers)[number]) {
@@ -284,14 +283,9 @@ test('Topic 12.1 commerce store, activation and Fastify loopback benchmarks', as
     POLICY_DATABASE_URL: roleUrl(logins.policy), COMMERCE_DATABASE_URL: roleUrl(logins.commerce),
     COMMERCE_CREDENTIALS_JSON: credentialJson, DEPLOYMENT_ID: deploymentId, DATABASE_POOL_MAX: '4',
   }
-  const server = await createConfiguredApiServer(serverBindings, {
-    listen: true, host: '127.0.0.1', port: 0, skipProviderBindingCheck: true,
-    limiter: { reserve: async () => () => {} },
-    report: () => {},
-    transport: async (url: RequestInfo | URL) => {
-      const id = new URL(String(url)).pathname.split('/').at(-1)!
-      return Response.json(providerSession({ id, user_id: sessionSubjects.get(id), created_at: Date.now() - 60_000 }))
-    },
+  const server = await startCommerceBaselineApi(serverBindings, async (url) => {
+    const id = new URL(String(url)).pathname.split('/').at(-1)!
+    return Response.json(providerSession({ id, user_id: sessionSubjects.get(id), created_at: Date.now() - 60_000 }))
   })
   closers.push(server.close)
   const origin = `http://127.0.0.1:${(server.app.server.address() as AddressInfo).port}`
