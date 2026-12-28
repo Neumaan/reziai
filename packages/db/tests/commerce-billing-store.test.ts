@@ -487,13 +487,21 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
   await t.test('readiness asserts the exact billing grant set and fails closed on removal', async () => {
     await store.checkReadiness()
     await workerStore.checkReadiness()
-    await admin.db.execute(sql`revoke execute on function
-      commerce_access.read_claimed_billing_event(public.governance_environment, uuid, integer)
-      from resume_commerce_runtime`)
-    await assert.rejects(() => workerStore.checkReadiness(), /Commerce database role unavailable or overprivileged/)
-    await admin.db.execute(sql`grant execute on function
-      commerce_access.read_claimed_billing_event(public.governance_environment, uuid, integer)
-      to resume_commerce_runtime`)
+    const lookup = sql`commerce_access.read_claimed_billing_event(public.governance_environment, uuid, integer)`
+    await admin.db.execute(sql`revoke execute on function ${lookup} from resume_commerce_runtime`)
+    try {
+      await assert.rejects(() => workerStore.checkReadiness(), /Commerce database role unavailable or overprivileged/)
+    } finally {
+      await admin.db.execute(sql`grant execute on function ${lookup} to resume_commerce_runtime`)
+    }
+    await admin.db.execute(sql`alter function ${lookup} rename to fixture_missing_claimed_lookup`)
+    try {
+      await assert.rejects(() => workerStore.checkReadiness(), /Commerce database role unavailable or overprivileged/,
+        'billing readiness rejects an absent lookup signature')
+    } finally {
+      await admin.db.execute(sql`alter function commerce_access.fixture_missing_claimed_lookup(
+        public.governance_environment, uuid, integer) rename to read_claimed_billing_event`)
+    }
     await store.checkReadiness()
   })
 
@@ -964,6 +972,11 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
       caseRef: `wrong-case-${suffix}`, deliveryAttempt: 1,
     }), hasStatus('invalid_request'))
     assert.equal((await receiptRow(storedRefund)).processing_state, 'processed')
+    await assert.rejects(() => workerStore.applyVerifiedRefundState(context(), {
+      merchantAccountId: merchant.id, providerEventId: `ref-p-${refundCheckout}`,
+      refundAmountMinor: '9223372036854775808', currency: 'CAD', providerUpdatedAt: atMinute(52),
+      caseRef: `case-ref-p-${refundCheckout}`, deliveryAttempt: 1,
+    }), hasStatus('invalid_request'), 'billing store rejects bigint overflow before SQL')
   })
 
   // 11. Lossless money and timestamp bindings, including above the safe-integer range.
@@ -1071,6 +1084,34 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
     assert.equal((await storedCounts(earlyCheckout, earlyBuyer.account.id)).payments, 0)
   })
 
+  await t.test('a live failure call cannot move a deferred won dispute at attempts 1 or 10', async () => {
+    for (const attempt of [1, 10]) {
+      const receipt = await ingressKind(`deferred-fail-${attempt}-${suffix}`, disputeCheckout, 'won', 85)
+      assert.ok(receipt.eventId)
+      const eventId = receipt.eventId
+      if (attempt > 1) await setQueueAttempts(eventId, attempt - 1)
+      assert.deepEqual((await claim()).map((work) => [work.webhookEventId, work.attempt]), [[eventId, attempt]])
+
+      // Normal application releases the lease. Keep the actual committed claim
+      // and seed only the deferral reason in the owner fixture to exercise the
+      // independent guard rather than receiving 'lost' from an expired lease.
+      await admin.db.execute(sql`update public.webhook_events set attempts = ${attempt},
+        last_error_code = 'authority_unavailable' where id = ${eventId}`)
+      assert.deepEqual((await admin.db.execute(sql`select commerce_access.billing_live_lease(q, ${attempt}) as live
+        from public.billing_outbox_events q where q.webhook_event_id = ${eventId}`)).rows, [{ live: true }])
+      const evidence = () => admin.db.execute(sql`select to_jsonb(e) as receipt, to_jsonb(q) as delivery
+        from public.webhook_events e join public.billing_outbox_events q on q.webhook_event_id = e.id
+        where e.id = ${eventId}`)
+      const before = (await evidence()).rows
+      const { rows } = await commerceDb1.execute(sql`select commerce_access.fail_billing_outbox(
+        'test'::public.governance_environment, ${eventId}::uuid, ${attempt}::integer) as outcome`)
+      assert.deepEqual(rows, [{ outcome: 'lost' }], 'live failure cannot reschedule a deferred won dispute')
+      assert.deepEqual((await evidence()).rows, before)
+      assert.ok((await store.readBillingObligations(context(), 100)).some((item) =>
+        item.kind === 'receipt' && item.recordId === eventId && item.reason === 'authority_unavailable'))
+    }
+  })
+
   // 13. Malformed stored facts: the lookup fails closed through the worker.
   await t.test('malformed stored facts fail closed without a guessed command', async () => {
     const eventId = randomUUID()
@@ -1131,6 +1172,12 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
         '2026-03-01T00:00:00.000000Z'::text`],
       ['ready refund with a non-currency code', sql`select 'ready'::text, null::text,
         ${sql.raw(`'${merchantRef}'::uuid, 'event-ref'`)}, 'payment.refunded', 400::bigint, 'cad'::char(3), 'case-ref',
+        '2026-03-01T00:00:00.000000Z'::text`],
+      ['ready refund carrying a terminal disposition', sql`select 'ready'::text, 'processed'::text,
+        ${sql.raw(`'${merchantRef}'::uuid, 'event-ref'`)}, 'payment.refunded', 400::bigint, 'CAD'::char(3), 'case-ref',
+        '2026-03-01T00:00:00.000000Z'::text`],
+      ['ready dispute carrying a terminal disposition', sql`select 'ready'::text, 'ignored'::text,
+        ${sql.raw(`'${merchantRef}'::uuid, 'event-ref'`)}, 'dispute.won', null::bigint, null::char(3), 'case-ref',
         '2026-03-01T00:00:00.000000Z'::text`],
       ['ready dispute carrying refund money', sql`select 'ready'::text, null::text,
         ${sql.raw(`'${merchantRef}'::uuid, 'event-ref'`)}, 'dispute.won', 400::bigint, 'CAD'::char(3), 'case-ref',

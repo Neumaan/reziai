@@ -450,7 +450,6 @@ test('the pass lifecycle runs end-to-end through the store with pinned terms and
 
   await installCommerceSettlementFixture(admin.db,
     [buyer, second, third, boundary, racerA, revoker, racerB, racerC, racerD, racerE].map(({ account }) => account))
-  await store.checkReadiness()
 
   let buyerGrantId = ''
   let buyerPaymentId = ''

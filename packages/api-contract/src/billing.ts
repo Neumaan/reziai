@@ -27,6 +27,7 @@ export type BillingTaxTreatment = z.output<typeof billingTaxTreatment>
 // Exact integer minor units: non-negative canonical decimal text within the
 // PostgreSQL bigint range (never a float, never a lossy Number).
 export const billingMinorUnits = z.string().regex(/^(?:0|[1-9][0-9]{0,18})$/)
+  .refine((value) => value.length < 19 || value <= '9223372036854775807', 'Amount exceeds PostgreSQL bigint')
 export type BillingMinorUnits = z.output<typeof billingMinorUnits>
 
 // Provider update instants normalized by the SQL evidence layer to exact

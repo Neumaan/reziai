@@ -634,7 +634,7 @@ function readClaimedLookupRow(row: ClaimedLookupRow): ClaimedBillingEvent {
         terminalDisposition: row.terminal_disposition as 'processed' | 'ignored' | 'quarantined' }
     }
     case 'ready': {
-      if (!row.merchant_account_id || !uuidPattern.test(row.merchant_account_id) ||
+      if (row.terminal_disposition !== null || !row.merchant_account_id || !uuidPattern.test(row.merchant_account_id) ||
           typeof row.provider_event_id !== 'string' || row.provider_event_id.length < 1 ||
           !billingEventTypeValues.has(row.event_type ?? '')) {
         throw new CommerceError('commerce_unavailable')
@@ -644,8 +644,7 @@ function readClaimedLookupRow(row: ClaimedLookupRow): ClaimedBillingEvent {
       const eventType = row.event_type as NonNullable<ClaimedLookupRow['event_type']>
       if (eventType === 'payment.captured') {
         if (row.refund_amount_minor !== null || row.refund_currency !== null ||
-            row.case_ref !== null || row.provider_updated_at_utc !== null ||
-            row.terminal_disposition !== null) {
+            row.case_ref !== null || row.provider_updated_at_utc !== null) {
           throw new CommerceError('commerce_unavailable')
         }
         return { outcome: 'ready' as const,
@@ -754,51 +753,32 @@ export function createCommerceStore(db: Database, deployment: {
             'commerce_access.activation_controls_allow(public.governance_environment, uuid)', 'EXECUTE') as restricted
       `)
       if (rows[0]?.restricted !== true) throw new Error('Commerce database role unavailable or overprivileged')
-      // Topic 6.6 §3 item 7 / §3.1 (#228): the billing authority surface ships with
-      // migration 0014. The disposable 12.1-baseline fixtures intentionally run without
-      // it (their legacy witness writers predate the 0014 settlement contract), so the
-      // extended EXECUTE assertions apply exactly when the billing entry points are
-      // installed. Every deployed database runs the full migration set, where the
-      // billing worker surface is granted exactly, the owner-only ingress and the
-      // private application helper stay denied, and the runtime keeps zero direct
-      // billing-table and configuration outbox access (the public-schema table sweep
-      // above already denies both).
-      const { rows: billingSurface } = await db.execute<{ available: boolean }>(sql`
-        select exists (
-          select from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-          where n.nspname = 'commerce_access' and p.proname = 'read_claimed_billing_event'
-        ) as available
+      // Topic 6.6 §3.1 requires every billing entry point on the sixth pool.
+      const { rows: billing } = await db.execute<{ restricted: boolean }>(sql`
+        select not exists (
+          select from unnest(array[
+            'commerce_access.settle_verified_event(public.governance_environment, uuid, text, uuid, integer)',
+            'commerce_access.apply_verified_refund_state(public.governance_environment, uuid, text, bigint, char, timestamptz, text, integer)',
+            'commerce_access.apply_verified_dispute_state(public.governance_environment, uuid, text, text, timestamptz, text, integer)',
+            'commerce_access.record_dispatch_transition(public.governance_environment, uuid, text, text)',
+            'commerce_access.claim_billing_outbox(public.governance_environment, integer)',
+            'commerce_access.read_claimed_billing_event(public.governance_environment, uuid, integer)',
+            'commerce_access.complete_billing_outbox(public.governance_environment, uuid, integer)',
+            'commerce_access.fail_billing_outbox(public.governance_environment, uuid, integer)',
+            'commerce_access.read_billing_obligations(public.governance_environment, integer)',
+            'commerce_access.read_ledger_comparison(public.governance_environment, timestamptz)'
+          ]) as required(signature)
+          where has_function_privilege(current_user, to_regprocedure(required.signature), 'EXECUTE') is not true
+        ) and to_regprocedure('commerce_access.record_verified_event(public.governance_environment, uuid, text, text, text, timestamptz, bytea, jsonb)') is not null
+        and not exists (
+          select from pg_proc p
+          where p.pronamespace = 'commerce_access'::regnamespace
+            and (starts_with(p.proname, 'billing_') or p.proname in
+              ('record_verified_event', 'guard_checkout_resolution', 'guard_dispatch_evidence'))
+            and has_function_privilege(current_user, p.oid, 'EXECUTE')
+        ) as restricted
       `)
-      if (billingSurface[0]?.available === true) {
-        const { rows: billing } = await db.execute<{ restricted: boolean }>(sql`
-          select
-            has_function_privilege(current_user,
-              'commerce_access.settle_verified_event(public.governance_environment, uuid, text, uuid, integer)', 'EXECUTE')
-            and has_function_privilege(current_user,
-              'commerce_access.apply_verified_refund_state(public.governance_environment, uuid, text, bigint, char, timestamptz, text, integer)', 'EXECUTE')
-            and has_function_privilege(current_user,
-              'commerce_access.apply_verified_dispute_state(public.governance_environment, uuid, text, text, timestamptz, text, integer)', 'EXECUTE')
-            and has_function_privilege(current_user,
-              'commerce_access.record_dispatch_transition(public.governance_environment, uuid, text, text)', 'EXECUTE')
-            and has_function_privilege(current_user,
-              'commerce_access.claim_billing_outbox(public.governance_environment, integer)', 'EXECUTE')
-            and has_function_privilege(current_user,
-              'commerce_access.read_claimed_billing_event(public.governance_environment, uuid, integer)', 'EXECUTE')
-            and has_function_privilege(current_user,
-              'commerce_access.complete_billing_outbox(public.governance_environment, uuid, integer)', 'EXECUTE')
-            and has_function_privilege(current_user,
-              'commerce_access.fail_billing_outbox(public.governance_environment, uuid, integer)', 'EXECUTE')
-            and has_function_privilege(current_user,
-              'commerce_access.read_billing_obligations(public.governance_environment, integer)', 'EXECUTE')
-            and has_function_privilege(current_user,
-              'commerce_access.read_ledger_comparison(public.governance_environment, timestamptz)', 'EXECUTE')
-            and not has_function_privilege(current_user,
-              'commerce_access.record_verified_event(public.governance_environment, uuid, text, text, text, timestamptz, bytea, jsonb)', 'EXECUTE')
-            and not has_function_privilege(current_user,
-              'commerce_access.billing_apply_provider_state(public.governance_environment, uuid, text, text, timestamptz, text, bigint, char, integer)', 'EXECUTE') as restricted
-        `)
-        if (billing[0]?.restricted !== true) throw new Error('Commerce database role unavailable or overprivileged')
-      }
+      if (billing[0]?.restricted !== true) throw new Error('Commerce database role unavailable or overprivileged')
       const { rows: required } = await db.execute<Pick<MerchantRow, 'provider' | 'api_credential_ref' | 'webhook_secret_ref'>>(sql`
         select * from commerce_access.required_credentials(${environment}, ${deploymentId})
       `)

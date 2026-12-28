@@ -92,6 +92,45 @@ const controls = [
     assertion: 'ready with a microsecond-truncated instant',
   },
   {
+    name: 'Mandatory billing readiness', file: commerce, tests: ['tests/commerce-billing-store.test.ts'],
+    edits: [[
+      "where has_function_privilege(current_user, to_regprocedure(required.signature), 'EXECUTE') is not true",
+      "where to_regprocedure(required.signature) is not null\n            and has_function_privilege(current_user, to_regprocedure(required.signature), 'EXECUTE') is not true",
+    ]],
+    assertion: 'billing readiness rejects an absent lookup signature',
+  },
+  ...[1, 10].map(attempt => ({
+    name: `Deferred won-dispute failure at attempt ${attempt}`,
+    file: 'packages/db/migrations/0015_guard_deferred_billing_failure.sql', tests: ['tests/commerce-billing-store.test.ts'],
+    edits: [[
+      "AND event.processing_state = 'received' AND event.last_error_code = 'authority_unavailable'",
+      `AND $3 <> ${attempt} AND event.processing_state = 'received' AND event.last_error_code = 'authority_unavailable'`,
+    ]],
+    assertion: 'live failure cannot reschedule a deferred won dispute',
+  })),
+  ...[['refund', 'payment.refunded'], ['dispute', 'dispute.won']].map(([name, eventType]) => ({
+    name: `Ready ${name} terminal payload`, file: commerce, tests: ['tests/commerce-billing-store.test.ts'],
+    edits: [[
+      'if (row.terminal_disposition !== null || !row.merchant_account_id',
+      `if ((row.event_type !== '${eventType}' && row.terminal_disposition !== null) || !row.merchant_account_id`,
+    ]],
+    assertion: `ready ${name} carrying a terminal disposition`,
+  })),
+  {
+    name: 'Billing contract bigint ceiling', file: 'packages/api-contract/src/billing.ts',
+    tests: ['../api-contract/tests/billing.test.ts'],
+    edits: [[
+      "\n  .refine((value) => value.length < 19 || value <= '9223372036854775807', 'Amount exceeds PostgreSQL bigint')",
+      '',
+    ]],
+    assertion: 'billing money rejects bigint overflow',
+  },
+  {
+    name: 'Billing store bigint ceiling', file: commerce, tests: ['tests/commerce-billing-store.test.ts'],
+    edits: [[' || BigInt(value) > bigintMax', '']],
+    assertion: 'billing store rejects bigint overflow before SQL',
+  },
+  {
     // #228: a committed won-dispute deferral must not schedule a delivery retry while
     // the Topic 13.1 restoration authority is unavailable.
     name: 'Won-dispute deferral without retry', file: 'packages/db/src/billing-worker.ts',
@@ -215,7 +254,7 @@ let added = false
 
 function test(files = ['tests/commerce-store-entrypoints.test.ts']) {
   const { status, stdout, stderr, error } = spawnSync(process.execPath,
-    ['--disable-warning=ExperimentalWarning', '--test', ...files],
+    ['--disable-warning=ExperimentalWarning', '--test', '--test-concurrency=1', ...files],
     { cwd: join(checkout, 'packages/db'), encoding: 'utf8', timeout: 150_000 })
   if (error) throw error
   return { status, output: stdout + stderr }

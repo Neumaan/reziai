@@ -312,9 +312,7 @@ test('commerce store entry points serve admission, activation and pass reads wit
   await attest()
   await accept()
 
-  // Readiness: the sixth-pool store asserts the six entry-point grants and the private
-  // reader denials before serving anything.
-  await store.checkReadiness()
+  await assert.rejects(store.checkReadiness(), /Commerce database role unavailable or overprivileged/)
 
   const frozenPrices = async () => (await admin.db.execute<{ id: string; sku: string; amount_minor: string }>(sql`
     select cp.id, cp.sku, cp.amount_minor::text as amount_minor

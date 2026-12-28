@@ -22,6 +22,7 @@ import { bindGovernanceLogins } from './governance-command-fixture.ts'
 import { bootstrapCommerceDevelopment } from './commerce-development-fixture.ts'
 import { commerceDisposableFixture } from './commerce-disposable-fixture.ts'
 import { migrateThrough0013 } from './commerce-baseline-migrations.ts'
+import { startCommerceBaselineApi } from './commerce-baseline-api-fixture.ts'
 import { verifyBillingMigration } from './billing-migration-fixture.ts'
 import { commitCommerceWitnessPayment, installCommerceSettlementFixture } from './commerce-settlement-fixture.ts'
 import { accounts, authIdentities, activeConfigPublications, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions } from '../src/schema.ts'
@@ -196,9 +197,8 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
   let publishedCommerce: ReturnType<typeof commercePolicyFor> | undefined
   let offersVersion: string | undefined
 
-  // The server boots before any offers publication: the sixth pool, the governance publication
-  // store and the commerce credentials are all wired (readyz green), while the public offers
-  // projection stays closed (§2.3 — safe public content usable, checkout closed).
+  // The historical HTTP fixture starts before offers publication. Deployed startup
+  // rejects 0013, and the post-upgrade subtest exercises the real runtime composition.
   const sessionSubjects = new Map<string, string>()
   const serverBindings = {
     ...fixtureBindings, APP_ENVIRONMENT: 'test',
@@ -218,7 +218,9 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
       return Response.json(providerSession({ id, user_id: sessionSubjects.get(id), created_at: Date.now() - 60_000 }))
     },
   }
-  const server = await createConfiguredApiServer(serverBindings, { ...serverOptions, listen: true, host: '127.0.0.1', port: 0 })
+  await assert.rejects(createConfiguredApiServer(serverBindings, serverOptions), /API startup failed/,
+    'runtime startup requires migration 0014')
+  const server = await startCommerceBaselineApi(serverBindings, serverOptions.transport)
   const httpServers = [server.close]
   closers.push(server.close)
   const origin = `http://127.0.0.1:${(server.app.server.address() as AddressInfo).port}`
@@ -554,8 +556,8 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     await admin.db.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
       select environment, ${unconsumedDeployment}, id, evidence from identity_qualifications
       where environment = 'test' and deployment_id = ${deploymentId}`)
-    const rogue = await createConfiguredApiServer({ ...serverBindings, DEPLOYMENT_ID: unconsumedDeployment },
-      { ...serverOptions, listen: true, host: '127.0.0.1', port: 0 })
+    const rogue = await startCommerceBaselineApi({ ...serverBindings, DEPLOYMENT_ID: unconsumedDeployment },
+      serverOptions.transport)
     closers.push(rogue.close)
     httpServers.push(rogue.close)
     const rogueOrigin = `http://127.0.0.1:${(rogue.app.server.address() as AddressInfo).port}`
@@ -615,9 +617,9 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     await bootstrapCommerceDevelopment(admin.db, bootstrapConnection.db, login, {
       deploymentId: developmentId, ownerId: ownerAccount.id, suffix, credentialJson, context: context(),
     })
-    const dev = await createConfiguredApiServer(
+    const dev = await startCommerceBaselineApi(
       { ...serverBindings, APP_ENVIRONMENT: 'development', DEPLOYMENT_ID: developmentId },
-      { ...serverOptions, listen: true, host: '127.0.0.1', port: 0 },
+      serverOptions.transport,
     )
     closers.push(dev.close)
     httpServers.push(dev.close)
