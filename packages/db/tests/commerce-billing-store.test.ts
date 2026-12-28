@@ -667,7 +667,6 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
     assert.equal(claimed.attempt, 1)
     const beforeApply = await lookup(workerStore, claimed)
     assert.equal(beforeApply.outcome, 'ready')
-    assert.equal(beforeApply.outcome, 'ready')
     if (beforeApply.outcome !== 'ready') throw new Error('unreachable')
     assert.deepEqual(beforeApply.command, {
       type: 'payment.captured', merchantAccountId: merchant.id, providerEventId: `cap-${settleCheckout}`,

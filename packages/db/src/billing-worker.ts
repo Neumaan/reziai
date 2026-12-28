@@ -26,8 +26,6 @@ export type BillingWorkerItemResult = {
   status: 'completed' | 'retrying' | 'dead' | 'deferred' | 'skipped'
   /** The terminal disposition, lookup outcome, delivery status or typed error that produced this result. */
   reason?: string
-  /** The command class the lookup identified (telemetry only — no payload fields). */
-  commandType?: ClaimedBillingCommand['type']
 }
 
 export type BillingWorkerBatchResult = {
