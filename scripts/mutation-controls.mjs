@@ -189,7 +189,7 @@ const controls = [
       file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
       edits: [[
         "  INSERT INTO public.billing_event_conflicts AS evidence",
-        "  UPDATE public.webhook_events SET last_error_code = 'overwritten', attempts = attempts + 1 WHERE id = original.id;\n  INSERT INTO public.billing_event_conflicts AS evidence",
+        "  UPDATE public.webhook_events SET last_error_code = 'financial_conflict', attempts = attempts + 1 WHERE id = original.id;\n  INSERT INTO public.billing_event_conflicts AS evidence",
       ]],
       assertion: 'a conflicting redelivery must never modify the original receipt',
     },
