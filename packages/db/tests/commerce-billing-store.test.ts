@@ -632,7 +632,10 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
       assert.equal((await admin.db.execute<{ count: number }>(sql`select count(*)::int as count
         from public.billing_event_conflicts
         where payload_digest = decode(${digestHex(`variant-fail-${suffix}`)}, 'hex')`)).rows[0].count, 0)
-      assert.equal((await receiptRow(recordedReceiptId)).processing_state, 'received')
+      // The settled original from the ingress subtest stays processed with its binding.
+      const settledOriginal = await receiptRow(recordedReceiptId)
+      assert.equal(settledOriginal.processing_state, 'processed')
+      assert.ok(settledOriginal.payment_id)
     } finally {
       await admin.db.execute(sql`drop trigger reject_variant_write on public.billing_event_conflicts;
         drop function commerce_fixture.reject_variant_write()`)
@@ -925,6 +928,13 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
       select id from public.webhook_events where provider_event_id = ${`ref-o-${refundCheckout}`}`)).rows[0].id)
     assert.equal(quarantined.processing_state, 'quarantined')
 
+    // A currency-mismatched refund fact quarantines at application (fail-closed),
+    // while the payment is still in a non-terminal mutable state.
+    await ingressKind(`ref-c-${refundCheckout}`, refundCheckout, 'refund', 56, '400', 'USD')
+    batch = await worker.processBatch()
+    assert.equal(batch.results[0].reason, 'financial_conflict')
+    assert.equal((await paymentRow(refundCheckout)).status, 'settled')
+
     // A full cumulative refund is terminal: status refunded and the checkout resolved.
     await ingressKind(`ref-f-${refundCheckout}`, refundCheckout, 'refund', 57, String(price.amount_minor))
     batch = await worker.processBatch()
@@ -933,11 +943,6 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
     assert.equal(payment.refund_minor, String(price.amount_minor))
     assert.equal(payment.status, 'refunded')
     assert.equal((await storedCounts(refundCheckout, refundBuyer.account.id)).state, 'resolved')
-
-    // A currency-mismatched refund fact quarantines at application (fail-closed).
-    await ingressKind(`ref-c-${refundCheckout}`, refundCheckout, 'refund', 59, '400', 'USD')
-    batch = await worker.processBatch()
-    assert.equal(batch.results[0].reason, 'financial_conflict')
 
     // Applying with wrapper arguments that disagree with the immutable stored facts
     // rejects invalid_request with no state change.
@@ -1076,11 +1081,19 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
     const receipt = await receiptRow(eventId)
     assert.equal(receipt.processing_state, 'received')
     assert.equal(receipt.attempts, 0)
-    // Cleanup: dead-letter the malformed item so it stops claiming.
+    // Cleanup: the exhaustion sweep dead-letters the attempts=10 row during the next
+    // claim (§3.1: the sweep expires exhausted pending rows instead of claiming them).
     await setQueueAttempts(eventId, 10)
     const final = await worker.processBatch()
-    assert.equal(final.claimed, 1)
-    assert.equal(final.dead, 1)
+    assert.equal(final.claimed, 0)
+    const deadQueue = await queueRow(eventId)
+    assert.equal(deadQueue.state, 'dead')
+    assert.equal(deadQueue.attempts, 10)
+    assert.equal(deadQueue.failure_code, 'delivery_failed')
+    const deadObligation = (await store.readBillingObligations(context(), 100))
+      .find((item) => item.kind === 'delivery' && item.recordId === eventId)
+    assert.ok(deadObligation)
+    assert.equal(deadObligation.reason, 'delivery_failed')
   })
 
   // 14. Dispatch evidence: write-ahead ordering, duplicate idempotence and the fail-closed
@@ -1139,7 +1152,7 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
     const refundRow = comparison.find((row) => row.providerEventId === `ref-f-${refundCheckout}`)
     assert.ok(refundRow)
     assert.equal(refundRow.eventType, 'payment.refunded')
-    assert.equal(refundRow.disposition, 'processed')
+    assert.equal(refundRow.disposition, 'refunded')
     // Since before every observation excludes later rows.
     const none = await store.readLedgerComparison(context(), new Date(Date.UTC(2027, 0, 1)))
     assert.equal(none.length, 0)
