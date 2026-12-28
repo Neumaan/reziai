@@ -132,26 +132,26 @@ test('the deterministic billing race matrix holds invariants under observed lock
     const [claimed] = await world.claim()
     assert.equal(claimed.webhookEventId, originalId)
 
-    const conflicting = world.createOwnerStore().store.recordVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-inflight-${checkoutId}`,
-      eventFields: {
-        eventType: 'payment.captured', providerCheckoutRef: world.dispatchRef(checkoutId),
-        subtotalMinor: '555', taxMinor: '0', totalMinor: '555', currency: 'CAD',
-        providerUpdatedAt: world.atMinute(10), taxTreatment: 'zero_tax',
-      },
-      providerTransactionRef: `txn-${checkoutId}`, occurredAt: new Date(Date.UTC(2026, 2, 1)),
-      payloadDigestHex: world.digestHex(`variant-inflight-${checkoutId}`),
-    })
+    const conflictingStore = world.createOwnerStore().store
     const settleStore = world.createCommerceStore(1).store
-    const settlement = settleStore.settleVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-inflight-${checkoutId}`,
-      expectedPaymentId: null, deliveryAttempt: claimed.attempt,
-    })
 
     const holder = await holdLock(sql`select 1 from public.webhook_events where id = ${originalId} for update`)
     try {
-      const variantPromise = attempt(conflicting)
-      const settlePromise = attempt(settlement)
+      // Both start after the holder owns the receipt row, so each observably queues.
+      const variantPromise = attempt(conflictingStore.recordVerifiedEvent(context(), {
+        merchantAccountId: world.merchantId, providerEventId: `cap-inflight-${checkoutId}`,
+        eventFields: {
+          eventType: 'payment.captured', providerCheckoutRef: world.dispatchRef(checkoutId),
+          subtotalMinor: '555', taxMinor: '0', totalMinor: '555', currency: 'CAD',
+          providerUpdatedAt: world.atMinute(10), taxTreatment: 'zero_tax',
+        },
+        providerTransactionRef: `txn-${checkoutId}`, occurredAt: new Date(Date.UTC(2026, 2, 1)),
+        payloadDigestHex: world.digestHex(`variant-inflight-${checkoutId}`),
+      }))
+      const settlePromise = attempt(settleStore.settleVerifiedEvent(context(), {
+        merchantAccountId: world.merchantId, providerEventId: `cap-inflight-${checkoutId}`,
+        expectedPaymentId: null, deliveryAttempt: claimed.attempt,
+      }))
       await waitForLockWaits(world.ownerLogin, 'record_verified_event', 1)
       await waitForLockWaits(world.commerceLogin, 'settle_verified_event', 1)
       await holder.release()
@@ -356,20 +356,19 @@ test('the deterministic billing race matrix holds invariants under observed lock
     const [refundClaim] = await world.claim()
     const redriveStore = world.createCommerceStore(1).store
     const refundStore = world.createCommerceStore(1).store
-    const redrive = redriveStore.settleVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-competec-${concurrentCheckout}`,
-      expectedPaymentId: concurrentPayment.id, deliveryAttempt: null,
-    })
-    const refund = refundStore.applyVerifiedRefundState(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `ref-competec-${concurrentCheckout}`,
-      refundAmountMinor: world.price.amount_minor, currency: 'CAD',
-      providerUpdatedAt: world.atMinute(36), caseRef: `case-ref-competec-${concurrentCheckout}`,
-      deliveryAttempt: refundClaim.attempt,
-    })
     const holder = await holdLock(sql`select 1 from public.accounts where id = ${concurrentBuyer.account.id} for update`)
     try {
-      const redrivePromise = attempt(redrive)
-      const refundPromise = attempt(refund)
+      // Both start after the holder owns the account row, so each observably queues.
+      const redrivePromise = attempt(redriveStore.settleVerifiedEvent(context(), {
+        merchantAccountId: world.merchantId, providerEventId: `cap-competec-${concurrentCheckout}`,
+        expectedPaymentId: concurrentPayment.id, deliveryAttempt: null,
+      }))
+      const refundPromise = attempt(refundStore.applyVerifiedRefundState(context(), {
+        merchantAccountId: world.merchantId, providerEventId: `ref-competec-${concurrentCheckout}`,
+        refundAmountMinor: world.price.amount_minor, currency: 'CAD',
+        providerUpdatedAt: world.atMinute(36), caseRef: `case-ref-competec-${concurrentCheckout}`,
+        deliveryAttempt: refundClaim.attempt,
+      }))
       await waitForLockWaits(world.commerceLogin, 'settle_verified_event', 1)
       await waitForLockWaits(world.commerceLogin, 'apply_verified', 1)
       await holder.release()
@@ -471,23 +470,26 @@ test('the deterministic billing race matrix holds invariants under observed lock
       expectedPaymentId: null, deliveryAttempt: captureClaim.attempt,
     })).status, 'settled')
     await world.ingressKind(`dis-conc-${concurrentCheckout}`, concurrentCheckout, 'opened', 52)
-    await world.ingressKind(`ref-conc-${concurrentCheckout}`, concurrentCheckout, 'refund', 52, world.price.amount_minor)
+    await world.ingressKind(`ref-conc-${concurrentCheckout}`, concurrentCheckout, 'refund', 53, world.price.amount_minor)
     const [disputeClaim, refundClaim] = await world.claim()
     const disputeStore = world.createCommerceStore(1).store
     const refundStore = world.createCommerceStore(1).store
-    const disputePromise = attempt(disputeStore.applyVerifiedDisputeState(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `dis-conc-${concurrentCheckout}`,
-      disputeOutcome: 'opened', providerUpdatedAt: world.atMinute(52),
-      caseRef: `case-dis-conc-${concurrentCheckout}`, deliveryAttempt: disputeClaim.attempt,
-    }))
-    const refundPromise = attempt(refundStore.applyVerifiedRefundState(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `ref-conc-${concurrentCheckout}`,
-      refundAmountMinor: world.price.amount_minor, currency: 'CAD',
-      providerUpdatedAt: world.atMinute(52), caseRef: `case-ref-conc-${concurrentCheckout}`,
-      deliveryAttempt: refundClaim.attempt,
-    }))
     const holder = await holdLock(sql`select 1 from public.accounts where id = ${concurrentBuyer.account.id} for update`)
     try {
+      // Both start after the holder owns the account row, so each observably queues.
+      const disputePromise = attempt(disputeStore.applyVerifiedDisputeState(context(), {
+        merchantAccountId: world.merchantId, providerEventId: `dis-conc-${concurrentCheckout}`,
+        disputeOutcome: 'opened', providerUpdatedAt: world.atMinute(52),
+        caseRef: `case-dis-conc-${concurrentCheckout}`, deliveryAttempt: disputeClaim.attempt,
+      }))
+      const refundPromise = attempt(refundStore.applyVerifiedRefundState(context(), {
+        merchantAccountId: world.merchantId, providerEventId: `ref-conc-${concurrentCheckout}`,
+        refundAmountMinor: world.price.amount_minor, currency: 'CAD',
+        // Strictly newer than the dispute's provider time: whichever commits first,
+        // the full refund still supersedes into the terminal refunded state.
+        providerUpdatedAt: world.atMinute(53), caseRef: `case-ref-conc-${concurrentCheckout}`,
+        deliveryAttempt: refundClaim.attempt,
+      }))
       await waitForLockWaits(world.commerceLogin, 'apply_verified', 2)
       await holder.release()
       const [disputeResult, refundResult] = await Promise.all([disputePromise, refundPromise])
@@ -513,13 +515,13 @@ test('the deterministic billing race matrix holds invariants under observed lock
     await world.ingressCapture(`cap-pauserace-${checkoutId}`, checkoutId, 55)
     const [claimed] = await world.claim()
     const settleStore = world.createCommerceStore(1).store
-    const settlement = settleStore.settleVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-pauserace-${checkoutId}`,
-      expectedPaymentId: null, deliveryAttempt: claimed.attempt,
-    })
     const holder = await holdLock(sql`select 1 from public.accounts where id = ${buyer.account.id} for update`)
     try {
-      const settlePromise = attempt(settlement)
+      // The settlement starts after the holder owns the account row and observably queues.
+      const settlePromise = attempt(settleStore.settleVerifiedEvent(context(), {
+        merchantAccountId: world.merchantId, providerEventId: `cap-pauserace-${checkoutId}`,
+        expectedPaymentId: null, deliveryAttempt: claimed.attempt,
+      }))
       await waitForLockWaits(world.commerceLogin, 'settle_verified_event', 1)
       // The pause commits while the settlement is still waiting on the account lock.
       await world.setPause('paused')
