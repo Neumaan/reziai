@@ -1,83 +1,38 @@
-# Topic 6.6 deep-audit coverage matrix
+# Topic 6.6 deep-audit coverage
 
-- **Topic:** `6.6` · Billing and event integrity ([specification](../specs/commercial/part-c/06/6.6.md)) · GitHub [#61](https://github.com/Neumaan/reziai/issues/61)
-- **Checkpoint:** `6.6.3` ([#229](https://github.com/Neumaan/reziai/issues/229)) — end-to-end verification, concurrency, reconciliation, mutation controls and the dedicated deep-audit preparation.
-- **Purpose:** This document is the requirement-to-test coverage evidence required by the [dedicated deep-audit acceptance gate](../specs/commercial/part-c/06/6.6.md#7-mandatory-external-qualification-gates--deep-audit-acceptance-gate) (specification §7 item 4). It maps every audit surface the gate names — replay safety and dedup under concurrency, stale-event reversal attempts, binding bypass, authority fabrication, privilege escalation, payload minimization and the fail-closed seams — plus the cross-module seams (3.2 admission pins, 12.1 activation/ledger, 2.2 merchant registry) to the exact tests and code that enforce them.
-- **Status:** GLM changed-code self-review and local verification are complete; the independent deep audit itself is performed separately by GPT-6.2 Solution and is **not** represented as approved here.
+Checkpoint [#229](https://github.com/Neumaan/reziai/issues/229) in [PR #235](https://github.com/Neumaan/reziai/pull/235). The [approved specification](../specs/commercial/part-c/06/6.6.md) controls acceptance. This matrix records remediation for the independent §7 findings. Independent closure review and exact-head CI are required before merge or downstream work. Verification results are in [PROGRESS.md](../../PROGRESS.md#checkpoint-663-verification-record).
 
-## 1. Audit-surface coverage map
+## Enforcement and regression coverage
 
-| §7 item 4 audit surface | Enforced by (code) | Verified by (test, exact location) |
+| Boundary | Enforcement | Verification |
 | --- | --- | --- |
-| Replay safety and dedup under concurrency | `record_verified_event` unique-key claim + separate locked comparison ([0014](../../packages/db/migrations/0014_billing_event_integrity.sql) L350); worker idempotence ([billing-worker.ts](../../packages/db/src/billing-worker.ts) L50) | Races: concurrent duplicate delivery L75 (one canonical receipt/work item, observed 2-waiter lock wait); re-emission L180; recovery replay L554. E2E: lifecycle L72 (duplicate re-delivery, settled replay read-only); conflict stability L285 |
-| Stale-event reversal attempts | `billing_apply_provider_state` monotonic guard ([0014](../../packages/db/migrations/0014_billing_event_integrity.sql) L1405) + `billing_guard_payment` L919 (defense in depth) | E2E: monotonic state L368 (stale/equal totals, late capture after full refund). Races: pause-during-wait L511 (B9 clock recheck). Mutation: `Stale refund state reversal` must fail `a stale refund delivery must never change the recorded refund state` ([commerce-billing-e2e.test.ts](../../packages/db/tests/commerce-billing-e2e.test.ts) L387) |
-| Binding bypass (cross merchant/checkout/transaction/account) | `billing_capture_checkout` composite ownership chain ([0014](../../packages/db/migrations/0014_billing_event_integrity.sql) L785) + `settle_verified_event` binding checks L1217 | E2E: binding mismatches L189 (foreign merchant, unknown checkout, cross-checkout, cross-transaction); Races: cross-merchant scoping L599. Mutations: `Legacy payment provenance check omitted` (L268), `Conflict overwrites the original receipt` (L312) |
-| Authority fabrication (settlement authority without verified events) | `billing_guard_settlement_provenance` same-transaction provenance ([0014](../../packages/db/migrations/0014_billing_event_integrity.sql) L824); `billing_original_capture` L872; owner-only `record_verified_event` L350 | E2E: legacy payments never adopt or activate L256; zero-tax financial matrix L147; Races: conflict-during-settlement L126. Mutation: `Zero-tax predicate bypassed at the authority boundary` must fail the L167 assertion (the predicate guards both the settlement entry point and the private reader) |
-| Privilege escalation (cross-queue, cross-login) | Restricted grants + revocations ([0014](../../packages/db/migrations/0014_billing_event_integrity.sql) final GRANT block); `checkReadiness` denial surface ([commerce.ts](../../packages/db/src/commerce.ts) L709) | E2E: cross-queue and cross-login boundaries L534 (governance cannot claim billing, commerce cannot read the configuration outbox, production/foreign environments deny typed); 6.6.2 regressions (readiness, table denies). Mutation: `Cross-queue delivery grants appended` must fail the L537/L544 assertions |
-| Payload minimization | `webhook_events` approved columns only; `billing_fields` allowlist + 1,024-byte bound ([0014](../../packages/db/migrations/0014_billing_event_integrity.sql) L160); claimed lookup returns command fields only (L474) | 6.6.2 store regressions ([commerce-billing-store.test.ts](../../packages/db/tests/commerce-billing-store.test.ts): ingress validation, lookup payload discipline); E2E lifecycle L72 (normalized facts, digest-only evidence); the 6.6.2 mutation controls `Claimed lookup payload discipline` / `money binding` / `timestamp binding` |
-| Fail-closed seam: reconciliation without 7.8 | `record_dispatch_transition` verified-evidence gate ([0014](../../packages/db/migrations/0014_billing_event_integrity.sql) L703) | E2E: dispatch uncertainty retention L422 (`provider_unavailable` reset, `dispatch_uncertain`/`dispatch_evidence_missing` obligations, `unfulfilled` only on committed `not_dispatched` evidence). Mutation: `Ambiguous dispatch released to unfulfilled` must fail the L437 assertion |
-| Fail-closed seam: worker acknowledgment discipline | `complete_billing_outbox` fence + durable witness ([0014](../../packages/db/migrations/0014_billing_event_integrity.sql) L607) | E2E: delivery fencing L593; Races: lease takeover L623. Mutations: `Completion lease fence omitted` (L611), `Completion before durable receipt` (L604) |
+| Canonical receipt, replay and conflict evidence | [0014](../../packages/db/migrations/0014_billing_event_integrity.sql) binds the merchant and event ID and compares immutable identity and normalized facts under the receipt lock. Conflict evidence is separate and append-only. | [E2E](../../packages/db/tests/commerce-billing-e2e.test.ts) asserts a committed variant before acknowledgment, exact variant replay, original row stability and one canonical settlement. [Race suite](../../packages/db/tests/commerce-billing-races.test.ts) observes the losing ingress or application blocked by the winning receipt transaction in both conflict orders. Identical event IDs across merchants remain distinct. |
+| Frozen economics and purchase ownership | 0014 resolves the checkout through its originating merchant, dispatch reference, catalog price and route. The original capture, immutable settlement provenance and exact zero-tax predicate govern application and the private activation reader. | E2E checks exact account, checkout, payment, merchant, route, catalog, receipt and transaction bindings. Unsupported tax, mismatched amounts or currency, foreign merchant, wrong route, unknown or cross-account checkout and mismatched transaction retain evidence with no unauthorized payment, grant or checkout effect. An owner-controlled invalid-evidence probe separately exercises the private reader with genuine settlement provenance. |
+| Legacy rows and stale reversals | 0014 binds provenance in the original payment transaction. [0016](../../packages/db/migrations/0016_fence_deferred_billing_claims.sql) retains monotonic provider-state checks in the effective application function. | E2E covers historical statuses, an unbound canonical-looking row, cumulative refunds, stale or equal amounts and late capture. The stale-refund mutation modifies the effective 0016 body. |
+| Privilege isolation and payload minimization | 0014 restricts ingress and private functions to the owner. The commerce login receives only its billing functions and no configuration outbox privileges. [Commerce readiness](../../packages/db/src/commerce.ts) checks the allowlist and denials. | E2E uses actual logins and due work on both queues for claim/failure/completion isolation. The existing [billing store regressions](../../packages/db/tests/commerce-billing-store.test.ts) exercise claimed lookup field minimization, commit boundaries and strict decoding. No raw provider payload enters a receipt or the reconciliation target. |
+| Deferral, expiry and exhausted attempt fencing | 0016 rereads the receipt in a fresh statement after locking the queue in both the claim and exhaustion paths. Both won-dispute branches revalidate the lease at the final write boundary. [0015](../../packages/db/migrations/0015_guard_deferred_billing_failure.sql) retains the independent direct-failure denial. | [Deferral suite](../../packages/db/tests/commerce-billing-deferral.test.ts) pauses candidate selection before locking on a stale snapshot, then commits the real restricted deferral. It also commits reclaim or exhaustion first and tests lease expiry during the final write with and without an original payment. Restricted probes assert attempts 1 and 10, unchanged deferred state, stale-fence denial and retained purchase effects. |
+| Reconciliation and terminal recovery | The [internal reconciliation seam](../../packages/db/src/billing-reconciliation.ts) returns `provider_unavailable` without verified adapter authority and fetches outside the store-owned ingress transaction. Provider evidence re-enters the same owner-only intake. Application and delivery completion use their existing transactions and fences. | Race tests use a size-one pool, overlapping independent fixture-verified fetch/ingress in both orders, a reclaimed terminal receipt, and one canonical committed payment and grant. Negative probes cover malformed and oversized targets, wrong transaction, cancellation precedence and restricted-login ingress denial. |
 
-## 2. §4 race matrix coverage (observed waits, both commit orders where required)
+## §4 concurrency and cross-module seams
 
-All races run on independent restricted PostgreSQL sessions with deterministic holder transactions and `pg_stat_activity` lock-wait observation ([commerce-billing-races.test.ts](../../packages/db/tests/commerce-billing-races.test.ts) L37–L62) — no timing-based sleeps.
+Lock-dependent tests observe the expected wait edge with [`pg_blocking_pids`](../../packages/db/tests/commerce-billing-locks.ts) before releasing the holder. Queue scans that intentionally use `SKIP LOCKED` assert a prompt empty claim while the application transaction still owns the queue row.
 
-| §4 race row | Test (line) | Observed evidence |
-| --- | --- | --- |
-| Same event delivered twice (concurrent) | L75 | Merchant-row holder; two observed `record_verified_event` lock waits; one receipt/facts/queue row; `{recorded, duplicate}` |
-| Same event id, mismatched identity — in-flight lock race | L126 | Receipt-row holder; both the conflicting ingress and the settlement observed waiting; final state invariant regardless of wake order |
-| Same transaction, different event ids | L180 | Account-row holder; two `settle_verified_event` waits; one payment/grant/ledger; the loser is a read-only settled replay |
-| Expiry sweep vs. unknown dispatch outcome | E2E L422 | Uncertain and missing-evidence rows stay `pending` and surface as obligations; only committed `not_dispatched` reaches `unfulfilled` |
-| Concurrent settlement vs. new-checkout admission (both orders) | L215 | Settlement-first admission denies `active_pass`; admission-first denies `pending_checkout` (I7) and the settlement still proceeds; exactly one grant |
-| Two verified dispositions, same account (B6) | L292 | Re-drive vs. 12.5 refund exit race behind the `#2` holder; both explicit orders plus the concurrent race; at most one grant |
-| Refund before capture (out-of-order) | L397 | Bounded `checkout_unresolved` retry, capture settles, the deferred refund re-applies on its own retry |
-| Capture after full refund (late stale) | E2E L368 | Late capture is `ignored`; the refunded terminal state is untouched |
-| Dispute-open vs. refund (same case) | L426 | Both explicit orders plus the concurrent `#2` race; final `refunded` with the loser a typed terminal outcome |
-| Settlement vs. live-control/pause commit | L511 | Pause commits while the settlement waits on `#2`; effect-time recheck defers into `requires_resolution`; idempotent re-drive settles |
-| Settlement vs. account block | E2E L480 | Blocked `account_security` denies activation into the same durable obligation; clearing re-drives |
-| Reconciliation vs. late arrival | L554 | Committed application + terminal recovery with zero repeated effects; duplicate redelivery; one comparison row |
-| Duplicate receipts across merchants | L599 | Per-merchant scoped receipts; the foreign copy quarantines `binding_conflict` without touching the canonical chain |
-| Unsupported tax / mismatched money | E2E L147 | Nonzero tax, unqualified mode with zero tax, mismatched subtotal/total/currency: durable quarantined evidence, zero payment/grant/checkout effects |
-| Legacy payment vs. matching capture | E2E L256 | `fixture`, `fixture-verified` and unbound canonical `settled` rows never adopt or activate |
-| Claim crash / lease takeover / delivery crossover | L625 | New claim advances the fence; stale completion, failure and application all lose with zero repeated effects |
-
-## 3. Acceptance-criteria coverage (checkpoint 6.6.3, specification §5)
-
-| Acceptance criterion | Evidence |
+| Case | Durable assertion |
 | --- | --- |
-| Valid zero-tax success on frozen pinned terms | [commerce-billing-e2e.test.ts](../../packages/db/tests/commerce-billing-e2e.test.ts) L72 (full lifecycle, original merchant/checkout/account/route/catalog binding, single grant, terminal receipt, effective pass) |
-| One canonical receipt/work item under competing deliveries; exact variant replay; stable processed evidence and grant across conflicting delivery during and after settlement | Races L75 + L126; E2E L285 (full-row immutability before and after settlement, same variant id on exact replay) |
-| Retained evidence / zero effects: nonzero tax, unsupported mode with zero tax, mismatched subtotal, mismatched total with zero tax, currency/account/merchant/route/checkout/transaction mismatches | E2E L147 (five economics tuples) + L189 (merchant, checkout, transaction bindings; cross-account via the cross-checkout case) + L256 (legacy adoption denial) |
-| Existing pending, pause, re-drive, dispatch uncertainty and publication rollback behavior | E2E L422, L480, L674; Races L511 |
-| Isolated mutations fail their designated assertions | [mutation-controls.mjs](../../scripts/mutation-controls.mjs) — nine #229 controls: overwrite original on conflict, duplicate-on-mismatch, legacy/provenance omission, zero-tax/frozen-equality bypass at the authority boundary, cross-queue grants (governance billing delivery, commerce configuration delivery), completion lease fence omission, acknowledgment before durable receipt, stale state reversal, ambiguous dispatch release. All 34 controls (25 prior + 9 new) verified at the feature head |
-| Full PostgreSQL, uncached typecheck/test/build, browser verification, production dependency audit, exact-head CI | PROGRESS.md `Checkpoint 6.6.3 verification record` (208/208 PostgreSQL; 22/22 uncached workspace tasks; browser 34/34; audits clean; CI on the PR head) |
-| §7 dedicated deep audit | This matrix plus the independent GPT-6.2 deep audit (separate; not represented as approval) |
+| Duplicate delivery and conflict during application | One canonical receipt, facts row and work item. Both conflict commit orders preserve original evidence and the grant. |
+| Same transaction with distinct event IDs | Matching re-emission is ignored. Mismatched re-emission quarantines. Neither adopts the original binding or creates another payment. |
+| Expiry versus write-ahead dispatch | An expiry that wins on committed `not_dispatched` releases the checkout. A dispatch that wins retains the unresolved obligation after quote expiry. |
+| Admission versus settlement and competing captures | A genuine Gate 1 admission can win before a historical capture with frozen pins activates independently. Settlement-first rejects later admission with `active_pass`. Two distinct dispatched purchases produce one grant and a durable `requires_resolution` obligation for the loser. |
+| Refund/dispute order and stale capture | The same case reference is used under both dispute/refund orders. Refund-before-capture defers and applies on a bounded retry. The stale capture and full refund order tests preserve the original grant ledger and terminal refund. |
+| Pause, account block and deletion | Both orders exercise the disposable controls or real account state transition against the restricted settlement call. Control-first records a durable obligation without a grant. Settlement-first commits one grant. A paused payment can re-drive under the same receipt after the control clears. |
+| Reconciliation versus late ingress | Same identity in both commit orders, one payment and grant, terminal recovery under a new fence, unchanged original receipt. |
+| Foreign environment or merchant, financial mismatch, legacy state | The correct originating chain remains authoritative. Verified mismatches and legacy attempts retain evidence and produce zero unauthorized effects. |
+| Lease takeover and application | An expired worker blocked behind reclaim loses. A claim skips a held application queue row. Terminal recovery can acknowledge without repeating effects. |
+| Publication, policy and entitlement | Gate 1 attests and accepts through the existing policy seam before admission. The independently authorized Gate 2 uses frozen purchased terms. Publication changes and rollback retain the original price and route for settlement. |
+| Identity and privacy | Actual account block and deletion state affect activation. The disposable RS-022 control harness supplies scoped security/privacy/pause evidence, and billing does not acquire Gate 1 policy or publication locks. |
 
-## 4. Mutation-control register (checkpoint 6.6.3 additions)
+## Mutation and release gates
 
-| Control | Mutation site | Designated regression assertion |
-| --- | --- | --- |
-| Conflict overwrites the original receipt | `record_verified_event` conflict branch | E2E L312 |
-| Conflict returns duplicate without variant durability | `record_verified_event` conflict return | E2E L308 |
-| Legacy payment provenance check omitted | `settle_verified_event` legacy branch | E2E L268 |
-| Zero-tax predicate bypassed at the authority boundary | `billing_capture_problem` | E2E L167 (guards both authority boundaries) |
-| Cross-queue delivery grants appended | `0014` grant block | E2E L537 + L544 |
-| Completion lease fence omitted | `complete_billing_outbox` | E2E L611 |
-| Completion before durable receipt | `complete_billing_outbox` witness branch | E2E L604 |
-| Stale refund state reversal | `billing_apply_provider_state` monotonic guard | E2E L387 |
-| Ambiguous dispatch released to unfulfilled | `guard_checkout_resolution` | E2E L437 |
+The [isolated mutation runner](../../scripts/mutation-controls.mjs) preserves earlier checkpoint controls. It separately exercises the two post-lock rereads, the two final deferral fences, durable conflict acknowledgment, original receipt immutability, legacy provenance, settlement tax and frozen equality, private activation economics, route binding, both login directions, completion fencing, committed terminal evidence, stale reversal and ambiguous dispatch release. Each control names its required failing assertion.
 
-## 5. Cross-module integration seams
-
-| Seam | Evidence |
-| --- | --- |
-| 3.2 admission pins (Gate 1/Gateway) | Every E2E/races buyer passes `attest` + `accept` before admission; publication change/rollback leaves pinned settlement terms intact (E2E L674) |
-| 12.1 activation/ledger | Settlement composes `activate_pass` under the held `#2` lock; exactly one grant and one ledger row per executed transition (E2E L72, Races L180/L292); pass-status reads stay available throughout |
-| 12.1 I7 account-wide pending blocking | E2E L480 (`pending_checkout` denial while `requires_resolution` holds); Races L215 |
-| 2.2 merchant registry | `record_verified_event` merchant/environment/state checks (production/foreign denials in E2E L534); drain-only recovery semantics preserved by the 6.6.1 SQL tests |
-| RS-022 live controls | The fixture harness supplies `activation_controls_allow` only in disposable databases (D-7); pause/account-control races recheck at effect time (Races L511, E2E L480) |
-| Configuration outbox isolation | E2E L534: the billing worker never claims configuration delivery, the governance worker never claims billing rows, and both logins deny the other queue |
-
-## 6. External gates that remain closed
-
-Dodo live ingress qualification (Topic 7.8), product/legal market tax qualification, genuine RS-022 live controls, hosted `COMMERCE_DATABASE_URL` pool qualification, market and release-owner approvals, and production activation. Zero production markets are admitted; all `F-04` locks stay active. The reconciliation driver's provider adapter seam stays typed `provider_unavailable` until 7.8 supplies the reviewed contract.
+Dodo signature and vocabulary qualification, market tax and legal approval, genuine RS-022 controls, hosted commerce pool qualification and controlled-live release approval remain external gates. Topic 7.8 owns the provider adapter and verified ingestion qualification. Topic 13.1 owns any authorized won-dispute resumption. Production admissions remain closed.
