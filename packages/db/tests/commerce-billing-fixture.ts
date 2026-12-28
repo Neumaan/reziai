@@ -1,0 +1,671 @@
+import { createHash, randomUUID } from 'node:crypto'
+import type { TestContext } from 'node:test'
+import { sql } from 'drizzle-orm'
+import {
+  eligibilityPolicyFixture, eligibilityQualificationsFixture, syntheticMarketA,
+} from '../../config/tests/eligibility-fixture.ts'
+import { legalPolicyFixture, legalQualificationFixture } from '../../config/tests/legal-fixture.ts'
+import { privacyPolicyFixture, privacyQualificationFixture } from '../../config/tests/privacy-fixture.ts'
+import { deployment } from '../../auth/tests/fixtures.ts'
+import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
+import { readCommerceCredentials } from '@resume-studio/config/commerce-deployment'
+import {
+  commercePolicySchema, commerceRouteApprovalDigest, commerceRouteSchema, commerceTransitionDigest,
+} from '@resume-studio/config/commerce-route'
+import { bindGovernanceLogins } from './governance-command-fixture.ts'
+import { connectDatabase } from '../src/client.ts'
+import { createCommerceStore, type ClaimedBillingEvent, type ClaimedBillingWork, type CommerceStore } from '../src/commerce.ts'
+import { createBillingWorker, type BillingWorker } from '../src/billing-worker.ts'
+import { createGovernanceAuthorityConnection, createPublicationGovernance } from '../src/governance.ts'
+import { commerceDisposableFixture } from './commerce-disposable-fixture.ts'
+import {
+  accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
+} from '../src/schema.ts'
+import { settings } from './settings.ts'
+
+type Database = ReturnType<typeof connectDatabase>['db']
+export type BillingTx = Parameters<Parameters<Database['transaction']>[0]>[0]
+
+// Checkpoint 6.6.3 (Topic 6.6 §5): the shared disposable billing world for the E2E
+// verification, the §4 deterministic race matrix and the billing benchmarks. It reuses
+// the exact 6.6.2 store-fixture bootstrap (migration 0014 + 0015 through the real
+// migrateDatabase path, the publication/bootstrap machinery, the seller/merchant/route/
+// offer chain and the activation-controls fixture harness) and the proven helper set —
+// one billing world, no second billing engine (§5 6.6.3 "reuse existing infrastructure").
+export type BillingPerson = {
+  account: { id: string }
+  identity: { provider: 'clerk'; issuer: string; subject: string }
+}
+
+export type BillingWorld = {
+  suffix: string
+  deploymentId: string
+  logins: Record<string, string>
+  admin: { db: Database; close: () => Promise<unknown> }
+  store: CommerceStore
+  ownerStore: CommerceStore
+  workerStore: CommerceStore
+  governanceStore: CommerceStore
+  worker: BillingWorker
+  merchantId: string
+  ownerLogin: string
+  commerceLogin: string
+  connect(group: 'governance' | 'bootstrap' | 'policy' | 'eligibility' | 'commerce' | 'authority' | 'identity' | 'privacy', poolMax?: number): Database
+  connectOwner(poolMax?: number): Database
+  createOwnerStore(): { store: CommerceStore; db: Database }
+  createCommerceStore(poolMax?: number): { store: CommerceStore; db: Database }
+  governanceDb: Database
+  policyDb: Database
+  eligibilityDb: Database
+  price: { id: string; amount_minor: string }
+  newMerchant(state?: 'active' | 'drain_only'): Promise<string>
+  newBuyer(name: string): Promise<BillingPerson>
+  attest(person: BillingPerson): Promise<void>
+  accept(person: BillingPerson): Promise<void>
+  admit(person: BillingPerson): Promise<string>
+  dispatchRef(checkoutId: string): string
+  dispatch(checkoutId: string): Promise<void>
+  ingressCapture(eventId: string, checkoutId: string, occurredMinute?: number, override?: Record<string, string>, merchantId?: string, txnRef?: string): ReturnType<CommerceStore['recordVerifiedEvent']>
+  ingressKind(eventId: string, checkoutId: string, kind: 'refund' | 'opened' | 'won' | 'lost', minutes: number, refundAmountMinor?: string, currency?: string, txnRef?: string): ReturnType<CommerceStore['recordVerifiedEvent']>
+  claim(): ReturnType<CommerceStore['claimBillingOutbox']>
+  lookup(store: CommerceStore, work: { webhookEventId: string; attempt: number }): Promise<ClaimedBillingEvent>
+  queueRow(webhookEventId: string): Promise<{ state: string; attempts: number; lease_until: Date | null; claim_txid: string | null; failure_code: string | null; available_at: Date }>
+  receiptRow(webhookEventId: string): Promise<{ processing_state: string; attempts: number; payment_id: string | null; last_error_code: string | null }>
+  paymentRow(checkoutId: string): Promise<{ id: string; status: string; refund_minor: string; total_minor: string; currency: string } | undefined>
+  storedCounts(checkoutId: string, accountId: string): Promise<{ state: string; payments: number; grants: number; ledger: number }>
+  withQueueGuard(run: (tx: BillingTx) => Promise<unknown>): Promise<unknown>
+  expireLease(id: string): Promise<unknown>
+  makeAvailable(id: string): Promise<unknown>
+  setQueueAttempts(id: string, attempts: number): Promise<unknown>
+  setPause(state: 'running' | 'paused'): Promise<unknown>
+  setAccountControl(person: { account: { id: string } }, key: 'account_security' | 'account_privacy', state: string): Promise<unknown>
+  actor(person?: BillingPerson): { deadline: number; signal: AbortSignal; accountId: string; identity: BillingPerson['identity'] }
+  resolve(person: BillingPerson): Promise<{ status: string; priceId: string; merchantAccountId: string; amountMinor: number; currency: string }>
+  currentPublication(): Promise<{ id: string; version: number }>
+  publishCommercePrice(amountMinor: number): Promise<unknown>
+  publishPresentationChange(): Promise<unknown>
+  rollbackPublication(target: { id: string; version: number }): Promise<unknown>
+  waitForLockWait(usename: string, pattern: string): Promise<void>
+  atMinute(minutes: number): string
+  digestHex(value: string): string
+  recordedEventId(receipt: { status: string; eventId: string | null }): string
+}
+
+export async function installBillingWorld(t: TestContext, prefix: string): Promise<BillingWorld> {
+  const { suffix, logins, deploymentId, closers, roleUrl, createLogin, setup, migrationOwner } =
+    commerceDisposableFixture(t, prefix)
+  const migrationOwnerLogin = migrationOwner
+  const admin = await setup()
+  const connect = (group: keyof typeof logins, poolMax?: number) => {
+    const pool = connectDatabase({ ...settings, poolMax, connectionUrl: roleUrl(logins[group]) })
+    closers.push(pool.close)
+    return pool.db
+  }
+  const governanceDb = connect('governance')
+  const bootstrapDb = connect('bootstrap')
+  const policyDb = connect('policy')
+  const eligibilityDb = connect('eligibility')
+  const commerceDb = connect('commerce')
+  // §3.1: the worker store runs on a size-one commerce pool.
+  const workerDb = connect('commerce', 1)
+  const governanceLoginDb = connect('governance', 1)
+
+  const binding = { environment: 'test' as const, issuer: deployment.issuer, deploymentId }
+  await bindGovernanceLogins(admin.db, logins, binding)
+  const authority = createGovernanceAuthorityConnection({ ...settings, connectionUrl: roleUrl(logins.authority) })
+  closers.push(authority.close)
+
+  const credentialJson = JSON.stringify({
+    api: { 'key.1': { provider: 'dodo', value: `dodo_test_${'a'.repeat(40)}` } },
+    webhooks: { 'hook.1': { provider: 'dodo', value: `whsec_${'a'.repeat(40)}` } },
+  })
+  const credentials = readCommerceCredentials({ APP_ENVIRONMENT: 'test', COMMERCE_CREDENTIALS_JSON: credentialJson })
+  const runtimeContext = verificationRuntimeContext(deployment)
+  const storeBinding = {
+    environment: 'test' as const, issuer: deployment.issuer, deploymentId,
+    runtimeContext: { ...runtimeContext, supportedCapabilities: [...runtimeContext.supportedCapabilities,
+      'commerce.seller-routes' as const, 'commerce.offers' as const] },
+    commerceCredentials: credentials,
+  }
+
+  // The owner-bound store exercises the owner-only ingress seam; the commerce store is
+  // the sixth-pool worker/readiness seam (record_verified_event must fail closed there).
+  const ownerStore = createCommerceStore(admin.db, storeBinding, credentials)
+  const store = createCommerceStore(commerceDb, storeBinding, credentials)
+  const workerStore = createCommerceStore(workerDb, storeBinding, credentials)
+  const governanceStore = createCommerceStore(governanceLoginDb, storeBinding, credentials)
+  const identityDeployment = runtimeContext.identityDeployment!
+
+  // The activation-controls fixture (the disposable harness discipline): replaces only
+  // commerce_access.activation_controls_allow — the 0014 activation_settlement authority
+  // stays the real provenance-based body. Topic 6.6 owns no pause writer.
+  await admin.db.execute(sql`
+    create schema commerce_fixture;
+    revoke all on schema commerce_fixture from public;
+    create table commerce_fixture.activation_controls (
+      environment public.governance_environment not null,
+      account_id uuid not null,
+      key text not null,
+      state text not null,
+      valid_until timestamptz not null,
+      primary key (environment, account_id, key)
+    );
+    create table commerce_fixture.environment_controls (
+      environment public.governance_environment not null,
+      key text not null,
+      state text not null,
+      valid_until timestamptz not null,
+      primary key (environment, key)
+    );
+    insert into commerce_fixture.environment_controls
+      values ('test', 'pass_activation', 'running', clock_timestamp() + interval '1 day');
+    create or replace function commerce_access.activation_controls_allow(
+      bound_environment public.governance_environment, account_id uuid
+    ) returns table (allowed boolean)
+    language plpgsql security definer set search_path = pg_catalog, pg_temp as $fixture$
+    begin
+      if bound_environment is distinct from 'test' or account_id is null then
+        return query select false::boolean;
+        return;
+      end if;
+      if not exists (select 1 from commerce_fixture.environment_controls ec
+        where ec.environment = bound_environment and ec.key = 'pass_activation'
+          and ec.state = 'running' and ec.valid_until > clock_timestamp() for share) then
+        return query select false::boolean;
+        return;
+      end if;
+      return query select count(*) = 2 from commerce_fixture.activation_controls ec
+        where ec.environment = bound_environment and ec.account_id = activation_controls_allow.account_id
+          and ec.key in ('account_security', 'account_privacy') and ec.state = 'clear'
+          and ec.valid_until > clock_timestamp();
+    end
+    $fixture$
+  `)
+
+  // Bootstrap + publication + seller route + offers (the commerce-store-entrypoints shape).
+  const [ownerAccount] = await admin.db.insert(accounts).values({}).returning()
+  const ownerIdentity = { provider: 'clerk' as const, issuer: deployment.issuer, subject: `user_${prefix}_owner_${suffix}` }
+  await admin.db.insert(authIdentities).values({ ...ownerIdentity, accountId: ownerAccount.id })
+  const legal = legalPolicyFixture('test')
+  const eligibility = eligibilityPolicyFixture('test')
+  const baseRuntime = verificationRuntimeFixture('test')
+  const governancePolicy = {
+    schemaVersion: 1 as const, environment: 'test' as const, version: `governance.${prefix}.1`, ownerRoles: ['founder'],
+    roles: [{ id: 'founder', kind: 'founder' as const, permissions: [
+      { action: 'governance.policy.change' as const },
+      { action: 'governance.owner.transfer' as const },
+      { action: 'governance.role.grant' as const, role: 'founder' },
+      { action: 'governance.history.read' as const },
+      { action: 'commerce.seller.transition' as const, section: 'commerce' },
+      ...(['identity', 'presentation', 'privacy', 'eligibility', 'legal', 'commerce'] as const).flatMap((section) => ([
+        { action: 'settings.validate' as const, section },
+        { action: 'settings.publish' as const, section },
+        { action: 'settings.rollback' as const, section },
+        { action: 'settings.history.read' as const, section },
+      ])),
+    ] }],
+  }
+  const evidence = [
+    { ...runtimeContext.qualifications![0], source: 'local-publication' },
+    ...eligibilityQualificationsFixture('test', 'local-publication'),
+    legalQualificationFixture('test', legal, { source: 'local-publication' }),
+    { ...privacyQualificationFixture('test'), source: 'local-publication' },
+  ]
+  for (const row of evidence) {
+    await admin.db.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
+      values ('test', ${deploymentId}, ${row.id}, ${JSON.stringify(row)}::jsonb)`)
+  }
+  const founderRef = `founder-${prefix}-${suffix}`
+  await admin.db.execute(sql`insert into governance_founder_eligibility (environment, deployment_id, account_id, reference)
+    values ('test', ${deploymentId}, ${ownerAccount.id}, ${founderRef})`)
+  const plan = {
+    environment: 'test' as const, deploymentId, ownerId: ownerAccount.id, requestId: randomUUID(),
+    expectedActivePublication: null, reason: 'Billing world bootstrap',
+    runtime: { ...baseRuntime, policies: {
+      ...baseRuntime.policies, governance: governancePolicy, legal, eligibility, privacy: privacyPolicyFixture('test'),
+    } },
+    grants: [{ accountId: ownerAccount.id, roleId: 'founder', founderEvidence: founderRef }],
+  }
+  await admin.db.execute(sql`insert into config_bootstrap_approvals
+    (environment, deployment_id, request_id, reference, approver_id, executor, expires_at, plan)
+    values ('test', ${deploymentId}, ${plan.requestId}, ${plan.requestId}, ${ownerAccount.id}, 'fixture',
+      now() + interval '10 minutes', ${JSON.stringify(plan)}::jsonb)`)
+  const bootstrap = createPublicationGovernance(bootstrapDb, storeBinding)
+  await bootstrap.bootstrap(context(), plan)
+  const governance = createPublicationGovernance(governanceDb, storeBinding, authority)
+
+  const { rows: pubRows } = await admin.db.execute<{ id: string; version: number }>(sql`
+    select p.id, p.version from active_config_publications a
+    join config_publications p on p.environment = 'test' and p.id = a.publication_id
+    where a.environment = 'test'
+  `)
+  const [supplier] = await admin.db.insert(sellerProfiles).values({
+    environment: 'test', founderAccountId: ownerAccount.id, supportContactRef: 'support.1', state: 'active', createdBy: ownerAccount.id,
+  }).returning()
+  const [merchantRow] = await admin.db.insert(paymentMerchantAccounts).values({
+    environment: 'test', sellerId: supplier.id, provider: 'dodo', providerMerchantRef: `${prefix}-merchant-${suffix}`,
+    apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state: 'active',
+  }).returning()
+  const merchant = merchantRow
+  const routeVersionId = randomUUID()
+  const parsedRoute = commerceRouteSchema.parse({
+    routeKey: `${prefix}-route`, sellerProfileId: supplier.id, merchantAccountId: merchant.id,
+    routeVersionId, provider: 'dodo', sellerOfRecord: { reference: 'disclosure.1', label: 'Verification Merchant of Record' },
+    supportedMarkets: [syntheticMarketA], chargeCurrency: 'CAD', remittanceCurrency: 'USD', bankCreditCurrency: 'EUR',
+    qualification: `${prefix}-route.${suffix}`,
+  })
+  const registry = {
+    environment: 'test' as const, deploymentId, version: 1, founderAccountId: ownerAccount.id,
+    supportContactRef: 'support.1', providerMerchantRef: merchant.providerMerchantRef,
+    apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1',
+    settlementAccountRef: 'bank.1', evidenceRef: 'fixture.1',
+  }
+  const routeDigest = commerceRouteApprovalDigest(parsedRoute, registry)
+  const release = await governance.approveCommerce({ ...context(), identity: ownerIdentity, accountId: ownerAccount.id,
+    identityPolicyVersion: verificationRuntimeFixture('test').policies.identity!.policy.version,
+    sessionExpiresAt: Date.now() + 30_000 }, {
+    requestId: randomUUID(), expectedPublicationId: pubRows[0].id, expectedDesignation: 1,
+    purpose: 'commerce-route', targetEvidenceDigest: routeDigest, reason: `Approve ${prefix} route evidence`,
+  })
+  await admin.db.insert(settlementRouteVersions).values({
+    id: routeVersionId, environment: 'test', sellerId: supplier.id, merchantAccountId: merchant.id,
+    routeKey: parsedRoute.routeKey, version: 1, supportedMarkets: parsedRoute.supportedMarkets, chargeCurrency: parsedRoute.chargeCurrency,
+    remittanceCurrency: parsedRoute.remittanceCurrency, bankCreditCurrency: parsedRoute.bankCreditCurrency,
+    sellerDisclosureRef: parsedRoute.sellerOfRecord.reference, sellerDisclosureLabel: parsedRoute.sellerOfRecord.label,
+    settlementAccountRef: registry.settlementAccountRef, evidenceRef: registry.evidenceRef,
+    releaseApprovalId: release.targetId, digestSha256: routeDigest,
+  })
+  const { qualification, ...qualified } = parsedRoute
+  await admin.db.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
+    values ('test', ${deploymentId}, ${qualification}, ${JSON.stringify({
+      ...qualified, id: qualification, environment: 'test', kind: 'commerce-seller-route',
+      source: 'local-publication', status: 'current', releaseOwnerApprovalDigest: routeDigest,
+    })}::jsonb)`)
+
+  const terms = legal.contractual.documents['refund-pass-terms']
+  const offer = {
+    offerId: 'pass.synthetic', market: syntheticMarketA, currency: 'CAD', amountMinor: 1000, durationDays: 30,
+    expiryTermsRef: terms.version, refundTermsRef: terms.version, providerPriceRef: 'fixture_price_1',
+    routeVersionId,
+    allowances: { allowancesSchemaVersion: 1, units: [
+      { unit: 'ai.completions.budget', definitionVersion: 1, included: 4 },
+      { unit: 'assessments.runs', definitionVersion: 1, included: 3 },
+      { unit: 'exports.document.credits', definitionVersion: 1, included: 2 },
+    ] },
+  }
+  const commercePolicy = commercePolicySchema.parse({
+    schemaVersion: 1, environment: 'test', version: `commerce.${prefix}`, activeSellerProfileId: supplier.id,
+    routes: [parsedRoute], offers: { schemaVersion: 1, version: `offers.${prefix}`, offers: [offer] },
+  })
+  const { rows: designationRows } = await admin.db.execute<{ version: number }>(sql`
+    select version from release_owner_designations where environment = 'test'
+  `)
+  const approval = await governance.approveCommerce({ ...context(), identity: ownerIdentity, accountId: ownerAccount.id,
+    identityPolicyVersion: verificationRuntimeFixture('test').policies.identity!.policy.version,
+    sessionExpiresAt: Date.now() + 30_000 }, {
+    requestId: randomUUID(), expectedPublicationId: pubRows[0].id, expectedDesignation: designationRows[0].version,
+    purpose: 'commerce-transition', targetEvidenceDigest: commerceTransitionDigest(undefined, commercePolicy, {}),
+    reason: `Approve ${prefix} commerce publication`,
+  })
+  await governance.publishSettings({ ...context(), identity: ownerIdentity, accountId: ownerAccount.id,
+    identityPolicyVersion: verificationRuntimeFixture('test').policies.identity!.policy.version,
+    sessionExpiresAt: Date.now() + 30_000 }, {
+    requestId: randomUUID(),
+    proposal: {
+      schemaVersion: 1, reason: `Publish ${prefix} commerce offers`,
+      expectedActivePublication: { kind: 'published' as const, publication: { id: pubRows[0].id, version: pubRows[0].version } },
+      changes: [{ section: 'commerce', values: {
+        activeSellerProfileId: commercePolicy.activeSellerProfileId, routes: commercePolicy.routes,
+        offers: { schemaVersion: 1, offers: commercePolicy.offers!.offers },
+      } }],
+    },
+    commerceTransition: { approvalId: approval.targetId, reconciliations: {} },
+  })
+
+  // Shared helpers ---------------------------------------------------------------
+
+  async function attest(person: { identity: BillingPerson['identity'] }) {
+    const eligDigest = createHash('sha256').update(JSON.stringify({
+      expectedMarketPolicyVersion: eligibility.markets[0].policyVersion,
+      expectedStatementVersion: eligibility.markets[0].statement.version,
+      market: syntheticMarketA,
+    })).digest('hex')
+    const { rows: eligRows } = await eligibilityDb.execute<{ status: string }>(sql`
+      select status from eligibility_access.append_eligibility(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${person.identity.subject},
+        'attested', ${syntheticMarketA}, ${eligibility.markets[0].policyVersion}, ${eligibility.markets[0].statement.version},
+        ${randomUUID()}::uuid, ${eligDigest})
+    `)
+    assertEqual(eligRows[0].status, 'recorded')
+  }
+
+  async function accept(person: { identity: BillingPerson['identity'] }) {
+    const { rows: bundleRows } = await admin.db.execute<{ contractual_version: string; bundle_digest: string }>(sql`
+      select b.contractual_version, b.bundle_digest_sha256 as bundle_digest
+      from public.policy_bundle_snapshots b
+      where b.environment = 'test'
+      and b.publication_id = (select publication_id from public.active_config_publications where environment = 'test')
+      order by b.section_version desc limit 1
+    `)
+    const acceptanceDigest = createHash('sha256').update(JSON.stringify({
+      expectedBundleDigest: bundleRows[0].bundle_digest,
+      expectedContractualVersion: bundleRows[0].contractual_version,
+      market: syntheticMarketA, offerId: 'pass.synthetic', sourceContext: 'checkout_gate',
+    })).digest('hex')
+    const { rows: acceptRows } = await policyDb.execute<{ status: string }>(sql`
+      select status from policy_access.append_acceptance(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${person.identity.subject},
+        ${bundleRows[0].contractual_version}, ${bundleRows[0].bundle_digest},
+        ${syntheticMarketA}, 'pass.synthetic', 'checkout_gate',
+        ${randomUUID()}::uuid, ${acceptanceDigest})
+    `)
+    assertEqual(acceptRows[0].status, 'recorded')
+  }
+
+  const [buyerSeed] = await admin.db.insert(accounts).values({}).returning()
+  const buyer: BillingPerson = {
+    account: buyerSeed,
+    identity: { provider: 'clerk', issuer: deployment.issuer, subject: `user_${prefix}_buyer_${suffix}` },
+  }
+  await admin.db.insert(authIdentities).values({ ...buyer.identity, accountId: buyer.account.id })
+
+  async function newBuyer(name: string) {
+    const [account] = await admin.db.insert(accounts).values({}).returning()
+    const identity = { ...buyer.identity, subject: `user_${prefix}_${name}_${suffix}` }
+    await admin.db.insert(authIdentities).values({ ...identity, accountId: account.id })
+    const person = { account, identity }
+    await attest(person)
+    await accept(person)
+    await admin.db.execute(sql`insert into commerce_fixture.activation_controls
+      (environment, account_id, key, state, valid_until) values
+      ('test', ${account.id}, 'account_security', 'clear', clock_timestamp() + interval '1 day'),
+      ('test', ${account.id}, 'account_privacy', 'clear', clock_timestamp() + interval '1 day')`)
+    return person
+  }
+
+  async function newMerchant(state: 'active' | 'drain_only' = 'active') {
+    const [row] = await admin.db.insert(paymentMerchantAccounts).values({
+      environment: 'test', sellerId: supplier.id, provider: 'dodo',
+      providerMerchantRef: `${prefix}-merchant-${state}-${suffix}-${randomUUID().slice(0, 8)}`,
+      apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state,
+    }).returning()
+    return row.id
+  }
+
+  const { rows: [price] } = await admin.db.execute<{ id: string; amount_minor: string }>(sql`
+    select cp.id, cp.amount_minor::text as amount_minor from public.catalog_prices cp
+    join public.config_publications p on p.environment = 'test' and p.catalog_id = cp.catalog_version_id
+    join public.active_config_publications a on a.environment = 'test' and a.publication_id = p.id
+    order by cp.sku limit 1
+  `)
+
+  const actor = (person: BillingPerson = buyer) => ({ ...context(), accountId: person.account.id, identity: person.identity })
+
+  async function admit(person: { account: { id: string }; identity: BillingPerson['identity'] }) {
+    const checkout = await store.admitCheckout({ ...context(), accountId: person.account.id, identity: person.identity }, context(), {
+      market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: price.id,
+      requestId: randomUUID(), merchantAccountId: merchant.id, quotedAmountMinor: Number(price.amount_minor),
+      quotedCurrency: 'CAD', quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
+    })
+    return checkout.checkoutId
+  }
+
+  const dispatchRef = (checkoutId: string) => `${prefix}-${checkoutId}`
+  async function dispatch(checkoutId: string) {
+    const uncertain = await store.recordDispatchTransition(context(), {
+      checkoutId, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null,
+    })
+    assertEqual(uncertain.status, 'recorded')
+    assertEqual(uncertain.dispatchState, 'dispatch_started_uncertain')
+    const done = await store.recordDispatchTransition(context(), {
+      checkoutId, targetState: 'dispatched', providerCheckoutRef: dispatchRef(checkoutId),
+    })
+    assertEqual(done.status, 'recorded')
+    assertEqual(done.dispatchState, 'dispatched')
+  }
+
+  const digestHex = (value: string) => createHash('sha256').update(value).digest('hex')
+  const recordedEventId = (receipt: { status: string; eventId: string | null }): string => {
+    if (receipt.status !== 'recorded' || !receipt.eventId) throw new Error('Expected a recorded receipt')
+    return receipt.eventId
+  }
+  const atMinute = (minutes: number) =>
+    new Date(Date.UTC(2026, 2, 1, 0, minutes, 0)).toISOString().replace(/\.\d{3}Z$/, '.000000Z')
+
+  async function ingressCapture(eventId: string, checkoutId: string, occurredMinute = 0, override: Record<string, string> = {}, merchantId?: string, txnRef?: string) {
+    return ownerStore.recordVerifiedEvent(context(), {
+      merchantAccountId: merchantId ?? merchant.id, providerEventId: eventId,
+      eventFields: {
+        eventType: 'payment.captured', providerCheckoutRef: dispatchRef(checkoutId),
+        subtotalMinor: String(price.amount_minor), taxMinor: '0', totalMinor: String(price.amount_minor),
+        currency: 'CAD', providerUpdatedAt: atMinute(occurredMinute), taxTreatment: 'zero_tax', ...override,
+      },
+      providerTransactionRef: txnRef ?? `txn-${checkoutId}`, occurredAt: new Date(Date.UTC(2026, 2, 1)),
+      payloadDigestHex: digestHex(eventId),
+    })
+  }
+
+  async function ingressKind(eventId: string, checkoutId: string, kind: 'refund' | 'opened' | 'won' | 'lost',
+    minutes: number, refundAmountMinor?: string, currency = 'CAD', txnRef?: string) {
+    return ownerStore.recordVerifiedEvent(context(), {
+      merchantAccountId: merchant.id, providerEventId: eventId,
+      eventFields: kind === 'refund'
+        ? { eventType: 'payment.refunded', refundAmountMinor: refundAmountMinor ?? price.amount_minor,
+            currency, caseRef: `case-${eventId}`, providerUpdatedAt: atMinute(minutes) }
+        : { eventType: `dispute.${kind}` as 'dispute.opened', caseRef: `case-${eventId}`, providerUpdatedAt: atMinute(minutes) },
+      providerTransactionRef: txnRef ?? `txn-${checkoutId}`, occurredAt: new Date(Date.UTC(2026, 2, 1)),
+      payloadDigestHex: digestHex(eventId),
+    })
+  }
+
+  const lookup = (store2: CommerceStore, work: { webhookEventId: string; attempt: number }) =>
+    store2.readClaimedBillingEvent(context(), work.webhookEventId, work.attempt)
+
+  async function queueRow(webhookEventId: string) {
+    const { rows } = await admin.db.execute<{
+      state: string; attempts: number; lease_until: Date | null; claim_txid: string | null
+      failure_code: string | null; available_at: Date
+    }>(sql`select state, attempts, lease_until, claim_txid, failure_code, available_at
+      from public.billing_outbox_events where webhook_event_id = ${webhookEventId}`)
+    return rows[0]
+  }
+
+  async function receiptRow(webhookEventId: string) {
+    const { rows } = await admin.db.execute<{
+      processing_state: string; attempts: number; payment_id: string | null; last_error_code: string | null
+    }>(sql`select processing_state, attempts, payment_id, last_error_code
+      from public.webhook_events where id = ${webhookEventId}`)
+    return rows[0]
+  }
+
+  async function storedCounts(checkoutId: string, accountId: string) {
+    const { rows } = await admin.db.execute<{ state: string; payments: number; grants: number; ledger: number }>(sql`
+      select c.state,
+        (select count(*)::int from public.payments p where p.checkout_id = c.id) as payments,
+        (select count(*)::int from public.access_grants g where g.account_id = c.account_id) as grants,
+        (select count(*)::int from public.access_grant_events e where e.account_id = c.account_id) as ledger
+      from public.checkouts c where c.id = ${checkoutId}`)
+    return rows[0]
+  }
+
+  async function paymentRow(checkoutId: string) {
+    const { rows } = await admin.db.execute<{
+      id: string; status: string; refund_minor: string; total_minor: string; currency: string
+    }>(sql`select id, status, refund_minor::text as refund_minor, total_minor::text as total_minor, currency
+      from public.payments where checkout_id = ${checkoutId}`)
+    return rows[0]
+  }
+
+  // Owner-side lease/backoff simulation (the 6.6.1 fixture discipline: guarded by
+  // disabling the queue guard inside an owner transaction).
+  const withQueueGuard = async (run: (tx: BillingTx) => Promise<unknown>) =>
+    admin.db.transaction(async (tx) => {
+      await tx.execute(sql`alter table public.billing_outbox_events disable trigger billing_outbox_guard`)
+      try {
+        await run(tx)
+      } finally {
+        await tx.execute(sql`alter table public.billing_outbox_events enable trigger billing_outbox_guard`)
+      }
+    })
+  const expireLease = (id: string) => withQueueGuard((tx) =>
+    tx.execute(sql`update public.billing_outbox_events set lease_until = clock_timestamp() - interval '1 second'
+      where webhook_event_id = ${id}`))
+  const makeAvailable = (id: string) => withQueueGuard((tx) =>
+    tx.execute(sql`update public.billing_outbox_events set available_at = clock_timestamp() - interval '1 second'
+      where webhook_event_id = ${id}`))
+  const setQueueAttempts = (id: string, attempts: number) => withQueueGuard((tx) =>
+    tx.execute(sql`update public.billing_outbox_events set attempts = ${attempts},
+      available_at = clock_timestamp() - interval '1 second' where webhook_event_id = ${id}`))
+
+  const setPause = (state: 'running' | 'paused') => admin.db.execute(sql`update commerce_fixture.environment_controls
+    set state = ${state} where environment = 'test' and key = 'pass_activation'`)
+  const setAccountControl = (person: { account: { id: string } }, key: 'account_security' | 'account_privacy', state: string) =>
+    admin.db.execute(sql`update commerce_fixture.activation_controls set state = ${state}
+      where environment = 'test' and account_id = ${person.account.id} and key = ${key}`)
+
+  const worker = createBillingWorker(workerStore, { batchLimit: 10 })
+  const claim = () => workerStore.claimBillingOutbox(context(), 10)
+
+  function createCommerceStoreOnPool(poolMax?: number) {
+    const pool = connectDatabase({ ...settings, poolMax, connectionUrl: roleUrl(logins.commerce) })
+    closers.push(pool.close)
+    return { store: createCommerceStore(pool.db, storeBinding, credentials), db: pool.db }
+  }
+
+  function connectOwner(poolMax?: number) {
+    const pool = connectDatabase({ ...settings, poolMax, connectionUrl: roleUrl(migrationOwnerLogin) })
+    closers.push(pool.close)
+    return pool.db
+  }
+
+  function createOwnerStore() {
+    const pool = connectDatabase({ ...settings, poolMax: 1, connectionUrl: roleUrl(migrationOwnerLogin) })
+    closers.push(pool.close)
+    return { store: createCommerceStore(pool.db, storeBinding, credentials), db: pool.db }
+  }
+
+  async function currentPublication() {
+    const { rows } = await admin.db.execute<{ id: string; version: number }>(sql`
+      select p.id, p.version from active_config_publications a
+      join config_publications p on p.environment = a.environment and p.id = a.publication_id
+      where a.environment = 'test'
+    `)
+    return rows[0]
+  }
+
+  const govActor = () => ({ ...context(30_000), identity: ownerIdentity, accountId: ownerAccount.id,
+    identityPolicyVersion: verificationRuntimeFixture('test').policies.identity!.policy.version, sessionExpiresAt: Date.now() + 30_000 })
+
+  async function publishCommercePrice(amountMinor: number) {
+    const active = await currentPublication()
+    const previous = commercePolicy
+    const next = {
+      ...commercePolicy,
+      version: `commerce.${prefix}.${amountMinor}`,
+      offers: {
+        ...commercePolicy.offers!,
+        version: `offers.${prefix}.${amountMinor}`,
+        offers: commercePolicy.offers!.offers.map((listed) => ({ ...listed, amountMinor })),
+      },
+    }
+    const priceApproval = await governance.approveCommerce(govActor(), {
+      requestId: randomUUID(), expectedPublicationId: active.id, expectedDesignation: 1,
+      purpose: 'commerce-transition', targetEvidenceDigest: commerceTransitionDigest(previous, next, {}),
+      reason: `Approve ${prefix} price change`,
+    })
+    return governance.publishSettings(govActor(), {
+      requestId: randomUUID(),
+      proposal: {
+        schemaVersion: 1, reason: `Publish ${prefix} price change`,
+        expectedActivePublication: { kind: 'published' as const, publication: { id: active.id, version: active.version } },
+        changes: [{ section: 'commerce', values: {
+          activeSellerProfileId: next.activeSellerProfileId, routes: next.routes,
+          offers: { schemaVersion: 1, offers: next.offers!.offers },
+        } }],
+      },
+      commerceTransition: { approvalId: priceApproval.targetId, reconciliations: {} },
+    })
+  }
+
+  async function rollbackPublication(target: { id: string; version: number }) {
+    const active = await currentPublication()
+    return governance.rollbackSettings(govActor(), {
+      requestId: randomUUID(), reason: `Roll back ${prefix} publication`,
+      expectedActivePublication: { kind: 'published' as const, publication: { id: active.id, version: active.version } },
+      target: { kind: 'published' as const, publication: target },
+    })
+  }
+
+  async function publishPresentationChange() {
+    const active = await currentPublication()
+    return governance.publishSettings(govActor(), {
+      requestId: randomUUID(),
+      proposal: {
+        schemaVersion: 1, reason: `Publish ${prefix} presentation change`,
+        expectedActivePublication: { kind: 'published' as const, publication: { id: active.id, version: active.version } },
+        changes: [{ section: 'presentation', values: {
+          ...baseRuntime.policies.presentation!.brand, '--rs-brand-highlight': '#FFDF94',
+        } }],
+      },
+    })
+  }
+
+  async function resolve(person: BillingPerson) {
+    return store.resolveCatalogPrice(actor(person), context(), {
+      market: syntheticMarketA, sku: 'pass.synthetic', currency: 'CAD',
+    })
+  }
+
+  // Deterministic race observation (the 12.1.5 discipline): wait until a restricted login
+  // session is observably blocked on a lock before releasing the holder.
+  async function waitForLockWait(usename: string, pattern: string) {
+    const deadline = Date.now() + 10_000
+    for (;;) {
+      const { rows } = await admin.db.execute<{ count: number }>(sql`
+        select count(*)::int as count from pg_stat_activity
+        where usename = ${usename} and wait_event_type = 'Lock' and query ilike ${'%' + pattern + '%'}
+          and pid <> pg_backend_pid()
+      `)
+      if (rows[0].count >= 1) return
+      if (Date.now() > deadline) {
+        throw new Error(`No observed lock wait for ${usename} on ${pattern}`)
+      }
+      await new Promise((done) => setTimeout(done, 10))
+    }
+  }
+
+  return {
+    suffix, deploymentId, logins,
+    admin: { db: admin.db, close: admin.close },
+    store, ownerStore, workerStore, governanceStore, worker,
+    merchantId: merchant.id,
+    ownerLogin: migrationOwnerLogin,
+    commerceLogin: logins.commerce,
+    connect: (group, poolMax) => connect(group as keyof typeof logins, poolMax),
+    connectOwner,
+    createOwnerStore,
+    createCommerceStore: createCommerceStoreOnPool,
+    governanceDb, policyDb, eligibilityDb,
+    price: { id: price.id, amount_minor: price.amount_minor },
+    newMerchant, newBuyer, attest, accept, admit, dispatch, dispatchRef,
+    ingressCapture, ingressKind, claim, lookup, queueRow, receiptRow, paymentRow, storedCounts,
+    withQueueGuard, expireLease, makeAvailable, setQueueAttempts, setPause, setAccountControl,
+    actor, resolve, currentPublication, publishCommercePrice, publishPresentationChange, rollbackPublication, waitForLockWait,
+    atMinute, digestHex, recordedEventId,
+  }
+}
+
+// The context helper mirrors the store tests' deadline discipline.
+export function billingContext(timeoutMs = 15_000) {
+  return { deadline: Date.now() + timeoutMs, signal: AbortSignal.timeout(timeoutMs) }
+}
+const context = billingContext
+
+// A tiny local assert (avoids importing node:assert into a fixture used by benchmarks).
+function assertEqual<T>(actual: T, expected: T) {
+  if (actual !== expected) throw new Error(`Expected ${JSON.stringify(expected)}, received ${JSON.stringify(actual)}`)
+}
