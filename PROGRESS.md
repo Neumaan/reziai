@@ -154,4 +154,6 @@ PR [#233](https://github.com/Neumaan/reziai/pull/233) addresses the four finding
 | Strict lookup decoding | Ready refund and dispute rows with valid command arguments and a terminal disposition both deny. The existing capture and denial checks remain. |
 | Exact monetary ceiling | The shared API contract accepts `9223372036854775807` and denies the next integer. The store denies the same overflow before SQL. Both use canonical decimal text without `Number` conversion. |
 
-Focused PostgreSQL HTTP/store and Drizzle tests passed **45/45**, and API contract tests passed **4/4**. The mutation runner exercises each remediation, including both lease attempts and both ready command classes. Full verification and independent review of the remediation are tracked on PR #233.
+Focused PostgreSQL HTTP/store and Drizzle tests passed **45/45**, and API contract tests passed **4/4**. The mutation runner exercises each remediation, including both lease attempts and both ready command classes. Independent closure review APPROVED all four findings.
+
+**Merged checkpoint.** PR #233 squash-merged #228 at `60fc128472c14e21c83a7c477e472272b08fcd77588e9ccd3494a85eb3871cd6` from exact head `bf766be91ed7dfee3d2487bf52cdabf1d18f8abe3c7b19295d299847b6d2d386`. Exact-head CI 52325670750 and 52325660343 passed 173/173 PostgreSQL tests, 25/25 mutation controls passed, and post-merge CI 52332253518 passed. The verified baseline for #229 is `60fc128472c14e21c83a7c477e472272b08fcd77588e9ccd3494a85eb3871cd6`; no #229 implementation has started.
