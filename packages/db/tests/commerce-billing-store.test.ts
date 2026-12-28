@@ -551,6 +551,17 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
       providerTransactionRef: `txn-${ingressCheckout}`, occurredAt: new Date(Date.UTC(2026, 2, 1)),
       payloadDigestHex: digestHex(`bad-${ingressCheckout}`),
     }), hasStatus('invalid_request'))
+    // Non-canonical money rejects invalid_request before any SQL or jsonb conversion.
+    await assert.rejects(() => ownerStore.recordVerifiedEvent(context(), {
+      merchantAccountId: merchant.id, providerEventId: `bad-money-${ingressCheckout}`,
+      eventFields: {
+        eventType: 'payment.captured', providerCheckoutRef: dispatchRef(ingressCheckout),
+        subtotalMinor: '1000.5', taxMinor: '0', totalMinor: '1000', currency: 'CAD',
+        providerUpdatedAt: atMinute(5), taxTreatment: 'zero_tax',
+      },
+      providerTransactionRef: `txn-${ingressCheckout}`, occurredAt: new Date(Date.UTC(2026, 2, 1)),
+      payloadDigestHex: digestHex(`bad-money-${ingressCheckout}`),
+    }), hasStatus('invalid_request'), 'capture ingress must reject non-canonical money')
 
     // A foreign merchant denies access_denied (missing and foreign are typed, not leaked).
     await assert.rejects(() => ownerStore.recordVerifiedEvent(context(), {
@@ -668,7 +679,7 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
     await expireLease(claimed.webhookEventId)
     const processed = await worker.processBatch()
     assert.equal(processed.claimed, 1)
-    assert.equal(processed.completed, 1)
+    assert.equal(processed.completed, 1, 'the settled application must complete delivery')
     assert.equal(processed.results[0].reason, 'settled')
 
     const payment = await paymentRow(settleCheckout)
@@ -720,7 +731,7 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
     await expireLease(claimed.webhookEventId)
     const batch = await worker.processBatch()
     assert.equal(batch.claimed, 1)
-    assert.equal(batch.completed, 1)
+    assert.equal(batch.completed, 1, 'the committed terminal application must complete delivery')
     assert.equal(batch.results[0].reason, 'processed')
     const counts = await storedCounts(crashCheckout, crashBuyer.account.id)
     assert.deepEqual(counts, { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
@@ -973,7 +984,7 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
     if (looked.outcome !== 'ready') throw new Error('unreachable')
     assert.equal(looked.command.type, 'payment.refunded')
     if (looked.command.type !== 'payment.refunded') throw new Error('unreachable')
-    assert.equal(looked.command.refundAmountMinor, aboveSafeRange)
+    assert.equal(looked.command.refundAmountMinor, aboveSafeRange, 'the stored cumulative total must bind losslessly')
     assert.equal(looked.command.providerUpdatedAt, atMinute(62))
     assert.equal(looked.command.refundCurrency, 'CAD')
     assert.equal(looked.command.caseRef, `case-ref-big-${losslessCheckout}`)
@@ -1006,10 +1017,10 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
     await ingressKind(`dis-w-${disputeCheckout}`, disputeCheckout, 'won', 74)
     batch = await worker.processBatch()
     assert.equal(batch.claimed, 1)
-    assert.equal(batch.deferred, 1)
-    assert.equal(batch.completed, 0)
-    assert.equal(batch.retrying, 0)
-    assert.equal(batch.dead, 0)
+    assert.equal(batch.deferred, 1, 'the won dispute must defer without acknowledgment')
+    assert.equal(batch.completed, 0, 'a deferred won dispute must not complete delivery')
+    assert.equal(batch.retrying, 0, 'a deferred won dispute must not schedule a retry')
+    assert.equal(batch.dead, 0, 'a deferred won dispute must not dead-letter')
     const wonReceiptId = (await admin.db.execute<{ id: string }>(sql`
       select id from public.webhook_events where provider_event_id = ${`dis-w-${disputeCheckout}`}`)).rows[0].id
     const wonReceipt = await receiptRow(wonReceiptId)
@@ -1094,6 +1105,62 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
       .find((item) => item.kind === 'delivery' && item.recordId === eventId)
     assert.ok(deadObligation)
     assert.equal(deadObligation.reason, 'delivery_failed')
+  })
+
+  // 13b. Malformed lookup rows fail closed before releasing any protected field (the
+  // entrypoints effective_pass discipline applied to the claimed-receipt lookup).
+  await t.test('malformed billing lookup results fail closed before releasing fields', async () => {
+    const signature = 'commerce_access.read_claimed_billing_event(public.governance_environment, uuid, integer)'
+    const { rows: [{ definition }] } = await admin.db.execute<{ definition: string }>(sql`
+      select pg_get_functiondef(${signature}::regprocedure) as definition
+    `)
+    const header = definition.slice(0, definition.indexOf('AS $function$'))
+    assert.ok(header.startsWith('CREATE OR REPLACE FUNCTION') && header.includes('SECURITY DEFINER'))
+    // SQL function definitions cannot bind protocol parameters: the merchant reference
+    // is an inlined constant from this test (a random UUID), never caller input.
+    const merchantRef = randomUUID()
+    const cases = [
+      ['lost outcome carrying command fields', sql`select 'lost'::text, null::text,
+        ${sql.raw(`'${merchantRef}'::uuid, 'event-ref'`)}, 'payment.captured', null::bigint, null::char(3), null::text, null::text`],
+      ['terminal outcome carrying a command', sql`select 'terminal'::text, 'processed'::text,
+        ${sql.raw(`'${merchantRef}'::uuid, 'event-ref'`)}, 'payment.captured', null::bigint, null::char(3), null::text, null::text`],
+      ['ready capture carrying refund money', sql`select 'ready'::text, null::text,
+        ${sql.raw(`'${merchantRef}'::uuid, 'event-ref'`)}, 'payment.captured', 400::bigint, 'CAD'::char(3), 'case-ref',
+        '2026-03-01T00:00:00.000000Z'::text`],
+      ['ready refund without money', sql`select 'ready'::text, null::text,
+        ${sql.raw(`'${merchantRef}'::uuid, 'event-ref'`)}, 'payment.refunded', null::bigint, 'CAD'::char(3), 'case-ref',
+        '2026-03-01T00:00:00.000000Z'::text`],
+      ['ready refund with a non-currency code', sql`select 'ready'::text, null::text,
+        ${sql.raw(`'${merchantRef}'::uuid, 'event-ref'`)}, 'payment.refunded', 400::bigint, 'cad'::char(3), 'case-ref',
+        '2026-03-01T00:00:00.000000Z'::text`],
+      ['ready dispute carrying refund money', sql`select 'ready'::text, null::text,
+        ${sql.raw(`'${merchantRef}'::uuid, 'event-ref'`)}, 'dispute.won', 400::bigint, 'CAD'::char(3), 'case-ref',
+        '2026-03-01T00:00:00.000000Z'::text`],
+      ['ready with an unknown event class', sql`select 'ready'::text, null::text,
+        ${sql.raw(`'${merchantRef}'::uuid, 'event-ref'`)}, 'payment.reversed', null::bigint, null::char(3), null::text, null::text`],
+      ['ready with a microsecond-truncated instant', sql`select 'ready'::text, null::text,
+        ${sql.raw(`'${merchantRef}'::uuid, 'event-ref'`)}, 'dispute.won', null::bigint, null::char(3), 'case-ref',
+        '2026-03-01T00:00:00Z'::text`],
+      ['unknown outcome', sql`select 'constructor'::text, null::text, null::uuid, null::text,
+        null::text, null::bigint, null::char(3), null::text, null::text`],
+      ['no outcome row', sql`select 'lost'::text, null::text, null::uuid, null::text,
+        null::text, null::bigint, null::char(3), null::text, null::text where false`],
+      ['multiple outcome rows', sql`select 'lost'::text, null::text, null::uuid, null::text,
+        null::text, null::bigint, null::char(3), null::text, null::text from generate_series(1, 2)`],
+    ] as const
+    try {
+      for (const [name, body] of cases) {
+        await admin.db.execute(sql`${sql.raw(header.replace('LANGUAGE plpgsql', 'LANGUAGE sql'))}
+          as $fixture$ ${body} $fixture$`)
+        await assert.rejects(
+          workerStore.readClaimedBillingEvent(context(), randomUUID(), 1),
+          hasStatus('commerce_unavailable'), name)
+      }
+    } finally {
+      await admin.db.execute(sql.raw(definition))
+    }
+    // The restored lookup still serves the live typed not_found answer.
+    assert.equal((await workerStore.readClaimedBillingEvent(context(), randomUUID(), 1)).outcome, 'not_found')
   })
 
   // 14. Dispatch evidence: write-ahead ordering, duplicate idempotence and the fail-closed
