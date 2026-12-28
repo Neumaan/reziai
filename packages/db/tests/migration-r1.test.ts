@@ -28,7 +28,7 @@ async function verifySchemaInvariants(databaseUrl: string) {
     const { rows: migRows } = await conn.db.execute<{ count: number }>(
       sql`select count(*)::int as count from drizzle.__drizzle_migrations`,
     )
-    assert.equal(migRows[0].count, 16)
+    assert.equal(migRows[0].count, 17)
 
     const { rows: idxRows } = await conn.db.execute<{ indexname: string }>(sql`
       select indexname from pg_indexes
@@ -69,7 +69,7 @@ async function verifySchemaInvariants(databaseUrl: string) {
   }
 }
 
-test('fresh 0000..0012 installation and populated upgrades preserve data, triggers, RLS, indexes and function hardening', async () => {
+test('fresh installation and populated upgrades preserve data, triggers, RLS, indexes and function hardening', async () => {
   const setup = connectDatabase(settings)
   const suffix = randomUUID().replaceAll('-', '').slice(0, 12)
   const freshDb = `resume_r1_fresh_${suffix}`

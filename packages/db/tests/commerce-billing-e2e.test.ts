@@ -85,16 +85,32 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
     assert.equal(payment.refund_minor, '0')
     // Original merchant, checkout, account, route, catalog price and transaction binding.
     const { rows: [chain] } = await world.admin.db.execute<{
-      merchant_ok: boolean; checkout_ok: boolean; route_ok: boolean; catalog_ok: boolean; account_ok: boolean
+      merchant_ok: boolean; checkout_ok: boolean; route_ok: boolean; catalog_ok: boolean;
+      account_ok: boolean; capture_ok: boolean; transaction_ok: boolean
     }>(sql`select
-        p.merchant_account_id = c.merchant_account_id and p.account_id = c.account_id as merchant_ok,
-        p.checkout_id = c.id as checkout_ok,
-        c.route_version_id is not null as route_ok,
+        p.merchant_account_id = ${world.merchantId} and c.merchant_account_id = p.merchant_account_id
+          and route.merchant_account_id = p.merchant_account_id as merchant_ok,
+        p.checkout_id = ${lifecycleCheckout} and c.provider_checkout_ref = ${world.dispatchRef(lifecycleCheckout)} as checkout_ok,
+        c.route_version_id = ${world.routeVersionId} and cp.route_version_id = c.route_version_id as route_ok,
         p.total_minor = c.quoted_amount_minor and p.subtotal_minor = c.quoted_amount_minor
-          and p.currency = c.quoted_currency as catalog_ok,
-        p.account_id = ${lifecycleBuyer.account.id} as account_ok
-      from public.payments p join public.checkouts c on c.id = p.checkout_id where p.id = ${payment.id}`)
-    assert.deepEqual(chain, { merchant_ok: true, checkout_ok: true, route_ok: true, catalog_ok: true, account_ok: true },
+          and p.currency = c.quoted_currency and cp.amount_minor = p.total_minor and cp.currency = p.currency
+          and cp.id = ${world.price.id} and c.catalog_id = ${world.price.catalog_id}
+          and cp.catalog_version_id = c.catalog_id as catalog_ok,
+        p.account_id = ${lifecycleBuyer.account.id} and c.account_id = p.account_id as account_ok,
+        e.id = ${world.recordedEventId(receipt)} and e.payment_id = p.id and e.merchant_account_id = p.merchant_account_id
+          as capture_ok,
+        p.provider_transaction_ref = ${`txn-${lifecycleCheckout}`} and e.provider_transaction_ref = p.provider_transaction_ref
+          as transaction_ok
+      from public.payments p join public.checkouts c on c.id = p.checkout_id
+      join public.catalog_prices cp on cp.id = c.catalog_price_id
+      join public.settlement_route_versions route on route.id = c.route_version_id
+      join public.billing_settlement_provenance evidence on evidence.payment_id = p.id
+      join public.webhook_events e on e.id = evidence.webhook_event_id
+      where p.id = ${payment.id}`)
+    assert.deepEqual(chain, {
+      merchant_ok: true, checkout_ok: true, route_ok: true, catalog_ok: true, account_ok: true,
+      capture_ok: true, transaction_ok: true,
+    },
       'the settled payment keeps the original merchant, checkout, account, route and frozen quote binding')
 
     assert.deepEqual(await world.storedCounts(lifecycleCheckout, lifecycleBuyer.account.id),
@@ -184,9 +200,52 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
     }
   })
 
+  await t.test('the private activation reader independently revalidates verified economics', async () => {
+    for (const [field, change, label] of [
+      ['tax_minor', 1, 'tax'],
+      ['total_minor', Number(world.price.amount_minor) + 1, 'frozen total'],
+    ] as const) {
+      const buyer = await world.newBuyer(`authority-${field}`)
+      const checkout = await world.admit(buyer)
+      await world.dispatch(checkout)
+      const receiptId = world.recordedEventId(await world.ingressCapture(`authority-${checkout}`, checkout, 24))
+      assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+      const payment = await world.paymentRow(checkout)
+      assert.ok(payment)
+      const probe = new Error('Roll back isolated invalid evidence fixture')
+      await assert.rejects(world.admin.db.transaction(async (tx) => {
+        // Change only one normalized fact while preserving a real canonical
+        // payment, receipt, provenance, frozen purchase and ledger.
+        await tx.execute(sql`alter table public.billing_event_facts disable trigger billing_facts_immutable`)
+        await tx.execute(sql`update public.billing_event_facts
+          set event_fields = jsonb_set(event_fields, array[${field}], to_jsonb(${change}::bigint))
+          where webhook_event_id = ${receiptId}`)
+        await tx.execute(sql`alter table public.billing_event_facts enable trigger billing_facts_immutable`)
+        const { rows } = await tx.execute(sql`
+          select * from commerce_access.activation_settlement('test', ${payment.id})`)
+        assert.deepEqual(rows, [], `the private activation reader must reject invalid ${label}`)
+        throw probe
+      }), (error: unknown) => {
+        if (error instanceof assert.AssertionError) throw error
+        return error === probe
+      })
+      assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+        { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+    }
+  })
+
   // 3. Binding mismatches: foreign merchant, unknown checkout, cross-checkout and
   // transaction references quarantine without adoption.
   await t.test('foreign merchant, checkout and transaction bindings quarantine as binding conflicts', async () => {
+    async function assertQuarantined(receiptId: string) {
+      assert.deepEqual(await world.receiptRow(receiptId), {
+        processing_state: 'quarantined', attempts: 1, payment_id: null, last_error_code: 'binding_conflict',
+      })
+      const { rows } = await world.admin.db.execute(sql`
+        select event_fields from public.billing_event_facts where webhook_event_id = ${receiptId}`)
+      assert.equal(rows.length, 1)
+      assert.equal((await world.queueRow(receiptId)).state, 'delivered')
+    }
     // A foreign active merchant records a capture pointing at the original merchant's
     // checkout: the composite ownership chain fails and the receipt quarantines.
     const foreignMerchant = await world.newMerchant('active')
@@ -199,7 +258,7 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
     assert.equal(batch.results[0].reason, 'binding_conflict',
       'a foreign merchant capture must quarantine as binding_conflict')
     const foreignReceiptId = world.recordedEventId(foreignReceipt)
-    assert.equal((await world.receiptRow(foreignReceiptId)).processing_state, 'quarantined')
+    await assertQuarantined(foreignReceiptId)
     assert.equal(await world.paymentRow(checkoutId), undefined,
       'the foreign merchant capture must not adopt the original checkout')
     assert.deepEqual(await world.storedCounts(checkoutId, buyer.account.id),
@@ -213,7 +272,9 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
       { providerCheckoutRef: 'unknown-checkout' })
     batch = await world.worker.processBatch()
     assert.equal(batch.results[0].reason, 'binding_conflict')
-    assert.equal(await world.paymentRow(unknownCheckout), undefined)
+    await assertQuarantined(world.recordedEventId(unknown))
+    assert.deepEqual(await world.storedCounts(unknownCheckout, unknownBuyer.account.id),
+      { state: 'pending', payments: 0, grants: 0, ledger: 0 })
 
     // A cross-checkout transaction mismatch: a settled checkout's provider transaction
     // redelivered against a second dispatched checkout of another account.
@@ -231,7 +292,9 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
     batch = await world.worker.processBatch()
     assert.equal(batch.results[0].reason, 'binding_conflict',
       'a cross-account transaction binding must quarantine as binding_conflict')
-    assert.equal(await world.paymentRow(crossCheckout), undefined)
+    await assertQuarantined(world.recordedEventId(cross))
+    assert.deepEqual(await world.storedCounts(crossCheckout, crossBuyer.account.id),
+      { state: 'pending', payments: 0, grants: 0, ledger: 0 })
     assert.deepEqual(await world.storedCounts(settledCheckout, settledBuyer.account.id),
       { state: 'resolved', payments: 1, grants: 1, ledger: 1 },
       'the settled original is untouched by the cross-checkout delivery')
@@ -248,8 +311,35 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
     assert.equal(reRef.status, 'recorded')
     batch = await world.worker.processBatch()
     assert.equal(batch.results[0].reason, 'binding_conflict')
+    await assertQuarantined(world.recordedEventId(reRef))
     assert.deepEqual(await world.storedCounts(reCheckout, reBuyer.account.id),
       { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+
+    // An otherwise matching purchase with an independently wrong route pin:
+    // clone the route for the same merchant, seller, environment and currency.
+    const routeBuyer = await world.newBuyer('wrong-route')
+    const routeCheckout = await world.admit(routeBuyer)
+    await world.dispatch(routeCheckout)
+    const unrelatedRoute = randomUUID()
+    await world.admin.db.transaction(async (tx) => {
+      await tx.execute(sql`insert into public.settlement_route_versions (
+        id, environment, seller_id, merchant_account_id, route_key, version, supported_markets, charge_currency,
+        remittance_currency, bank_credit_currency, seller_disclosure_ref, seller_disclosure_label,
+        settlement_account_ref, evidence_ref, release_approval_id, digest_sha256)
+      select ${unrelatedRoute}, environment, seller_id, merchant_account_id, route_key, version + 1,
+        supported_markets, charge_currency, remittance_currency, bank_credit_currency, seller_disclosure_ref,
+        seller_disclosure_label, settlement_account_ref, evidence_ref, release_approval_id, digest_sha256
+      from public.settlement_route_versions where id = ${world.routeVersionId}`)
+      await tx.execute(sql`alter table public.checkouts disable trigger checkouts_guarded_pins`)
+      await tx.execute(sql`update public.checkouts set route_version_id = ${unrelatedRoute} where id = ${routeCheckout}`)
+      await tx.execute(sql`alter table public.checkouts enable trigger checkouts_guarded_pins`)
+    })
+    const routeReceipt = world.recordedEventId(await world.ingressCapture(`route-${routeCheckout}`, routeCheckout, 32))
+    assert.equal((await world.worker.processBatch()).results[0]?.reason, 'binding_conflict',
+      'a route distinct from the frozen price must quarantine before applying a capture')
+    await assertQuarantined(routeReceipt)
+    assert.deepEqual(await world.storedCounts(routeCheckout, routeBuyer.account.id),
+      { state: 'pending', payments: 0, grants: 0, ledger: 0 })
   })
 
   // 4. Legacy payment authority denial (§1.4.3): no adoption, no activation.
@@ -308,6 +398,10 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
     assert.equal(variant.status, 'conflict', 'a mismatching redelivery must return a durable conflict variant')
     assert.ok(variant.conflictId, 'a mismatching redelivery must return a durable conflict variant')
     assert.equal(variant.eventId, null)
+    const { rows: durableVariant } = await world.admin.db.execute<{ original_event_id: string }>(sql`
+      select original_event_id from public.billing_event_conflicts where id = ${variant.conflictId}`)
+    assert.deepEqual(durableVariant, [{ original_event_id: originalId }],
+      'a conflict acknowledgment must identify a committed variant')
     assert.deepEqual((await originalEvidence()).rows[0].row, beforeVariant,
       'a conflicting redelivery must never modify the original receipt')
 
@@ -539,6 +633,9 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
       (error: unknown) => pgCode(error) === '42501')
     // The commerce login holds no configuration delivery authority.
     const commercePool = world.createCommerceStore(1)
+    const unauthorizedConfiguration = createOutboxDelivery(commercePool.db, { environment: 'test' })
+    await assert.rejects(() => unauthorizedConfiguration.claim(10), (error: unknown) => pgCode(error) === '42501',
+      'the commerce login must not claim configuration delivery')
     await assert.rejects(() => commercePool.db.execute(sql`select 1 from public.outbox_events`),
       (error: unknown) => pgCode(error) === '42501',
       'the commerce login must not read the configuration outbox')
@@ -547,29 +644,31 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
     const boundaryBuyer = await world.newBuyer('queues')
     const boundaryCheckout = await world.admit(boundaryBuyer)
     await world.dispatch(boundaryCheckout)
-    await world.ingressCapture(`cap-${boundaryCheckout}`, boundaryCheckout, 80)
+    const boundaryReceipt = world.recordedEventId(await world.ingressCapture(`cap-${boundaryCheckout}`, boundaryCheckout, 80))
+    const billingBefore = await world.queueRow(boundaryReceipt)
+    assert.equal(billingBefore.state, 'pending')
+    for (const operation of [world.governanceStore.completeBillingOutbox, world.governanceStore.failBillingOutbox]) {
+      await assert.rejects(() => operation(context(), boundaryReceipt, 1), hasStatus('commerce_unavailable'))
+    }
+
+    // Both queues have due work when the governance worker claims.
+    const configuration = createOutboxDelivery(world.governanceDb, { environment: 'test' })
+    const claimed = await configuration.claim(1)
+    assert.equal(claimed.length, 1, 'the configuration outbox still serves its own queue')
+    assert.equal(claimed.some((row) => row.id === boundaryReceipt), false)
+    await assert.rejects(() => unauthorizedConfiguration.complete(claimed[0]), (error: unknown) => pgCode(error) === '42501')
+    await assert.rejects(() => unauthorizedConfiguration.fail(claimed[0], 'delivery_failed'), (error: unknown) => pgCode(error) === '42501')
+    assert.deepEqual(await world.queueRow(boundaryReceipt), billingBefore)
     const { rows: configBefore } = await world.admin.db.execute<{ id: string; state: string; attempts: number }>(sql`
       select id, state, attempts from public.outbox_events order by id`)
+    assert.ok(configBefore.some((row) => row.state === 'pending'), 'configuration still has work while billing claims')
     const batch = await world.worker.processBatch()
     assert.equal(batch.completed, 1)
     const { rows: configAfter } = await world.admin.db.execute<{ id: string; state: string; attempts: number }>(sql`
       select id, state, attempts from public.outbox_events order by id`)
     assert.deepEqual(configAfter, configBefore, 'the billing worker never claims configuration delivery')
 
-    // The governance delivery worker claims configuration rows and leaves billing rows untouched.
-    const configuration = createOutboxDelivery(world.governanceDb, { environment: 'test' })
-    const claimed = await configuration.claim(100)
-    assert.ok(claimed.length >= 1, 'the configuration outbox still serves its own queue')
-    const claimedIds = new Set(claimed.map((row) => row.id))
-    const { rows: billingIds } = await world.admin.db.execute<{ id: string }>(sql`
-      select webhook_event_id as id from public.billing_outbox_events`)
-    for (const row of billingIds) assert.equal(claimedIds.has(row.id), false,
-      'the configuration claim never takes billing rows')
-    // The billing rows stay in their own delivery states.
-    const { rows: [boundaryQueue] } = await world.admin.db.execute<{ state: string }>(sql`
-      select state from public.billing_outbox_events where webhook_event_id in (
-        select id from public.webhook_events where provider_event_id = ${`cap-${boundaryCheckout}`})`)
-    assert.equal(boundaryQueue.state, 'delivered')
+    assert.equal((await world.queueRow(boundaryReceipt)).state, 'delivered')
 
     // A production environment binding produces no receipt through the raw owner seam.
     const { rows: [production] } = await world.admin.db.execute<{ outcome: string }>(sql`
@@ -581,7 +680,7 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
     assert.equal(production.outcome, 'invalid_request')
     const { rows: [foreign] } = await world.admin.db.execute<{ outcome: string }>(sql`
       select outcome from commerce_access.record_verified_event('development'::public.governance_environment,
-        ${randomUUID()}::uuid, 'foreign-event', 'payment.captured', null,
+        ${world.merchantId}::uuid, 'foreign-event', 'payment.captured', null,
         '2026-03-01T00:00:00Z'::timestamptz, decode(${world.digestHex('foreign-event')}, 'hex'),
         '{"provider_checkout_ref": null, "subtotal_minor": 1000, "tax_minor": 0, "total_minor": 1000,
           "currency": "CAD", "provider_updated_at": "2026-03-01T00:00:00.000000Z", "tax_treatment": "zero_tax"}'::jsonb)`)

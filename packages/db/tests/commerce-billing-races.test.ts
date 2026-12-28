@@ -2,27 +2,20 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { sql } from 'drizzle-orm'
-import { CommerceError as CommerceErrorClass, type CommerceStore } from '../src/commerce.ts'
+import { CommerceError as CommerceErrorClass, ProtectedDomainError, type CommerceStore } from '../src/commerce.ts'
+import { createBillingReconciliation, type BillingReconciliationTarget } from '../src/billing-reconciliation.ts'
+import { backendPid, holdBillingTransaction, untilDatabase, waitForBlocker } from './commerce-billing-locks.ts'
 import { syntheticMarketA } from '../../config/tests/eligibility-fixture.ts'
-import { installBillingWorld, type BillingPerson, type BillingWorld } from './commerce-billing-fixture.ts'
+import { installBillingWorld, type BillingPerson, type BillingTx } from './commerce-billing-fixture.ts'
 
 // Checkpoint 6.6.3 acceptance (Topic 6.6 §5 + §4): the deterministic concurrency race
 // matrix on disposable PostgreSQL 16 fixtures through the actual restricted runtime
-// sessions. Every race uses observed lock waits (pg_stat_activity) or deterministic
-// holder transactions — never timing-based sleeps — and proves both commit orders where
-// the matrix calls for them. The lock ordering (#2 account row before #7 commerce
-// writes), the transaction boundaries and the commit-buffered result guarantees are the
-// ones 0014/0015 establish; no new infrastructure is introduced.
+// sessions. Lock-dependent races identify the actual blocker. SKIP LOCKED paths
+// assert the result while the holder is still open. Both preserve the #2 account
+// lock before #7 commerce writes and the existing commit-buffered outcomes.
 
 const hasStatus = (status: string) => (error: unknown) =>
   error instanceof CommerceErrorClass && error.status === status
-
-type Latch = { promise: Promise<void>; resolve: () => void }
-function latch(): Latch {
-  let resolve!: () => void
-  const promise = new Promise<void>((done) => { resolve = done })
-  return { promise, resolve }
-}
 
 const attempt = async <T>(promise: Promise<T>): Promise<{ value?: T; error?: unknown }> =>
   promise.then((value) => ({ value }), (error: unknown) => ({ error }))
@@ -32,363 +25,323 @@ test('the deterministic billing race matrix holds invariants under observed lock
   const context = () => ({ deadline: Date.now() + 15_000, signal: AbortSignal.timeout(15_000) })
   const actor = (person: BillingPerson) => ({ ...context(), accountId: person.account.id, identity: person.identity })
 
-  // Deterministic synchronization: an owner transaction holding a row lock while
-  // restricted sessions queue observably behind it (the 12.1.5 race discipline).
-  async function holdLock(query: ReturnType<typeof sql>) {
-    const ready = latch()
-    const release = latch()
-    const holder = world.admin.db.transaction(async (tx) => {
-      await tx.execute(query)
-      ready.resolve()
-      await release.promise
-    })
-    await ready.promise
-    return { release: async () => { release.resolve(); await holder } }
+  const observe = world.admin.db
+  const captureRequest = (providerEventId: string, deliveryAttempt: number) => ({
+    merchantAccountId: world.merchantId, providerEventId, expectedPaymentId: null, deliveryAttempt,
+  })
+
+  async function applyCapture(tx: BillingTx, providerEventId: string, fence: number) {
+    const { rows: [row] } = await tx.execute<{
+      outcome: string; payment_id: string | null; grant_id: string | null; checkout_state: string | null
+    }>(sql`select * from commerce_access.settle_verified_event(
+      'test', ${world.merchantId}, ${providerEventId}, null, ${fence})`)
+    return row
   }
 
-  async function waitForLockWaits(usename: string, pattern: string, minimum: number) {
-    const deadline = Date.now() + 10_000
-    for (;;) {
-      const { rows } = await world.admin.db.execute<{ count: number }>(sql`
-        select count(*)::int as count from pg_stat_activity
-        where usename = ${usename} and wait_event_type = 'Lock' and query ilike ${'%' + pattern + '%'}
-          and pid <> pg_backend_pid()`)
-      if (rows[0].count >= minimum) return
-      if (Date.now() > deadline) {
-        throw new Error(`Expected ${minimum} observed lock waits for ${usename} on ${pattern}, saw ${rows[0].count}`)
-      }
-      await new Promise((done) => setTimeout(done, 10))
-    }
+  async function finish(work: { webhookEventId: string; attempt: number }) {
+    assert.equal((await world.workerStore.completeBillingOutbox(context(), work.webhookEventId, work.attempt)).status, 'delivered')
+    assert.equal((await world.queueRow(work.webhookEventId)).state, 'delivered')
   }
 
-  // Every race leaves the queue drained so the next claim is exact (the worker
-  // settles or retries every claimed item; backoff rows wait out their window).
-  async function drain() {
-    for (;;) {
-      const batch = await world.worker.processBatch()
-      if (batch.claimed === 0) return batch
-    }
-  }
-
-  // §4 row 1: same provider event delivered twice concurrently — the unique
-  // (merchant_account_id, provider_event_id) key leaves one canonical receipt.
-  await t.test('concurrent duplicate delivery commits exactly one canonical receipt', async () => {
-    const buyer = await world.newBuyer('dup')
-    const checkoutId = await world.admit(buyer)
-    await world.dispatch(checkoutId)
-    const secondOwner = world.createOwnerStore()
-    const ingress = () => world.ingressCapture(`cap-dup-${checkoutId}`, checkoutId, 5)
-    const parallelIngress = () => secondOwner.store.recordVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-dup-${checkoutId}`,
+  function captureEvidence(providerEventId: string, checkout: string, amount = world.price.amount_minor) {
+    return {
+      merchantAccountId: world.merchantId, providerEventId,
+      providerTransactionRef: `txn-${checkout}`,
+      occurredAt: new Date(Date.UTC(2026, 2, 1)),
+      payloadDigestHex: world.digestHex(`${providerEventId}/${amount}`),
       eventFields: {
-        eventType: 'payment.captured', providerCheckoutRef: world.dispatchRef(checkoutId),
-        subtotalMinor: String(world.price.amount_minor), taxMinor: '0', totalMinor: String(world.price.amount_minor),
-        currency: 'CAD', providerUpdatedAt: world.atMinute(5), taxTreatment: 'zero_tax',
+        eventType: 'payment.captured' as const, providerCheckoutRef: world.dispatchRef(checkout),
+        subtotalMinor: amount, taxMinor: '0', totalMinor: amount, currency: 'CAD',
+        providerUpdatedAt: world.atMinute(10), taxTreatment: 'zero_tax' as const,
       },
-      providerTransactionRef: `txn-${checkoutId}`, occurredAt: new Date(Date.UTC(2026, 2, 1)),
-      payloadDigestHex: world.digestHex(`cap-dup-${checkoutId}`),
-    })
+    }
+  }
 
-    // Both deliveries queue behind the merchant FOR SHARE check, then race for the
-    // unique key: exactly one inserts, the other acknowledges the winner.
-    const holder = await holdLock(sql`select 1 from public.payment_merchant_accounts
-      where id = ${world.merchantId} for update`)
+  async function recordCapture(tx: BillingTx, capture: ReturnType<typeof captureEvidence>) {
+    const fields = capture.eventFields
+    const { rows: [row] } = await tx.execute<{ outcome: string; event_id: string | null; conflict_id: string | null }>(sql`
+      select * from commerce_access.record_verified_event('test', ${capture.merchantAccountId}, ${capture.providerEventId},
+        'payment.captured', ${capture.providerTransactionRef}, ${capture.occurredAt},
+        decode(${capture.payloadDigestHex}, 'hex'), jsonb_build_object(
+          'provider_checkout_ref', ${fields.providerCheckoutRef}::text,
+          'subtotal_minor', ${fields.subtotalMinor}::bigint,
+          'tax_minor', ${fields.taxMinor}::bigint,
+          'total_minor', ${fields.totalMinor}::bigint,
+          'currency', ${fields.currency}::text,
+          'provider_updated_at', ${fields.providerUpdatedAt}::text,
+          'tax_treatment', ${fields.taxTreatment}::text))`)
+    return row
+  }
+
+  await t.test('concurrent duplicate delivery commits exactly one canonical receipt', async () => {
+    const first = world.createOwnerStore()
+    const second = world.createOwnerStore()
+    const secondPid = await backendPid(second.db)
+    const buyer = await world.newBuyer('duplicate')
+    const checkout = await world.admit(buyer)
+    await world.dispatch(checkout)
+    const capture = captureEvidence(`duplicate-${checkout}`, checkout)
+    const holder = await holdBillingTransaction(first.db, (tx) => recordCapture(tx, capture))
+    const duplicate = attempt(second.store.recordVerifiedEvent(context(), capture))
     try {
-      const first = attempt(ingress())
-      const second = attempt(parallelIngress())
-      await waitForLockWaits(world.ownerLogin, 'record_verified_event', 2)
-      await holder.release()
-      const [a, b] = await Promise.all([first, second])
-      const outcomes = [a.value?.status ?? 'error', b.value?.status ?? 'error'].sort()
-      assert.deepEqual(outcomes, ['duplicate', 'recorded'],
-        'one concurrent delivery records and the other acknowledges the canonical receipt')
-      const recorded = a.value?.status === 'recorded' ? a.value : b.value
-      const duplicate = a.value?.status === 'duplicate' ? a.value : b.value
-      assert.equal(duplicate?.eventId, recorded?.eventId)
-      const { rows } = await world.admin.db.execute<{ receipts: number; facts: number; queue: number }>(sql`
-        select
-          (select count(*)::int from public.webhook_events where provider_event_id = ${`cap-dup-${checkoutId}`}) as receipts,
-          (select count(*)::int from public.billing_event_facts f join public.webhook_events e on e.id = f.webhook_event_id
-            where e.provider_event_id = ${`cap-dup-${checkoutId}`}) as facts,
-          (select count(*)::int from public.billing_outbox_events q join public.webhook_events e on e.id = q.webhook_event_id
-            where e.provider_event_id = ${`cap-dup-${checkoutId}`}) as queue`)
-      assert.deepEqual(rows[0], { receipts: 1, facts: 1, queue: 1 },
-        'one canonical receipt, one work item and one facts row under competing deliveries')
-      await drain()
+      assert.equal(holder.result.outcome, 'recorded')
+      await waitForBlocker(observe, secondPid, holder.pid)
     } finally {
       await holder.release()
+      await duplicate
     }
+    assert.deepEqual((await duplicate).value, { status: 'duplicate', eventId: holder.result.event_id, conflictId: null })
+    const { rows: [counts] } = await observe.execute<{ receipts: number; facts: number; queue: number }>(sql`
+      select count(*)::int as receipts, count(f.webhook_event_id)::int as facts, count(q.webhook_event_id)::int as queue
+      from public.webhook_events e
+      left join public.billing_event_facts f on f.webhook_event_id = e.id
+      left join public.billing_outbox_events q on q.webhook_event_id = e.id
+      where e.provider_event_id = ${capture.providerEventId}
+    `)
+    assert.deepEqual(counts, { receipts: 1, facts: 1, queue: 1 })
+    assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
   })
 
-  // §4 row 2: the in-flight account/receipt lock race — a conflicting variant and the
-  // settlement both queue on the original receipt; whichever commits first, the
-  // canonical evidence, work item and grant stay stable.
-  await t.test('conflicting delivery during settlement preserves the canonical evidence and grant', async () => {
-    const buyer = await world.newBuyer('inflight')
-    const checkoutId = await world.admit(buyer)
-    await world.dispatch(checkoutId)
-    const original = await world.ingressCapture(`cap-inflight-${checkoutId}`, checkoutId, 10)
-    const originalId = world.recordedEventId(original)
-    const [claimed] = await world.claim()
-    assert.equal(claimed.webhookEventId, originalId)
-
-    const conflictingStore = world.createOwnerStore().store
-    const settleStore = world.createCommerceStore(1).store
-
-    const holder = await holdLock(sql`select 1 from public.webhook_events where id = ${originalId} for update`)
-    try {
-      // Both start after the holder owns the receipt row, so each observably queues.
-      const variantPromise = attempt(conflictingStore.recordVerifiedEvent(context(), {
-        merchantAccountId: world.merchantId, providerEventId: `cap-inflight-${checkoutId}`,
-        eventFields: {
-          eventType: 'payment.captured', providerCheckoutRef: world.dispatchRef(checkoutId),
-          subtotalMinor: '555', taxMinor: '0', totalMinor: '555', currency: 'CAD',
-          providerUpdatedAt: world.atMinute(10), taxTreatment: 'zero_tax',
-        },
-        providerTransactionRef: `txn-${checkoutId}`, occurredAt: new Date(Date.UTC(2026, 2, 1)),
-        payloadDigestHex: world.digestHex(`variant-inflight-${checkoutId}`),
-      }))
-      const settlePromise = attempt(settleStore.settleVerifiedEvent(context(), {
-        merchantAccountId: world.merchantId, providerEventId: `cap-inflight-${checkoutId}`,
-        expectedPaymentId: null, deliveryAttempt: claimed.attempt,
-      }))
-      await waitForLockWaits(world.ownerLogin, 'record_verified_event', 1)
-      await waitForLockWaits(world.commerceLogin, 'settle_verified_event', 1)
-      await holder.release()
-      const [variantResult, settleResult] = await Promise.all([variantPromise, settlePromise])
-      // Whichever commit order the lock manager chose, both durable outcomes hold.
-      assert.equal(variantResult.value?.status, 'conflict')
-      assert.ok(variantResult.value?.conflictId)
-      assert.equal(settleResult.value?.status, 'settled')
-      assert.deepEqual(await world.storedCounts(checkoutId, buyer.account.id),
-        { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
-      const receipt = await world.receiptRow(originalId)
-      assert.equal(receipt.processing_state, 'processed')
-      assert.ok(receipt.payment_id)
-      assert.equal((await world.queueRow(originalId)).state, 'leased')
-      assert.equal((await settleStore.completeBillingOutbox(context(), originalId, claimed.attempt)).status, 'delivered')
-      // The variant is quarantined evidence for investigation only.
+  await t.test('original receipt and financial effects survive conflict in both lock orders', async () => {
+    const ingress = world.createOwnerStore()
+    const application = world.createCommerceStore(1)
+    const applicationPid = await backendPid(application.db)
+    const ingressPid = await backendPid(ingress.db)
+    for (const conflictFirst of [true, false]) {
+      const buyer = await world.newBuyer(conflictFirst ? 'conflict-first' : 'original-first')
+      const checkout = await world.admit(buyer)
+      await world.dispatch(checkout)
+      const capture = captureEvidence(`conflict-${checkout}`, checkout)
+      const conflict = captureEvidence(capture.providerEventId, checkout, '555')
+      const original = world.recordedEventId(await ingress.store.recordVerifiedEvent(context(), capture))
+      const [work] = await world.claim()
+      assert.equal(work.webhookEventId, original)
+      let variantId: string | null | undefined
+      if (conflictFirst) {
+        const holder = await holdBillingTransaction(ingress.db, (tx) => recordCapture(tx, conflict))
+        const settlement = attempt(application.store.settleVerifiedEvent(context(), captureRequest(capture.providerEventId, work.attempt)))
+        try {
+          assert.equal(holder.result.outcome, 'conflict')
+          await waitForBlocker(observe, applicationPid, holder.pid)
+        } finally {
+          await holder.release()
+          await settlement
+        }
+        variantId = holder.result.conflict_id
+        assert.equal((await settlement).value?.status, 'settled')
+      } else {
+        const holder = await holdBillingTransaction(application.db, (tx) => applyCapture(tx, capture.providerEventId, work.attempt))
+        const waiting = attempt(ingress.store.recordVerifiedEvent(context(), conflict))
+        try {
+          assert.equal(holder.result.outcome, 'settled')
+          await waitForBlocker(observe, ingressPid, holder.pid)
+        } finally {
+          await holder.release()
+          await waiting
+        }
+        const result = (await waiting).value
+        assert.ok(result?.status === 'conflict')
+        variantId = result.conflictId
+      }
+      assert.ok(variantId)
+      const processed = await world.receiptRow(original)
+      assert.equal(processed.processing_state, 'processed')
+      assert.ok(processed.payment_id)
+      assert.deepEqual(await ingress.store.recordVerifiedEvent(context(), conflict),
+        { status: 'conflict', eventId: null, conflictId: variantId })
+      assert.deepEqual(await ingress.store.recordVerifiedEvent(context(), capture),
+        { status: 'duplicate', eventId: original, conflictId: null })
+      assert.deepEqual(await world.receiptRow(original), processed)
+      await finish(work)
       const obligations = await world.store.readBillingObligations(context(), 100)
-      assert.ok(obligations.some((item) => item.kind === 'conflict' && item.recordId === variantResult.value?.conflictId))
-    } finally {
-      await holder.release()
+      assert.ok(obligations.some((item) => item.kind === 'conflict' && item.recordId === variantId))
+      assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+        { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
     }
   })
 
-  // §4 row 3: same provider transaction, different event ids — a concurrent re-emission
-  // serializes on the (merchant, transaction) advisory lock and replays read-only.
-  await t.test('concurrent re-emission of the same transaction serializes into one payment', async () => {
-    const buyer = await world.newBuyer('reemit')
-    const checkoutId = await world.admit(buyer)
-    await world.dispatch(checkoutId)
-    await world.ingressCapture(`cap-reemit-${checkoutId}`, checkoutId, 15)
-    const [claimed] = await world.claim()
-    const settleA = world.createCommerceStore(1).store
-    const settleB = world.createCommerceStore(1).store
-    const request = (store: CommerceStore) => store.settleVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-reemit-${checkoutId}`,
-      expectedPaymentId: null, deliveryAttempt: claimed.attempt,
+  // The approved late-capture case spans an already resolved historical
+  // checkout. Seed only the prior state, retaining all original Gate 1 pins
+  // and committed dispatch evidence. Both new admissions still run Gate 1.
+  async function historicalCheckout(checkoutId: string) {
+    await observe.transaction(async (tx) => {
+      await tx.execute(sql`alter table public.checkouts disable trigger billing_checkout_resolution`)
+      await tx.execute(sql`update public.checkouts set state = 'resolved' where id = ${checkoutId}`)
+      await tx.execute(sql`alter table public.checkouts enable trigger billing_checkout_resolution`)
     })
+  }
 
-    const holder = await holdLock(sql`select 1 from public.accounts where id = ${buyer.account.id} for update`)
-    try {
-      const first = attempt(request(settleA))
-      const second = attempt(request(settleB))
-      await waitForLockWaits(world.commerceLogin, 'settle_verified_event', 2)
-      await holder.release()
-      const [a, b] = await Promise.all([first, second])
-      // One application creates the payment; the replay returns the same activation
-      // evidence read-only under the advisory serialization.
-      assert.equal(a.value?.status, 'settled')
-      assert.equal(b.value?.status, 'settled')
-      assert.equal(a.value?.paymentId, b.value?.paymentId)
-      assert.equal(a.value?.grantId, b.value?.grantId)
-      assert.deepEqual(await world.storedCounts(checkoutId, buyer.account.id),
-        { state: 'resolved', payments: 1, grants: 1, ledger: 1 },
-        'the concurrent replay cannot duplicate payment, grant or ledger effects')
-    } finally {
-      await holder.release()
+  await t.test('distinct re-emissions agree or quarantine against one original capture in both orders', async () => {
+    const first = world.createCommerceStore(1)
+    const second = world.createCommerceStore(1)
+    const secondPid = await backendPid(second.db)
+    for (const reverse of [false, true]) {
+      const buyer = await world.newBuyer(reverse ? 'reemit-reverse' : 'reemit-forward')
+      const checkout = await world.admit(buyer)
+      await world.dispatch(checkout)
+      const ids = [`a-${checkout}`, `b-${checkout}`, `mismatch-${checkout}`]
+      const receipts: string[] = []
+      for (const [index, eventId] of ids.entries()) {
+        const override = index === 2 ? { subtotalMinor: '7', totalMinor: '7' } : undefined
+        receipts.push(world.recordedEventId(await world.ingressCapture(eventId, checkout, 15, override)))
+      }
+      const claims = await world.claim()
+      const pick = (index: number) => {
+        const work = claims.find(({ webhookEventId }) => webhookEventId === receipts[index])
+        assert.ok(work)
+        return work
+      }
+      const [winner, replay] = reverse ? [1, 0] : [0, 1]
+      const [contender, later] = reverse ? [2, replay] : [replay, 2]
+      const holder = await holdBillingTransaction(first.db, (tx) => applyCapture(tx, ids[winner], pick(winner).attempt))
+      const waiting = attempt(second.store.settleVerifiedEvent(context(), captureRequest(ids[contender], pick(contender).attempt)))
+      try {
+        assert.equal(holder.result.outcome, 'settled')
+        await waitForBlocker(observe, secondPid, holder.pid)
+      } finally {
+        await holder.release()
+        await waiting
+      }
+      assert.deepEqual((await waiting).value, { status: reverse ? 'financial_conflict' : 'ignored' })
+      assert.deepEqual(await second.store.settleVerifiedEvent(context(), captureRequest(ids[later], pick(later).attempt)),
+        { status: reverse ? 'ignored' : 'financial_conflict' })
+      assert.ok(holder.result.payment_id)
+      assert.equal((await world.receiptRow(receipts[winner])).payment_id, holder.result.payment_id)
+      assert.equal((await world.receiptRow(receipts[replay])).processing_state, 'ignored')
+      assert.deepEqual(await world.receiptRow(receipts[2]), {
+        processing_state: 'quarantined', attempts: pick(2).attempt, payment_id: null, last_error_code: 'financial_conflict',
+      })
+      await finish(pick(winner))
+      await finish(pick(replay))
+      await finish(pick(2))
+      assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+        { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
     }
   })
 
-  // §4 row 5: concurrent settlement vs. new-checkout admission — both commit orders.
-  await t.test('settlement and new-checkout admission serialize on the exclusive account lock', async () => {
-    const buyer = await world.newBuyer('admission')
-    const checkoutId = await world.admit(buyer)
-    await world.dispatch(checkoutId)
-    await world.ingressCapture(`cap-admission-${checkoutId}`, checkoutId, 20)
-    const [claimed] = await world.claim()
-    const settleStore = world.createCommerceStore(1).store
-    const settle = () => settleStore.settleVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-admission-${checkoutId}`,
-      expectedPaymentId: null, deliveryAttempt: claimed.attempt,
-    })
-    const admit = () => world.store.admitCheckout(actor(buyer), context(), {
-      market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: world.price.id,
-      requestId: randomUUID(), merchantAccountId: world.merchantId,
-      quotedAmountMinor: Number(world.price.amount_minor), quotedCurrency: 'CAD',
-      quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
-    })
-
-    // Order 1 — settlement commits first: the admission sees the effective pass.
-    const settledFirst = await attempt(settle())
-    assert.equal(settledFirst.value?.status, 'settled')
-    const afterSettlement = await attempt(admit())
-    assert.ok(afterSettlement.error && hasStatus('active_pass')(afterSettlement.error),
-      'settlement-first admission rejects active_pass per the durable resolution states')
-
-    // Order 2 — admission attempts first while the original checkout is still pending:
-    // the durable resolution state denies pending_checkout account-wide (I7), and the
-    // settlement then still proceeds (no effective grant covers now), leaving one
-    // effective grant and one pending checkout.
-    const secondBuyer = await world.newBuyer('admission2')
-    const secondCheckout = await world.admit(secondBuyer)
-    await world.dispatch(secondCheckout)
-    await world.ingressCapture(`cap-admission2-${secondCheckout}`, secondCheckout, 21)
-    const [secondClaim] = await world.claim()
-    const settleStore2 = world.createCommerceStore(1).store
-    const settle2 = () => settleStore2.settleVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-admission2-${secondCheckout}`,
-      expectedPaymentId: null, deliveryAttempt: secondClaim.attempt,
-    })
-    const admit2 = () => world.store.admitCheckout(actor(secondBuyer), context(), {
-      market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: world.price.id,
-      requestId: randomUUID(), merchantAccountId: world.merchantId,
-      quotedAmountMinor: Number(world.price.amount_minor), quotedCurrency: 'CAD',
-      quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
-    })
-
-    const holder = await holdLock(sql`select 1 from public.accounts where id = ${secondBuyer.account.id} for update`)
-    try {
-      const admissionPromise = attempt(admit2())
-      await waitForLockWaits(world.commerceLogin, 'admit_checkout', 1)
-      await holder.release()
-      const admissionFirst = await admissionPromise
-      assert.ok(admissionFirst.error && hasStatus('pending_checkout')(admissionFirst.error),
-        'admission-first denies pending_checkout while the original checkout is pending')
-      const settledAfter = await attempt(settle2())
-      assert.equal(settledAfter.value?.status, 'settled',
-        'admission-first settlement still proceeds when no effective grant covers now')
-      const pass = await world.store.readPassStatus(actor(secondBuyer), context())
-      assert.equal(pass.status, 'effective')
-      // Exactly one grant and no second pending checkout: the I7 denial held.
-      const { rows: [counts] } = await world.admin.db.execute<{ grants: number; pending: number }>(sql`
-        select
-          (select count(*)::int from public.access_grants where account_id = ${secondBuyer.account.id}) as grants,
-          (select count(*)::int from public.checkouts where account_id = ${secondBuyer.account.id} and state = 'pending') as pending`)
-      assert.deepEqual(counts, { grants: 1, pending: 0 })
-    } finally {
-      await holder.release()
+  await t.test('settlement and a genuinely eligible admission overlap on the same account in both orders', async () => {
+    await observe.execute(sql`
+      create function commerce_fixture.admission_probe() returns trigger
+      language plpgsql set search_path = pg_catalog, pg_temp as $$
+      begin
+        perform pg_advisory_xact_lock(hashtextextended(new.account_id::text, 127));
+        return new;
+      end
+      $$;
+      create trigger billing_admission_probe before insert on public.checkouts
+        for each row execute function commerce_fixture.admission_probe()
+    `)
+    const admission = world.createCommerceStore(1)
+    const settlement = world.createCommerceStore(1)
+    const admissionPid = await backendPid(admission.db)
+    const settlementPid = await backendPid(settlement.db)
+    for (const admissionFirst of [false, true]) {
+      const buyer = await world.newBuyer(admissionFirst ? 'admission-first' : 'settlement-first')
+      const checkout = await world.admit(buyer)
+      await world.dispatch(checkout)
+      await historicalCheckout(checkout)
+      const eventId = `race-admission-${checkout}`
+      const receiptId = world.recordedEventId(await world.ingressCapture(eventId, checkout, 20))
+      const [work] = await world.claim()
+      assert.equal(work.webhookEventId, receiptId)
+      const admit = () => admission.store.admitCheckout(actor(buyer), context(), {
+        market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: world.price.id,
+        requestId: randomUUID(), merchantAccountId: world.merchantId,
+        quotedAmountMinor: Number(world.price.amount_minor), quotedCurrency: 'CAD',
+        quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
+      })
+      if (admissionFirst) {
+        const holder = await holdBillingTransaction(observe, (tx) =>
+          tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${buyer.account.id}::text, 127))`))
+        const admitted = attempt(admit())
+        let settled: ReturnType<typeof attempt<Awaited<ReturnType<CommerceStore['settleVerifiedEvent']>>>> | undefined
+        try {
+          await waitForBlocker(observe, admissionPid, holder.pid)
+          settled = attempt(settlement.store.settleVerifiedEvent(context(), captureRequest(eventId, work.attempt)))
+          await waitForBlocker(observe, settlementPid, admissionPid)
+        } finally {
+          await holder.release()
+          await Promise.all([admitted, settled])
+        }
+        const admittedResult = (await admitted).value
+        assert.ok(admittedResult?.status === 'admitted')
+        assert.notEqual(admittedResult.checkoutId, checkout)
+        assert.equal((await settled)?.value?.status, 'settled')
+        assert.deepEqual(await world.storedCounts(admittedResult.checkoutId, buyer.account.id),
+          { state: 'pending', payments: 0, grants: 1, ledger: 1 })
+      } else {
+        const holder = await holdBillingTransaction(settlement.db, (tx) => applyCapture(tx, eventId, work.attempt))
+        const rejected = assert.rejects(admit(), hasStatus('active_pass'))
+        void rejected.catch(() => {})
+        try {
+          assert.equal(holder.result.outcome, 'settled')
+          await waitForBlocker(observe, admissionPid, holder.pid)
+        } finally {
+          await holder.release()
+          await rejected
+        }
+        const { rows: [count] } = await observe.execute<{ count: number }>(sql`
+          select count(*)::int as count from public.checkouts where account_id = ${buyer.account.id}`)
+        assert.equal(count.count, 1)
+      }
+      await finish(work)
+      assert.equal((await world.receiptRow(receiptId)).processing_state, 'processed')
+      assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+        { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
     }
   })
 
-  // §4 row 6 (B6, §1.4.7): competing verified dispositions for one account serialize
-  // on the exclusive #2 row lock with one winner and a typed terminal loser. The
-  // canonical two-verified-payments construction is structurally impossible here — I7
-  // (proved in the E2E file) keeps one pending checkout account-wide and an effective
-  // pass denies admission — so the account-scoped serialization is proven through the
-  // re-drive of a requires_resolution payment racing the 12.5 refund exit, both commit
-  // orders exercised explicitly.
-  await t.test('competing verified dispositions serialize on the account lock with one winner', async () => {
-    // Order 1 — the re-drive wins: settled with its grant, then the full refund applies.
-    const firstBuyer = await world.newBuyer('compete1')
-    const firstCheckout = await world.admit(firstBuyer)
-    await world.dispatch(firstCheckout)
-    await world.setPause('paused')
-    await world.ingressCapture(`cap-compete1-${firstCheckout}`, firstCheckout, 30)
-    assert.equal((await world.worker.processBatch()).results[0].reason, 'requires_resolution')
-    const firstPayment = await world.paymentRow(firstCheckout)
-    assert.ok(firstPayment)
-    await world.setPause('running')
-    const firstRedrive = await world.workerStore.settleVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-compete1-${firstCheckout}`,
-      expectedPaymentId: firstPayment.id, deliveryAttempt: null,
-    })
-    assert.equal(firstRedrive.status, 'settled')
-    assert.ok(firstRedrive.grantId)
-    await world.ingressKind(`ref-compete1-${firstCheckout}`, firstCheckout, 'refund', 32, world.price.amount_minor)
-    assert.equal((await world.worker.processBatch()).results[0].reason, 'processed')
-    const firstRefunded = await world.paymentRow(firstCheckout)
-    assert.ok(firstRefunded)
-    assert.equal(firstRefunded.status, 'refunded')
-    assert.deepEqual(await world.storedCounts(firstCheckout, firstBuyer.account.id),
-      { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
-
-    // Order 2 — the refund exit wins first: the later re-drive denies typed with zero
-    // grant effects and the obligation resolves through the terminal refund.
-    const secondBuyer = await world.newBuyer('compete2')
-    const secondCheckout = await world.admit(secondBuyer)
-    await world.dispatch(secondCheckout)
-    await world.setPause('paused')
-    await world.ingressCapture(`cap-compete2-${secondCheckout}`, secondCheckout, 33)
-    assert.equal((await world.worker.processBatch()).results[0].reason, 'requires_resolution')
-    const secondPayment = await world.paymentRow(secondCheckout)
-    assert.ok(secondPayment)
-    await world.setPause('running')
-    await world.ingressKind(`ref-compete2-${secondCheckout}`, secondCheckout, 'refund', 34, world.price.amount_minor)
-    assert.equal((await world.worker.processBatch()).results[0].reason, 'processed')
-    const secondRefunded = await world.paymentRow(secondCheckout)
-    assert.ok(secondRefunded)
-    assert.equal(secondRefunded.status, 'refunded')
-    const lateRedrive = await attempt(world.workerStore.settleVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-compete2-${secondCheckout}`,
-      expectedPaymentId: secondPayment.id, deliveryAttempt: null,
-    }))
-    assert.ok(lateRedrive.error !== undefined && hasStatus('conflict')(lateRedrive.error),
-      'the losing disposition denies typed without activating')
-    assert.deepEqual(await world.storedCounts(secondCheckout, secondBuyer.account.id),
-      { state: 'resolved', payments: 1, grants: 0, ledger: 0 },
-      'the refund-first order leaves zero grant or ledger effects')
-
-    // Concurrent — both verified dispositions queue behind #2 behind the holder;
-    // whichever commits first, the account ends refunded with at most one grant and
-    // the loser records a typed terminal outcome.
-    const concurrentBuyer = await world.newBuyer('competec')
-    const concurrentCheckout = await world.admit(concurrentBuyer)
-    await world.dispatch(concurrentCheckout)
-    await world.setPause('paused')
-    await world.ingressCapture(`cap-competec-${concurrentCheckout}`, concurrentCheckout, 35)
-    assert.equal((await world.worker.processBatch()).results[0].reason, 'requires_resolution')
-    const concurrentPayment = await world.paymentRow(concurrentCheckout)
-    assert.ok(concurrentPayment)
-    await world.setPause('running')
-    await world.ingressKind(`ref-competec-${concurrentCheckout}`, concurrentCheckout, 'refund', 36, world.price.amount_minor)
-    const [refundClaim] = await world.claim()
-    const redriveStore = world.createCommerceStore(1).store
-    const refundStore = world.createCommerceStore(1).store
-    const holder = await holdLock(sql`select 1 from public.accounts where id = ${concurrentBuyer.account.id} for update`)
-    try {
-      // Both start after the holder owns the account row, so each observably queues.
-      const redrivePromise = attempt(redriveStore.settleVerifiedEvent(context(), {
-        merchantAccountId: world.merchantId, providerEventId: `cap-competec-${concurrentCheckout}`,
-        expectedPaymentId: concurrentPayment.id, deliveryAttempt: null,
-      }))
-      const refundPromise = attempt(refundStore.applyVerifiedRefundState(context(), {
-        merchantAccountId: world.merchantId, providerEventId: `ref-competec-${concurrentCheckout}`,
-        refundAmountMinor: world.price.amount_minor, currency: 'CAD',
-        providerUpdatedAt: world.atMinute(36), caseRef: `case-ref-competec-${concurrentCheckout}`,
-        deliveryAttempt: refundClaim.attempt,
-      }))
-      await waitForLockWaits(world.commerceLogin, 'settle_verified_event', 1)
-      await waitForLockWaits(world.commerceLogin, 'apply_verified', 1)
-      await holder.release()
-      const [redriveResult, refundResult] = await Promise.all([redrivePromise, refundPromise])
-      void redriveResult
-      void refundResult
-      const payment = await world.paymentRow(concurrentCheckout)
-      assert.ok(payment)
-      assert.equal(payment.status, 'refunded',
-        'either commit order ends in one authoritative refunded state')
-      const { rows: [counts] } = await world.admin.db.execute<{ grants: number; ledger: number }>(sql`
-        select
-          (select count(*)::int from public.access_grants where account_id = ${concurrentBuyer.account.id}) as grants,
-          (select count(*)::int from public.access_grant_events where account_id = ${concurrentBuyer.account.id}) as ledger`)
-      assert.ok(counts.grants <= 1 && counts.ledger <= 1,
-        'the competing dispositions never multiply grants or ledger rows')
-      assert.equal((await world.storedCounts(concurrentCheckout, concurrentBuyer.account.id)).state, 'resolved')
-    } finally {
-      await world.setPause('running')
-      await holder.release()
+  await t.test('competing verified payments on two dispatched checkouts retain one losing obligation', async () => {
+    const first = world.createCommerceStore(1)
+    const second = world.createCommerceStore(1)
+    const secondPid = await backendPid(second.db)
+    for (const reverse of [false, true]) {
+      const buyer = await world.newBuyer(reverse ? 'compete-reverse' : 'compete-forward')
+      const a = await world.admit(buyer)
+      await world.dispatch(a)
+      await historicalCheckout(a)
+      const b = await world.admit(buyer)
+      await world.dispatch(b)
+      // Seed the two in-flight purchases as pending. Admission's I7 check is
+      // never disabled, and both verification and application remain real.
+      await observe.transaction(async (tx) => {
+        await tx.execute(sql`alter table public.checkouts disable trigger billing_checkout_resolution`)
+        await tx.execute(sql`update public.checkouts set state = 'pending' where id = ${a}`)
+        await tx.execute(sql`alter table public.checkouts enable trigger billing_checkout_resolution`)
+      })
+      const [winner, loser] = reverse ? [b, a] : [a, b]
+      const winningEvent = `compete-${winner}`
+      const losingEvent = `compete-${loser}`
+      const winningReceipt = world.recordedEventId(await world.ingressCapture(winningEvent, winner, 30))
+      const losingReceipt = world.recordedEventId(await world.ingressCapture(losingEvent, loser, 31))
+      const claims = await world.claim()
+      const firstWork = claims.find(({ webhookEventId }) => webhookEventId === winningReceipt)
+      const secondWork = claims.find(({ webhookEventId }) => webhookEventId === losingReceipt)
+      assert.ok(firstWork && secondWork)
+      const holder = await holdBillingTransaction(first.db, (tx) => applyCapture(tx, winningEvent, firstWork.attempt))
+      const contention = attempt(second.store.settleVerifiedEvent(context(), captureRequest(losingEvent, secondWork.attempt)))
+      try {
+        assert.equal(holder.result.outcome, 'settled')
+        await waitForBlocker(observe, secondPid, holder.pid)
+      } finally {
+        await holder.release()
+        await contention
+      }
+      const result = (await contention).value
+      assert.ok(result?.status === 'requires_resolution')
+      assert.equal(result.grantId, null)
+      assert.equal(result.checkoutState, 'pending')
+      assert.notEqual(result.paymentId, holder.result.payment_id)
+      assert.equal((await world.receiptRow(winningReceipt)).payment_id, holder.result.payment_id)
+      assert.equal((await world.receiptRow(losingReceipt)).payment_id, result.paymentId)
+      const obligations = await world.store.readBillingObligations(context(), 100)
+      assert.ok(obligations.some((item) => item.recordId === result.paymentId && item.reason === 'requires_resolution'))
+      await finish(firstWork)
+      await finish(secondWork)
+      assert.deepEqual(await world.storedCounts(winner, buyer.account.id),
+        { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+      assert.deepEqual(await world.storedCounts(loser, buyer.account.id),
+        { state: 'pending', payments: 1, grants: 1, ledger: 1 })
     }
   })
 
@@ -421,177 +374,361 @@ test('the deterministic billing race matrix holds invariants under observed lock
     assert.equal(payment.status, 'settled')
   })
 
-  // §4 row 9: dispute-open vs. refund for the same case serialize on #2 — the first
-  // authoritative state wins and the loser is a typed terminal outcome.
-  await t.test('dispute-open and refund races serialize into one authoritative state', async () => {
-    // Order 1 — dispute.opened first, then the full refund supersedes it.
-    const firstBuyer = await world.newBuyer('order1')
-    const firstCheckout = await world.admit(firstBuyer)
-    await world.dispatch(firstCheckout)
-    await world.ingressCapture(`cap-order1-${firstCheckout}`, firstCheckout, 45)
-    assert.equal((await world.worker.processBatch()).results[0].reason, 'settled')
-    await world.ingressKind(`dis-order1-${firstCheckout}`, firstCheckout, 'opened', 46)
-    assert.equal((await world.worker.processBatch()).results[0].reason, 'processed')
-    const disputed = await world.paymentRow(firstCheckout)
-    assert.ok(disputed)
-    assert.equal(disputed.status, 'disputed')
-    await world.ingressKind(`ref-order1-${firstCheckout}`, firstCheckout, 'refund', 47, world.price.amount_minor)
-    assert.equal((await world.worker.processBatch()).results[0].reason, 'processed')
-    const firstPayment = await world.paymentRow(firstCheckout)
-    assert.ok(firstPayment)
-    assert.equal(firstPayment.status, 'refunded')
-
-    // Order 2 — refund first, then dispute.opened quarantines on the terminal state.
-    const secondBuyer = await world.newBuyer('order2')
-    const secondCheckout = await world.admit(secondBuyer)
-    await world.dispatch(secondCheckout)
-    await world.ingressCapture(`cap-order2-${secondCheckout}`, secondCheckout, 48)
-    assert.equal((await world.worker.processBatch()).results[0].reason, 'settled')
-    await world.ingressKind(`ref-order2-${secondCheckout}`, secondCheckout, 'refund', 49, world.price.amount_minor)
-    assert.equal((await world.worker.processBatch()).results[0].reason, 'processed')
-    await world.ingressKind(`dis-order2-${secondCheckout}`, secondCheckout, 'opened', 50)
-    const lateDispute = await world.worker.processBatch()
-    assert.equal(lateDispute.results[0].reason, 'ignored',
-      'a dispute opened after a terminal refund is a monotonic no-op with zero grant effects')
-    const secondRefunded = await world.paymentRow(secondCheckout)
-    assert.ok(secondRefunded)
-    assert.equal(secondRefunded.status, 'refunded')
-
-    // Concurrent — both applications queue behind #2 and commit in either order; the
-    // final state is refunded with the grant and ledger untouched.
-    const concurrentBuyer = await world.newBuyer('concurrent')
-    const concurrentCheckout = await world.admit(concurrentBuyer)
-    await world.dispatch(concurrentCheckout)
-    await world.ingressCapture(`cap-conc-${concurrentCheckout}`, concurrentCheckout, 51)
-    const [captureClaim] = await world.claim()
-    const settleStore = world.createCommerceStore(1).store
-    assert.equal((await settleStore.settleVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-conc-${concurrentCheckout}`,
-      expectedPaymentId: null, deliveryAttempt: captureClaim.attempt,
-    })).status, 'settled')
-    await world.ingressKind(`dis-conc-${concurrentCheckout}`, concurrentCheckout, 'opened', 52)
-    await world.ingressKind(`ref-conc-${concurrentCheckout}`, concurrentCheckout, 'refund', 53, world.price.amount_minor)
-    const [disputeClaim, refundClaim] = await world.claim()
-    const disputeStore = world.createCommerceStore(1).store
-    const refundStore = world.createCommerceStore(1).store
-    const holder = await holdLock(sql`select 1 from public.accounts where id = ${concurrentBuyer.account.id} for update`)
-    try {
-      // Both start after the holder owns the account row, so each observably queues.
-      const disputePromise = attempt(disputeStore.applyVerifiedDisputeState(context(), {
-        merchantAccountId: world.merchantId, providerEventId: `dis-conc-${concurrentCheckout}`,
-        disputeOutcome: 'opened', providerUpdatedAt: world.atMinute(52),
-        caseRef: `case-dis-conc-${concurrentCheckout}`, deliveryAttempt: disputeClaim.attempt,
-      }))
-      const refundPromise = attempt(refundStore.applyVerifiedRefundState(context(), {
-        merchantAccountId: world.merchantId, providerEventId: `ref-conc-${concurrentCheckout}`,
-        refundAmountMinor: world.price.amount_minor, currency: 'CAD',
-        // Strictly newer than the dispute's provider time: whichever commits first,
-        // the full refund still supersedes into the terminal refunded state.
-        providerUpdatedAt: world.atMinute(53), caseRef: `case-ref-conc-${concurrentCheckout}`,
-        deliveryAttempt: refundClaim.attempt,
-      }))
-      await waitForLockWaits(world.commerceLogin, 'apply_verified', 2)
-      await holder.release()
-      const [disputeResult, refundResult] = await Promise.all([disputePromise, refundPromise])
-      void disputeResult
-      void refundResult
-      const payment = await world.paymentRow(concurrentCheckout)
-      assert.ok(payment)
-      assert.equal(payment.status, 'refunded',
-        'either commit order ends in the authoritative refunded state')
-      assert.deepEqual(await world.storedCounts(concurrentCheckout, concurrentBuyer.account.id),
-        { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
-    } finally {
-      await holder.release()
-    }
-  })
-
-  // §4 row 10 (B9 stale-state protection): a pause committed while the settlement waits
-  // on #2 is re-checked at effect time — the payment defers, never drops.
-  await t.test('a pause committed during the settlement lock wait defers activation', async () => {
-    const buyer = await world.newBuyer('pauserace')
-    const checkoutId = await world.admit(buyer)
-    await world.dispatch(checkoutId)
-    await world.ingressCapture(`cap-pauserace-${checkoutId}`, checkoutId, 55)
-    const [claimed] = await world.claim()
-    const settleStore = world.createCommerceStore(1).store
-    const holder = await holdLock(sql`select 1 from public.accounts where id = ${buyer.account.id} for update`)
-    try {
-      // The settlement starts after the holder owns the account row and observably queues.
-      const settlePromise = attempt(settleStore.settleVerifiedEvent(context(), {
-        merchantAccountId: world.merchantId, providerEventId: `cap-pauserace-${checkoutId}`,
-        expectedPaymentId: null, deliveryAttempt: claimed.attempt,
-      }))
-      await waitForLockWaits(world.commerceLogin, 'settle_verified_event', 1)
-      // The pause commits while the settlement is still waiting on the account lock.
-      await world.setPause('paused')
-      await holder.release()
-      const result = await settlePromise
-      assert.equal(result.value?.status, 'requires_resolution',
-        'a live-control denial after the lock wait defers the payment')
-      const payment = await world.paymentRow(checkoutId)
-      assert.ok(payment)
-      assert.equal(payment.status, 'requires_resolution')
-      assert.deepEqual(await world.storedCounts(checkoutId, buyer.account.id),
-        { state: 'pending', payments: 1, grants: 0, ledger: 0 })
-      // The deferred application completed its delivery; the driver retries the same
-      // bound payment idempotently once controls allow.
-      assert.equal((await settleStore.completeBillingOutbox(context(), claimed.webhookEventId, claimed.attempt)).status, 'delivered')
-      await world.setPause('running')
-      const redrive = await world.workerStore.settleVerifiedEvent(context(), {
-        merchantAccountId: world.merchantId, providerEventId: `cap-pauserace-${checkoutId}`,
-        expectedPaymentId: payment.id, deliveryAttempt: null,
+  await t.test('same-case dispute and refund serialize in both commit orders', async () => {
+    const first = world.createCommerceStore(1)
+    const second = world.createCommerceStore(1)
+    const secondPid = await backendPid(second.db)
+    for (const disputeFirst of [true, false]) {
+      const buyer = await world.newBuyer(disputeFirst ? 'dispute-first' : 'refund-first')
+      const checkout = await world.admit(buyer)
+      await world.dispatch(checkout)
+      await world.ingressCapture(`capture-${checkout}`, checkout, 45)
+      assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+      const caseRef = `case-shared-${checkout}`
+      const disputeId = `dispute-${checkout}`
+      const refundId = `refund-${checkout}`
+      const disputeReceipt = world.recordedEventId(await world.ingressKind(disputeId, checkout, 'opened', 46,
+        undefined, 'CAD', undefined, caseRef))
+      const refundReceipt = world.recordedEventId(await world.ingressKind(refundId, checkout, 'refund', 47,
+        world.price.amount_minor, 'CAD', undefined, caseRef))
+      const claims = await world.claim()
+      const dispute = claims.find(({ webhookEventId }) => webhookEventId === disputeReceipt)
+      const refund = claims.find(({ webhookEventId }) => webhookEventId === refundReceipt)
+      assert.ok(dispute && refund)
+      const holder = await holdBillingTransaction(first.db, async (tx) => {
+        const { rows: [row] } = await tx.execute<{ outcome: string; status: string }>(disputeFirst
+          ? sql`select * from commerce_access.apply_verified_dispute_state('test', ${world.merchantId},
+              ${disputeId}, 'opened', ${world.atMinute(46)}::timestamptz, ${caseRef}, ${dispute.attempt})`
+          : sql`select * from commerce_access.apply_verified_refund_state('test', ${world.merchantId},
+              ${refundId}, ${world.price.amount_minor}::bigint, 'CAD', ${world.atMinute(47)}::timestamptz,
+              ${caseRef}, ${refund.attempt})`)
+        return row
       })
-      assert.equal(redrive.status, 'settled')
-      assert.deepEqual(await world.storedCounts(checkoutId, buyer.account.id),
+      const common = { merchantAccountId: world.merchantId, caseRef }
+      const waiting = attempt(disputeFirst
+        ? second.store.applyVerifiedRefundState(context(), {
+          ...common, providerEventId: refundId, refundAmountMinor: world.price.amount_minor, currency: 'CAD',
+          providerUpdatedAt: world.atMinute(47), deliveryAttempt: refund.attempt,
+        })
+        : second.store.applyVerifiedDisputeState(context(), {
+          ...common, providerEventId: disputeId, disputeOutcome: 'opened',
+          providerUpdatedAt: world.atMinute(46), deliveryAttempt: dispute.attempt,
+        }))
+      try {
+        assert.equal(holder.result.outcome, 'processed')
+        assert.equal(holder.result.status, disputeFirst ? 'disputed' : 'refunded')
+        await waitForBlocker(observe, secondPid, holder.pid)
+      } finally {
+        await holder.release()
+        await waiting
+      }
+      assert.equal((await waiting).value?.status, disputeFirst ? 'processed' : 'ignored')
+      assert.equal((await world.paymentRow(checkout))?.status, 'refunded')
+      assert.equal((await world.receiptRow(disputeReceipt)).processing_state, disputeFirst ? 'processed' : 'ignored')
+      assert.equal((await world.receiptRow(refundReceipt)).processing_state, 'processed')
+      await finish(dispute)
+      await finish(refund)
+      assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
         { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
-    } finally {
-      await world.setPause('running')
-      await holder.release()
     }
   })
 
-  // §4 row 12: the reconciliation path and a late arrival discover the same state —
-  // the second application is a terminal no-op with zero repeated financial effects.
-  await t.test('reconciliation recovery and late arrival re-apply the same state idempotently', async () => {
-    const buyer = await world.newBuyer('reconcile')
-    const checkoutId = await world.admit(buyer)
-    await world.dispatch(checkoutId)
-    const receipt = await world.ingressCapture(`cap-reconcile-${checkoutId}`, checkoutId, 60)
-    const receiptId = world.recordedEventId(receipt)
-    const [claimed] = await world.claim()
-    const settleStore = world.createCommerceStore(1).store
-    // The committed application is discovered before any completion (crash recovery).
-    const applied = await settleStore.settleVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-reconcile-${checkoutId}`,
-      expectedPaymentId: null, deliveryAttempt: claimed.attempt,
-    })
-    assert.equal(applied.status, 'settled')
-    assert.equal((await settleStore.completeBillingOutbox(context(), receiptId, claimed.attempt)).status, 'delivered')
+  await t.test('a stale capture and authoritative full refund serialize without reversing payment state', async () => {
+    const first = world.createCommerceStore(1)
+    const second = world.createCommerceStore(1)
+    const secondPid = await backendPid(second.db)
+    for (const refundFirst of [true, false]) {
+      const buyer = await world.newBuyer(refundFirst ? 'full-refund-first' : 'reemit-before-refund')
+      const checkout = await world.admit(buyer)
+      await world.dispatch(checkout)
+      await world.ingressCapture(`initial-${checkout}`, checkout, 10)
+      assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+      const capture = `stale-${checkout}`
+      const refund = `full-refund-${checkout}`
+      const captureReceipt = world.recordedEventId(await world.ingressCapture(capture, checkout, 11))
+      const refundReceipt = world.recordedEventId(await world.ingressKind(refund, checkout, 'refund', 14))
+      const claims = await world.claim()
+      const captureWork = claims.find((work) => work.webhookEventId === captureReceipt)
+      const refundWork = claims.find((work) => work.webhookEventId === refundReceipt)
+      assert.ok(captureWork && refundWork)
+      const holder = await holdBillingTransaction(first.db, async (tx) => {
+        if (!refundFirst) return applyCapture(tx, capture, captureWork.attempt)
+        const { rows: [row] } = await tx.execute<{ outcome: string }>(sql`
+          select * from commerce_access.apply_verified_refund_state('test', ${world.merchantId},
+            ${refund}, ${world.price.amount_minor}::bigint, 'CAD', ${world.atMinute(14)}::timestamptz,
+            ${`case-${refund}`}, ${refundWork.attempt})`)
+        return row
+      })
+      const waiting = refundFirst
+        ? attempt(second.store.settleVerifiedEvent(context(), captureRequest(capture, captureWork.attempt)))
+        : attempt(second.store.applyVerifiedRefundState(context(), {
+            merchantAccountId: world.merchantId, providerEventId: refund, refundAmountMinor: world.price.amount_minor,
+            currency: 'CAD', providerUpdatedAt: world.atMinute(14), caseRef: `case-${refund}`, deliveryAttempt: refundWork.attempt,
+          }))
+      try {
+        assert.equal(holder.result.outcome, refundFirst ? 'processed' : 'ignored')
+        await waitForBlocker(observe, secondPid, holder.pid)
+      } finally {
+        await holder.release()
+        await waiting
+      }
+      assert.equal((await waiting).value?.status, refundFirst ? 'ignored' : 'processed')
+      assert.equal((await world.receiptRow(captureReceipt)).processing_state, 'ignored')
+      assert.equal((await world.receiptRow(refundReceipt)).processing_state, 'processed')
+      assert.equal((await world.paymentRow(checkout))?.status, 'refunded')
+      await finish(captureWork)
+      await finish(refundWork)
+      assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+        { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+    }
+  })
 
-    // A stale fenced completion after the delivery cannot double-acknowledge.
-    assert.equal((await settleStore.completeBillingOutbox(context(), receiptId, claimed.attempt)).status, 'lost')
-    const payment = await world.paymentRow(checkoutId)
-    assert.ok(payment)
-    assert.equal(payment.status, 'settled')
+  await t.test('pause, account block and deletion serialize with capture in both orders', async () => {
+    const settlement = world.createCommerceStore(1)
+    const settlementPid = await backendPid(settlement.db)
+    const controls = world.connectOwner(1)
+    const controlsPid = await backendPid(controls)
+    for (const control of ['pause', 'blocked', 'deletion_pending'] as const) {
+      for (const controlFirst of [true, false]) {
+        const buyer = await world.newBuyer(`${control}-${controlFirst ? 'first' : 'second'}`)
+        const checkout = await world.admit(buyer)
+        await world.dispatch(checkout)
+        const eventId = `control-${checkout}`
+        const receipt = world.recordedEventId(await world.ingressCapture(eventId, checkout, 55))
+        const [work] = await world.claim()
+        assert.equal(work.webhookEventId, receipt)
+        const change = sql`update public.accounts set state = ${control}::public.account_state,
+          deleted_at = case when ${control} = 'deletion_pending' then clock_timestamp() else null end
+          where id = ${buyer.account.id}`
+        const controlSql = control === 'pause' ? sql`update commerce_fixture.environment_controls
+          set state = 'paused' where environment = 'test' and key = 'pass_activation'` : change
+        try {
+          if (controlFirst) {
+            const holder = await holdBillingTransaction(controls, (tx) => tx.execute(controlSql))
+            const waiting = attempt(settlement.store.settleVerifiedEvent(context(), captureRequest(eventId, work.attempt)))
+            try {
+              await waitForBlocker(observe, settlementPid, holder.pid)
+            } finally {
+              await holder.release()
+              await waiting
+            }
+            assert.equal((await waiting).value?.status, 'requires_resolution')
+          } else {
+            const holder = await holdBillingTransaction(settlement.db, (tx) => applyCapture(tx, eventId, work.attempt))
+            const waiting = attempt(controls.execute(controlSql))
+            try {
+              assert.equal(holder.result.outcome, 'settled')
+              await waitForBlocker(observe, controlsPid, holder.pid)
+            } finally {
+              await holder.release()
+              const controlResult = await waiting
+              assert.ifError(controlResult.error)
+            }
+          }
+          const payment = await world.paymentRow(checkout)
+          assert.equal(payment?.status, controlFirst ? 'requires_resolution' : 'settled')
+          assert.equal((await world.receiptRow(receipt)).payment_id, payment?.id)
+          await finish(work)
+          assert.deepEqual(await world.storedCounts(checkout, buyer.account.id), controlFirst
+            ? { state: 'pending', payments: 1, grants: 0, ledger: 0 }
+            : { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+          if (control === 'pause' && controlFirst) {
+            assert.ok(payment)
+            await world.setPause('running')
+            const recovery = createBillingReconciliation(world.workerStore)
+            const redrive = await recovery.redrive(context(), {
+              merchantAccountId: world.merchantId, providerEventId: eventId, paymentId: payment.id,
+            })
+            assert.equal(redrive.status, 'settled')
+            assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+              { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+          }
+        } finally {
+          if (control === 'pause') await world.setPause('running')
+        }
+      }
+    }
+  })
 
-    // The exact redelivery and the settled replay both return the canonical evidence.
-    const redelivery = await world.ingressCapture(`cap-reconcile-${checkoutId}`, checkoutId, 60)
-    assert.equal(redelivery.status, 'duplicate')
-    const replayStore = world.createCommerceStore(1).store
-    const replay = await replayStore.settleVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-reconcile-${checkoutId}`,
-      expectedPaymentId: null, deliveryAttempt: null,
+  await t.test('write-ahead dispatch and quote expiry serialize in both commit orders', async () => {
+    const first = world.createCommerceStore(1)
+    const second = world.createCommerceStore(1)
+    const secondPid = await backendPid(second.db)
+    for (const dispatchFirst of [true, false]) {
+      const buyer = await world.newBuyer(dispatchFirst ? 'dispatch-first' : 'expiry-first')
+      const checkout = await world.admit(buyer)
+      const window = dispatchFirst ? '2 seconds' : '-1 second'
+      await observe.execute(sql`update public.checkouts set expires_at = clock_timestamp() + ${window}::interval
+        where id = ${checkout}`)
+      const firstTarget = dispatchFirst ? 'dispatch_started_uncertain' : 'not_dispatched'
+      const holder = await holdBillingTransaction(first.db, async (tx) => {
+        const { rows: [row] } = await tx.execute<{ outcome: string }>(sql`
+          select * from commerce_access.record_dispatch_transition('test', ${checkout}, ${firstTarget}, null)
+        `)
+        return row
+      })
+      let waiting: ReturnType<typeof attempt<Awaited<ReturnType<CommerceStore['recordDispatchTransition']>>>> | undefined
+      try {
+        assert.equal(holder.result.outcome, dispatchFirst ? 'recorded' : 'unfulfilled')
+        await untilDatabase(async () => {
+          const { rows: [row] } = await observe.execute<{ expired: boolean }>(sql`
+            select expires_at <= clock_timestamp() as expired from public.checkouts where id = ${checkout}`)
+          return row.expired
+        }, 'Expected the checkout quote window to expire')
+        waiting = attempt(second.store.recordDispatchTransition(context(), {
+          checkoutId: checkout, targetState: dispatchFirst ? 'not_dispatched' : 'dispatch_started_uncertain',
+          providerCheckoutRef: null,
+        }))
+        await waitForBlocker(observe, secondPid, holder.pid)
+      } finally {
+        await holder.release()
+        await waiting
+      }
+      assert.deepEqual((await waiting)?.value, dispatchFirst
+        ? { status: 'provider_unavailable', dispatchState: 'dispatch_started_uncertain' }
+        : { status: 'checkout_unresolved', dispatchState: 'not_dispatched' })
+      assert.deepEqual(await world.storedCounts(checkout, buyer.account.id), {
+        state: dispatchFirst ? 'pending' : 'unfulfilled', payments: 0, grants: 0, ledger: 0,
+      })
+      const obligations = await world.store.readBillingObligations(context(), 100)
+      assert.equal(obligations.some((item) => item.recordId === checkout && item.reason === 'dispatch_uncertain'), dispatchFirst)
+    }
+  })
+
+  await t.test('reconciliation validates scope and preserves typed error precedence before persistence', async () => {
+    const buyer = await world.newBuyer('reconcile-validation')
+    const checkout = await world.admit(buyer)
+    await world.dispatch(checkout)
+    const verified = captureEvidence(`reconcile-validation-${checkout}`, checkout)
+    const target = { merchantAccountId: world.merchantId, providerTransactionRef: `txn-${checkout}` }
+    let calls = 0
+    const available = createBillingReconciliation(world.store, {
+      async fetchVerifiedEvent(_, input) {
+        calls += 1
+        assert.deepEqual(input, target)
+        return { status: 'verified', event: verified }
+      },
     })
-    assert.equal(replay.status, 'settled')
-    assert.equal(replay.paymentId, payment.id)
-    assert.equal(replay.grantId, applied.grantId)
-    assert.deepEqual(await world.storedCounts(checkoutId, buyer.account.id),
-      { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
-    const comparison = await world.store.readLedgerComparison(context(), new Date(Date.UTC(2026, 0, 1)))
-    const rows = comparison.filter((row) => row.providerEventId === `cap-reconcile-${checkoutId}`)
-    assert.equal(rows.length, 1, 'the comparison surface sees one canonical row for the event')
-    assert.equal(rows[0].disposition, 'settled')
+    await assert.rejects(available.fetchAndRecord(context(), { providerTransactionRef: 'missing-merchant' } as BillingReconciliationTarget),
+      hasStatus('invalid_request'))
+    await assert.rejects(available.fetchAndRecord(context(), { ...target, providerTransactionRef: 'é'.repeat(129) }),
+      hasStatus('invalid_request'))
+    assert.equal(calls, 0)
+    const widened = { ...target, merchantAccountId: target.merchantAccountId.toUpperCase(), extra: 'fixture-only' }
+    await assert.rejects(available.fetchAndRecord(context(), widened), hasStatus('commerce_unavailable'),
+      'verified-shaped data cannot grant the restricted store ingress authority')
+    assert.equal(calls, 1)
+    const mismatched = createBillingReconciliation(world.ownerStore, {
+      async fetchVerifiedEvent() {
+        return { status: 'verified', event: { ...verified, providerTransactionRef: 'other-transaction' } }
+      },
+    })
+    await assert.rejects(mismatched.fetchAndRecord(context(), target), hasStatus('binding_conflict'))
+    const controller = new AbortController()
+    const canceled = createBillingReconciliation(world.ownerStore, {
+      async fetchVerifiedEvent() {
+        controller.abort()
+        throw new ProtectedDomainError('forbidden', 'access_denied')
+      },
+    })
+    await assert.rejects(canceled.fetchAndRecord({ ...context(), signal: controller.signal }, target),
+      hasStatus('commerce_unavailable'))
+    assert.deepEqual(await world.claim(), [])
+    assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+      { state: 'pending', payments: 0, grants: 0, ledger: 0 })
+  })
+
+  await t.test('verified reconciliation and late ingress converge in both observed commit orders', async () => {
+    await world.admin.db.execute(sql`
+      create function commerce_fixture.ingress_commit_probe() returns trigger
+      language plpgsql set search_path = pg_catalog, pg_temp as $$
+      begin
+        perform pg_advisory_xact_lock(hashtextextended(new.provider_event_id, 126));
+        return new;
+      end
+      $$;
+      create trigger ingress_commit_probe after insert on public.webhook_events
+        for each row execute function commerce_fixture.ingress_commit_probe()
+    `)
+    const reconciliation = world.createOwnerStore()
+    const arrival = world.createOwnerStore()
+    const driverPid = await backendPid(reconciliation.db)
+    const arrivalPid = await backendPid(arrival.db)
+    const unavailable = createBillingReconciliation(world.store)
+    for (const driverFirst of [true, false]) {
+      const buyer = await world.newBuyer(driverFirst ? 'driver-first' : 'arrival-first')
+      const checkoutId = await world.admit(buyer)
+      await world.dispatch(checkoutId)
+      const providerEventId = `reconcile-${checkoutId}`
+      const target = { merchantAccountId: world.merchantId, providerCheckoutRef: world.dispatchRef(checkoutId) }
+      const verified: Parameters<CommerceStore['recordVerifiedEvent']>[1] = {
+        merchantAccountId: target.merchantAccountId, providerEventId,
+        providerTransactionRef: `txn-${checkoutId}`,
+        occurredAt: new Date(Date.UTC(2026, 2, 1)), payloadDigestHex: world.digestHex(providerEventId),
+        eventFields: {
+          eventType: 'payment.captured', providerCheckoutRef: target.providerCheckoutRef,
+          subtotalMinor: world.price.amount_minor, taxMinor: '0', totalMinor: world.price.amount_minor,
+          currency: 'CAD', taxTreatment: 'zero_tax', providerUpdatedAt: world.atMinute(60),
+        },
+      }
+      assert.deepEqual(await unavailable.fetchAndRecord(context(), target), { status: 'provider_unavailable' })
+      assert.deepEqual(await world.workerStore.claimBillingOutbox(context(), 10), [])
+      assert.deepEqual(await world.storedCounts(checkoutId, buyer.account.id),
+        { state: 'pending', payments: 0, grants: 0, ledger: 0 })
+      const driver = createBillingReconciliation(reconciliation.store, {
+        async fetchVerifiedEvent(_, requested) {
+          assert.deepEqual(requested, target)
+          // A size-one provider-side query succeeds while fetching. A local
+          // financial transaction on this pool would monopolize the connection.
+          assert.equal(await backendPid(reconciliation.db), driverPid)
+          return { status: 'verified', event: verified }
+        },
+      })
+      const holder = await holdBillingTransaction(world.admin.db, (tx) =>
+        tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${providerEventId}, 126))`))
+      const reconcile = () => driver.fetchAndRecord(context(), target)
+      const arrive = () => arrival.store.recordVerifiedEvent(context(), verified)
+      const firstPid = driverFirst ? driverPid : arrivalPid
+      const secondPid = driverFirst ? arrivalPid : driverPid
+      const first = attempt(driverFirst ? reconcile() : arrive())
+      let second: ReturnType<typeof attempt<Awaited<ReturnType<typeof reconcile>>>> | undefined
+      try {
+        await waitForBlocker(world.admin.db, firstPid, holder.pid)
+        second = attempt(driverFirst ? arrive() : reconcile())
+        await waitForBlocker(world.admin.db, secondPid, firstPid)
+      } finally {
+        await holder.release()
+        await Promise.all([first, second])
+      }
+      const [{ value: winner }, duplicate] = await Promise.all([first, second])
+      assert.ok(winner?.status === 'recorded')
+      assert.deepEqual(duplicate?.value, { status: 'duplicate', eventId: winner.eventId, conflictId: null })
+      const receiptId = winner.eventId
+      const [claimed] = await world.claim()
+      assert.equal(claimed.webhookEventId, receiptId)
+      const applied = await world.workerStore.settleVerifiedEvent(context(), {
+        merchantAccountId: world.merchantId, providerEventId, expectedPaymentId: null, deliveryAttempt: claimed.attempt,
+      })
+      assert.ok(applied.status === 'settled')
+      const original = await world.receiptRow(receiptId)
+      await world.expireLease(receiptId)
+      const [replacement] = await world.claim()
+      assert.equal(replacement.webhookEventId, receiptId)
+      assert.equal(replacement.attempt, claimed.attempt + 1)
+      assert.deepEqual(await world.lookup(world.workerStore, replacement),
+        { outcome: 'terminal', terminalDisposition: 'processed' })
+      assert.equal((await world.workerStore.completeBillingOutbox(context(), receiptId, replacement.attempt)).status, 'delivered')
+      const replay = await driver.fetchAndRecord(context(), target)
+      assert.deepEqual(replay, { status: 'duplicate', eventId: receiptId, conflictId: null })
+      assert.deepEqual(await world.receiptRow(receiptId), original)
+      assert.equal(await world.paymentRow(checkoutId).then((row) => row?.id), applied.paymentId)
+      assert.deepEqual(await world.storedCounts(checkoutId, buyer.account.id),
+        { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+      const rows = (await driver.readLedgerComparison(context(), new Date(Date.UTC(2026, 0, 1))))
+        .filter((row) => row.providerEventId === providerEventId)
+      assert.equal(rows.length, 1)
+      assert.equal(rows[0].disposition, 'settled')
+    }
   })
 
   // §4 row 13: duplicate receipts across merchants stay scoped — a foreign merchant's
@@ -602,13 +739,13 @@ test('the deterministic billing race matrix holds invariants under observed lock
     const checkoutId = await world.admit(buyer)
     await world.dispatch(checkoutId)
     const canonical = await world.ingressCapture(`cap-scoped-${checkoutId}`, checkoutId, 65)
-    const foreign = await world.ingressCapture(`cap-scoped-foreign-${checkoutId}`, checkoutId, 66,
+    const foreign = await world.ingressCapture(`cap-scoped-${checkoutId}`, checkoutId, 65,
       {}, foreignMerchant, `txn-${checkoutId}`)
     assert.equal(canonical.status, 'recorded')
     assert.equal(foreign.status, 'recorded')
     const { rows } = await world.admin.db.execute<{ merchant_account_id: string }>(sql`
       select merchant_account_id from public.webhook_events
-      where provider_event_id in (${'cap-scoped-' + checkoutId}, ${`cap-scoped-foreign-${checkoutId}`})
+      where provider_event_id = ${'cap-scoped-' + checkoutId}
       order by merchant_account_id`)
     assert.equal(new Set(rows.map((row) => row.merchant_account_id)).size, 2,
       'each merchant records its own scoped receipt')
@@ -620,40 +757,61 @@ test('the deterministic billing race matrix holds invariants under observed lock
       { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
   })
 
-  // §4 row 16: claim crash, lease takeover and delivery crossover — a new claim
-  // advances the fence; the old worker's completion, failure and application all lose.
-  await t.test('lease takeover fences every stale worker operation with zero repeated effects', async () => {
-    const buyer = await world.newBuyer('takeover')
-    const checkoutId = await world.admit(buyer)
-    await world.dispatch(checkoutId)
-    const receipt = await world.ingressCapture(`cap-takeover-${checkoutId}`, checkoutId, 70)
-    const receiptId = world.recordedEventId(receipt)
-    const [first] = await world.claim()
-    await world.expireLease(receiptId)
-    const [second] = await world.claim()
-    assert.equal(second.attempt, 2)
-    // The stale fence loses on every operation.
-    const settleStore = world.createCommerceStore(1).store
-    assert.equal((await settleStore.completeBillingOutbox(context(), receiptId, first.attempt)).status, 'lost')
-    assert.equal((await settleStore.failBillingOutbox(context(), receiptId, first.attempt)).status, 'lost')
-    const staleApplication = await attempt(settleStore.settleVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-takeover-${checkoutId}`,
-      expectedPaymentId: null, deliveryAttempt: first.attempt,
-    }))
-    assert.equal(staleApplication.value?.status, undefined, 'the stale fenced application returns no success')
-    assert.ok(staleApplication.error !== undefined || staleApplication.value === undefined)
-    assert.equal(await world.paymentRow(checkoutId), undefined,
-      'the stale fenced application must not create financial effects')
-    assert.equal((await world.receiptRow(receiptId)).processing_state, 'received')
-
-    // The live fence applies and completes exactly once.
-    const applied = await settleStore.settleVerifiedEvent(context(), {
-      merchantAccountId: world.merchantId, providerEventId: `cap-takeover-${checkoutId}`,
-      expectedPaymentId: null, deliveryAttempt: second.attempt,
-    })
-    assert.equal(applied.status, 'settled')
-    assert.equal((await settleStore.completeBillingOutbox(context(), receiptId, second.attempt)).status, 'delivered')
-    assert.deepEqual(await world.storedCounts(checkoutId, buyer.account.id),
-      { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+  await t.test('lease takeover and application contend without repeating financial effects', async () => {
+    const first = world.createCommerceStore(1)
+    const second = world.createCommerceStore(1)
+    const secondPid = await backendPid(second.db)
+    for (const applicationFirst of [false, true]) {
+      const buyer = await world.newBuyer(applicationFirst ? 'application-first' : 'takeover-first')
+      const checkout = await world.admit(buyer)
+      await world.dispatch(checkout)
+      const eventId = `takeover-${checkout}`
+      const receiptId = world.recordedEventId(await world.ingressCapture(eventId, checkout, 70))
+      const [old] = await world.claim()
+      assert.equal(old.webhookEventId, receiptId)
+      if (applicationFirst) {
+        const holder = await holdBillingTransaction(first.db, (tx) => applyCapture(tx, eventId, old.attempt))
+        try {
+          assert.equal(holder.result.outcome, 'settled')
+          // SKIP LOCKED must return without blocking while the application owns the queue.
+          assert.deepEqual(await second.store.claimBillingOutbox(context(), 10), [])
+        } finally {
+          await holder.release()
+        }
+        await world.expireLease(receiptId)
+        const [fresh] = await world.claim()
+        assert.equal(fresh.webhookEventId, receiptId)
+        assert.equal(fresh.attempt, old.attempt + 1)
+        assert.deepEqual(await world.lookup(second.store, fresh), { outcome: 'terminal', terminalDisposition: 'processed' })
+        await finish(fresh)
+      } else {
+        await world.expireLease(receiptId)
+        const holder = await holdBillingTransaction(first.db, async (tx) => {
+          const { rows: [work] } = await tx.execute<{ webhook_event_id: string; attempt: number }>(sql`
+            select * from commerce_access.claim_billing_outbox('test', 10)`)
+          return { webhookEventId: work.webhook_event_id, attempt: work.attempt }
+        })
+        const rejected = assert.rejects(second.store.settleVerifiedEvent(context(), captureRequest(eventId, old.attempt)),
+          hasStatus('lost'))
+        void rejected.catch(() => {})
+        try {
+          assert.deepEqual(holder.result, { webhookEventId: receiptId, attempt: old.attempt + 1 })
+          await waitForBlocker(observe, secondPid, holder.pid)
+        } finally {
+          await holder.release()
+          await rejected
+        }
+        assert.equal((await world.receiptRow(receiptId)).processing_state, 'received')
+        assert.equal(await world.paymentRow(checkout), undefined)
+        assert.equal((await second.store.completeBillingOutbox(context(), receiptId, old.attempt)).status, 'lost')
+        assert.equal((await second.store.failBillingOutbox(context(), receiptId, old.attempt)).status, 'lost')
+        assert.equal((await first.store.settleVerifiedEvent(context(), captureRequest(eventId, holder.result.attempt))).status, 'settled')
+        await finish(holder.result)
+      }
+      assert.equal((await second.store.completeBillingOutbox(context(), receiptId, old.attempt)).status, 'lost')
+      assert.equal((await world.receiptRow(receiptId)).processing_state, 'processed')
+      assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+        { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+    }
   })
 })

@@ -48,8 +48,7 @@ export type BillingWorld = {
   governanceStore: CommerceStore
   worker: BillingWorker
   merchantId: string
-  ownerLogin: string
-  commerceLogin: string
+  routeVersionId: string
   connect(group: 'governance' | 'bootstrap' | 'policy' | 'eligibility' | 'commerce' | 'authority' | 'identity' | 'privacy', poolMax?: number): Database
   connectOwner(poolMax?: number): Database
   createOwnerStore(): { store: CommerceStore; db: Database }
@@ -57,7 +56,7 @@ export type BillingWorld = {
   governanceDb: Database
   policyDb: Database
   eligibilityDb: Database
-  price: { id: string; amount_minor: string }
+  price: { id: string; amount_minor: string; catalog_id: string }
   newMerchant(state?: 'active' | 'drain_only'): Promise<string>
   newBuyer(name: string): Promise<BillingPerson>
   attest(person: BillingPerson): Promise<void>
@@ -66,7 +65,7 @@ export type BillingWorld = {
   dispatchRef(checkoutId: string): string
   dispatch(checkoutId: string): Promise<void>
   ingressCapture(eventId: string, checkoutId: string, occurredMinute?: number, override?: Record<string, string>, merchantId?: string, txnRef?: string): ReturnType<CommerceStore['recordVerifiedEvent']>
-  ingressKind(eventId: string, checkoutId: string, kind: 'refund' | 'opened' | 'won' | 'lost', minutes: number, refundAmountMinor?: string, currency?: string, txnRef?: string): ReturnType<CommerceStore['recordVerifiedEvent']>
+  ingressKind(eventId: string, checkoutId: string, kind: 'refund' | 'opened' | 'won' | 'lost', minutes: number, refundAmountMinor?: string, currency?: string, txnRef?: string, caseRef?: string): ReturnType<CommerceStore['recordVerifiedEvent']>
   claim(): ReturnType<CommerceStore['claimBillingOutbox']>
   lookup(store: CommerceStore, work: { webhookEventId: string; attempt: number }): Promise<ClaimedBillingEvent>
   queueRow(webhookEventId: string): Promise<{ state: string; attempts: number; lease_until: Date | null; claim_txid: string | null; failure_code: string | null; available_at: Date }>
@@ -85,7 +84,6 @@ export type BillingWorld = {
   publishCommercePrice(amountMinor: number): Promise<unknown>
   publishPresentationChange(): Promise<unknown>
   rollbackPublication(target: { id: string; version: number }): Promise<unknown>
-  waitForLockWait(usename: string, pattern: string): Promise<void>
   atMinute(minutes: number): string
   digestHex(value: string): string
   recordedEventId(receipt: { status: string; eventId: string | null }): string
@@ -396,8 +394,9 @@ export async function installBillingWorld(t: TestContext, prefix: string): Promi
     return row.id
   }
 
-  const { rows: [price] } = await admin.db.execute<{ id: string; amount_minor: string }>(sql`
-    select cp.id, cp.amount_minor::text as amount_minor from public.catalog_prices cp
+  const { rows: [price] } = await admin.db.execute<{ id: string; amount_minor: string; catalog_id: string }>(sql`
+    select cp.id, cp.amount_minor::text as amount_minor, cp.catalog_version_id as catalog_id
+    from public.catalog_prices cp
     join public.config_publications p on p.environment = 'test' and p.catalog_id = cp.catalog_version_id
     join public.active_config_publications a on a.environment = 'test' and a.publication_id = p.id
     order by cp.sku limit 1
@@ -450,13 +449,13 @@ export async function installBillingWorld(t: TestContext, prefix: string): Promi
   }
 
   async function ingressKind(eventId: string, checkoutId: string, kind: 'refund' | 'opened' | 'won' | 'lost',
-    minutes: number, refundAmountMinor?: string, currency = 'CAD', txnRef?: string) {
+    minutes: number, refundAmountMinor?: string, currency = 'CAD', txnRef?: string, caseRef = `case-${eventId}`) {
     return ownerStore.recordVerifiedEvent(context(), {
       merchantAccountId: merchant.id, providerEventId: eventId,
       eventFields: kind === 'refund'
         ? { eventType: 'payment.refunded', refundAmountMinor: refundAmountMinor ?? price.amount_minor,
-            currency, caseRef: `case-${eventId}`, providerUpdatedAt: atMinute(minutes) }
-        : { eventType: `dispute.${kind}` as 'dispute.opened', caseRef: `case-${eventId}`, providerUpdatedAt: atMinute(minutes) },
+            currency, caseRef, providerUpdatedAt: atMinute(minutes) }
+        : { eventType: `dispute.${kind}` as 'dispute.opened', caseRef, providerUpdatedAt: atMinute(minutes) },
       providerTransactionRef: txnRef ?? `txn-${checkoutId}`, occurredAt: new Date(Date.UTC(2026, 2, 1)),
       payloadDigestHex: digestHex(eventId),
     })
@@ -488,7 +487,8 @@ export async function installBillingWorld(t: TestContext, prefix: string): Promi
         (select count(*)::int from public.payments p where p.checkout_id = c.id) as payments,
         (select count(*)::int from public.access_grants g where g.account_id = c.account_id) as grants,
         (select count(*)::int from public.access_grant_events e where e.account_id = c.account_id) as ledger
-      from public.checkouts c where c.id = ${checkoutId}`)
+      from public.checkouts c where c.id = ${checkoutId} and c.account_id = ${accountId}`)
+    if (!rows[0]) throw new Error('Expected the checkout owned by the fixture account')
     return rows[0]
   }
 
@@ -620,41 +620,22 @@ export async function installBillingWorld(t: TestContext, prefix: string): Promi
     })
   }
 
-  // Deterministic race observation (the 12.1.5 discipline): wait until a restricted login
-  // session is observably blocked on a lock before releasing the holder.
-  async function waitForLockWait(usename: string, pattern: string) {
-    const deadline = Date.now() + 10_000
-    for (;;) {
-      const { rows } = await admin.db.execute<{ count: number }>(sql`
-        select count(*)::int as count from pg_stat_activity
-        where usename = ${usename} and wait_event_type = 'Lock' and query ilike ${'%' + pattern + '%'}
-          and pid <> pg_backend_pid()
-      `)
-      if (rows[0].count >= 1) return
-      if (Date.now() > deadline) {
-        throw new Error(`No observed lock wait for ${usename} on ${pattern}`)
-      }
-      await new Promise((done) => setTimeout(done, 10))
-    }
-  }
-
   return {
     suffix, deploymentId, logins,
     admin: { db: admin.db, close: admin.close },
     store, ownerStore, workerStore, governanceStore, worker,
     merchantId: merchant.id,
-    ownerLogin: migrationOwnerLogin,
-    commerceLogin: logins.commerce,
+    routeVersionId,
     connect: (group, poolMax) => connect(group as keyof typeof logins, poolMax),
     connectOwner,
     createOwnerStore,
     createCommerceStore: createCommerceStoreOnPool,
     governanceDb, policyDb, eligibilityDb,
-    price: { id: price.id, amount_minor: price.amount_minor },
+    price,
     newMerchant, newBuyer, attest, accept, admit, dispatch, dispatchRef,
     ingressCapture, ingressKind, claim, lookup, queueRow, receiptRow, paymentRow, storedCounts,
     withQueueGuard, expireLease, makeAvailable, setQueueAttempts, setPause, setAccountControl,
-    actor, resolve, currentPublication, publishCommercePrice, publishPresentationChange, rollbackPublication, waitForLockWait,
+    actor, resolve, currentPublication, publishCommercePrice, publishPresentationChange, rollbackPublication,
     atMinute, digestHex, recordedEventId,
   }
 }
