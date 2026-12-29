@@ -1,6 +1,6 @@
 # Topic 6.6 deep-audit coverage
 
-Checkpoint [#229](https://github.com/Neumaan/reziai/issues/229) in [PR #235](https://github.com/Neumaan/reziai/pull/235). The [approved specification](../specs/commercial/part-c/06/6.6.md) controls acceptance. This matrix records remediation for the independent §7 findings. Independent closure review and exact-head CI are required before merge or downstream work. Verification results are in [PROGRESS.md](../../PROGRESS.md#checkpoint-663-verification-record).
+Checkpoint [#229](https://github.com/Neumaan/reziai/issues/229) in [PR #235](https://github.com/Neumaan/reziai/pull/235). The [approved specification](../specs/commercial/part-c/06/6.6.md) controls acceptance. This matrix records remediation for the independent §7 findings. Independent review approved all four corrections at `5200758`. Both exact-head checks passed at `1cd36ac` after a documentation-only follow-up. Verification results are in [PROGRESS.md](../../PROGRESS.md#checkpoint-663-verification-record).
 
 ## Enforcement and regression coverage
 
