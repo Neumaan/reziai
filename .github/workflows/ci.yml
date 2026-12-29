@@ -1,3 +1,69 @@
+# V1.0 verification — the CI trust boundary of this repository.
+#
+# Trust model (P1-4):
+#   - `classify`, `verify-docs` and the aggregate `verify` gate run their logic
+#     (scripts/ci-classify.mjs, scripts/verify-documentation.mjs,
+#     scripts/ci-gate.mjs, scripts/ci-lib.mjs) from the TARGET BASE branch
+#     checkout, never from the pull-request content under verification. The
+#     exact event head commit is fetched by immutable object id and examined
+#     through git object access, so a pull request can never swap the logic
+#     that decides whether verification is required.
+#   - `verify-full` intentionally executes the pull-request's repository code —
+#     that is what verification means. It runs on an ephemeral hosted runner
+#     with workflow permissions limited to `contents: read`, no repository
+#     secrets, no persisted git credentials (`persist-credentials: false`) and
+#     no privileged shared-cache writes: the pnpm package-store cache entries
+#     saved by pull-request runs are branch-scoped by GitHub's cache isolation
+#     and cannot be consumed by the target branch.
+#   - Initial rollout: while the trusted scripts are not yet present on the
+#     target base branch, `classify` and `verify` use the one-time bootstrap
+#     source — the exact reviewed head of the infrastructure pull request — and
+#     the gate disables the documentation fast path (full verification only).
+#     If no classifier exists on the base or the head at all, classification
+#     defaults to full verification. This window closes as soon as this
+#     workflow and its scripts are merged to the target base.
+#   - Residual trust boundary of pull-request-modifiable workflows: for
+#     `pull_request` events GitHub runs the workflow definition from the PR's
+#     synthetic merge commit, so a PR that changes `.github/workflows/**`,
+#     package scripts or the verification tools can in principle reshape its
+#     own CI. Without branch protection (verified unavailable for this
+#     repository) this cannot be enforced technically; the available
+#     enforcement is procedural: any workflow / action / package-script /
+#     verification-tool change classifies as a full-verification change and
+#     requires independent review of the workflow diff before merge, and every
+#     merge to `v1-development-handoff` triggers a push run of the trusted,
+#     merged workflow that re-verifies the result with full verification.
+#
+# Stable required check (P1-1): "V1.0 verification / verify" is the aggregate
+# fail-closed gate. It is always evaluated (`if: always()`), so a
+# classification failure, an unexpected execution-job skip, a cancelled or
+# missing execution result, or a mandatory verification failure can never
+# leave the check green by absence. Workflow-level cancellation marks the
+# gate cancelled or failed, never successful. The execution jobs are named
+# `verify-full` and `verify-docs`; only the gate owns the `verify` identity.
+#
+# Exact-head verification (P1-2): classification validates and emits the
+# immutable event head SHA as a job output; `verify-full` checks out that
+# exact SHA and asserts the checked-out commit identity before executing any
+# repository-controlled code. The mutable `refs/pull/N/head` ref is never used
+# as a verification identity.
+#
+# Fresh base (P1-3): classification requires the classified base SHA to be
+# exactly the current authoritative target-base tip (rejecting stale,
+# advanced, rewritten or retargeted pull requests), and the gate revalidates
+# the live pull-request head and base identity again before concluding.
+#
+# Procedural merge gate: branch protection is unavailable, so merging requires
+# an independent review, product-owner approval, a green "verify" check on the
+# pull request's LATEST head, and a mandatory immediate pre-merge freshness
+# check: immediately before merging, confirm the head commit, the base branch
+# tip and the base selection are still identical to the verified run; if
+# anything moved, update the branch and obtain a fresh verified run first.
+#
+# Mandatory verification executes uncached (`TURBO_FORCE=true`, frozen
+# dependency installation, disposable PostgreSQL fixture) and must remain
+# the only path to a green `verify` check.
+
 name: V1.0 verification
 
 on:
@@ -17,25 +83,59 @@ concurrency:
 
 jobs:
   classify:
+    name: classify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          # Verify the exact reviewed head, never the synthetic merge commit, and
-          # fetch every branch so the complete target base is available.
-          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
+          # The TARGET BASE branch (or the pushed branch): the trusted source of
+          # the classification logic. Never the pull-request content.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref || github.ref }}
           fetch-depth: 0
+          persist-credentials: false
         env:
           GIT_DEFAULT_HASH: sha256
+      - name: Fetch the exact event head commit (immutable object id)
+        if: github.event_name == 'pull_request'
+        run: git fetch --no-tags origin "$CI_HEAD_SHA"
+        env:
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version-file: .nvmrc
           # No dependency installation happens in this job, so the default
           # package-manager cache (which requires the pnpm executable) is off.
           package-manager-cache: false
+      - name: Select the classification source (target base, or one-time bootstrap)
+        id: scripts
+        env:
+          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          if [ -f scripts/ci-classify.mjs ] && [ -f scripts/ci-lib.mjs ]; then
+            echo "bootstrap=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "bootstrap=true" >> "$GITHUB_OUTPUT"
+          echo "::warning::The target base branch does not carry the CI verification scripts yet (initial rollout). Using the one-time bootstrap source: the exact reviewed head. The documentation fast path stays disabled until the scripts reach the target base."
+          source_sha="$CI_HEAD_SHA"
+          if [ -z "$source_sha" ]; then
+            source_sha="$(git rev-parse HEAD)"
+          fi
+          case "$source_sha" in
+            *[!0-9a-f]*|'') echo "::error::bootstrap source commit id is not a plain object id"; exit 1;;
+          esac
+          if ! git cat-file -e "$source_sha^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$source_sha"
+          fi
+          mkdir -p scripts
+          for name in ci-classify.mjs ci-lib.mjs; do
+            if git cat-file -e "$source_sha:scripts/$name" 2>/dev/null; then
+              git show "$source_sha:scripts/$name" > "scripts/$name"
+            fi
+          done
       - name: Classify the complete change set (fail closed)
         id: classify
-        run: node scripts/ci-classify.mjs
         env:
           CI_EVENT_NAME: ${{ github.event_name }}
           CI_PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -44,16 +144,35 @@ jobs:
           CI_MERGE_SHA: ${{ github.sha }}
           CI_BASE_REF: ${{ github.event.pull_request.base.ref }}
           GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -eu
+          if [ -f scripts/ci-classify.mjs ]; then
+            exec node scripts/ci-classify.mjs
+          fi
+          # Initial rollout for branches that never saw these scripts: no
+          # classifier exists, so default to full verification (fail closed).
+          echo "::warning::No change classifier exists on the target base or the reviewed head; defaulting to full verification (fail closed)."
+          case "$CI_HEAD_SHA" in
+            *[!0-9a-f]*|'') echo "::error::event head commit id is not a plain object id"; exit 1;;
+          esac
+          base="$CI_BASE_SHA"
+          if [ "$CI_EVENT_NAME" = "push" ]; then base=""; fi
+          printf 'mode=full\nfiles=[]\nhead=%s\nbase=%s\n' "$CI_HEAD_SHA" "$base" >> "$GITHUB_OUTPUT"
     outputs:
       mode: ${{ steps.classify.outputs.mode }}
       files: ${{ steps.classify.outputs.files }}
+      head: ${{ steps.classify.outputs.head }}
+      base: ${{ steps.classify.outputs.base }}
+      bootstrap: ${{ steps.scripts.outputs.bootstrap }}
 
-  verify:
+  verify-full:
+    # Full mandatory verification execution job. Runs only when classification
+    # affirmatively selected it for the exact reviewed head; every other state
+    # (classification failure, skip, cancellation) leaves this job and the
+    # aggregate gate not-successful.
+    name: verify-full
     needs: classify
-    # The stable required check. It only runs — and can only be green — when the
-    # classification succeeded and selected full verification for the exact
-    # reviewed head. A classification failure, an unexpected skip or any
-    # mandatory verification failure leaves this check not-successful.
     if: needs.classify.outputs.mode == 'full'
     runs-on: ubuntu-latest
     services:
@@ -72,10 +191,23 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
+          # The immutable classified head SHA, never the mutable PR head ref.
+          ref: ${{ needs.classify.outputs.head }}
           fetch-depth: 0
+          persist-credentials: false
         env:
           GIT_DEFAULT_HASH: sha256
+      - name: Assert the exact classified head before executing repository code
+        run: |
+          set -eu
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$CI_EXPECTED_HEAD" ]; then
+            echo "::error::Checked-out head $actual is not the classified head $CI_EXPECTED_HEAD"
+            exit 1
+          fi
+          printf 'verify-full: exact classified head confirmed: %s\n' "$actual"
+        env:
+          CI_EXPECTED_HEAD: ${{ needs.classify.outputs.head }}
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
@@ -89,37 +221,120 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql://postgres:fixture@localhost:5432/resume_test
 
-  documentation:
+  verify-docs:
+    # Documentation fast-path execution job. Re-derives the classification with
+    # the trusted base-side classifier (diff integrity against the exact
+    # classified head) and verifies tracking consistency with the trusted
+    # base-side verifier. Disabled during the initial rollout window.
+    name: verify-docs
     needs: classify
-    # Fast path for documentation-only tracking updates. It re-derives the
-    # classification independently (diff integrity) and verifies tracking
-    # consistency; both steps fail closed. The full `verify` check is skipped
-    # for these pull requests by design.
-    if: needs.classify.outputs.mode == 'docs'
+    if: needs.classify.outputs.mode == 'docs' && needs.classify.outputs.bootstrap != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/head', github.event.pull_request.number) || github.ref }}
+          # The target base branch: the trusted source of the verification
+          # scripts. The pull-request content is examined only through git
+          # object access against the immutable classified head.
+          ref: ${{ github.event.pull_request.base.ref }}
           fetch-depth: 0
+          persist-credentials: false
+        env:
+          GIT_DEFAULT_HASH: sha256
+      - name: Fetch the exact classified head commit (immutable object id)
+        run: git fetch --no-tags origin "$CI_HEAD_SHA"
+        env:
+          CI_HEAD_SHA: ${{ needs.classify.outputs.head }}
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Re-verify the classification (fail closed)
+        run: node scripts/ci-classify.mjs
+        env:
+          CI_EVENT_NAME: pull_request
+          CI_PR_NUMBER: ${{ github.event.pull_request.number }}
+          CI_HEAD_SHA: ${{ needs.classify.outputs.head }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_MERGE_SHA: ${{ github.sha }}
+          CI_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CI_EXPECT_MODE: docs
+          CI_EXPECT_FILES: ${{ needs.classify.outputs.files }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+      - name: Verify tracking-document consistency (fail closed)
+        run: node scripts/verify-documentation.mjs
+        env:
+          CI_FILES: ${{ needs.classify.outputs.files }}
+          CI_HEAD_SHA: ${{ needs.classify.outputs.head }}
+          CI_BASE_REF: ${{ github.event.pull_request.base.ref }}
+
+  verify:
+    # The stable required check and aggregate fail-closed gate (P1-1). Always
+    # evaluated — including after classification failure, unexpected skips and
+    # workflow cancellation — and green only when classification succeeded AND
+    # exactly the one expected execution job for that mode concluded with
+    # success while the other was skipped. For pull requests it revalidates the
+    # live head and base identity against the classified identity immediately
+    # before concluding (P1-2/P1-3), failing closed on any drift or API error.
+    name: verify
+    needs: [classify, verify-full, verify-docs]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # The target base branch (or the pushed branch): the trusted source
+          # of the gate logic.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref || github.ref }}
+          fetch-depth: 1
+          persist-credentials: false
         env:
           GIT_DEFAULT_HASH: sha256
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version-file: .nvmrc
-          # No dependency installation happens in this job either.
           package-manager-cache: false
-      - name: Re-verify the classification (fail closed)
-        run: node scripts/ci-classify.mjs --expect-mode docs --expect-files '${{ needs.classify.outputs.files }}'
+      - name: Select the gate source (target base, or one-time bootstrap)
+        id: scripts
+        env:
+          CI_CLASSIFIED_HEAD: ${{ needs.classify.outputs.head }}
+        run: |
+          set -eu
+          if [ -f scripts/ci-gate.mjs ] && [ -f scripts/ci-lib.mjs ]; then
+            echo "bootstrap=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "bootstrap=true" >> "$GITHUB_OUTPUT"
+          echo "::warning::Initial rollout: the target base branch does not carry the verification-gate script; using the one-time bootstrap source (the exact reviewed head)."
+          source_sha="$CI_CLASSIFIED_HEAD"
+          if [ -z "$source_sha" ]; then
+            source_sha="$(git rev-parse HEAD)"
+          fi
+          case "$source_sha" in
+            *[!0-9a-f]*|'') echo "::error::bootstrap source commit id is not a plain object id"; exit 1;;
+          esac
+          if ! git cat-file -e "$source_sha^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$source_sha"
+          fi
+          mkdir -p scripts
+          for name in ci-gate.mjs ci-lib.mjs; do
+            if git cat-file -e "$source_sha:scripts/$name" 2>/dev/null; then
+              git show "$source_sha:scripts/$name" > "scripts/$name"
+            fi
+          done
+      - name: Fail-closed aggregate verification gate
+        run: node scripts/ci-gate.mjs
         env:
           CI_EVENT_NAME: ${{ github.event_name }}
           CI_PR_NUMBER: ${{ github.event.pull_request.number }}
-          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CI_MERGE_SHA: ${{ github.sha }}
+          CI_CLASSIFIED_HEAD: ${{ needs.classify.outputs.head }}
+          CI_CLASSIFIED_BASE: ${{ needs.classify.outputs.base }}
           CI_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CI_BOOTSTRAP: ${{ needs.classify.outputs.bootstrap }}
+          GATE_CLASSIFY_RESULT: ${{ needs.classify.result }}
+          GATE_CLASSIFY_MODE: ${{ needs.classify.outputs.mode }}
+          GATE_FULL_RESULT: ${{ needs.verify-full.result }}
+          GATE_DOCS_RESULT: ${{ needs.verify-docs.result }}
           GITHUB_TOKEN: ${{ github.token }}
-      - name: Verify tracking-document consistency (fail closed)
-        run: node scripts/verify-documentation.mjs --files '${{ needs.classify.outputs.files }}'
-        env:
-          CI_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}

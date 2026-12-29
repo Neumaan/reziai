@@ -9,7 +9,7 @@
     "dev": "pnpm --filter rezi-resume-editor dev",
     "build": "turbo run build",
     "typecheck": "turbo run typecheck",
-    "test": "turbo run test && node --test scripts/boundaries.test.mjs scripts/dependency-overrides.test.mjs scripts/ci-classify.test.mjs scripts/verify-documentation.test.mjs",
+    "test": "turbo run test && node --test scripts/boundaries.test.mjs scripts/dependency-overrides.test.mjs scripts/ci-classify.test.mjs scripts/ci-gate.test.mjs scripts/verify-documentation.test.mjs",
     "check": "pnpm typecheck && pnpm test && pnpm build",
     "verify:browser": "node scripts/verify-browser.mjs"
   },

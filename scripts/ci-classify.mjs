@@ -1,34 +1,49 @@
 #!/usr/bin/env node
 // Classifies the complete change set of a CI event for the V1.0 verification workflow.
 //
-// Fail-closed contract: any anomaly — missing refs, failed comparisons, malformed
-// diff records, empty diffs, inconsistent commit identities, a missing or invalid
-// synthetic PR merge commit, GitHub API disagreement, or a merge conflict against
-// the current target base — exits non-zero with a `ci-classify:` diagnostic. The
-// safe outcome of an anomaly is always "stop", never "skip verification".
+// Trust model (P1-4): the workflow checks out the TARGET BASE branch and runs
+// this script from that trusted working tree, after fetching the exact event
+// head commit by immutable object id. Pull-request content under verification
+// can therefore never supply the classification logic that decides whether
+// verification is required. Every decision below is derived from commit-graph
+// objects and refs, never from the checked-out files.
+//
+// Fail-closed contract: any anomaly — missing refs or missing head objects,
+// failed comparisons, malformed diff records, empty diffs, inconsistent commit
+// identities, a missing, invalid or tree-divergent synthetic PR merge commit,
+// GitHub API disagreement, a stale, advanced or retargeted target base, or a
+// merge conflict against the current target base — exits non-zero with a
+// `ci-classify:` diagnostic. The safe outcome of an anomaly is always "stop",
+// never "skip verification".
 //
 // Classification is derived from the complete PR diff between the target base
 // branch and the event head (never the latest commit alone). Only plain in-place
 // modifications (status M, blob mode 100644 unchanged) to allowlisted
 // non-executable tracking documents qualify for the documentation fast path.
-// Everything else — additions, deletions, renames, copies, symlinks, type or mode
-// changes, specifications, implementation, tests, configuration and workflow
-// changes — receives full verification.
+// Everything else — additions, deletions, renames, copies, symlinks, type or
+// mode changes, specifications, implementation, tests, configuration, workflow,
+// package-script and verification-tool changes — receives full verification.
 
 import { spawnSync } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
 
-export const ALLOWLIST = [
-  'AGENT-HANDOFF.md',
-  'PROGRESS.md',
-  'docs/v1.0/CONFIGURATION-COVERAGE.md',
-  'docs/v1.0/IMPLEMENTATION-TICKETS.md',
-]
+import {
+  ALLOWLIST,
+  CiError,
+  apiFetch,
+  gitOk,
+  isValidObjectSha,
+  parseStringArrayEnv,
+  pullFiles,
+  runGit,
+} from './ci-lib.mjs'
+
+export { ALLOWLIST }
 
 const KNOWN_STATUSES = new Set(['M', 'A', 'D', 'R', 'C', 'T'])
 const RENAME_STATUSES = new Set(['R', 'C'])
 
-export class ClassifyError extends Error {
+export class ClassifyError extends CiError {
   constructor(message) {
     super(message)
     this.name = 'ClassifyError'
@@ -39,21 +54,9 @@ function fail(message) {
   throw new ClassifyError(message)
 }
 
-export function runGit(args, options = {}) {
-  const result = spawnSync('git', args, { encoding: 'buffer', ...options })
-  if (result.error) {
-    fail(`git ${args[0]} could not execute: ${result.error.message}`)
-  }
-  if (result.status !== 0) {
-    const stderr = result.stderr ? result.stderr.toString('utf8').trim() : ''
-    fail(`git ${args.join(' ')} failed (${result.status}): ${stderr || 'no stderr'}`)
-  }
-  return result.stdout
-}
-
-// Strict parser for `git diff --raw -z <A> <B>` output. Every record must carry two
-// valid octal blob modes, two valid object ids, a known single-letter status and
-// the expected number of NUL-terminated paths. Anything else is malformed.
+// Strict parser for `git diff --raw -z <A> <B>` output. Every record must carry
+// two valid octal blob modes, two valid object ids, a known single-letter status
+// and the expected number of NUL-terminated paths. Anything else is malformed.
 export function parseRawDiff(raw) {
   const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : raw
   if (text === '') return []
@@ -126,55 +129,6 @@ export function isDocumentationOnly(records) {
   return records.length > 0 && records.every(isDocEligibleRecord)
 }
 
-async function apiFetch(url, token, path) {
-  const target = `${url.replace(/\/$/, '')}${path}`
-  let lastError = ''
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    try {
-      const response = await fetch(target, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/vnd.github+json',
-          'x-github-api-version': '2022-11-28',
-        },
-      })
-      if (response.ok) {
-        return await response.json()
-      }
-      if (response.status >= 400 && response.status < 500) {
-        fail(`GitHub API ${path} returned ${response.status} (fail closed)`)
-      }
-      lastError = `HTTP ${response.status}`
-    } catch (error) {
-      lastError = error.message
-    }
-    await new Promise((resolve) => setTimeout(resolve, 250 * attempt))
-  }
-  fail(`GitHub API ${path} unreachable after retries: ${lastError} (fail closed)`)
-}
-
-async function pullFiles(url, token, repository, number) {
-  const paths = []
-  for (let page = 1; page <= 30; page += 1) {
-    const batch = await apiFetch(
-      url,
-      token,
-      `/repos/${repository}/pulls/${number}/files?per_page=100&page=${page}`,
-    )
-    if (!Array.isArray(batch)) {
-      fail('GitHub API pull files response was malformed (fail closed)')
-    }
-    for (const entry of batch) {
-      if (typeof entry.filename !== 'string' || entry.filename === '') {
-        fail('GitHub API pull files response contained a malformed filename (fail closed)')
-      }
-      paths.push(entry.filename)
-    }
-    if (batch.length < 100) return paths
-  }
-  fail('GitHub API pull files pagination exceeded the verification limit (fail closed)')
-}
-
 export async function classify(options = {}) {
   const env = options.env ?? process.env
   const eventName = options.eventName ?? env.CI_EVENT_NAME ?? env.GITHUB_EVENT_NAME ?? ''
@@ -186,24 +140,29 @@ export async function classify(options = {}) {
   const apiToken = options.apiToken ?? env.GITHUB_TOKEN ?? ''
   const apiUrl = options.apiUrl ?? env.GITHUB_API_URL ?? 'https://api.github.com'
   const repository = options.repository ?? env.GITHUB_REPOSITORY ?? ''
-  const git = options.git ?? runGit
 
   if (eventName !== 'push' && eventName !== 'pull_request') {
     fail(`unsupported event ${JSON.stringify(eventName)} (fail closed)`)
   }
 
-  const checkedOutHead = git(['rev-parse', 'HEAD']).toString('utf8').trim()
-  if (headShaInput !== '' && checkedOutHead !== headShaInput) {
-    fail(
-      `inconsistent commit identity: event head ${headShaInput} does not match the checked-out head ${checkedOutHead}`,
-    )
-  }
-  const head = headShaInput !== '' ? headShaInput : checkedOutHead
-
+  const checkedOutHead = runGit(['rev-parse', 'HEAD']).toString('utf8').trim()
   if (eventName === 'push') {
-    // Every push to the development branch receives full verification. There is
-    // nothing to classify and no fast path exists on push events.
-    return { mode: 'full', files: [], reason: 'push events always receive full verification' }
+    // Push verification always targets the exact pushed commit. The run checks
+    // out the pushed branch; if its tip is not the event head, the branch has
+    // already moved on and this run must not authorize the older commit.
+    if (headShaInput !== '' && checkedOutHead !== headShaInput) {
+      fail(
+        `inconsistent commit identity: event head ${headShaInput} does not match the checked-out head ${checkedOutHead}`,
+      )
+    }
+    const head = headShaInput !== '' ? headShaInput : checkedOutHead
+    return {
+      mode: 'full',
+      files: [],
+      head,
+      base: '',
+      reason: 'push events always receive full verification',
+    }
   }
 
   for (const [name, value] of [
@@ -219,9 +178,22 @@ export async function classify(options = {}) {
       fail(`missing required pull_request input ${name} (fail closed)`)
     }
   }
+  if (!isValidObjectSha(headShaInput) || !isValidObjectSha(baseShaInput) || !isValidObjectSha(mergeShaInput)) {
+    fail('malformed commit identity input: CI_HEAD_SHA, CI_BASE_SHA and CI_MERGE_SHA must be full object ids (fail closed)')
+  }
+  const head = headShaInput
+
+  // The immutable event head must exist as a local commit object. The workflow
+  // fetches it by object id before running this script; a missing object means
+  // the identity is forged, pruned or was never fetched — never fall back to
+  // any mutable pull-request ref.
+  if (!gitOk(['cat-file', '-e', `${head}^{commit}`])) {
+    fail(`missing ref: event head ${head} does not exist as a commit object (fail closed)`)
+  }
 
   // Live PR identity: reject runs for a head that the pull request has already
-  // moved past (a newer synchronize event owns the verification of that head).
+  // moved past (a newer synchronize event owns the verification of that head)
+  // and reject a base that has advanced past the event base.
   const pull = await apiFetch(apiUrl, apiToken, `/repos/${repository}/pulls/${prNumberInput}`)
   if (typeof pull.number !== 'number' || pull.number !== Number(prNumberInput)) {
     fail('GitHub API pull identity mismatch (fail closed)')
@@ -239,23 +211,25 @@ export async function classify(options = {}) {
       `inconsistent pull base: event base ${JSON.stringify(baseRefInput)} does not match live base ${JSON.stringify(pull.base?.ref)}`,
     )
   }
+  if (pull.base?.sha !== baseShaInput) {
+    fail(
+      `stale or rewritten base: live pull base is ${pull.base?.sha}, this event verifies against ${baseShaInput} (the target base moved; update the branch and retry; fail closed)`,
+    )
+  }
 
-  // Resolve the current target base tip and require the event base to be one of
-  // its ancestors. A rewritten target base (force push) is an anomaly.
-  const baseTip = git(['rev-parse', '--verify', `refs/remotes/origin/${baseRefInput}^{commit}`])
+  // The classified base must be EXACTLY the current authoritative target base
+  // tip. A stale (advanced), rewritten (force-pushed) or retargeted base is an
+  // anomaly: the merge would no longer be what this run verified.
+  const baseTip = runGit(['rev-parse', '--verify', `refs/remotes/origin/${baseRefInput}^{commit}`])
     .toString('utf8')
     .trim()
   if (baseTip === '') {
     fail(`missing ref: target base ${baseRefInput} could not be resolved (fail closed)`)
   }
-  const ancestor = spawnSync('git', ['merge-base', '--is-ancestor', baseShaInput, baseTip])
-  if (ancestor.status === 1) {
+  if (baseShaInput !== baseTip) {
     fail(
-      `stale or rewritten base: event base ${baseShaInput} is not an ancestor of the current ${baseRefInput} tip ${baseTip} (fail closed)`,
+      `stale or rewritten base: event base ${baseShaInput} is not the current ${baseRefInput} tip ${baseTip} (update the branch and retry; fail closed)`,
     )
-  }
-  if (ancestor.status !== 0) {
-    fail(`git merge-base --is-ancestor failed with status ${ancestor.status} (fail closed)`)
   }
 
   const mergeBaseResult = spawnSync('git', ['merge-base', baseTip, head])
@@ -272,15 +246,31 @@ export async function classify(options = {}) {
 
   // The complete PR diff: merge base of the current target base and the head,
   // identical to how GitHub presents the pull request "Files changed".
-  const rawDiff = git(['diff', '--raw', '-z', '--no-abbrev', mergeBase, head])
+  const rawDiff = runGit(['diff', '--raw', '-z', '--no-abbrev', mergeBase, head])
   const records = parseRawDiff(rawDiff)
   if (records.length === 0) {
     fail('empty diff: the complete PR diff between the target base and the head is empty (fail closed)')
   }
 
-  // Validate the synthetic PR merge commit from the event against its base and
-  // head: it must exist and its two parents must be exactly the event base and
-  // the event head. A null merge commit means the PR is not mergeable.
+  // Current-base compatibility: the exact reviewed head must merge cleanly into
+  // the current target base tip. merge-tree exits 0 only for a conflict-free
+  // merge, and its first output line is the resulting tree object id.
+  const mergeTree = spawnSync('git', ['merge-tree', '--write-tree', baseTip, head])
+  if (mergeTree.status !== 0) {
+    fail(
+      `current-base compatibility failed: the reviewed head does not merge cleanly into the current ${baseRefInput} tip ${baseTip} (rebase or merge the target branch first)`,
+    )
+  }
+  const expectedMergeTree = mergeTree.stdout.toString('utf8').trim().split('\n')[0]
+  if (!isValidObjectSha(expectedMergeTree)) {
+    fail('failed comparison: merge-tree produced no valid tree object id (fail closed)')
+  }
+
+  // Validate the synthetic PR merge commit from the event: it must exist, its
+  // two parents must be exactly the event base and the event head, and its tree
+  // must be exactly the deterministic merge result of that base and head. A
+  // mismatching tree means the merge commit GitHub created describes different
+  // content than the reviewed head merged onto the reviewed base.
   const mergeCommit = await apiFetch(apiUrl, apiToken, `/repos/${repository}/commits/${mergeShaInput}`)
   const parents = (mergeCommit.parents ?? []).map((parent) => parent.sha)
   if (parents.length !== 2) {
@@ -299,6 +289,15 @@ export async function classify(options = {}) {
   if (parents[0] === parents[1]) {
     fail('invalid synthetic merge commit: both parents are identical (fail closed)')
   }
+  const mergeTreeSha = mergeCommit.commit?.tree?.sha
+  if (!isValidObjectSha(mergeTreeSha)) {
+    fail('invalid synthetic merge commit: missing or malformed tree object id (fail closed)')
+  }
+  if (mergeTreeSha !== expectedMergeTree) {
+    fail(
+      `invalid synthetic merge commit: tree ${mergeTreeSha} does not match the expected merge result tree ${expectedMergeTree} of base ${baseShaInput} and head ${head} (fail closed)`,
+    )
+  }
 
   // Cross-check the locally computed complete diff against the pull request file
   // list that GitHub itself reports. A disagreement means the local view and
@@ -314,19 +313,12 @@ export async function classify(options = {}) {
     )
   }
 
-  // Current-base compatibility: the exact reviewed head must merge cleanly into
-  // the current target base tip. merge-tree exits 0 only for a conflict-free merge.
-  const mergeTree = spawnSync('git', ['merge-tree', '--write-tree', baseTip, head])
-  if (mergeTree.status !== 0) {
-    fail(
-      `current-base compatibility failed: the reviewed head does not merge cleanly into the current ${baseRefInput} tip ${baseTip} (rebase or merge the target branch first)`,
-    )
-  }
-
   const mode = isDocumentationOnly(records) ? 'docs' : 'full'
   return {
     mode,
     files: records.map((record) => record.path).sort(),
+    head,
+    base: baseShaInput,
     reason:
       mode === 'docs'
         ? 'complete PR diff contains only in-place modifications of allowlisted tracking documents'
@@ -334,30 +326,38 @@ export async function classify(options = {}) {
   }
 }
 
-export async function main(argv) {
-  const expectModeIndex = argv.indexOf('--expect-mode')
-  const expectFilesIndex = argv.indexOf('--expect-files')
+export async function main() {
   try {
     const result = await classify()
     const files = result.files
     console.log(`ci-classify: decision mode=${result.mode}`)
     console.log(`ci-classify: ${result.reason}`)
+    console.log(`ci-classify: head=${result.head}`)
+    console.log(`ci-classify: base=${result.base}`)
     console.log(`ci-classify: files=${JSON.stringify(files)}`)
     const outputFile = process.env.GITHUB_OUTPUT
     if (outputFile) {
       appendFileSync(outputFile, `mode=${result.mode}\n`)
       appendFileSync(outputFile, `files=${JSON.stringify(files)}\n`)
+      appendFileSync(outputFile, `head=${result.head}\n`)
+      appendFileSync(outputFile, `base=${result.base}\n`)
     }
-    if (expectModeIndex !== -1) {
-      const expectedMode = argv[expectModeIndex + 1]
-      if (expectedMode !== result.mode) {
-        console.error(`ci-classify: re-verification mismatch: expected mode ${expectedMode}, computed ${result.mode}`)
+    // Re-verification inputs arrive through environment variables, never
+    // command-line interpolation, so structured payloads stay data.
+    const expectMode = process.env.CI_EXPECT_MODE ?? ''
+    if (expectMode !== '') {
+      if (expectMode !== 'full' && expectMode !== 'docs') {
+        fail(`CI_EXPECT_MODE must be "full" or "docs", found ${JSON.stringify(expectMode)} (fail closed)`)
+      }
+      if (expectMode !== result.mode) {
+        console.error(`ci-classify: re-verification mismatch: expected mode ${expectMode}, computed ${result.mode}`)
         return 1
       }
       console.log('ci-classify: re-verification of the classification mode passed')
     }
-    if (expectFilesIndex !== -1) {
-      const expectedFiles = JSON.parse(argv[expectFilesIndex + 1])
+    const expectFiles = process.env.CI_EXPECT_FILES ?? ''
+    if (expectFiles !== '') {
+      const expectedFiles = parseStringArrayEnv('CI_EXPECT_FILES', expectFiles)
       const actual = [...files].sort().join('\n')
       const expected = [...expectedFiles].sort().join('\n')
       if (actual !== expected) {
@@ -374,7 +374,7 @@ export async function main(argv) {
 }
 
 if (process.argv[1] && process.argv[1].endsWith('ci-classify.mjs')) {
-  const code = await main(process.argv.slice(2))
+  const code = await main()
   // Exit explicitly once output has drained, so lingering keep-alive sockets
   // from GitHub API requests cannot delay the workflow step.
   process.stdout.write('', () => {

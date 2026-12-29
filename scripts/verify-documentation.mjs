@@ -1,13 +1,20 @@
 #!/usr/bin/env node
 // Verifies tracking-document consistency for documentation fast-path changes.
 //
+// Trust model (P1-4): the workflow checks out the TARGET BASE branch and runs
+// this script from that trusted working tree. The exact classified head commit
+// arrives as an immutable object id (CI_HEAD_SHA) that the workflow fetched;
+// every file it examines is read from the commit graph via git object access,
+// never from a working tree. Pull-request content under verification can
+// therefore never supply the verification logic.
+//
 // Fail-closed contract: any anomaly — missing or unresolvable refs, failed
 // comparisons, unparseable inputs, files outside the documentation allowlist,
-// a changed file missing from the working tree, or newly broken tracking
+// a changed file missing from the classified head, or newly broken tracking
 // links/anchors — exits non-zero with a `verify-documentation:` diagnostic.
 // The safe outcome of an anomaly is always "stop".
 //
-// Checks performed for the head state of every fast-path file:
+// Checks performed for the classified head state of every fast-path file:
 //  - Outbound links: every repository-internal markdown link must resolve to an
 //    existing file and, for `.md` targets carrying a fragment, to an existing
 //    heading anchor (GitHub anchor algorithm approximation).
@@ -15,25 +22,21 @@
 //    changed file with a fragment must still find that anchor.
 //
 // Breakage that already exists at the merge base of the current target base and
-// the head is pre-existing: it is tolerated and reported. Only breakage that the
-// reviewed change introduces fails. The classification itself is re-verified
-// separately by `ci-classify.mjs --expect-mode/--expect-files` before this runs.
+// the classified head is pre-existing: it is tolerated and reported. Only
+// breakage that the reviewed change introduces fails. The classification itself
+// is re-verified separately by ci-classify.mjs with CI_EXPECT_MODE/CI_EXPECT_FILES
+// before this runs.
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 
-export const ALLOWLIST = [
-  'AGENT-HANDOFF.md',
-  'PROGRESS.md',
-  'docs/v1.0/CONFIGURATION-COVERAGE.md',
-  'docs/v1.0/IMPLEMENTATION-TICKETS.md',
-]
+import { ALLOWLIST, CiError, isValidObjectSha, parseStringArrayEnv, runGit } from './ci-lib.mjs'
+
+export { ALLOWLIST }
 
 const MARKDOWN_LINK = /\]\(([^)]+)\)/g
-const EXCLUDED_DIRS = new Set(['.git', 'node_modules'])
 
-export class VerificationError extends Error {
+export class VerificationError extends CiError {
   constructor(message) {
     super(message)
     this.name = 'VerificationError'
@@ -42,18 +45,6 @@ export class VerificationError extends Error {
 
 function fail(message) {
   throw new VerificationError(message)
-}
-
-export function runGit(args, options = {}) {
-  const result = spawnSync('git', args, { encoding: 'buffer', ...options })
-  if (result.error) {
-    fail(`git ${args[0]} could not execute: ${result.error.message}`)
-  }
-  if (result.status !== 0) {
-    const stderr = result.stderr ? result.stderr.toString('utf8').trim() : ''
-    fail(`git ${args.join(' ')} failed (${result.status}): ${stderr || 'no stderr'}`)
-  }
-  return result.stdout
 }
 
 // GitHub anchor algorithm approximation, validated against the repository's
@@ -137,9 +128,44 @@ function toPosix(path, repoRoot) {
   return path.slice(repoRoot.length + 1).replaceAll('\\', '/')
 }
 
+// A repository state read entirely from the commit graph: one immutable commit
+// supplies both "has", "isFile" and content access through git object ids.
+// The same mechanism serves the classified head and the merge base, so no
+// verification decision ever depends on a working tree.
+function commitState(repoRoot, rev) {
+  return {
+    repoRoot,
+    has: (path) =>
+      spawnSync('git', ['cat-file', '-e', `${rev}:${toPosix(path, repoRoot)}`]).status === 0,
+    isFile: (path) => {
+      const result = gitSpawn(['cat-file', '-t', `${rev}:${toPosix(path, repoRoot)}`])
+      return result === 'blob'
+    },
+    readMarkdown: (path) =>
+      runGit(['show', `${rev}:${toPosix(path, repoRoot)}`]).toString('utf8'),
+  }
+}
+
+function gitSpawn(args) {
+  const result = spawnSync('git', args, { encoding: 'utf8' })
+  if (result.status === 0) return result.stdout.trim()
+  return result.status
+}
+
+// Every markdown file of a commit, in commit-graph order.
+function commitMarkdown(repoRoot, rev) {
+  const raw = runGit(['ls-tree', '-r', '--name-only', '-z', rev]).toString('utf8')
+  const files = []
+  for (const entry of raw.split('\0')) {
+    if (entry === '' || !entry.endsWith('.md')) continue
+    if (entry === 'node_modules' || entry.startsWith('node_modules/')) continue
+    files.push(entry)
+  }
+  return files
+}
+
 // Broken-link reason for one resolved target inside one repository state, or
-// null when the target resolves. `state` supplies `has(path)`,
-// `isFile(path)` and `readMarkdown(path)`.
+// null when the target resolves.
 function brokenReason(target, state) {
   if (!state.has(target.path)) return 'missing-file'
   if (target.fragment !== null && state.isFile(target.path)) {
@@ -152,118 +178,79 @@ function brokenReason(target, state) {
   return null
 }
 
-// A repository state: the head working tree or the merge-base snapshot.
-function headState(repoRoot) {
-  return {
-    repoRoot,
-    has: (path) => existsSync(path),
-    isFile: (path) => statSync(path).isFile(),
-    readMarkdown: (path) => readFileSync(path, 'utf8'),
-  }
-}
-
-function baseState(repoRoot, mergeBase) {
-  return {
-    repoRoot,
-    has: (path) =>
-      spawnSync('git', ['cat-file', '-e', `${mergeBase}:${toPosix(path, repoRoot)}`]).status === 0,
-    isFile: (path) => {
-      const kind = spawnSync('git', ['cat-file', '-t', `${mergeBase}:${toPosix(path, repoRoot)}`])
-      return kind.status === 0 && kind.stdout.toString('utf8').trim() === 'blob'
-    },
-    readMarkdown: (path) =>
-      runGit(['show', `${mergeBase}:${toPosix(path, repoRoot)}`]).toString('utf8'),
-  }
-}
-
-function collectRepositoryMarkdown(repoRoot, current = '.') {
-  const entries = []
-  const absolute = join(repoRoot, current)
-  for (const entry of readdirSync(absolute, { withFileTypes: true })) {
-    if (entry.isDirectory()) {
-      if (EXCLUDED_DIRS.has(entry.name)) continue
-      entries.push(...collectRepositoryMarkdown(repoRoot, join(current, entry.name)))
-    } else if (entry.isFile() && entry.name.endsWith('.md')) {
-      entries.push(join(current, entry.name).replaceAll('\\', '/'))
-    }
-  }
-  return entries
-}
-
-export async function main(argv) {
+export async function main() {
   try {
-    return await runChecks(argv)
+    return await runChecks()
   } catch (error) {
     console.error(`verify-documentation: ${error instanceof VerificationError ? error.message : `unexpected failure: ${error?.stack ?? error}`}`)
     return 1
   }
 }
 
-async function runChecks(argv) {
-  const filesIndex = argv.indexOf('--files')
-  if (filesIndex === -1) {
-    fail('missing required --files <json-array> input (fail closed)')
+async function runChecks() {
+  // Structured inputs arrive through environment variables, never command-line
+  // interpolation, so payloads stay data even when they contain shell
+  // metacharacters.
+  const filesRaw = process.env.CI_FILES ?? ''
+  if (filesRaw === '') {
+    fail('missing required CI_FILES input (fail closed)')
   }
-  let files
-  try {
-    files = JSON.parse(argv[filesIndex + 1])
-  } catch (error) {
-    fail(`--files input is not valid JSON: ${error.message}`)
-  }
-  if (!Array.isArray(files) || files.length === 0) {
-    fail('--files input must be a non-empty JSON array of changed files (fail closed)')
-  }
+  const files = parseStringArrayEnv('CI_FILES', filesRaw)
   for (const file of files) {
-    if (typeof file !== 'string' || !ALLOWLIST.includes(file)) {
-      fail(`--files entry ${JSON.stringify(file)} is not an allowlisted tracking document (fail closed)`)
+    if (!ALLOWLIST.includes(file)) {
+      fail(`CI_FILES entry ${JSON.stringify(file)} is not an allowlisted tracking document (fail closed)`)
     }
   }
 
-  const env = process.env
-  const baseRef = env.CI_BASE_REF ?? ''
+  const headInput = process.env.CI_HEAD_SHA ?? ''
+  if (headInput === '') {
+    fail('missing required CI_HEAD_SHA input (fail closed)')
+  }
+  if (!isValidObjectSha(headInput)) {
+    fail('CI_HEAD_SHA must be a full commit object id (fail closed)')
+  }
+  const baseRef = process.env.CI_BASE_REF ?? ''
   if (baseRef === '') {
     fail('missing required CI_BASE_REF input (fail closed)')
   }
-  const git = (args) => runGit(args)
 
-  const head = git(['rev-parse', 'HEAD']).toString('utf8').trim()
-  const baseTipResult = spawnSync('git', ['rev-parse', '--verify', `refs/remotes/origin/${baseRef}^{commit}`])
-  if (baseTipResult.status !== 0) {
+  const baseTipResult = gitSpawn(['rev-parse', '--verify', `refs/remotes/origin/${baseRef}^{commit}`])
+  if (typeof baseTipResult !== 'string' || baseTipResult === '') {
     fail(`missing ref: target base ${baseRef} could not be resolved (fail closed)`)
   }
-  const baseTip = baseTipResult.stdout.toString('utf8').trim()
-  const mergeBaseResult = spawnSync('git', ['merge-base', baseTip, head])
-  if (mergeBaseResult.status !== 0) {
-    fail(`failed comparison: no merge base between ${baseTip} and ${head} (fail closed)`)
+  const baseTip = baseTipResult
+  const mergeBaseResult = gitSpawn(['merge-base', baseTip, headInput])
+  if (mergeBaseResult === 1) {
+    fail(`failed comparison: no merge base between ${baseTip} and ${headInput} (fail closed)`)
   }
-  const mergeBase = mergeBaseResult.stdout.toString('utf8').trim()
-  if (mergeBase === '') {
-    fail('failed comparison: merge base resolved to an empty commit id (fail closed)')
+  if (typeof mergeBaseResult !== 'string' || mergeBaseResult === '') {
+    fail(`failed comparison: git merge-base failed for ${baseTip} and ${headInput} (fail closed)`)
   }
+  const mergeBase = mergeBaseResult
 
   const repoRoot = process.cwd()
-  const headS = headState(repoRoot)
-  const baseS = baseState(repoRoot, mergeBase)
+  const headS = commitState(repoRoot, headInput)
+  const baseS = commitState(repoRoot, mergeBase)
 
-  console.log(`verify-documentation: checking ${files.length} changed tracking document(s) at head ${head.slice(0, 12)} against ${baseRef} merge base ${mergeBase.slice(0, 12)}`)
+  console.log(`verify-documentation: checking ${files.length} changed tracking document(s) at classified head ${headInput.slice(0, 12)} against ${baseRef} merge base ${mergeBase.slice(0, 12)}`)
 
   let tolerated = 0
   let newlyBroken = 0
 
-  // Outbound links of the changed documents, head state versus base state.
+  // Outbound links of the changed documents, classified head versus base state.
   for (const file of files) {
-    const headPath = join(repoRoot, file)
-    if (!existsSync(headPath)) {
-      fail(`changed file ${file} is missing from the working tree (fail closed)`)
+    const posix = file.replaceAll('\\', '/')
+    if (!headS.has(join(repoRoot, posix))) {
+      fail(`changed file ${file} is missing from the classified head ${headInput} (fail closed)`)
     }
-    const baseTextResult = spawnSync('git', ['cat-file', '-e', `${mergeBase}:${file}`])
-    if (baseTextResult.status !== 0) {
+    if (!baseS.has(join(repoRoot, posix))) {
       fail(`changed file ${file} does not exist at the merge base ${mergeBase} (fail closed)`)
     }
-    const baseText = runGit(['show', `${mergeBase}:${file}`]).toString('utf8')
+    const headText = headS.readMarkdown(join(repoRoot, posix))
+    const baseText = baseS.readMarkdown(join(repoRoot, posix))
 
     const headReasons = new Map()
-    for (const raw of extractLinks(readFileSync(headPath, 'utf8'))) {
+    for (const raw of extractLinks(headText)) {
       if (!isInternalTarget(raw)) continue
       const target = resolveTarget(raw, file, repoRoot)
       const key = `${target.path}#${target.fragment ?? ''}`
@@ -295,9 +282,9 @@ async function runChecks(argv) {
   // changed documents. Fragments that the change removed fail; anchors that were
   // already missing at the merge base are tolerated pre-existing breakage.
   const changedSet = new Set(files)
-  for (const other of collectRepositoryMarkdown(repoRoot)) {
+  for (const other of commitMarkdown(repoRoot, headInput)) {
     if (changedSet.has(other)) continue
-    const text = readFileSync(join(repoRoot, other), 'utf8')
+    const text = headS.readMarkdown(join(repoRoot, other))
     for (const raw of extractLinks(text)) {
       if (!isInternalTarget(raw) || !raw.includes('#')) continue
       const target = resolveTarget(raw, other, repoRoot)
@@ -325,7 +312,7 @@ async function runChecks(argv) {
 }
 
 if (process.argv[1] && process.argv[1].endsWith('verify-documentation.mjs')) {
-  const code = await main(process.argv.slice(2))
+  const code = await main()
   process.stdout.write('', () => {
     process.stderr.write('', () => process.exit(code))
   })

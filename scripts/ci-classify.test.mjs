@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -60,7 +60,7 @@ function buildScenario(t, { baseEdits = {}, edits = {}, orphan = false, skipFeat
   gitOk(work, ['push', '-q', 'origin', 'main'])
 
   if (skipFeature) {
-    return { root, work, head: gitOk(work, ['rev-parse', 'HEAD']), base: gitOk(work, ['rev-parse', 'origin/main']) }
+    return { root, origin, work, head: gitOk(work, ['rev-parse', 'HEAD']), base: gitOk(work, ['rev-parse', 'origin/main']) }
   }
 
   if (orphan) {
@@ -78,6 +78,7 @@ function buildScenario(t, { baseEdits = {}, edits = {}, orphan = false, skipFeat
 
   return {
     root,
+    origin,
     work,
     head: gitOk(work, ['rev-parse', 'HEAD']),
     base: gitOk(work, ['rev-parse', 'origin/main']),
@@ -147,13 +148,17 @@ async function startApiMock(t, { pull, files, commits, failWith = null, trackReq
       return
     }
     if (parts[3] === 'commits' && parts.length === 5) {
-      const parents = commits[url.pathname.split('/').pop()]
-      if (!parents) {
+      const record = commits[url.pathname.split('/').pop()]
+      if (!record) {
         response.statusCode = 404
         response.end('{}')
         return
       }
-      response.end(JSON.stringify({ sha: parts[4], parents: parents.map((sha) => ({ sha })) }))
+      response.end(JSON.stringify({
+        sha: parts[4],
+        commit: { tree: { sha: record.tree } },
+        parents: record.parents.map((sha) => ({ sha })),
+      }))
       return
     }
     response.statusCode = 404
@@ -208,11 +213,24 @@ function runClassifier(scenario, api, { env = {}, args = [] } = {}) {
   })
 }
 
-async function consistentApi(t, scenario, { files = ['AGENT-HANDOFF.md'], pull = standardPull(scenario), parents } = {}) {
+async function consistentApi(t, scenario, { files = ['AGENT-HANDOFF.md'], pull = standardPull(scenario), parents, tree, baseTip } = {}) {
+  // The synthetic merge commit GitHub would report for this pull request: the
+  // event base and head as parents, and the deterministic merge result tree of
+  // exactly those two commits (head's own tree when the base is an ancestor).
+  const base = baseTip ?? pull?.base?.sha ?? scenario.base
+  const head = scenario.head
+  let expectedTree = tree
+  if (expectedTree === undefined) {
+    const mergeTree = spawnSync('git', ['merge-tree', '--write-tree', base, head], { cwd: scenario.work, encoding: 'utf8' })
+    expectedTree =
+      mergeTree.status === 0
+        ? mergeTree.stdout.trim().split('\n')[0]
+        : gitOk(scenario.work, ['rev-parse', `${head}^{tree}`])
+  }
   return await startApiMock(t, {
     pull,
     files,
-    commits: { [`${'f'.repeat(40)}`]: parents ?? [scenario.base, scenario.head] },
+    commits: { [`${'f'.repeat(40)}`]: { parents: parents ?? [scenario.base, head], tree: expectedTree } },
   })
 }
 
@@ -585,13 +603,14 @@ test('a GitHub API 5xx fails closed after bounded retries', async (t) => {
 })
 
 // ---------------------------------------------------------------------------
-// Documentation-job re-verification: --expect-mode and --expect-files.
+// Documentation-job re-verification: CI_EXPECT_MODE and CI_EXPECT_FILES arrive
+// through environment variables, never command-line interpolation.
 // ---------------------------------------------------------------------------
 
 test('re-verification passes when the expected mode matches', async (t) => {
   const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', 'x\n')] })
   const api = await consistentApi(t, scenario, { files: ['PROGRESS.md'] })
-  const result = await runClassifier(scenario, api, { args: ['--expect-mode', 'docs'] })
+  const result = await runClassifier(scenario, api, { env: { CI_EXPECT_MODE: 'docs' } })
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /re-verification of the classification mode passed/)
 })
@@ -599,7 +618,7 @@ test('re-verification passes when the expected mode matches', async (t) => {
 test('an expected-mode mismatch exits non-zero', async (t) => {
   const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', 'x\n')] })
   const api = await consistentApi(t, scenario, { files: ['PROGRESS.md'] })
-  const result = await runClassifier(scenario, api, { args: ['--expect-mode', 'full'] })
+  const result = await runClassifier(scenario, api, { env: { CI_EXPECT_MODE: 'full' } })
   assert.equal(result.status, 1)
   assert.match(result.stderr, /re-verification mismatch: expected mode full, computed docs/)
 })
@@ -607,10 +626,211 @@ test('an expected-mode mismatch exits non-zero', async (t) => {
 test('re-verification passes when the expected file list matches and fails on mismatch', async (t) => {
   const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', 'x\n')] })
   const api = await consistentApi(t, scenario, { files: ['PROGRESS.md'] })
-  const pass = await runClassifier(scenario, api, { args: ['--expect-mode', 'docs', '--expect-files', '["PROGRESS.md"]'] })
+  const pass = await runClassifier(scenario, api, { env: { CI_EXPECT_MODE: 'docs', CI_EXPECT_FILES: '["PROGRESS.md"]' } })
   assert.equal(pass.status, 0, pass.stderr)
   assert.match(pass.stdout, /re-verification of the changed-file list passed/)
-  const fail = await runClassifier(scenario, api, { args: ['--expect-mode', 'docs', '--expect-files', '["AGENT-HANDOFF.md"]'] })
+  const fail = await runClassifier(scenario, api, { env: { CI_EXPECT_MODE: 'docs', CI_EXPECT_FILES: '["AGENT-HANDOFF.md"]' } })
   assert.equal(fail.status, 1)
   assert.match(fail.stderr, /re-verification mismatch: expected files/)
+})
+
+test('a malformed expected mode or file list fails closed', async (t) => {
+  const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', 'x\n')] })
+  const api = await consistentApi(t, scenario, { files: ['PROGRESS.md'] })
+  const badMode = await runClassifier(scenario, api, { env: { CI_EXPECT_MODE: 'fast' } })
+  assert.equal(badMode.status, 1)
+  assert.match(badMode.stderr, /CI_EXPECT_MODE must be "full" or "docs"/)
+  const badFiles = await runClassifier(scenario, api, { env: { CI_EXPECT_FILES: 'not-json' } })
+  assert.equal(badFiles.status, 1)
+  assert.match(badFiles.stderr, /CI_EXPECT_FILES is not valid JSON/)
+  const nonArray = await runClassifier(scenario, api, { env: { CI_EXPECT_FILES: '{"a":1}' } })
+  assert.equal(nonArray.status, 1)
+  assert.match(nonArray.stderr, /CI_EXPECT_FILES must be a non-empty JSON array/)
+})
+
+test('expected file lists containing shell metacharacters are data, never commands', async (t) => {
+  const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', 'x\n')] })
+  const api = await consistentApi(t, scenario, { files: ['PROGRESS.md'] })
+  const payload = '["PROGRESS.md $(rm -rf /) ; echo pwned"]'
+  const result = await runClassifier(scenario, api, { env: { CI_EXPECT_MODE: 'docs', CI_EXPECT_FILES: payload } })
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /re-verification mismatch: expected files/)
+  const marker = join(scenario.work, 'pwned')
+  assert.equal(existsSync(marker), false, 'the metacharacter payload must never be executed')
+})
+
+// ---------------------------------------------------------------------------
+// Exact-head and exact-base identity (P1-2/P1-3) and synthetic merge tree
+// validation (P2-1).
+// ---------------------------------------------------------------------------
+
+test('classification emits the validated immutable head and base as outputs', async (t) => {
+  const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', 'updated\n')] })
+  const api = await consistentApi(t, scenario, { files: ['PROGRESS.md'] })
+  const output = join(scenario.root, 'outputs.txt')
+  const result = await runClassifier(scenario, api, { env: { GITHUB_OUTPUT: output } })
+  assert.equal(result.status, 0, result.stderr)
+  const written = readFileSync(output, 'utf8')
+  assert.equal(written, `mode=docs\nfiles=["PROGRESS.md"]\nhead=${scenario.head}\nbase=${scenario.base}\n`)
+})
+
+test('an event base that is an ancestor of, but not equal to, the current tip fails closed', async (t) => {
+  const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', 'x\n')] })
+  // The target base advances after the event was created. The live pull still
+  // reports the event base (the API view is from event time), but the fetched
+  // target-branch tip has moved: the event base is an ancestor of, not equal
+  // to, the authoritative tip, which must no longer be accepted.
+  const api = await consistentApi(t, scenario, { files: ['PROGRESS.md'] })
+  const before = await runClassifier(scenario, api)
+  assert.equal(before.status, 0)
+  gitOk(scenario.work, ['checkout', '-q', 'main'])
+  writeFileSync(join(scenario.work, 'package.json'), '{ "name": "test", "private": true, "moved": 1 }\n')
+  gitOk(scenario.work, ['add', '-A'])
+  gitOk(scenario.work, ['commit', '-qm', 'base advances'])
+  gitOk(scenario.work, ['push', '-q', 'origin', 'main'])
+  gitOk(scenario.work, ['checkout', '-q', 'feature'])
+  const advancedResult = await runClassifier(scenario, api)
+  assert.equal(advancedResult.status, 1)
+  assert.match(advancedResult.stderr, /stale or rewritten base: event base/)
+})
+
+test('a live pull base that advanced past the event base fails closed', async (t) => {
+  const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', 'x\n')] })
+  const liveBase = 'e'.repeat(40)
+  const api = await consistentApi(t, scenario, { files: ['PROGRESS.md'], pull: standardPull(scenario, { base: liveBase }) })
+  const result = await runClassifier(scenario, api)
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /stale or rewritten base: live pull base/)
+})
+
+test('an event head that does not exist as a commit object fails closed', async (t) => {
+  const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', 'x\n')] })
+  const api = await consistentApi(t, scenario, { files: ['PROGRESS.md'] })
+  const result = await runClassifier(scenario, api, { env: { CI_HEAD_SHA: '0'.repeat(40) } })
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /missing ref: event head .* does not exist as a commit object/)
+})
+
+test('a malformed commit identity input fails closed', async (t) => {
+  const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', 'x\n')] })
+  const api = await consistentApi(t, scenario, { files: ['PROGRESS.md'] })
+  const result = await runClassifier(scenario, api, { env: { CI_HEAD_SHA: 'not-a-sha' } })
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /malformed commit identity input/)
+})
+
+test('a synthetic merge commit with a mismatching tree fails closed', async (t) => {
+  const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', 'x\n')] })
+  // Serve the base tree instead of the expected merge-result tree.
+  const wrongTree = gitOk(scenario.work, ['rev-parse', `${scenario.base}^{tree}`])
+  const api = await consistentApi(t, scenario, { files: ['PROGRESS.md'], tree: wrongTree })
+  const result = await runClassifier(scenario, api)
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /invalid synthetic merge commit: tree .* does not match the expected merge result tree/)
+})
+
+test('a synthetic merge commit without a tree id fails closed', async (t) => {
+  const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', 'x\n')] })
+  const api = await startApiMock(t, {
+    pull: standardPull(scenario),
+    files: ['PROGRESS.md'],
+    commits: { [`${'f'.repeat(40)}`]: { parents: [scenario.base, scenario.head], tree: 'malformed' } },
+  })
+  const result = await runClassifier(scenario, api)
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /invalid synthetic merge commit: missing or malformed tree object id/)
+})
+
+test('an octopus synthetic merge commit fails closed', async (t) => {
+  const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', 'x\n')] })
+  const tree = gitOk(scenario.work, ['rev-parse', `${scenario.head}^{tree}`])
+  const api = await consistentApi(t, scenario, {
+    files: ['PROGRESS.md'],
+    parents: [scenario.base, scenario.head, 'd'.repeat(40)],
+    tree,
+  })
+  const result = await runClassifier(scenario, api)
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /invalid synthetic merge commit: expected 2 parents/)
+})
+
+test('a diverged head with a consistent synthetic merge tree classifies as docs', async (t) => {
+  const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', '# Progress\n\n## Progress\n\nUpdated.\n')] })
+  // The target base advances after the feature branched: the synthetic merge
+  // is a real merge whose tree is the deterministic merge-tree result.
+  gitOk(scenario.work, ['checkout', '-q', 'main'])
+  writeFileSync(join(scenario.work, 'package.json'), '{ "name": "test", "private": true, "moved": 2 }\n')
+  gitOk(scenario.work, ['add', '-A'])
+  gitOk(scenario.work, ['commit', '-qm', 'base advances'])
+  gitOk(scenario.work, ['push', '-q', 'origin', 'main'])
+  gitOk(scenario.work, ['checkout', '-q', 'feature'])
+  const newTip = gitOk(scenario.work, ['rev-parse', 'origin/main'])
+  const mergeResult = spawnSync('git', ['merge-tree', '--write-tree', newTip, scenario.head], { cwd: scenario.work, encoding: 'utf8' })
+  assert.equal(mergeResult.status, 0)
+  const tree = mergeResult.stdout.trim().split('\n')[0]
+  const diverged = { ...scenario, base: newTip }
+  const api = await consistentApi(t, diverged, {
+    files: ['PROGRESS.md'],
+    parents: [newTip, scenario.head],
+    tree,
+    baseTip: newTip,
+  })
+  const result = await runClassifier(diverged, api)
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /decision mode=docs/)
+})
+
+test('a diverged head with a head-tree synthetic merge commit fails closed', async (t) => {
+  const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', '# Progress\n\n## Progress\n\nUpdated.\n')] })
+  gitOk(scenario.work, ['checkout', '-q', 'main'])
+  writeFileSync(join(scenario.work, 'package.json'), '{ "name": "test", "private": true, "moved": 3 }\n')
+  gitOk(scenario.work, ['add', '-A'])
+  gitOk(scenario.work, ['commit', '-qm', 'base advances'])
+  gitOk(scenario.work, ['push', '-q', 'origin', 'main'])
+  gitOk(scenario.work, ['checkout', '-q', 'feature'])
+  const newTip = gitOk(scenario.work, ['rev-parse', 'origin/main'])
+  const wrongTree = gitOk(scenario.work, ['rev-parse', `${scenario.head}^{tree}`])
+  const diverged = { ...scenario, base: newTip }
+  const api = await consistentApi(t, diverged, {
+    files: ['PROGRESS.md'],
+    parents: [newTip, scenario.head],
+    tree: wrongTree,
+    baseTip: newTip,
+  })
+  const result = await runClassifier(diverged, api)
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /does not match the expected merge result tree/)
+})
+
+// ---------------------------------------------------------------------------
+// Trust boundary (P1-4): classification runs from the trusted base checkout
+// using only the fetched head object, and pull-request modifications of the
+// classification tools themselves classify as full verification.
+// ---------------------------------------------------------------------------
+
+test('classification runs from the target-base checkout using only the fetched head object', async (t) => {
+  const scenario = buildScenario(t, { edits: [edit('PROGRESS.md', 'updated\n')] })
+  // A separate clone sitting on the base branch, exactly like the CI job: the
+  // working tree is the trusted base; the head arrives as a fetched object.
+  const baseWork = join(scenario.root, 'base-work')
+  gitOk(scenario.root, ['clone', '-q', scenario.origin, baseWork])
+  gitOk(baseWork, ['config', 'user.email', 't@example.com'])
+  gitOk(baseWork, ['config', 'user.name', 'Test'])
+  gitOk(baseWork, ['checkout', '-q', 'main'])
+  gitOk(baseWork, ['fetch', '-q', '--no-tags', scenario.origin, scenario.head])
+  const api = await consistentApi(t, scenario, { files: ['PROGRESS.md'] })
+  const result = await runClassifier({ ...scenario, work: baseWork }, api)
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /decision mode=docs/)
+  assert.match(result.stdout, new RegExp(`head=${scenario.head}`))
+})
+
+test('pull-request modifications of the classification tools classify as full', async (t) => {
+  const scenario = buildScenario(t, { edits: [edit('scripts/ci-classify.mjs', 'export const tampered = true\n'), edit('scripts/verify-documentation.mjs', 'export const tampered = true\n'), edit('scripts/ci-gate.mjs', 'export const tampered = true\n'), edit('scripts/ci-lib.mjs', 'export const tampered = true\n')] })
+  const api = await consistentApi(t, scenario, {
+    files: ['scripts/ci-classify.mjs', 'scripts/verify-documentation.mjs', 'scripts/ci-gate.mjs', 'scripts/ci-lib.mjs'],
+  })
+  const result = await runClassifier(scenario, api)
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /decision mode=full/)
 })

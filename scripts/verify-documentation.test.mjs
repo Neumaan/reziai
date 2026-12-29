@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -58,15 +58,24 @@ function buildDocsScenario(t, { corpus = BASE_CORPUS, edits = {} } = {}) {
   }
   gitOk(work, ['add', '-A'])
   gitOk(work, ['commit', '-qm', 'change'])
-  return { work, changed: Object.keys(edits) }
+  return { work, changed: Object.keys(edits), head: gitOk(work, ['rev-parse', 'HEAD']) }
 }
 
+// The verifier receives every input through environment variables and reads
+// both the classified head and the merge base through git object access; the
+// working tree itself is never consulted.
 function runVerify(scenario, { files, env = {} } = {}) {
-  return spawnSync(process.execPath, [VERIFY_CLI, '--files', JSON.stringify(files ?? scenario.changed)], {
+  return spawnSync(process.execPath, [VERIFY_CLI], {
     cwd: scenario.work,
     encoding: 'utf8',
     timeout: 60000,
-    env: { ...process.env, CI_BASE_REF: 'main', ...env },
+    env: {
+      ...process.env,
+      CI_BASE_REF: 'main',
+      CI_FILES: JSON.stringify(files ?? scenario.changed),
+      CI_HEAD_SHA: scenario.head,
+      ...env,
+    },
   })
 }
 
@@ -260,27 +269,64 @@ test('a heading that only exists inside a fenced code block is not an anchor', a
   assert.match(result.stderr, /newly broken link: AGENT-HANDOFF\.md#ghost-heading \(missing-anchor\)/)
 })
 
-test('missing --files input fails closed', async (t) => {
+test('a missing CI_FILES input fails closed', async (t) => {
   const scenario = buildDocsScenario(t, { edits: { 'PROGRESS.md': `${BASE_CORPUS['PROGRESS.md']}\nRefreshed.\n` } })
-  const result = spawnSync(process.execPath, [VERIFY_CLI], {
-    cwd: scenario.work, encoding: 'utf8', timeout: 30000,
-    env: { ...process.env, CI_BASE_REF: 'main' },
-  })
+  const result = runVerify(scenario, { env: { CI_FILES: '' } })
   assert.equal(result.status, 1)
-  assert.match(result.stderr, /missing required --files/)
+  assert.match(result.stderr, /missing required CI_FILES/)
 })
 
-test('an invalid --files JSON payload fails closed', async (t) => {
+test('an invalid CI_FILES JSON payload fails closed', async (t) => {
   const scenario = buildDocsScenario(t, { edits: { 'PROGRESS.md': `${BASE_CORPUS['PROGRESS.md']}\nRefreshed.\n` } })
-  const result = spawnSync(process.execPath, [VERIFY_CLI, '--files', 'not-json'], {
-    cwd: scenario.work, encoding: 'utf8', timeout: 30000,
-    env: { ...process.env, CI_BASE_REF: 'main' },
-  })
+  const result = runVerify(scenario, { env: { CI_FILES: 'not-json' } })
   assert.equal(result.status, 1)
-  assert.match(result.stderr, /not valid JSON/)
+  assert.match(result.stderr, /CI_FILES is not valid JSON/)
 })
 
-test('a --files entry outside the allowlist fails closed', async (t) => {
+test('a CI_FILES payload that is not a JSON array of strings fails closed', async (t) => {
+  const scenario = buildDocsScenario(t, { edits: { 'PROGRESS.md': `${BASE_CORPUS['PROGRESS.md']}\nRefreshed.\n` } })
+  const object = runVerify(scenario, { env: { CI_FILES: '{"a":1}' } })
+  assert.equal(object.status, 1)
+  assert.match(object.stderr, /CI_FILES must be a non-empty JSON array/)
+  const nonStrings = runVerify(scenario, { env: { CI_FILES: '[["PROGRESS.md"]]'} })
+  assert.equal(nonStrings.status, 1)
+  assert.match(nonStrings.stderr, /CI_FILES must contain only strings/)
+})
+
+test('CI_FILES payloads with shell metacharacters are data, never commands', async (t) => {
+  const scenario = buildDocsScenario(t, { edits: { 'PROGRESS.md': `${BASE_CORPUS['PROGRESS.md']}\nRefreshed.\n` } })
+  const result = runVerify(scenario, { env: { CI_FILES: '["PROGRESS.md $(rm -rf /) ; echo pwned"]' } })
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /not an allowlisted tracking document/)
+  const marker = join(scenario.work, 'pwned')
+  assert.equal(existsSync(marker), false, 'the metacharacter payload must never be executed')
+})
+
+test('a missing, malformed or unknown CI_HEAD_SHA fails closed', async (t) => {
+  const scenario = buildDocsScenario(t, { edits: { 'PROGRESS.md': `${BASE_CORPUS['PROGRESS.md']}\nFresh.\n` } })
+  const missing = runVerify(scenario, { env: { CI_HEAD_SHA: '' } })
+  assert.equal(missing.status, 1)
+  assert.match(missing.stderr, /missing required CI_HEAD_SHA/)
+  const malformed = runVerify(scenario, { env: { CI_HEAD_SHA: 'not-a-sha' } })
+  assert.equal(malformed.status, 1)
+  assert.match(malformed.stderr, /CI_HEAD_SHA must be a full commit object id/)
+  const unknown = runVerify(scenario, { env: { CI_HEAD_SHA: '0'.repeat(64) } })
+  assert.equal(unknown.status, 1)
+  assert.match(unknown.stderr, /failed comparison/)
+})
+
+test('verification reads the classified head through git objects, not the working tree', async (t) => {
+  const scenario = buildDocsScenario(t, { edits: { 'PROGRESS.md': `${BASE_CORPUS['PROGRESS.md']}\nSee [notes](AGENT-HANDOFF.md#handoff-notes).\n` } })
+  // A dirtied working tree carrying a broken link must not influence the
+  // verdict: the classified head commit is the only source of truth.
+  writeFileSync(join(scenario.work, 'PROGRESS.md'), '# Dirtied\n\nSee [gone](GONE.md).\n')
+  gitOk(scenario.work, ['checkout', '-q', '--detach', 'HEAD'])
+  const result = runVerify(scenario)
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /summary: 1 document\(s\) checked, 0 pre-existing broken link\(s\) tolerated, 0 newly broken/)
+})
+
+test('a CI_FILES entry outside the allowlist fails closed', async (t) => {
   const scenario = buildDocsScenario(t, { edits: { 'OTHER.md': `${BASE_CORPUS['OTHER.md']}\nExtra.\n` } })
   const result = runVerify(scenario)
   assert.equal(result.status, 1)
