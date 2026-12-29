@@ -90,6 +90,8 @@ test('0017 isolates login/deployment authority and appends non-financial evidenc
   const proof = webhook(world)
   const forOtherDeployment = await world.openVerifier('test', 'foreign.fixture')
   const forOtherEnvironment = await world.openVerifier('development')
+  await assert.rejects(record(ordinary, scope, proof), (error) => code(error) === '42501',
+    'ordinary login cannot invoke the verifier writer')
   await checkDodoVerifierReadiness(verifier, { environment: 'test', deploymentId: world.deploymentId })
   await assert.rejects(checkDodoVerifierReadiness(ordinary, { environment: 'test', deploymentId: world.deploymentId }),
     /Provider verifier database role unavailable/)
@@ -106,8 +108,6 @@ test('0017 isolates login/deployment authority and appends non-financial evidenc
     assert.deepEqual(await record(foreign, scope, proof), denied('access_denied'),
       'foreign deployment or environment must not create verified evidence')
   }
-  await assert.rejects(record(ordinary, scope, proof), (error) => code(error) === '42501',
-    'ordinary login cannot invoke the verifier writer')
   await world.store.checkReadiness()
   for (const deniedWrite of [
     () => record(world.governanceDb, scope, proof),
