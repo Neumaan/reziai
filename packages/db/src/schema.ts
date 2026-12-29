@@ -1,7 +1,7 @@
 import { deploymentEnvironments } from '@resume-studio/config/deployment'
 import { sql } from 'drizzle-orm'
 import {
-  bigint, char, check, customType, foreignKey, index, integer, jsonb, pgEnum, pgSchema, pgTable, primaryKey, text,
+  bigint, boolean, char, check, customType, foreignKey, index, integer, jsonb, pgEnum, pgSchema, pgTable, primaryKey, text,
   timestamp, unique, uniqueIndex, uuid,
 } from 'drizzle-orm/pg-core'
 import type { PgTableExtraConfigValue } from 'drizzle-orm/pg-core'
@@ -851,6 +851,7 @@ export const webhookEvents = pgTable('webhook_events', {
   payloadDigest: bytea('payload_digest').notNull(),
 }, (table) => [
   unique('webhook_events_merchant_event').on(table.merchantAccountId, table.providerEventId),
+  unique('webhook_events_merchant_receipt').on(table.merchantAccountId, table.id),
   index('webhook_events_processing_idx').on(table.processingState, table.receivedAt),
   index('webhook_events_transaction_idx').on(table.merchantAccountId, table.providerTransactionRef),
   uniqueIndex('webhook_events_original_capture').on(table.paymentId)
@@ -958,4 +959,146 @@ export const checkoutDispatchState = pgTable('checkout_dispatch_state', {
     and (${table.dispatchState} = 'dispatched') = (${table.providerCheckoutRef} is not null)
     and (${table.providerCheckoutRef} is null or octet_length(${table.providerCheckoutRef}) between 1 and 256)
     and isfinite(${table.recordedAt}) and isfinite(${table.updatedAt}) and ${table.updatedAt} >= ${table.recordedAt}`),
+])
+
+// Topic 7.8.1. Provisioning and the observation ledger are owner-only.
+const commerceAccess = pgSchema('commerce_access')
+const providerEnvironment = () => governanceEnvironment('environment').notNull()
+const providerMerchantId = () => uuid('merchant_account_id').notNull()
+const providerGeneration = () => bigint('generation', { mode: 'bigint' }).notNull()
+const providerTime = (name: string) => timestamp(name, { withTimezone: true })
+
+export const providerVerifierLogins = commerceAccess.table('provider_verifier_logins', {
+  loginName: pgName('login_name').primaryKey(),
+  environment: providerEnvironment(),
+  deploymentId: text('deployment_id').notNull(),
+  evidenceClass: text('evidence_class').notNull(),
+  enabled: boolean('enabled').notNull().default(false),
+}, (table) => [
+  check('provider_verifier_login_scope', sql`${table.environment} IN ('test', 'development')
+    AND ${table.deploymentId} ~ '^[a-z0-9][a-z0-9.-]{1,63}$'
+    AND ${table.evidenceClass} IN ('fixture', 'dodo_test')`),
+])
+
+export const providerMerchantBindings = commerceAccess.table('provider_merchant_bindings', {
+  environment: providerEnvironment(),
+  deploymentId: text('deployment_id').notNull(),
+  merchantAccountId: providerMerchantId(),
+  provider: text('provider').notNull(),
+  apiCredentialRef: text('api_credential_ref').notNull(),
+  webhookSecretRef: text('webhook_secret_ref').notNull(),
+  generation: providerGeneration(),
+  evidenceClass: text('evidence_class').notNull(),
+  provisioningRef: text('provisioning_ref').notNull(),
+  revokedAt: providerTime('revoked_at'),
+}, (table) => [
+  primaryKey({ columns: [table.environment, table.deploymentId, table.merchantAccountId],
+    name: 'provider_merchant_bindings_pkey' }),
+  foreignKey({ name: 'provider_merchant_binding_merchant_fk', columns: [table.environment, table.merchantAccountId],
+    foreignColumns: [paymentMerchantAccounts.environment, paymentMerchantAccounts.id] }).onDelete('restrict'),
+  check('provider_merchant_binding_shape', sql`${table.environment} IN ('test', 'development')
+    AND ${table.deploymentId} ~ '^[a-z0-9][a-z0-9.-]{1,63}$' AND ${table.provider} = 'dodo'
+    AND ${table.generation} > 0 AND ${table.evidenceClass} IN ('fixture', 'dodo_test')
+    AND ${table.apiCredentialRef} ~ '^[a-z][a-z0-9.-]{0,63}$'
+    AND ${table.webhookSecretRef} ~ '^[a-z][a-z0-9.-]{0,63}$'
+    AND ${table.provisioningRef} ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
+    AND (${table.revokedAt} IS NULL OR isfinite(${table.revokedAt}))`),
+])
+
+export const providerWebhookKeysets = commerceAccess.table('provider_webhook_keysets', {
+  environment: providerEnvironment(),
+  merchantAccountId: providerMerchantId(),
+  generation: providerGeneration(),
+  currentSlotRef: text('current_slot_ref').notNull(),
+  previousSlotRef: text('previous_slot_ref'),
+  rotatedAt: providerTime('rotated_at'),
+  previousRevokedAt: providerTime('previous_revoked_at'),
+  currentRevokedAt: providerTime('current_revoked_at'),
+}, (table) => [
+  primaryKey({ columns: [table.environment, table.merchantAccountId], name: 'provider_webhook_keysets_pkey' }),
+  foreignKey({ name: 'provider_webhook_keyset_merchant_fk', columns: [table.environment, table.merchantAccountId],
+    foreignColumns: [paymentMerchantAccounts.environment, paymentMerchantAccounts.id] }).onDelete('restrict'),
+  check('provider_webhook_keyset_shape', sql`${table.environment} IN ('test', 'development') AND ${table.generation} > 0
+    AND ${table.currentSlotRef} ~ '^[a-z][a-z0-9.-]{0,63}$'
+    AND ((${table.previousSlotRef} IS NULL AND ${table.rotatedAt} IS NULL AND ${table.previousRevokedAt} IS NULL)
+      OR (${table.previousSlotRef} ~ '^[a-z][a-z0-9.-]{0,63}$'
+        AND ${table.previousSlotRef} <> ${table.currentSlotRef}
+        AND ${table.rotatedAt} IS NOT NULL AND isfinite(${table.rotatedAt})))
+    AND (${table.currentRevokedAt} IS NULL OR isfinite(${table.currentRevokedAt}))
+    AND (${table.previousRevokedAt} IS NULL OR isfinite(${table.previousRevokedAt}))`),
+])
+
+export const providerIngressObservations = commerceAccess.table('provider_ingress_observations', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  environment: providerEnvironment(),
+  merchantAccountId: providerMerchantId(),
+  providerEventId: text('provider_event_id').notNull(),
+  source: text('source').notNull(),
+  providerType: text('provider_type').notNull(),
+  transactionRef: text('transaction_ref').notNull(),
+  occurredAt: providerTime('occurred_at').notNull(),
+  providerVersion: providerTime('provider_version'),
+  payloadDigest: bytea('payload_digest').notNull(),
+  reason: text('reason').notNull(),
+  observedFacts: jsonb('observed_facts').notNull(),
+  originalEventId: uuid('original_event_id'),
+  originalObservationId: uuid('original_observation_id'),
+  canonicalDisputeEventId: uuid('canonical_dispute_event_id'),
+  receivedAt: providerTime('received_at').notNull(),
+}, (table): PgTableExtraConfigValue[] => [
+  foreignKey({ name: 'provider_observation_merchant_fk', columns: [table.environment, table.merchantAccountId],
+    foreignColumns: [paymentMerchantAccounts.environment, paymentMerchantAccounts.id] }).onDelete('restrict'),
+  foreignKey({ name: 'provider_observation_original_event_fk', columns: [table.merchantAccountId, table.originalEventId],
+    foreignColumns: [webhookEvents.merchantAccountId, webhookEvents.id] }).onDelete('restrict'),
+  foreignKey({ name: 'provider_observation_original_observation_fk', columns: [table.merchantAccountId, table.originalObservationId],
+    foreignColumns: [table.merchantAccountId, table.id] }).onDelete('restrict'),
+  foreignKey({ name: 'provider_observation_dispute_event_fk', columns: [table.merchantAccountId, table.canonicalDisputeEventId],
+    foreignColumns: [webhookEvents.merchantAccountId, webhookEvents.id] }).onDelete('restrict'),
+  unique('provider_observation_merchant_id').on(table.merchantAccountId, table.id),
+  uniqueIndex('provider_observation_original_key').on(table.merchantAccountId, table.providerEventId)
+    .where(sql`${table.originalEventId} IS NULL AND ${table.originalObservationId} IS NULL`),
+  unique('provider_observation_variant_key').on(table.merchantAccountId, table.providerEventId, table.providerType,
+    table.transactionRef, table.occurredAt, table.providerVersion, table.payloadDigest, table.reason,
+    table.observedFacts, table.originalEventId, table.originalObservationId, table.canonicalDisputeEventId).nullsNotDistinct(),
+  index('provider_observation_comparison_idx').on(table.environment, table.receivedAt, table.id),
+  check('provider_observation_shape', sql`${table.environment} IN ('test', 'development')
+    AND ((${table.source} = 'webhook' AND ${table.providerEventId} ~ '^dodo:w:[0-9a-f]{64}$')
+      OR (${table.source} = 'reconciliation' AND ${table.providerEventId} ~ '^dodo:r:[0-9a-f]{64}$'))
+    AND ${table.providerType} ~ '^[a-z][a-z0-9_.]{0,63}$'
+    AND octet_length(${table.transactionRef}) BETWEEN 1 AND 256
+    AND octet_length(${table.payloadDigest}) = 32
+    AND isfinite(${table.occurredAt}) AND isfinite(${table.receivedAt})
+    AND (${table.providerVersion} IS NULL OR isfinite(${table.providerVersion}))
+    AND num_nonnulls(${table.originalEventId}, ${table.originalObservationId}) <= 1
+    AND ((${table.reason} = 'identity_conflict') = (num_nonnulls(${table.originalEventId}, ${table.originalObservationId}) = 1))
+    AND ((${table.reason} IN ('equivalent_dispute_version','dispute_version_conflict')) = (${table.canonicalDisputeEventId} IS NOT NULL))
+    AND ${table.reason} IN ('unsupported_tax','refund_total_unverified','dispute_outcome_unverified',
+      'provider_version_unverified','identity_conflict','equivalent_dispute_version','dispute_version_conflict')
+    AND jsonb_typeof(${table.observedFacts}) = 'object' AND octet_length(${table.observedFacts}::text) <= 1024`),
+])
+
+export const providerDisputeVersions = commerceAccess.table('provider_dispute_versions', {
+  environment: providerEnvironment(),
+  merchantAccountId: providerMerchantId(),
+  transactionRef: text('transaction_ref').notNull(),
+  caseRef: text('case_ref').notNull(),
+  verifiedVersion: providerTime('verified_version').notNull(),
+  eventType: text('event_type').notNull(),
+  facts: jsonb('facts').notNull(),
+  proofDigest: bytea('proof_digest').notNull(),
+  eventId: uuid('event_id').notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.environment, table.merchantAccountId, table.transactionRef, table.caseRef, table.verifiedVersion],
+    name: 'provider_dispute_versions_pkey' }),
+  foreignKey({ name: 'provider_dispute_merchant_fk', columns: [table.environment, table.merchantAccountId],
+    foreignColumns: [paymentMerchantAccounts.environment, paymentMerchantAccounts.id] }).onDelete('restrict'),
+  foreignKey({ name: 'provider_dispute_original_fk', columns: [table.merchantAccountId, table.eventId],
+    foreignColumns: [webhookEvents.merchantAccountId, webhookEvents.id] }).onDelete('restrict'),
+  unique('provider_dispute_event_unique').on(table.eventId),
+  check('provider_dispute_version_shape', sql`${table.environment} IN ('test', 'development')
+    AND octet_length(${table.transactionRef}) BETWEEN 1 AND 256
+    AND octet_length(${table.caseRef}) BETWEEN 1 AND 256 AND isfinite(${table.verifiedVersion})
+    AND ${table.eventType} IN ('dispute.opened', 'dispute.won', 'dispute.lost')
+    AND jsonb_typeof(${table.facts}) = 'object' AND octet_length(${table.facts}::text) <= 1024
+    AND octet_length(${table.proofDigest}) = 32`),
 ])

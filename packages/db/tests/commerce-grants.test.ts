@@ -1,3 +1,4 @@
+import { provisionDodoBinding } from './provider-fixture.ts'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
@@ -546,6 +547,7 @@ test('checkout admission, activation, restoration and revocation run through the
     environment: 'test', sellerId: supplier.id, provider: 'dodo', providerMerchantRef: `fixture-merchant-${suffix}`,
     apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state: 'active',
   }).returning()
+  await provisionDodoBinding(admin.db, deploymentId, merchant.id)
   const routeVersionId = randomUUID()
   const route = commerceRouteSchema.parse({
     routeKey: 'fixture-route', sellerProfileId: supplier.id, merchantAccountId: merchant.id,
@@ -587,6 +589,7 @@ test('checkout admission, activation, restoration and revocation run through the
     environment: 'test', sellerId: supplier.id, provider: 'dodo', providerMerchantRef: `fixture-merchant-two-${suffix}`,
     apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state: 'active',
   }).returning()
+  await provisionDodoBinding(admin.db, deploymentId, merchant2.id)
   const routeVersionId2 = randomUUID()
   const route2 = commerceRouteSchema.parse({
     routeKey: 'fixture-route-two', sellerProfileId: supplier.id, merchantAccountId: merchant2.id,

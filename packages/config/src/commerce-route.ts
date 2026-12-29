@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { commerceCurrency } from './commerce-currency.ts'
 import { commerceOffersContent, commerceOffersDraftSchema, commerceOffersSchema, sameCommerceOffersContent } from './commerce-offers.ts'
 import { canonicalMarketCode, canonicalJson, canonicalSha256, plainTextSchema, sha256HexSchema } from './sha256.ts'
+import { providerOperationsSchema } from './provider-operations.ts'
 import { componentVersion } from './versions.ts'
 
 const verificationEnvironment = z.enum(['development', 'test'])
@@ -54,6 +55,7 @@ export function commerceRouteApprovalDigest(route: CommerceRoute, registry: {
 const commerceFields = z.strictObject({
   activeSellerProfileId: z.uuid(),
   routes: z.array(commerceRouteSchema).min(1).max(64),
+  providerOperations: providerOperationsSchema.optional(),
 })
 
 function checkRoutes(policy: z.output<typeof commerceFields>, ctx: z.RefinementCtx) {

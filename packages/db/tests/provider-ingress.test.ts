@@ -1,0 +1,519 @@
+import { provisionDodoBinding } from './provider-fixture.ts'
+import assert from 'node:assert/strict'
+import { createHmac, randomUUID } from 'node:crypto'
+import { verifyDodoWebhook } from '../src/dodo-webhook.ts'
+import { dodoWebhookEvidence } from '../src/dodo-vocabulary.ts'
+import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { sql, type SQL } from 'drizzle-orm'
+import { holdBillingTransaction } from './commerce-billing-locks.ts'
+import { installBillingWorld, type BillingWorld } from './commerce-billing-fixture.ts'
+import { checkDodoVerifierReadiness } from '../src/dodo-verifier-readiness.ts'
+import { providerOperationCeilings } from '@resume-studio/config/provider-operations'
+
+type Db = BillingWorld['admin']['db']
+type Executor = Pick<Db, 'execute'>
+type Receipt = { outcome: string; event_id: string | null; conflict_id: string | null; observation_id: string | null }
+const denied = (outcome: string) => ({ outcome, event_id: null, conflict_id: null, observation_id: null })
+const utc = (time = Date.now()) => new Date(time).toISOString().replace('Z', '000Z')
+
+async function one<T extends Record<string, unknown>>(db: Executor, query: SQL) {
+  const { rows } = await db.execute<T>(query)
+  assert.equal(rows.length, 1)
+  return rows[0]
+}
+
+async function record(db: Executor, scope: { merchantId: string; publicationId: string }, proof: object) {
+  return one<Receipt>(db, sql`select * from commerce_access.record_dodo_evidence(
+    ${scope.merchantId}::uuid, ${scope.publicationId}::uuid, ${JSON.stringify(proof)}::jsonb)`)
+}
+
+function code(error: unknown): string | undefined {
+  if (error instanceof Error) return (error as Error & { code?: string }).code ?? code(error.cause)
+}
+
+function webhook(world: BillingWorld, changes: Record<string, unknown> = {}) {
+  return {
+    source: 'webhook', business_ref: world.businessRef, binding_generation: '1', key_generation: '1',
+    provider_type: 'payment.succeeded', transaction_ref: `pay_${randomUUID()}`, occurred_at: utc(),
+    payload_digest: world.digestHex(String(randomUUID())), webhook_id: `evt_${randomUUID()}`, delivery_time: utc(),
+    matched_slot_refs: ['fixture.current'], disposition: 'observed', reason: 'unsupported_tax',
+    observed_facts: { tax_evidence: 'missing', total_minor: '1000', currency: 'CAD' }, ...changes,
+  }
+}
+
+async function installProviderWorld(t: Parameters<typeof installBillingWorld>[0], prefix: string, check = true) {
+  const world = await installBillingWorld(t, prefix, { providerPolicy: true })
+  if (check) await world.store.checkReadiness()
+  await world.admin.db.execute(sql`
+    insert into commerce_access.provider_webhook_keysets (environment,merchant_account_id,generation,current_slot_ref)
+    values ('test',${world.merchantId},1,'fixture.current')
+  `)
+  return { world, verifier: await world.openVerifier(), scope: {
+    merchantId: world.merchantId, publicationId: (await world.currentPublication()).id,
+  } }
+}
+
+async function rotate(db: Executor, merchant: string, rotation = utc(Date.now() - 1000)) {
+  await db.execute(sql`select id from public.payment_merchant_accounts where id = ${merchant} for update`)
+  await db.execute(sql`update commerce_access.provider_webhook_keysets
+    set generation = generation + 1, current_slot_ref = 'fixture.new', previous_slot_ref = 'fixture.current',
+      rotated_at = ${rotation}::timestamptz where merchant_account_id = ${merchant}`)
+}
+
+function latch() {
+  let release!: () => void
+  return { read: new Promise<void>((resolve) => { release = resolve }), release }
+}
+
+async function pid(db: Executor) {
+  return (await one<{ pid: number }>(db, sql`select pg_backend_pid() AS pid`)).pid
+}
+
+async function blockedBy(monitor: Executor, waiter: number, blocker: number) {
+  const deadline = Date.now() + 3000
+  do {
+    const snapshot = await one<{ blockers: number[] }>(monitor, sql`select pg_blocking_pids(${waiter}) AS blockers`)
+    if (snapshot.blockers.length) {
+      assert.deepEqual(snapshot.blockers, [blocker])
+      return
+    }
+    await delay(10)
+  } while (Date.now() < deadline)
+  assert.fail(`Expected backend ${waiter} to wait on ${blocker}`)
+}
+
+test('0017 isolates login/deployment authority and appends non-financial evidence by immutable source identity', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodo', false)
+  const { db } = world.admin
+  const ordinary = world.connect('commerce')
+  const proof = webhook(world)
+  const forOtherDeployment = await world.openVerifier('test', 'foreign.fixture')
+  const forOtherEnvironment = await world.openVerifier('development')
+  await checkDodoVerifierReadiness(verifier, { environment: 'test', deploymentId: world.deploymentId })
+  await assert.rejects(checkDodoVerifierReadiness(ordinary, { environment: 'test', deploymentId: world.deploymentId }),
+    /Provider verifier database role unavailable/)
+  await assert.rejects(checkDodoVerifierReadiness(verifier, { environment: 'test', deploymentId: 'foreign.fixture' }),
+    /Provider verifier scope or policy unavailable/)
+  const candidates = await verifier.execute(sql`select * from commerce_access.read_dodo_verifier_candidates()`)
+  assert.equal(candidates.rows.length, 1)
+  assert.deepEqual({
+    deployment: candidates.rows[0].deployment_id, merchant: candidates.rows[0].merchant_account_id,
+    generation: candidates.rows[0].key_generation, policy: candidates.rows[0].provider_operations,
+  }, { deployment: world.deploymentId, merchant: world.merchantId, generation: '1', policy: providerOperationCeilings })
+  for (const foreign of [forOtherDeployment, forOtherEnvironment]) {
+    assert.deepEqual((await foreign.execute(sql`select * from commerce_access.read_dodo_verifier_candidates()`)).rows, [])
+    assert.deepEqual(await record(foreign, scope, proof), denied('access_denied'),
+      'foreign deployment or environment must not create verified evidence')
+  }
+  await assert.rejects(record(ordinary, scope, proof), (error) => code(error) === '42501',
+    'ordinary login cannot invoke the verifier writer')
+  await world.store.checkReadiness()
+  for (const deniedWrite of [
+    () => record(world.governanceDb, scope, proof),
+    () => ordinary.execute(sql`set role resume_provider_verifier`),
+    () => verifier.execute(sql`select * from public.webhook_events`),
+    () => verifier.execute(sql`select * from commerce_access.provider_merchant_bindings`),
+    () => verifier.execute(sql`select * from commerce_access.read_billing_obligations('test', 1)`),
+    () => verifier.execute(sql`select * from commerce_access.record_verified_event('test',null,null,null,null,null,null,null)`),
+    () => verifier.execute(sql`select * from commerce_access.dodo_scope()`),
+  ]) await assert.rejects(deniedWrite, (error) => code(error) === '42501')
+  assert.deepEqual(await record(verifier, scope, { ...proof, guessed_authority: true }), denied('invalid_request'))
+  assert.deepEqual(await record(verifier, scope, { ...proof, business_ref: 'foreign' }), denied('access_denied'))
+  assert.deepEqual(await record(verifier, { ...scope, publicationId: randomUUID() }, proof), denied('binding_changed'))
+
+  const observation = await record(verifier, scope, proof)
+  assert.equal(observation.outcome, 'evidence_only')
+  assert.equal(observation.event_id, null)
+  assert.equal(await one(db, sql`select count(*)::int AS count from public.webhook_events`).then((r) => r.count), 0)
+  assert.deepEqual(await record(verifier, scope, proof), observation)
+  const changed = { ...proof, payload_digest: world.digestHex('different body') }
+  const conflict = await record(verifier, scope, changed)
+  assert.equal(conflict.outcome, 'evidence_only')
+  assert.notEqual(conflict.observation_id, observation.observation_id)
+  assert.deepEqual(await record(verifier, scope, changed), conflict)
+  assert.deepEqual(await one(db, sql`
+    select reason, original_observation_id from commerce_access.provider_ingress_observations where id = ${conflict.observation_id}
+  `), { reason: 'identity_conflict', original_observation_id: observation.observation_id })
+  await assert.rejects(db.execute(sql`delete from commerce_access.provider_ingress_observations`), (error) => code(error) === '23514')
+  const compared = await world.store.readLedgerComparison(world.actor(), new Date(Date.now() - 60_000))
+  assert.equal(compared.length, 2)
+  assert.ok(compared.every((row) => row.eventType === 'provider.observation' && row.paymentId === null))
+  assert.deepEqual(await world.store.readBillingObligations(world.actor(), 20), [])
+  assert.deepEqual(await world.claim(), [])
+  const target = await one(verifier, sql`select * from commerce_access.read_dodo_invocation_target(
+    'reconcile_observation',${observation.observation_id}::uuid)`)
+  assert.equal(target.provider_transaction_ref, proof.transaction_ref)
+  assert.equal(target.provider_checkout_ref, null)
+  for (const invalid of [forOtherDeployment, forOtherEnvironment]) {
+    assert.deepEqual((await invalid.execute(sql`select * from commerce_access.read_dodo_invocation_target(
+      'reconcile_observation',${observation.observation_id}::uuid)`)).rows, [])
+  }
+  await world.publishPresentationChange()
+  assert.deepEqual(await record(verifier, scope, proof), denied('binding_changed'))
+  const updated = (await world.currentPublication()).id
+  assert.notEqual(updated, scope.publicationId)
+  assert.deepEqual(await record(verifier, { ...scope, publicationId: updated }, proof), observation)
+  await world.rollbackPublication({ id: scope.publicationId, version: 2 })
+  const rollback = (await world.currentPublication()).id
+  assert.notEqual(rollback, scope.publicationId)
+  assert.notEqual(rollback, updated)
+  assert.deepEqual(await record(verifier, { ...scope, publicationId: updated }, proof), denied('binding_changed'))
+  assert.deepEqual(await record(verifier, { ...scope, publicationId: rollback }, proof), observation)
+})
+
+test('0017 projects only committed pinned checkout evidence and preserves zero-tax authority on the existing billing path', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodp')
+  const buyer = await world.newBuyer('providerbuyer')
+  await world.attest(buyer)
+  await world.accept(buyer)
+  const checkout = await world.admit(buyer)
+  const prepare = await one(verifier, sql`select * from commerce_access.read_dodo_invocation_target('checkout_prepare',${checkout})`)
+  assert.deepEqual({
+    kind: prepare.kind, priceId: prepare.catalog_price_id, routeId: prepare.route_version_id,
+    amount: prepare.amount_minor, currency: prepare.currency, product: prepare.provider_product_ref,
+    merchant: prepare.merchant_account_id, session: prepare.provider_checkout_ref, pub: prepare.publication_id,
+  }, { kind: 'checkout_prepare', priceId: world.price.id, routeId: world.routeVersionId, amount: '1000',
+    currency: 'CAD', product: 'fixture_price_1', merchant: world.merchantId, session: null, pub: scope.publicationId })
+  const beforeDispatch = sql`select * from commerce_access.read_dodo_invocation_target('reconcile_checkout',${checkout})`
+  assert.deepEqual((await verifier.execute(beforeDispatch)).rows, [])
+  await world.dispatch(checkout)
+  const projected = await one(verifier, beforeDispatch)
+  assert.equal(projected.provider_checkout_ref, world.dispatchRef(checkout))
+  assert.equal(projected.catalog_price_id, null)
+  const version = utc()
+  const transactionRef = `pay_${randomUUID()}`
+  const checkoutRef = world.dispatchRef(checkout)
+  const raw = Buffer.from(JSON.stringify({
+    type: 'payment.succeeded', business_id: world.businessRef, timestamp: version,
+    data: { payload_type: 'Payment', payment_id: transactionRef, status: 'succeeded', total_amount: 1000, tax: 0,
+      currency: 'CAD', checkout_session_id: checkoutRef, created_at: version, updated_at: version },
+  }))
+  const key = Buffer.from('checkpoint 240 disposable webhook signing key')
+  const timestamp = String(Math.floor(Date.now() / 1000))
+  const id = `evt_${randomUUID()}`
+  const signature = createHmac('sha256', key).update(`${id}.${timestamp}.`).update(raw).digest('base64')
+  const verified = verifyDodoWebhook([
+    ['webhook-id', id], ['webhook-timestamp', timestamp], ['webhook-signature', `v1,${signature}`],
+  ], raw, [{
+    merchantAccountId: world.merchantId, businessRef: world.businessRef, bindingGeneration: '1',
+    keyGeneration: '1', current: { ref: 'fixture.current', secret: `whsec_${key.toString('base64')}` },
+  }], Date.now())
+  assert.equal(verified.status, 'verified')
+  const normalized = dodoWebhookEvidence(verified.delivery, {
+    transactionRef, checkoutRef, businessRef: world.businessRef, comparableVersion: version, chargeTaxSemantics: 'qualified',
+  })
+  assert.equal(normalized.status, 'ready_to_record')
+  const { evidence } = normalized
+  await assert.rejects(record(world.connect('commerce'), scope, evidence), (error) => code(error) === '42501')
+  assert.deepEqual(await world.claim(), [])
+  const written = await record(verifier, scope, evidence)
+  assert.equal(written.outcome, 'recorded')
+  assert.deepEqual(await record(verifier, scope, evidence), { ...written, outcome: 'duplicate' })
+  const variant = await record(verifier, scope, { ...evidence, payload_digest: world.digestHex('different transport') })
+  assert.equal(variant.outcome, 'conflict')
+  assert.equal(variant.event_id, written.event_id)
+  assert.ok(variant.conflict_id)
+  const claimed = await world.claim()
+  assert.deepEqual(claimed.map((row) => row.webhookEventId), [written.event_id])
+  assert.equal((await world.lookup(world.store, claimed[0])).outcome, 'ready')
+  assert.equal((await world.paymentRow(checkout)), undefined, 'receipt alone never grants settlement')
+})
+
+test('0017 retains current authority locks through commit and rechecks rotation after an actual lock wait', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodr')
+  const owner = world.connectOwner(1)
+  const monitor = world.admin.db
+  // Rotation first. Force a stale attempt to wait on the actual merchant lock.
+  const rotation = await holdBillingTransaction(owner, (tx) => rotate(tx, world.merchantId))
+  const proof = webhook(world)
+  const vpid = await pid(verifier)
+  const stale = record(verifier, scope, proof)
+  try { await blockedBy(monitor, vpid, rotation.pid) } finally { await rotation.release() }
+  assert.deepEqual(await stale, denied('binding_changed'), 'verification before rotation cannot authorize a write after rotation')
+  const oldStillLive = { ...proof, key_generation: '2' }
+  assert.equal((await record(verifier, scope, oldStillLive)).outcome, 'evidence_only')
+
+  // Recording first. Retirement takes the same merchant lock as provisioning.
+  const evidence = { ...webhook(world), key_generation: '2', matched_slot_refs: ['fixture.new'] }
+  const recording = await holdBillingTransaction(verifier, (tx) => record(tx, scope, evidence))
+  assert.equal(recording.result.outcome, 'evidence_only')
+  const started = latch()
+  let ownerPid = 0
+  const retiring = owner.transaction(async (tx) => {
+    ownerPid = await pid(tx)
+    started.release()
+    await tx.execute(sql`select id from public.payment_merchant_accounts where id = ${world.merchantId} for update`)
+    await tx.execute(sql`update public.payment_merchant_accounts set state = 'retired' where id = ${world.merchantId}`)
+  })
+  try {
+    await Promise.race([started.read, retiring])
+    await blockedBy(monitor, ownerPid, recording.pid)
+  } finally {
+    await recording.release()
+    await retiring
+  }
+  assert.deepEqual(await record(verifier, scope, evidence), denied('access_denied'))
+  assert.deepEqual((await verifier.execute(sql`select * from commerce_access.read_dodo_verifier_candidates()`)).rows, [])
+  assert.equal((await one(monitor, sql`select count(*)::int AS count from commerce_access.provider_ingress_observations`)).count, 2)
+})
+
+test('0017 serializes dispute versions across authenticated sources in both commit orders', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodd')
+  const other = await world.openVerifier()
+  const observe = world.admin.db
+  for (const firstSource of ['webhook','reconciliation'] as const) {
+    const ref = `pay_${randomUUID()}`
+    const caseRef = `case_${randomUUID()}`
+    const version = utc(Date.now() - 1000)
+    const base = webhook(world, { transaction_ref: ref })
+    assert.equal((await record(verifier, scope, base)).outcome, 'evidence_only')
+    const input = (source: 'webhook' | 'reconciliation', outcome: 'won' | 'lost') => {
+      const eventType = `dispute.${outcome}`
+      const details = {
+        provider_type: eventType, disposition: 'ready', event_type: eventType, verified_version: version,
+        event_fields: { case_ref: caseRef, provider_updated_at: version },
+        dispute_proof: {
+          case_ref: caseRef, outcome, stage: 'dispute', total_minor: '1000', currency: 'CAD',
+          disputed_amount_minor: '1000', disputed_currency: 'CAD',
+        },
+      }
+      const { reason: _reason, observed_facts: _facts, ...signed } = webhook(world, { transaction_ref: ref })
+      if (source === 'webhook') return { ...signed, ...details }
+      return {
+        source, ...details, business_ref: world.businessRef, transaction_ref: ref, binding_generation: '1',
+        occurred_at: version, payload_digest: world.digestHex(`${ref}/${outcome}`), lookup_kind: 'reconcile_observation',
+        lookup_ref: ref, case_ref: caseRef, observed_state: outcome, api_credential_ref: 'key.1',
+      }
+    }
+    const holder = await holdBillingTransaction(verifier, (tx) => record(tx, scope, input(firstSource, 'won')))
+    const conflictingSource = firstSource === 'webhook' ? 'reconciliation' : 'webhook'
+    const conflicting = input(conflictingSource, 'lost')
+    assert.equal(holder.result.outcome, 'recorded')
+    const waiter = await pid(other)
+    const pending = record(other, scope, conflicting)
+    try { await blockedBy(observe, waiter, holder.pid) } finally { await holder.release() }
+    const losingVariant = await pending
+    assert.equal(losingVariant.outcome, 'evidence_only', 'only the canonical dispute version can enqueue work')
+    assert.equal(losingVariant.event_id, null)
+    assert.deepEqual(await record(other, scope, conflicting), losingVariant)
+    assert.deepEqual(await one(observe, sql`select reason,canonical_dispute_event_id
+      from commerce_access.provider_ingress_observations where id = ${losingVariant.observation_id}`),
+    { reason: 'dispute_version_conflict', canonical_dispute_event_id: holder.result.event_id })
+    const equivalent = await record(other, scope, input(conflictingSource, 'won'))
+    assert.equal(equivalent.outcome, 'evidence_only')
+    assert.equal((await one(observe, sql`select reason from commerce_access.provider_ingress_observations
+      where id = ${equivalent.observation_id}`)).reason, 'equivalent_dispute_version')
+    assert.deepEqual((await observe.execute(sql`select e.event_type from public.webhook_events e
+      join public.billing_outbox_events q on q.webhook_event_id = e.id where e.provider_transaction_ref = ${ref}`)).rows,
+    [{ event_type: 'dispute.won' }])
+  }
+})
+
+test('0017 preserves populated 0016 receipts, ledgers and obligations and does not backfill dispute authority', async (t) => {
+  const world = await installBillingWorld(t, 'dodu', { providerPolicy: true, beforeProviderIngress: true })
+  const { db } = world.admin
+  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/)
+  const buyer = await world.newBuyer('historicalprovider')
+  await world.attest(buyer)
+  await world.accept(buyer)
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const ref = `prior_${randomUUID()}`
+  const caseRef = `case_${randomUUID()}`
+  const old = await world.ingressKind('fixture-historical-won', checkout, 'won', 10, undefined, undefined, ref, caseRef)
+  assert.equal(old.status, 'recorded')
+  const stored = () => one(db, sql`select
+    (select jsonb_agg(to_jsonb(e) order by e.id) from public.webhook_events e) AS receipts,
+    (select jsonb_agg(to_jsonb(f) order by f.webhook_event_id) from public.billing_event_facts f) AS facts,
+    (select jsonb_agg(to_jsonb(q) order by q.webhook_event_id) from public.billing_outbox_events q) AS queue,
+    (select jsonb_agg(to_jsonb(q) order by q.id) from public.outbox_events q) AS configuration_queue,
+    (select jsonb_agg(to_jsonb(c) order by c.id) from public.checkouts c) AS checkouts,
+    (select jsonb_agg(to_jsonb(d) order by d.checkout_id) from public.checkout_dispatch_state d) AS dispatch`)
+  const before = await stored()
+  await world.upgradeProviderIngress()
+  await world.upgradeProviderIngress()
+  assert.deepEqual(await stored(), before, '0017 must not manufacture financial or deployment authority from prior rows')
+  await assert.rejects(world.store.checkReadiness())
+  await provisionDodoBinding(db, world.deploymentId, world.merchantId)
+  await world.store.checkReadiness()
+  await db.execute(sql`insert into commerce_access.provider_webhook_keysets
+    (environment,merchant_account_id,generation,current_slot_ref) values ('test',${world.merchantId},1,'fixture.current')`)
+  const verifier = await world.openVerifier()
+  const scope = { merchantId: world.merchantId, publicationId: (await world.currentPublication()).id }
+  const { reason: _reason, observed_facts: _facts, ...proof } = webhook(world, { transaction_ref: ref })
+  const version = world.atMinute(10)
+  const contradictory = await record(verifier, scope, {
+    ...proof, provider_type: 'dispute.lost', disposition: 'ready', event_type: 'dispute.lost', verified_version: version,
+    event_fields: { case_ref: caseRef, provider_updated_at: version },
+    dispute_proof: { case_ref: caseRef, outcome: 'lost', stage: 'dispute',
+      total_minor: '1000', currency: 'CAD', disputed_amount_minor: '1000', disputed_currency: 'CAD' },
+  })
+  assert.equal(contradictory.outcome, 'evidence_only')
+  assert.deepEqual(await one(db, sql`select reason,canonical_dispute_event_id
+    from commerce_access.provider_ingress_observations where id = ${contradictory.observation_id}`),
+  { reason: 'dispute_version_conflict', canonical_dispute_event_id: old.eventId })
+  assert.deepEqual(await stored(), before)
+  assert.deepEqual((await db.execute(sql`select * from commerce_access.provider_dispute_versions`)).rows, [])
+})
+
+test('0017 does not project a staged observation or allow a second receipt command in its transaction', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodc')
+  const proof = webhook(world)
+  let uncommitted: string | null = null
+  await assert.rejects(verifier.transaction(async (tx) => {
+    const received = await record(tx, scope, proof)
+    assert.equal(received.outcome, 'evidence_only')
+    uncommitted = received.observation_id
+    assert.deepEqual((await tx.execute(sql`
+      select * from commerce_access.read_dodo_invocation_target('reconcile_observation',${uncommitted}::uuid)
+    `)).rows, [], 'the verifier cannot project its own staged evidence')
+    assert.deepEqual(await record(tx, scope, webhook(world)), denied('invalid_request'))
+    throw new Error('abort verifier evidence transaction')
+  }), /abort verifier evidence transaction/)
+  assert.ok(uncommitted)
+  assert.deepEqual((await verifier.execute(sql`
+    select * from commerce_access.read_dodo_invocation_target('reconcile_observation',${uncommitted}::uuid)
+  `)).rows, [])
+  assert.equal((await record(verifier, scope, proof)).outcome, 'evidence_only')
+})
+
+test('0017 expires a previous slot after an observed evidence-lock wait and rolls back staged evidence', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodx')
+  const owner = world.connectOwner(1)
+  const monitor = world.admin.db
+  const cutoff = Date.now() + 1750
+  await owner.transaction((tx) => rotate(tx, world.merchantId, utc(cutoff - 24 * 60 * 60 * 1000)))
+  const proof = { ...webhook(world), key_generation: '2' }
+  const identity = `dodo:w:${world.digestHex(String(proof.webhook_id))}`
+  const sourceLock = await holdBillingTransaction(owner, (tx) => tx.execute(sql`
+    select pg_advisory_xact_lock(7817,hashtext(${world.merchantId + ':' + identity}))`))
+  const verifierPid = await pid(verifier)
+  const attempt = record(verifier, scope, proof)
+  try {
+    // This wait is reached only after the first fresh-clock check passes.
+    await blockedBy(monitor, verifierPid, sourceLock.pid)
+    const deadline = cutoff + 1200
+    while (!(await one<{ expired: boolean }>(monitor,
+      sql`select clock_timestamp() >= ${utc(cutoff)}::timestamptz AS expired`)).expired) {
+      assert.ok(Date.now() < deadline)
+      await delay(10)
+    }
+  } finally {
+    await sourceLock.release()
+  }
+  assert.deepEqual(await attempt, denied('binding_changed'), 'an old slot that expired while waiting must roll back staged evidence')
+  assert.deepEqual((await monitor.execute(sql`select id from commerce_access.provider_ingress_observations`)).rows, [])
+})
+
+test('0017 holds merchant provisioning through guarded publication and denies a revoked successor in the opposite order', async (t) => {
+  const { world } = await installProviderWorld(t, 'dodg')
+  const owner = world.connectOwner(1)
+  const monitor = world.admin.db
+  const lockId = 91724
+  const original = await world.currentPublication()
+  await monitor.execute(sql.raw(`create function commerce_access.fixture_pause_publication() returns trigger
+    language plpgsql as \$\$ begin perform pg_advisory_xact_lock(${lockId}); return NEW; end \$\$;
+    create trigger fixture_pause_publication before insert on public.config_publications
+      for each row execute function commerce_access.fixture_pause_publication()`))
+  const publisherHold = await holdBillingTransaction(owner, (tx) => tx.execute(sql`select pg_advisory_xact_lock(${lockId})`))
+  const publication = world.publishCommercePrice(1200)
+  const revoke = async (db: Executor) => db.execute(sql`update commerce_access.provider_merchant_bindings
+    set revoked_at = clock_timestamp() where deployment_id = ${world.deploymentId} and merchant_account_id = ${world.merchantId}`)
+  const waitOn = async (blocker: number) => {
+    const limit = Date.now() + 4000
+    do {
+      const result = await monitor.execute<{ pid: number }>(sql`select pid from pg_stat_activity
+        where datname = current_database() and ${blocker}::int = any(pg_blocking_pids(pid))`)
+      if (result.rows.length) return result.rows[0].pid
+      await delay(10)
+    } while (Date.now() < limit)
+    return assert.fail(`No operation waited on backend ${blocker}`)
+  }
+  let revocation: Promise<unknown> | undefined
+  try {
+    const publisher = await waitOn(publisherHold.pid)
+    const revoker = world.connectOwner(1)
+    const revokerPid = await pid(revoker)
+    revocation = revoke(revoker)
+    await blockedBy(monitor, revokerPid, publisher)
+  } finally {
+    await publisherHold.release()
+    await Promise.all([publication, revocation])
+  }
+  const committed = await world.currentPublication()
+  assert.equal(committed.version, original.version + 1)
+  await assert.rejects(world.store.checkReadiness())
+  await monitor.execute(sql`update commerce_access.provider_merchant_bindings set generation = 2, revoked_at = null
+    where deployment_id = ${world.deploymentId} and merchant_account_id = ${world.merchantId}`)
+  await world.store.checkReadiness()
+  await monitor.execute(sql`drop trigger fixture_pause_publication on public.config_publications`)
+
+  const governance = world.connectOwner(1)
+  const revocationFirst = await holdBillingTransaction(governance, (tx) => revoke(tx))
+  const blocked = world.publishCommercePrice(1300)
+  const outcome = assert.rejects(blocked, /unavailable/, 'publication must deny an earlier committed binding revocation')
+  try { await waitOn(revocationFirst.pid) } finally { await revocationFirst.release() }
+  await outcome
+  assert.deepEqual(await world.currentPublication(), committed)
+})
+
+test('0017 denies an incomplete or overflowing authoritative candidate set without dropping rows', async (t) => {
+  const { world, verifier } = await installProviderWorld(t, 'dodl')
+  const { db } = world.admin
+  const candidates = async () => (await verifier.execute(sql`select * from commerce_access.read_dodo_verifier_candidates()`)).rows
+  for (let index = 2; index <= 9; index++) {
+    const merchantId = randomUUID()
+    const routeId = randomUUID()
+    const approvalId = randomUUID()
+    const routeKey = `fixture-route-${index}`
+    const businessRef = `fixture-business-${index}`
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`
+        insert into public.payment_merchant_accounts
+          (id,environment,seller_id,provider,provider_merchant_ref,api_credential_ref,webhook_secret_ref,state)
+        select ${merchantId},environment,seller_id,provider,${businessRef},api_credential_ref,webhook_secret_ref,'active'
+        from public.payment_merchant_accounts where id = ${world.merchantId}
+      `)
+      const release = await one<{ digest: string }>(tx, sql`
+        insert into public.release_approvals
+          (id,environment,deployment_id,signer_account_id,designation_version,publication_id,catalog_id,purpose,target_evidence_digest)
+        select ${approvalId},a.environment,a.deployment_id,a.signer_account_id,a.designation_version,
+          a.publication_id,a.catalog_id,a.purpose,
+          encode(sha256(convert_to(array_to_json(array['commerce-route.1',v.environment::text,
+            a.deployment_id,${routeId},${routeKey},v.version::text,s.id::text,s.founder_account_id::text,
+            s.support_contact_ref,${merchantId},m.provider,${businessRef},m.api_credential_ref,m.webhook_secret_ref,
+            v.seller_disclosure_ref,v.seller_disclosure_label,
+            (select string_agg(code,',' order by position) from
+              jsonb_array_elements_text(v.supported_markets) with ordinality as market(code,position)),
+            v.charge_currency,v.remittance_currency,v.bank_credit_currency,v.settlement_account_ref,v.evidence_ref
+          ])::text,'UTF8')),'hex')
+        from public.settlement_route_versions v
+        join public.release_approvals a on a.environment=v.environment and a.id=v.release_approval_id
+        join public.seller_profiles s on s.environment=v.environment and s.id=v.seller_id
+        join public.payment_merchant_accounts m on m.environment=v.environment and m.id=v.merchant_account_id
+        where v.id=${world.routeVersionId} returning target_evidence_digest AS digest
+      `)
+      await tx.execute(sql`insert into public.settlement_route_versions
+        (id,environment,seller_id,merchant_account_id,route_key,version,supported_markets,charge_currency,
+          remittance_currency,bank_credit_currency,seller_disclosure_ref,seller_disclosure_label,settlement_account_ref,
+          evidence_ref,release_approval_id,digest_sha256)
+        select ${routeId},environment,seller_id,${merchantId},${routeKey},version,supported_markets,charge_currency,
+          remittance_currency,bank_credit_currency,seller_disclosure_ref,seller_disclosure_label,settlement_account_ref,
+          evidence_ref,${approvalId},${release.digest}
+        from public.settlement_route_versions where id=${world.routeVersionId}`)
+      await tx.execute(sql`insert into commerce_access.provider_webhook_keysets
+        (environment,merchant_account_id,generation,current_slot_ref) values ('test',${merchantId},1,${`current.${index}`})`)
+    })
+    if (index === 2) {
+      assert.deepEqual(await candidates(), [])
+      await assert.rejects(world.store.checkReadiness(), 'readiness must check distinct merchants sharing identical logical refs')
+    }
+    await provisionDodoBinding(db, world.deploymentId, merchantId)
+    const rows = await candidates()
+    assert.equal(rows.length, index === 9 ? 0 : index, 'overflow must deny the entire verified candidate set')
+    const ids = rows.map((row) => row.merchant_account_id)
+    assert.deepEqual(ids, [...ids].sort())
+  }
+  await world.store.checkReadiness()
+})

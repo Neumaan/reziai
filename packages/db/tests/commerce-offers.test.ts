@@ -1,3 +1,4 @@
+import { provisionDodoBinding } from './provider-fixture.ts'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
@@ -176,6 +177,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
       environment: 'test', sellerId: supplier.id, provider: 'dodo', providerMerchantRef: `fixture-merchant-${version}`,
       apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state: 'active',
     }).returning()
+    await provisionDodoBinding(admin.db, deploymentId, merchant.id)
     const id = randomUUID()
     const route = commerceRouteSchema.parse({
       routeKey: 'fixture-route', sellerProfileId: supplier.id, merchantAccountId: merchant.id,

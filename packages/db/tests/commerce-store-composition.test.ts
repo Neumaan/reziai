@@ -1,3 +1,4 @@
+import { provisionDodoBinding } from './provider-fixture.ts'
 import assert from 'node:assert/strict'
 import { randomUUID, createHash } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
@@ -92,7 +93,6 @@ test('commerce store composition serves the sixth pool with readiness parity and
     ELIGIBILITY_DATABASE_URL: roleUrl(logins.eligibility),
     POLICY_DATABASE_URL: roleUrl(logins.policy),
     COMMERCE_DATABASE_URL: roleUrl(logins.commerce),
-    COMMERCE_CREDENTIALS_JSON: credentialJson,
     DEPLOYMENT_ID: deploymentId,
     DATABASE_POOL_MAX: '3',
     OUTBOX_POLL_INTERVAL_MS: '100',
@@ -252,6 +252,7 @@ test('commerce store composition serves the sixth pool with readiness parity and
       environment: 'test', sellerId: supplier.id, provider: 'dodo', providerMerchantRef: `c13-merchant-${suffix}`,
       apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state: 'active',
     }).returning()
+    await provisionDodoBinding(setup.db, deploymentId, merchant.id)
     const routeVersionId = randomUUID()
     const route = commerceRouteSchema.parse({
       routeKey: 'c13-route', sellerProfileId: supplier.id, merchantAccountId: merchant.id,

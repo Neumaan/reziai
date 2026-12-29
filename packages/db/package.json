@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     "./billing-reconciliation": "./src/billing-reconciliation.ts",
+    "./dodo-verifier-readiness": "./src/dodo-verifier-readiness.ts",
     "./billing-worker": "./src/billing-worker.ts",
     "./commerce": "./src/commerce.ts",
     ".": "./src/client.ts",
@@ -25,7 +26,8 @@
   "dependencies": {
     "@resume-studio/config": "workspace:*",
     "drizzle-orm": "0.45.4",
-    "pg": "8.23.1"
+    "pg": "8.23.1",
+    "standardwebhooks": "1.4.2"
   },
   "devDependencies": {
     "@types/node": "22.20.8",

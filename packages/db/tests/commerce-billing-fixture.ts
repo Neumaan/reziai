@@ -1,3 +1,7 @@
+import { migrateDatabase } from '../src/migrate.ts'
+import { migrateThrough0016 } from './commerce-baseline-migrations.ts'
+import { providerOperationCeilings } from '@resume-studio/config/provider-operations'
+import { provisionDodoBinding } from './provider-fixture.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { TestContext } from 'node:test'
 import { sql } from 'drizzle-orm'
@@ -51,6 +55,9 @@ export type BillingWorld = {
   routeVersionId: string
   connect(group: 'governance' | 'bootstrap' | 'policy' | 'eligibility' | 'commerce' | 'authority' | 'identity' | 'privacy', poolMax?: number): Database
   connectOwner(poolMax?: number): Database
+  openVerifier(environment?: 'test' | 'development', deploymentId?: string): Promise<Database>
+  businessRef: string
+  upgradeProviderIngress(): Promise<void>
   createOwnerStore(): { store: CommerceStore; db: Database }
   createCommerceStore(poolMax?: number): { store: CommerceStore; db: Database }
   governanceDb: Database
@@ -89,11 +96,11 @@ export type BillingWorld = {
   recordedEventId(receipt: { status: string; eventId: string | null }): string
 }
 
-export async function installBillingWorld(t: TestContext, prefix: string): Promise<BillingWorld> {
+export async function installBillingWorld(t: TestContext, prefix: string, options: { providerPolicy?: boolean; beforeProviderIngress?: boolean } = {}): Promise<BillingWorld> {
   const { suffix, logins, deploymentId, closers, roleUrl, createLogin, setup, migrationOwner } =
     commerceDisposableFixture(t, prefix)
   const migrationOwnerLogin = migrationOwner
-  const admin = await setup()
+  const admin = await setup(options.beforeProviderIngress ? migrateThrough0016 : undefined)
   const connect = (group: keyof typeof logins, poolMax?: number) => {
     const pool = connectDatabase({ ...settings, poolMax, connectionUrl: roleUrl(logins[group]) })
     closers.push(pool.close)
@@ -244,6 +251,7 @@ export async function installBillingWorld(t: TestContext, prefix: string): Promi
     environment: 'test', sellerId: supplier.id, provider: 'dodo', providerMerchantRef: `${prefix}-merchant-${suffix}`,
     apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state: 'active',
   }).returning()
+  if (!options.beforeProviderIngress) await provisionDodoBinding(admin.db, deploymentId, merchantRow.id)
   const merchant = merchantRow
   const routeVersionId = randomUUID()
   const parsedRoute = commerceRouteSchema.parse({
@@ -294,6 +302,7 @@ export async function installBillingWorld(t: TestContext, prefix: string): Promi
   const commercePolicy = commercePolicySchema.parse({
     schemaVersion: 1, environment: 'test', version: `commerce.${prefix}`, activeSellerProfileId: supplier.id,
     routes: [parsedRoute], offers: { schemaVersion: 1, version: `offers.${prefix}`, offers: [offer] },
+    ...(options.providerPolicy ? { providerOperations: providerOperationCeilings } : {}),
   })
   const { rows: designationRows } = await admin.db.execute<{ version: number }>(sql`
     select version from release_owner_designations where environment = 'test'
@@ -314,6 +323,7 @@ export async function installBillingWorld(t: TestContext, prefix: string): Promi
       expectedActivePublication: { kind: 'published' as const, publication: { id: pubRows[0].id, version: pubRows[0].version } },
       changes: [{ section: 'commerce', values: {
         activeSellerProfileId: commercePolicy.activeSellerProfileId, routes: commercePolicy.routes,
+        ...(commercePolicy.providerOperations ? { providerOperations: commercePolicy.providerOperations } : {}),
         offers: { schemaVersion: 1, offers: commercePolicy.offers!.offers },
       } }],
     },
@@ -562,14 +572,19 @@ export async function installBillingWorld(t: TestContext, prefix: string): Promi
 
   async function publishCommercePrice(amountMinor: number) {
     const active = await currentPublication()
-    const previous = commercePolicy
+    const { rows: [stored] } = await admin.db.execute<{ commerce: unknown }>(sql`
+      select s.settings->'commerce' as commerce from public.config_publications p
+      join public.settings_versions s on s.environment = p.environment and s.id = p.settings_id
+      where p.environment = 'test' and p.id = ${active.id}
+    `)
+    const previous = commercePolicySchema.parse(stored.commerce)
     const next = {
-      ...commercePolicy,
+      ...previous,
       version: `commerce.${prefix}.${amountMinor}`,
       offers: {
-        ...commercePolicy.offers!,
+        ...previous.offers!,
         version: `offers.${prefix}.${amountMinor}`,
-        offers: commercePolicy.offers!.offers.map((listed) => ({ ...listed, amountMinor })),
+        offers: previous.offers!.offers.map((listed) => ({ ...listed, amountMinor })),
       },
     }
     const priceApproval = await governance.approveCommerce(govActor(), {
@@ -584,6 +599,7 @@ export async function installBillingWorld(t: TestContext, prefix: string): Promi
         expectedActivePublication: { kind: 'published' as const, publication: { id: active.id, version: active.version } },
         changes: [{ section: 'commerce', values: {
           activeSellerProfileId: next.activeSellerProfileId, routes: next.routes,
+          ...(next.providerOperations ? { providerOperations: next.providerOperations } : {}),
           offers: { schemaVersion: 1, offers: next.offers!.offers },
         } }],
       },
@@ -620,8 +636,23 @@ export async function installBillingWorld(t: TestContext, prefix: string): Promi
     })
   }
 
+  async function openVerifier(environment: 'test' | 'development' = 'test', deployment = deploymentId) {
+    const login = `verifier_${randomUUID().replaceAll('-', '').slice(0, 12)}`
+    await createLogin(login, 'resume_provider_verifier')
+    await admin.db.execute(sql`insert into commerce_access.provider_verifier_logins
+      (login_name,environment,deployment_id,evidence_class,enabled)
+      values (${login},${environment},${deployment},'fixture',true)`)
+    const pool = connectDatabase({ ...settings, poolMax: 1, connectionUrl: roleUrl(login) })
+    closers.push(pool.close)
+    return pool.db
+  }
+
+  async function upgradeProviderIngress() {
+    await migrateDatabase({ ...settings, connectionUrl: roleUrl(migrationOwnerLogin) })
+  }
+
   return {
-    suffix, deploymentId, logins,
+    suffix, deploymentId, logins, openVerifier, upgradeProviderIngress, businessRef: merchant.providerMerchantRef,
     admin: { db: admin.db, close: admin.close },
     store, ownerStore, workerStore, governanceStore, worker,
     merchantId: merchant.id,

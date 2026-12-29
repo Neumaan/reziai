@@ -1,3 +1,4 @@
+import { provisionDodoBinding } from './provider-fixture.ts'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { test } from 'node:test'
@@ -188,6 +189,7 @@ test('commerce store entry points serve admission, activation and pass reads wit
     environment: 'test', sellerId: supplier.id, provider: 'dodo', providerMerchantRef: `c13s-merchant-${suffix}`,
     apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state: 'active',
   }).returning()
+  await provisionDodoBinding(admin.db, deploymentId, merchant.id)
   const routeVersionId = randomUUID()
   const route = {
     routeKey: 'c13s-route', sellerProfileId: supplier.id, merchantAccountId: merchant.id,

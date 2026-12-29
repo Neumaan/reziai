@@ -73,7 +73,7 @@ export function commerceDisposableFixture(t: TestContext, prefix: string) {
     // Serialize only creation of the shared NOLOGIN fixture groups across test processes.
     await cluster.db.transaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext('commerce-store-fixture-groups'))`)
-      for (const role of ['resume_governance_publish', ...groups.map(groupRole)]) {
+      for (const role of ['resume_governance_publish', 'resume_provider_verifier', ...groups.map(groupRole)]) {
         const { rows } = await tx.execute(sql`select from pg_roles where rolname = ${role}`)
         if (!rows.length) await tx.execute(sql`create role ${sql.identifier(role)} nologin noinherit`)
       }

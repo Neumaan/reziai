@@ -11,6 +11,7 @@ const publication = 'packages/db/src/publication.ts'
 const migration = 'packages/db/migrations/0012_catalog_prices_access_grants.sql'
 const migration14 = 'packages/db/migrations/0014_billing_event_integrity.sql'
 const migration16 = 'packages/db/migrations/0016_fence_deferred_billing_claims.sql'
+const migration17 = 'packages/db/migrations/0017_provider_ingress.sql'
 const controls = [
   {
     name: 'Denial payload validation', file: commerce,
@@ -446,6 +447,68 @@ const controls = [
     ]],
     assertion: 'restoration of a structurally valid revoked grant denies fail-closed on the absent downstream authority',
   },
+  {
+    name: '7.8.1 ordinary login may record verifier evidence',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'],
+    edits: [[
+      'commerce_access.read_dodo_invocation_target(text,uuid)\n  TO resume_provider_verifier;',
+      'commerce_access.read_dodo_invocation_target(text,uuid)\n  TO resume_provider_verifier;\n' +
+        'GRANT EXECUTE ON FUNCTION commerce_access.record_dodo_evidence(uuid,uuid,jsonb) TO resume_commerce_runtime;',
+    ]],
+    assertion: 'ordinary login cannot invoke the verifier writer',
+  },
+  {
+    name: '7.8.1 provider candidate overflow accepted',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'],
+    edits: [['(SELECT count(*) FROM bound) BETWEEN 1 AND 8', '(SELECT count(*) FROM bound) BETWEEN 1 AND 9']],
+    assertion: 'overflow must deny the entire verified candidate set',
+  },
+  {
+    name: '7.8.1 fresh previous-slot check omitted',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'],
+    edits: [[
+      "      OR (source = 'webhook' AND NOT commerce_access.dodo_webhook_live(evidence, keyset, clock_timestamp()))",
+      '',
+    ]],
+    assertion: 'an old slot that expired while waiting must roll back staged evidence',
+  },
+  {
+    name: '7.8.1 dispute reservation treats contradictory outcomes independently',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'],
+    edits: [
+      [
+        '= (scope.environment,$1,incoming_transaction_ref,case_id,verified_at);',
+        '= (scope.environment,$1,incoming_transaction_ref,case_id,verified_at) AND v.event_type = kind;',
+      ],
+      [
+        "AND e.event_type IN ('dispute.opened','dispute.won','dispute.lost')",
+        'AND e.event_type = kind',
+      ],
+      [
+        '(scope.environment,$1,incoming_transaction_ref,case_id,verified_at,kind,fields,proof_digest,event_id);',
+        '(scope.environment,$1,incoming_transaction_ref,case_id,verified_at,kind,fields,proof_digest,event_id) ON CONFLICT DO NOTHING;',
+      ],
+    ],
+    assertion: 'only the canonical dispute version can enqueue work',
+  },
+  {
+    name: '7.8.1 provider target sees staged evidence',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'],
+    edits: [[
+      "      AND current_setting('transaction_isolation') = 'read committed' AND pg_current_xact_id_if_assigned() IS NULL\n      AND EXISTS",
+      "      AND current_setting('transaction_isolation') = 'read committed'\n      AND EXISTS",
+    ]],
+    assertion: 'the verifier cannot project its own staged evidence',
+  },
+  {
+    name: '7.8.1 route publication accepts a revoked merchant binding',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'],
+    edits: [[
+      'RETURN commerce_access.has_provisioned_merchant_binding(bound_environment, bound_deployment, merchant_id);',
+      'RETURN true;',
+    ]],
+    assertion: 'publication must deny an earlier committed binding revocation',
+  },
 ]
 
 assert.ok(process.env.TEST_DATABASE_URL, 'Provide TEST_DATABASE_URL for a disposable PostgreSQL test cluster')
@@ -463,7 +526,9 @@ function test(files = ['tests/commerce-store-entrypoints.test.ts']) {
   return { status, output: stdout + stderr }
 }
 
-const baselineFiles = [...new Set(controls.flatMap((control) => control.tests ?? ['tests/commerce-store-entrypoints.test.ts']))]
+const selected = process.argv[3] ? controls.filter((control) => control.name.startsWith(process.argv[3])) : controls
+assert.ok(selected.length, 'At least one mutation control must match')
+const baselineFiles = [...new Set(selected.flatMap((control) => control.tests ?? ['tests/commerce-store-entrypoints.test.ts']))]
 
 try {
   execFileSync('git', ['worktree', 'add', '--quiet', '--detach', checkout, ref], { cwd: repo })
@@ -474,7 +539,7 @@ try {
   assert.equal(baseline.status, 0, baseline.output)
   console.log(`Baseline ${ref}: pass`)
 
-  for (const control of controls) {
+  for (const control of selected) {
     const file = join(checkout, control.file)
     const original = readFileSync(file, 'utf8')
     let mutated = original

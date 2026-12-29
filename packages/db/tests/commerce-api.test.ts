@@ -1,3 +1,4 @@
+import { provisionDodoBinding } from './provider-fixture.ts'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
@@ -218,7 +219,7 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
       return Response.json(providerSession({ id, user_id: sessionSubjects.get(id), created_at: Date.now() - 60_000 }))
     },
   }
-  await assert.rejects(createConfiguredApiServer(serverBindings, serverOptions), /API startup failed/,
+  await assert.rejects(createConfiguredApiServer({ ...serverBindings, COMMERCE_CREDENTIALS_JSON: undefined }, serverOptions), /API startup failed/,
     'runtime startup requires migration 0014')
   const server = await startCommerceBaselineApi(serverBindings, serverOptions.transport)
   const httpServers = [server.close]
@@ -713,6 +714,7 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
         })
         return { id: checkout.checkoutId, account: account.id, amount: Number(price.amount_minor) }
       },
+      afterUpgrade: () => provisionDodoBinding(admin.db, deploymentId, merchant.id),
       prepareForUpgrade: async () => {
         const view = await (await passRead(buyerHeaders)).json()
         assert.equal(view.status, 'effective')
@@ -725,7 +727,7 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
         }
       },
     })
-    const postMigrationServer = await createConfiguredApiServer(serverBindings, {
+    const postMigrationServer = await createConfiguredApiServer({ ...serverBindings, COMMERCE_CREDENTIALS_JSON: undefined }, {
       ...serverOptions, listen: true, host: '127.0.0.1', port: 0,
     })
     closers.push(postMigrationServer.close)

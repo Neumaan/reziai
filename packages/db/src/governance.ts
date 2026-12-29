@@ -432,8 +432,10 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         from public.payment_merchant_accounts m where m.environment = ${environment} and m.id = ${route.merchantAccountId}
       `)
       requireCondition(rows[0]?.qualified === true, 'unavailable')
-      requireCondition(deployment.commerceCredentials?.matches(route.provider, rows[0].api_credential_ref,
-        rows[0].webhook_secret_ref), 'unavailable')
+      if (route.provider !== 'dodo') {
+        requireCondition(deployment.commerceCredentials?.matches(route.provider, rows[0].api_credential_ref,
+          rows[0].webhook_secret_ref), 'unavailable')
+      }
     }
   }
 
@@ -919,7 +921,7 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     },
 
     async approveCommerce(actor: Actor, input: unknown) {
-      requireCondition(deployment.commerceCredentials, 'unavailable')
+      requireCondition(deployment.runtimeContext.supportedCapabilities.includes('commerce.seller-routes'), 'unavailable')
       const approval = commerceApprovalInput.safeParse(input)
       requireCondition(approval.success, 'invalid_request')
       return authorityCommand<Receipt>(actor, 'record_commerce_approval', approval.data)
