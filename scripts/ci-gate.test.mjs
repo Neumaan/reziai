@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import http from 'node:http'
 import { test } from 'node:test'
 
@@ -92,6 +92,111 @@ test('decideBootstrap disables the documentation fast path during initial rollou
   assert.match(docs.reason, /initial rollout/)
   const normal = decideBootstrap({ bootstrap: 'false', classifyMode: 'docs' })
   assert.equal(normal.ok, true)
+})
+
+test('both control jobs use the pinned bootstrap bundle and reject unauthorized fallbacks', (t) => {
+  const workflow = readFileSync(join(HERE, '../.github/workflows/ci.yml'), 'utf8')
+  const controlStep = workflow.split('      - &select_control_scripts\n')[1] ?? ''
+  const selector = controlStep.match(/^        run: \|\n((?: {10}[^\n]*\n|\n)+)(?=      - uses:)/m)?.[1]
+  assert.ok(selector, 'the workflow must contain the shared control-script selector')
+  assert.match(workflow, /classify:\n[\s\S]*?&select_control_scripts/)
+  assert.match(workflow, /verify:\n[\s\S]*?\*select_control_scripts/)
+
+  const repo = mkdtempSync(join(tmpdir(), 'ci-bootstrap-'))
+  t.after(() => rmSync(repo, { recursive: true, force: true }))
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim()
+  git('init', '--quiet', '--object-format=sha256')
+  git('config', 'user.name', 'Fixture')
+  git('config', 'user.email', 'fixture@example.invalid')
+  git('commit', '--quiet', '--allow-empty', '-m', 'Pre-rollout base')
+  const base = git('rev-parse', 'HEAD')
+
+  const scripts = ['ci-classify.mjs', 'ci-gate.mjs', 'ci-lib.mjs', 'verify-documentation.mjs']
+  const commitBundle = (content) => {
+    mkdirSync(join(repo, 'scripts'), { recursive: true })
+    for (const name of scripts) writeFileSync(join(repo, 'scripts', name), content)
+    git('add', 'scripts')
+    git('commit', '--quiet', '-m', content.trim())
+    return git('rev-parse', 'HEAD')
+  }
+  const trustedContent = 'export const source = "reviewed bundle"\n'
+  const pinned = commitBundle(trustedContent)
+  git('checkout', '--quiet', '--detach', base)
+  const candidate = commitBundle('throw new Error("PR-supplied control script ran")\n')
+  git('checkout', '--quiet', '--detach', base)
+
+  // Exercise the actual workflow shell with only the immutable object ids
+  // replaced by fixture objects. The candidate is available in the same Git
+  // object database and is explicitly supplied as both possible head inputs.
+  const pinnedBase = selector.match(/CI_BASE_SHA" != ([0-9a-f]{64}) /)?.[1]
+  const pinnedSource = selector.match(/source_sha=([0-9a-f]{64})\b/)?.[1]
+  assert.equal(pinnedBase, 'f8f702eef7b2a02294cd5fdb1643da5778d255a4e511141d70971860aae8456d')
+  assert.equal(pinnedSource, 'bb0656ccf91a9438213d1bd82c64c5020761ea03a54b6f55e652c2a7574db2fe')
+  const shell = selector.replace(pinnedBase, base).replace(pinnedSource, pinned)
+  const output = join(repo, 'outputs')
+  const run = (overrides = {}) => {
+    writeFileSync(output, '')
+    return spawnSync('bash', ['-c', shell], {
+      cwd: repo,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        CI_EVENT_NAME: 'pull_request',
+        CI_PR_NUMBER: '238',
+        CI_HEAD_REPOSITORY: 'Neumaan/reziai',
+        CI_HEAD_REF: 'glm/ci-workflow-optimization',
+        CI_BASE_REF: 'v1-development-handoff',
+        CI_BASE_SHA: base,
+        CI_HEAD_SHA: candidate,
+        CI_CLASSIFIED_HEAD: candidate,
+        GITHUB_REPOSITORY: 'Neumaan/reziai',
+        GITHUB_OUTPUT: output,
+        ...overrides,
+      },
+    })
+  }
+
+  for (const overrides of [
+    { CI_PR_NUMBER: '999' },
+    { CI_HEAD_REPOSITORY: 'other/reziai' },
+    { CI_HEAD_REF: 'other-branch' },
+    { CI_BASE_REF: 'other-base' },
+    { GITHUB_REPOSITORY: 'other/reziai' },
+    { CI_EVENT_NAME: 'push', CI_EVENT_SHA: base },
+  ]) {
+    const result = run(overrides)
+    assert.equal(result.status, 1)
+    assert.match(result.stdout, /Bootstrap denied/)
+    assert.equal(readFileSync(output, 'utf8'), '')
+    assert.throws(() => readFileSync(join(repo, 'scripts/ci-gate.mjs')), { code: 'ENOENT' })
+  }
+
+  const stale = run({ CI_BASE_SHA: pinned })
+  assert.equal(stale.status, 1)
+  assert.match(stale.stdout, /Control checkout does not match/)
+
+  mkdirSync(join(repo, 'scripts'), { recursive: true })
+  writeFileSync(join(repo, 'scripts/ci-gate.mjs'), '// partial installation')
+  const partial = run()
+  assert.equal(partial.status, 1)
+  assert.match(partial.stdout, /Incomplete control scripts/)
+  rmSync(join(repo, 'scripts/ci-gate.mjs'))
+
+  const approved = run()
+  assert.equal(approved.status, 0, approved.stderr)
+  assert.equal(readFileSync(output, 'utf8'), 'bootstrap=true\n')
+  for (const name of scripts) {
+    assert.equal(readFileSync(join(repo, 'scripts', name), 'utf8'), trustedContent)
+  }
+
+  rmSync(join(repo, 'scripts'), { recursive: true })
+  git('checkout', '--quiet', '--detach', pinned)
+  const current = commitBundle('export const source = "newer push"\n')
+  assert.notEqual(current, pinned)
+  const queuedPush = run({ CI_EVENT_NAME: 'push', CI_EVENT_SHA: pinned })
+  assert.equal(queuedPush.status, 0, queuedPush.stderr)
+  assert.equal(readFileSync(output, 'utf8'), 'bootstrap=false\n')
+  assert.equal(git('rev-parse', 'HEAD'), pinned)
 })
 
 // ---------------------------------------------------------------------------

@@ -21,8 +21,7 @@
 // GitHub API error — fails closed. Push events have no pull-request identity to
 // revalidate.
 //
-// Procedural merge gate (branch protection is verified unavailable for this
-// repository): a merge requires this check to be green on the pull request's
+// Procedural merge gate: a merge requires this check to be green on the pull request's
 // LATEST head, and the operator must perform an immediate pre-merge freshness
 // check — re-open the pull request immediately before merging and confirm the
 // head commit, the base branch tip and the base selection are unchanged from
@@ -82,8 +81,8 @@ export function decideResults({ eventName, bootstrap, classifyResult, classifyMo
 }
 
 // Bootstrap rollout control (P1-4): while the trusted scripts are not yet
-// present on the target base branch, classification runs from the reviewed head
-// of the infrastructure pull request. The documentation fast path stays
+// present on the target base branch, classification runs from the pinned
+// bootstrap bundle for the authorized infrastructure PR. The documentation fast path stays
 // disabled during that window — only full verification can authorize a merge.
 export function decideBootstrap({ bootstrap, classifyMode }) {
   if (bootstrap !== 'true') return { ok: true }

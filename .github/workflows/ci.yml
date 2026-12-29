@@ -15,24 +15,15 @@
 #     no privileged shared-cache writes: the pnpm package-store cache entries
 #     saved by pull-request runs are branch-scoped by GitHub's cache isolation
 #     and cannot be consumed by the target branch.
-#   - Initial rollout: while the trusted scripts are not yet present on the
-#     target base branch, `classify` and `verify` use the one-time bootstrap
-#     source — the exact reviewed head of the infrastructure pull request — and
-#     the gate disables the documentation fast path (full verification only).
-#     If no classifier exists on the base or the head at all, classification
-#     defaults to full verification. This window closes as soon as this
-#     workflow and its scripts are merged to the target base.
-#   - Residual trust boundary of pull-request-modifiable workflows: for
-#     `pull_request` events GitHub runs the workflow definition from the PR's
-#     synthetic merge commit, so a PR that changes `.github/workflows/**`,
-#     package scripts or the verification tools can in principle reshape its
-#     own CI. Without branch protection (verified unavailable for this
-#     repository) this cannot be enforced technically; the available
-#     enforcement is procedural: any workflow / action / package-script /
-#     verification-tool change classifies as a full-verification change and
-#     requires independent review of the workflow diff before merge, and every
-#     merge to `v1-development-handoff` triggers a push run of the trusted,
-#     merged workflow that re-verifies the result with full verification.
+#   - Initial rollout is restricted to PR #238 against the original development
+#     baseline. Both control jobs load scripts from a fixed, independently
+#     reviewed commit. The event head supplies only input to classification
+#     and the code tested by verify-full. The documentation fast path is off.
+#   - GitHub loads this workflow definition from the PR merge context. The
+#     repository currently has no active branch protection or ruleset.
+#     Requiring a named check alone does not bind the workflow definition.
+#     Independent review must inspect workflow and verification changes, and
+#     development pushes run full verification on the merged result.
 #
 # Stable required check (P1-1): "V1.0 verification / verify" is the aggregate
 # fail-closed gate. It is always evaluated (`if: always()`), so a
@@ -53,7 +44,7 @@
 # advanced, rewritten or retargeted pull requests), and the gate revalidates
 # the live pull-request head and base identity again before concluding.
 #
-# Procedural merge gate: branch protection is unavailable, so merging requires
+# Procedural merge gate: merging requires
 # an independent review, product-owner approval, a green "verify" check on the
 # pull request's LATEST head, and a mandatory immediate pre-merge freshness
 # check: immediately before merging, confirm the head commit, the base branch
@@ -100,40 +91,89 @@ jobs:
         run: git fetch --no-tags origin "$CI_HEAD_SHA"
         env:
           CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
-        with:
-          node-version-file: .nvmrc
-          # No dependency installation happens in this job, so the default
-          # package-manager cache (which requires the pnpm executable) is off.
-          package-manager-cache: false
-      - name: Select the classification source (target base, or one-time bootstrap)
+      - &select_control_scripts
+        name: Select and verify the control scripts
         id: scripts
         env:
-          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_EVENT_SHA: ${{ github.sha }}
+          CI_PR_NUMBER: ${{ github.event.pull_request.number }}
+          CI_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          CI_HEAD_REF: ${{ github.event.pull_request.head.ref }}
         run: |
-          set -eu
-          if [ -f scripts/ci-classify.mjs ] && [ -f scripts/ci-lib.mjs ]; then
+          set -euo pipefail
+          case "$CI_EVENT_NAME" in
+            push)
+              if [[ ! "$CI_EVENT_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+                echo "::error::Invalid pushed commit identity"
+                exit 1
+              fi
+              if ! git cat-file -e "${CI_EVENT_SHA}^{commit}"; then
+                git fetch --no-tags origin "$CI_EVENT_SHA"
+              fi
+              git checkout --quiet --detach "$CI_EVENT_SHA"
+              expected="$CI_EVENT_SHA"
+              ;;
+            pull_request) expected="$CI_BASE_SHA" ;;
+            *) echo "::error::Unsupported event for control scripts"; exit 1 ;;
+          esac
+          if [ "$(git rev-parse HEAD)" != "$expected" ]; then
+            echo "::error::Control checkout does not match the event base or pushed commit"
+            exit 1
+          fi
+
+          files=(ci-classify.mjs ci-gate.mjs ci-lib.mjs verify-documentation.mjs)
+          present=0
+          for name in "${files[@]}"; do
+            if [ -L "scripts/$name" ]; then
+              echo "::error::Symlink in control scripts"
+              exit 1
+            fi
+            if [ -f "scripts/$name" ]; then
+              present=$((present + 1))
+            elif [ -e "scripts/$name" ]; then
+              echo "::error::Control script is not a regular file"
+              exit 1
+            fi
+          done
+          if [ "$present" -eq "${#files[@]}" ]; then
             echo "bootstrap=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          echo "bootstrap=true" >> "$GITHUB_OUTPUT"
-          echo "::warning::The target base branch does not carry the CI verification scripts yet (initial rollout). Using the one-time bootstrap source: the exact reviewed head. The documentation fast path stays disabled until the scripts reach the target base."
-          source_sha="$CI_HEAD_SHA"
-          if [ -z "$source_sha" ]; then
-            source_sha="$(git rev-parse HEAD)"
+          if [ "$present" -ne 0 ]; then
+            echo "::error::Incomplete control scripts"
+            exit 1
           fi
-          case "$source_sha" in
-            *[!0-9a-f]*|'') echo "::error::bootstrap source commit id is not a plain object id"; exit 1;;
-          esac
-          if ! git cat-file -e "$source_sha^{commit}" 2>/dev/null; then
+
+          # PR #238 is the only authorized rollout against this pre-CI base.
+          # The source is the reviewed script bundle, pinned independently of
+          # the event head, classification output and mutable refs.
+          if [ "$CI_EVENT_NAME" != pull_request ] ||
+             [ "$GITHUB_REPOSITORY" != Neumaan/reziai ] ||
+             [ "$CI_PR_NUMBER" != 238 ] ||
+             [ "$CI_HEAD_REPOSITORY" != Neumaan/reziai ] ||
+             [ "$CI_HEAD_REF" != glm/ci-workflow-optimization ] ||
+             [ "$CI_BASE_REF" != v1-development-handoff ] ||
+             [ "$CI_BASE_SHA" != f8f702eef7b2a02294cd5fdb1643da5778d255a4e511141d70971860aae8456d ]; then
+            echo "::error::Bootstrap denied outside the approved PR and baseline"
+            exit 1
+          fi
+          source_sha=bb0656ccf91a9438213d1bd82c64c5020761ea03a54b6f55e652c2a7574db2fe
+          if ! git cat-file -e "${source_sha}^{commit}"; then
             git fetch --no-tags origin "$source_sha"
           fi
           mkdir -p scripts
-          for name in ci-classify.mjs ci-lib.mjs; do
-            if git cat-file -e "$source_sha:scripts/$name" 2>/dev/null; then
-              git show "$source_sha:scripts/$name" > "scripts/$name"
-            fi
+          for name in "${files[@]}"; do
+            git cat-file blob "$source_sha:scripts/$name" > "scripts/$name"
           done
+          echo "bootstrap=true" >> "$GITHUB_OUTPUT"
+          echo "::notice::PR #238 bootstrap uses the pinned control scripts from $source_sha; full verification is required."
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
       - name: Classify the complete change set (fail closed)
         id: classify
         env:
@@ -143,22 +183,10 @@ jobs:
           CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           CI_MERGE_SHA: ${{ github.sha }}
           CI_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CI_EXPECT_MODE: ${{ steps.scripts.outputs.bootstrap == 'true' && 'full' || '' }}
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-        run: |
-          set -eu
-          if [ -f scripts/ci-classify.mjs ]; then
-            exec node scripts/ci-classify.mjs
-          fi
-          # Initial rollout for branches that never saw these scripts: no
-          # classifier exists, so default to full verification (fail closed).
-          echo "::warning::No change classifier exists on the target base or the reviewed head; defaulting to full verification (fail closed)."
-          case "$CI_HEAD_SHA" in
-            *[!0-9a-f]*|'') echo "::error::event head commit id is not a plain object id"; exit 1;;
-          esac
-          base="$CI_BASE_SHA"
-          if [ "$CI_EVENT_NAME" = "push" ]; then base=""; fi
-          printf 'mode=full\nfiles=[]\nhead=%s\nbase=%s\n' "$CI_HEAD_SHA" "$base" >> "$GITHUB_OUTPUT"
+        run: node scripts/ci-classify.mjs
     outputs:
       mode: ${{ steps.classify.outputs.mode }}
       files: ${{ steps.classify.outputs.files }}
@@ -304,38 +332,11 @@ jobs:
           persist-credentials: false
         env:
           GIT_DEFAULT_HASH: sha256
+      - *select_control_scripts
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-      - name: Select the gate source (target base, or one-time bootstrap)
-        id: scripts
-        env:
-          CI_CLASSIFIED_HEAD: ${{ needs.classify.outputs.head }}
-        run: |
-          set -eu
-          if [ -f scripts/ci-gate.mjs ] && [ -f scripts/ci-lib.mjs ]; then
-            echo "bootstrap=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "bootstrap=true" >> "$GITHUB_OUTPUT"
-          echo "::warning::Initial rollout: the target base branch does not carry the verification-gate script; using the one-time bootstrap source (the exact reviewed head)."
-          source_sha="$CI_CLASSIFIED_HEAD"
-          if [ -z "$source_sha" ]; then
-            source_sha="$(git rev-parse HEAD)"
-          fi
-          case "$source_sha" in
-            *[!0-9a-f]*|'') echo "::error::bootstrap source commit id is not a plain object id"; exit 1;;
-          esac
-          if ! git cat-file -e "$source_sha^{commit}" 2>/dev/null; then
-            git fetch --no-tags origin "$source_sha"
-          fi
-          mkdir -p scripts
-          for name in ci-gate.mjs ci-lib.mjs; do
-            if git cat-file -e "$source_sha:scripts/$name" 2>/dev/null; then
-              git show "$source_sha:scripts/$name" > "scripts/$name"
-            fi
-          done
       - name: Fail-closed aggregate verification gate
         run: node scripts/ci-gate.mjs
         env:
@@ -344,7 +345,7 @@ jobs:
           CI_CLASSIFIED_HEAD: ${{ needs.classify.outputs.head }}
           CI_CLASSIFIED_BASE: ${{ needs.classify.outputs.base }}
           CI_BASE_REF: ${{ github.event.pull_request.base.ref }}
-          CI_BOOTSTRAP: ${{ needs.classify.outputs.bootstrap }}
+          CI_BOOTSTRAP: ${{ steps.scripts.outputs.bootstrap }}
           GATE_CLASSIFY_RESULT: ${{ needs.classify.result }}
           GATE_CLASSIFY_MODE: ${{ needs.classify.outputs.mode }}
           GATE_FULL_RESULT: ${{ needs.verify-full.result }}
