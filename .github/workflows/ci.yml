@@ -191,18 +191,31 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          # The immutable classified head SHA, never the mutable PR head ref.
-          ref: ${{ needs.classify.outputs.head }}
+          # The trusted base checkout (the same source classification runs
+          # from). The exact immutable classified head is then fetched by
+          # object id and checked out below: actions/checkout cannot take a
+          # SHA-256 commit id as `ref` (its fallback assumes 40-hex ids), and
+          # a mutable pull-request ref is never used as the verification
+          # identity.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref || github.ref }}
           fetch-depth: 0
           persist-credentials: false
         env:
           GIT_DEFAULT_HASH: sha256
-      - name: Assert the exact classified head before executing repository code
+      - name: Check out and assert the exact classified head (immutable object id)
         run: |
           set -eu
+          expected="$CI_EXPECTED_HEAD"
+          case "$expected" in
+            *[!0-9a-f]*|'') echo "::error::classified head is not a plain object id"; exit 1;;
+          esac
+          if ! git rev-parse --verify --quiet "${expected}^{commit}" >/dev/null 2>&1; then
+            git fetch --no-tags origin "$expected"
+          fi
+          git checkout -q --detach "$expected"
           actual="$(git rev-parse HEAD)"
-          if [ "$actual" != "$CI_EXPECTED_HEAD" ]; then
-            echo "::error::Checked-out head $actual is not the classified head $CI_EXPECTED_HEAD"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Checked-out head $actual is not the classified head $expected"
             exit 1
           fi
           printf 'verify-full: exact classified head confirmed: %s\n' "$actual"
