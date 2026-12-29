@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./billing-reconciliation": "./src/billing-reconciliation.ts",
     "./billing-worker": "./src/billing-worker.ts",
     "./commerce": "./src/commerce.ts",
     ".": "./src/client.ts",

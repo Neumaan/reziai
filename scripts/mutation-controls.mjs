@@ -9,6 +9,8 @@ const repo = fileURLToPath(new URL('../', import.meta.url))
 const commerce = 'packages/db/src/commerce.ts'
 const publication = 'packages/db/src/publication.ts'
 const migration = 'packages/db/migrations/0012_catalog_prices_access_grants.sql'
+const migration14 = 'packages/db/migrations/0014_billing_event_integrity.sql'
+const migration16 = 'packages/db/migrations/0016_fence_deferred_billing_claims.sql'
 const controls = [
   {
     name: 'Denial payload validation', file: commerce,
@@ -181,6 +183,207 @@ const controls = [
     ]],
     assertion: 'the readiness latch must reject with the holder failure',
   },
+  ...[
+    {
+      // #229: a conflicting redelivery must never modify the original receipt.
+      name: 'Conflict overwrites the original receipt',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        "  INSERT INTO public.billing_event_conflicts AS evidence",
+        "  UPDATE public.webhook_events SET last_error_code = 'financial_conflict', attempts = attempts + 1 WHERE id = original.id;\n  INSERT INTO public.billing_event_conflicts AS evidence",
+      ]],
+      assertion: 'a conflicting redelivery must never modify the original receipt',
+    },
+    {
+      // #229: a mismatching redelivery must return a durable conflict variant instead
+      // of acknowledging the original identity as a duplicate.
+      name: 'Conflict returns duplicate for a mismatched delivery',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        "  RETURN QUERY SELECT 'conflict'::text, NULL::uuid, variant;",
+        "  RETURN QUERY SELECT 'duplicate'::text, original.id, NULL::uuid;",
+      ]],
+      assertion: 'a mismatching redelivery must return a durable conflict variant',
+    },
+    {
+      name: 'Conflict acknowledges without preserving the variant',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        '  INSERT INTO public.billing_event_conflicts AS evidence',
+        "  RETURN QUERY SELECT 'conflict'::text, NULL::uuid, gen_random_uuid();\n  RETURN;\n  INSERT INTO public.billing_event_conflicts AS evidence",
+      ]],
+      assertion: 'a conflict acknowledgment must identify a committed variant',
+    },
+    {
+      // #229: omitting the legacy/provenance check lets a matching capture adopt a
+      // historical payment instead of quarantining it for monitored resolution.
+      name: 'Legacy payment provenance check omitted',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        "    IF existing.id IS NOT NULL AND original_id IS NULL THEN\n      problem := 'legacy_payment';",
+        "    IF false AND existing.id IS NOT NULL AND original_id IS NULL THEN\n      problem := 'legacy_payment';",
+      ]],
+      assertion: 'a matching capture of a legacy payment must quarantine without adoption',
+    },
+    {
+      // #229: bypassing the bounded zero-tax predicate at the settlement authority
+      // boundary (billing_capture_problem guards both the entry point and the private
+      // activation reader) lets unsupported tax settle.
+      name: 'Zero-tax predicate bypassed at the authority boundary',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        "  IF fields->>'tax_treatment' IS DISTINCT FROM 'zero_tax' OR (fields->>'tax_minor')::numeric IS DISTINCT FROM 0::numeric THEN\n    RETURN 'unsupported_tax';\n  END IF;",
+        "  IF false AND (fields->>'tax_treatment' IS DISTINCT FROM 'zero_tax' OR (fields->>'tax_minor')::numeric IS DISTINCT FROM 0::numeric) THEN\n    RETURN 'unsupported_tax';\n  END IF;",
+      ]],
+      assertion: 'nonzero tax must quarantine as unsupported_tax with zero settlement effects',
+    },
+    {
+      name: 'Governance may claim billing delivery',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        "TO resume_commerce_runtime;",
+        "TO resume_commerce_runtime;\nGRANT EXECUTE ON FUNCTION commerce_access.claim_billing_outbox(public.governance_environment, integer) TO resume_governance_runtime;",
+      ]],
+      assertion: 'the governance login must not execute the billing claim',
+    },
+    {
+      name: 'Commerce may read configuration delivery',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        'TO resume_commerce_runtime;',
+        'TO resume_commerce_runtime;\nGRANT SELECT ON public.outbox_events TO resume_commerce_runtime;',
+      ]],
+      assertion: 'the commerce login must not read the configuration outbox',
+    },
+    {
+      name: 'Commerce may claim configuration delivery',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        'TO resume_commerce_runtime;',
+        'TO resume_commerce_runtime;\nGRANT SELECT, UPDATE ON public.outbox_events TO resume_commerce_runtime;',
+      ]],
+      assertion: 'the commerce login must not claim configuration delivery',
+    },
+    {
+      name: 'Settlement ignores frozen subtotal equality',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [["    AND (fields->>'subtotal_minor')::numeric = purchase.quoted_amount_minor\n", '']],
+      assertion: 'a mismatched subtotal must quarantine as financial_conflict with zero settlement effects',
+    },
+    {
+      name: 'Settlement ignores frozen total equality',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [["    AND (fields->>'total_minor')::numeric = purchase.quoted_amount_minor\n", '']],
+      assertion: 'a mismatched total must quarantine as financial_conflict with zero settlement effects',
+    },
+    {
+      name: 'Settlement does not bind the frozen price route to the checkout',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        'AND c.merchant_account_id = $2 AND route.merchant_account_id = $2 AND cp.route_version_id = route.id',
+        'AND c.merchant_account_id = $2 AND route.merchant_account_id = $2',
+      ]],
+      assertion: 'a route distinct from the frozen price must quarantine before applying a capture',
+    },
+    {
+      name: 'Private activation reader ignores verified tax',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        'billing_capture_problem(purchase, facts.event_fields, event.provider_transaction_ref) IS NULL',
+        "billing_capture_problem(purchase, jsonb_set(facts.event_fields, '{tax_minor}', '0'::jsonb), event.provider_transaction_ref) IS NULL",
+      ]],
+      assertion: 'the private activation reader must reject invalid tax',
+    },
+    {
+      name: 'Private activation reader ignores frozen total equality',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        'billing_capture_problem(purchase, facts.event_fields, event.provider_transaction_ref) IS NULL',
+        "billing_capture_problem(purchase, jsonb_set(facts.event_fields, '{total_minor}', to_jsonb(purchase.quoted_amount_minor)), event.provider_transaction_ref) IS NULL",
+      ]],
+      assertion: 'the private activation reader must reject invalid frozen total',
+    },
+    {
+      name: 'Claim does not reread deferral after locking',
+      file: migration16, tests: ['tests/commerce-billing-deferral.test.ts'],
+      edits: [[
+        "      AND NOT (event.event_type = 'dispute.won' AND event.processing_state = 'received'\n        AND event.last_error_code IS NOT DISTINCT FROM 'authority_unavailable')\n    RETURNING queue.*",
+        '    RETURNING queue.*',
+      ]],
+      assertion: 'committed deferral at attempt 1 cannot be reclaimed',
+    },
+    {
+      name: 'Exhaustion does not reread deferral after locking',
+      file: migration16, tests: ['tests/commerce-billing-deferral.test.ts'],
+      edits: [[
+        "    AND NOT (event.event_type = 'dispute.won' AND event.processing_state = 'received'\n      AND event.last_error_code IS NOT DISTINCT FROM 'authority_unavailable');",
+        '    ;',
+      ]],
+      assertion: 'committed deferral at attempt 10 cannot be exhausted',
+    },
+    {
+      name: 'Before-capture deferral omits the final lease fence',
+      file: migration16, tests: ['tests/commerce-billing-deferral.test.ts'],
+      edits: [[
+        "        delivered_at = NULL, failure_code = NULL WHERE q.webhook_event_id = receipt.id;\n      PERFORM commerce_access.billing_assert_live_lease(queue, $9);",
+        '        delivered_at = NULL, failure_code = NULL WHERE q.webhook_event_id = receipt.id;',
+      ]],
+      assertion: 'final won-dispute fence must roll back before capture',
+    },
+    {
+      name: 'Bound-payment deferral omits the final lease fence',
+      file: migration16, tests: ['tests/commerce-billing-deferral.test.ts'],
+      edits: [[
+        "      delivered_at = NULL, failure_code = NULL WHERE q.webhook_event_id = receipt.id;\n    PERFORM commerce_access.billing_assert_live_lease(queue, $9);",
+        '      delivered_at = NULL, failure_code = NULL WHERE q.webhook_event_id = receipt.id;',
+      ]],
+      assertion: 'final won-dispute fence must roll back bound payment',
+    },
+    {
+      // #229: completion without the live lease fence lets a stale worker acknowledge
+      // a delivery it no longer owns.
+      name: 'Completion lease fence omitted',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        "  IF NOT commerce_access.billing_live_lease(queue, $3) THEN RETURN 'lost'; END IF;\n  IF NOT EXISTS (",
+        "  IF false AND NOT commerce_access.billing_live_lease(queue, $3) THEN RETURN 'lost'; END IF;\n  IF NOT EXISTS (",
+      ]],
+      assertion: 'completion must require the live lease fence',
+    },
+    {
+      // #229: acknowledging before the durable terminal receipt lets a delivery be
+      // reported complete without any committed application.
+      name: 'Completion before durable receipt',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        "  ) THEN RETURN 'not_ready'; END IF;",
+        "  ) THEN NULL; END IF;",
+      ]],
+      assertion: 'completion before a durable terminal receipt must not acknowledge',
+    },
+    {
+      // #229: removing the monotonic guard lets a stale refund delivery reverse the
+      // recorded cumulative refund state.
+      name: 'Stale refund state reversal',
+      file: migration16, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        "  ELSIF updated_at <= payment.provider_updated_at OR payment.status = 'refunded' THEN\n    disposition := 'ignored';",
+        "  ELSIF false AND (updated_at <= payment.provider_updated_at OR payment.status = 'refunded') THEN\n    disposition := 'ignored';",
+      ]],
+      assertion: 'a stale refund delivery must never change the recorded refund state',
+    },
+    {
+      // #229: admitting an uncertain dispatch into unfulfilled releases an ambiguous
+      // checkout that must stay pending behind committed evidence.
+      name: 'Ambiguous dispatch released to unfulfilled',
+      file: migration14, tests: ['tests/commerce-billing-e2e.test.ts'],
+      edits: [[
+        "        AND d.dispatch_state = 'not_dispatched' AND d.updated_at < transaction_timestamp()",
+        "        AND d.dispatch_state IN ('not_dispatched', 'dispatch_started_uncertain') AND d.updated_at < transaction_timestamp()",
+      ]],
+      assertion: 'an uncertain dispatch must never reach unfulfilled',
+    },
+  ],
   {
     // 12.1.5 audit remediation: an inclusive end comparison (<= ends_at) in the shipped
     // effective_pass predicate makes the pinned equality instant read as covered.

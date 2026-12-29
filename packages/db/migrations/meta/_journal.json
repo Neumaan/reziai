@@ -113,6 +113,13 @@
       "when": 1798471259708,
       "tag": "0015_guard_deferred_billing_failure",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1798531200000,
+      "tag": "0016_fence_deferred_billing_claims",
+      "breakpoints": true
     }
   ]
 }
