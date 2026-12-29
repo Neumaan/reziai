@@ -853,8 +853,9 @@ CREATE OR REPLACE FUNCTION commerce_access.assert_registry_route(
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE merchant_id uuid;
 DECLARE provider_name text;
+DECLARE approval_digest text;
 BEGIN
-  SELECT m.id, m.provider INTO merchant_id, provider_name
+  SELECT m.id, m.provider, a.target_evidence_digest INTO merchant_id, provider_name, approval_digest
     FROM public.settlement_route_versions v
     JOIN public.payment_merchant_accounts m ON m.environment = v.environment AND m.id = v.merchant_account_id
     JOIN public.seller_profiles s ON s.environment = v.environment AND s.id = v.seller_id
@@ -893,7 +894,9 @@ BEGIN
   PERFORM 1 FROM commerce_access.provider_merchant_bindings b
     WHERE b.environment = bound_environment AND b.deployment_id = bound_deployment
       AND b.merchant_account_id = merchant_id FOR SHARE;
-  RETURN commerce_access.has_provisioned_merchant_binding(bound_environment, bound_deployment, merchant_id);
+  RETURN commerce_access.has_provisioned_merchant_binding(bound_environment, bound_deployment, merchant_id)
+    AND commerce_access.is_route_qualified(bound_environment, route, evidence,
+      floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint, approval_digest) IS TRUE;
 END
 $$;
 --> statement-breakpoint

@@ -111,6 +111,10 @@ test('0017 isolates login/deployment authority and appends non-financial evidenc
   await world.store.checkReadiness()
   for (const deniedWrite of [
     () => record(world.governanceDb, scope, proof),
+    () => record(world.connect('identity'), scope, proof),
+    () => record(world.connect('privacy'), scope, proof),
+    () => record(world.connect('policy'), scope, proof),
+    () => record(world.connect('eligibility'), scope, proof),
     () => ordinary.execute(sql`set role resume_provider_verifier`),
     () => verifier.execute(sql`select * from public.webhook_events`),
     () => verifier.execute(sql`select * from commerce_access.provider_merchant_bindings`),
@@ -177,6 +181,12 @@ test('0017 projects only committed pinned checkout evidence and preserves zero-t
     currency: 'CAD', product: 'fixture_price_1', merchant: world.merchantId, session: null, pub: scope.publicationId })
   const beforeDispatch = sql`select * from commerce_access.read_dodo_invocation_target('reconcile_checkout',${checkout})`
   assert.deepEqual((await verifier.execute(beforeDispatch)).rows, [])
+  await world.admin.db.execute(sql`update public.identity_qualifications q
+    set evidence = jsonb_set(evidence,'{status}','"revoked"'::jsonb)
+    where q.environment = 'test' and q.deployment_id = ${world.deploymentId}
+      and q.evidence->>'routeVersionId' = ${world.routeVersionId}`)
+  assert.deepEqual((await verifier.execute(sql`select * from commerce_access.read_dodo_invocation_target(
+    'checkout_prepare',${checkout})`)).rows, [], 'current route qualification is required before preparing a payable session')
   await world.dispatch(checkout)
   const projected = await one(verifier, beforeDispatch)
   assert.equal(projected.provider_checkout_ref, world.dispatchRef(checkout))
@@ -286,13 +296,15 @@ test('0017 serializes dispute versions across authenticated sources in both comm
         lookup_ref: ref, case_ref: caseRef, observed_state: outcome, api_credential_ref: 'key.1',
       }
     }
-    const holder = await holdBillingTransaction(verifier, (tx) => record(tx, scope, input(firstSource, 'won')))
     const conflictingSource = firstSource === 'webhook' ? 'reconciliation' : 'webhook'
     const conflicting = input(conflictingSource, 'lost')
-    assert.equal(holder.result.outcome, 'recorded')
     const waiter = await pid(other)
+    const holder = await holdBillingTransaction(verifier, (tx) => record(tx, scope, input(firstSource, 'won')))
     const pending = record(other, scope, conflicting)
-    try { await blockedBy(observe, waiter, holder.pid) } finally { await holder.release() }
+    try {
+      assert.equal(holder.result.outcome, 'recorded')
+      await blockedBy(observe, waiter, holder.pid)
+    } finally { await holder.release() }
     const losingVariant = await pending
     assert.equal(losingVariant.outcome, 'evidence_only', 'only the canonical dispute version can enqueue work')
     assert.equal(losingVariant.event_id, null)

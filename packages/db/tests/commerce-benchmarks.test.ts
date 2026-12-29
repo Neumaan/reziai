@@ -1,4 +1,3 @@
-import { provisionDodoBinding } from './provider-fixture.ts'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
@@ -140,7 +139,6 @@ test('Topic 12.1 commerce store, activation and Fastify loopback benchmarks', as
     environment: 'test', sellerId: supplier.id, provider: 'dodo', providerMerchantRef: `c15b-merchant-${suffix}`,
     apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state: 'active',
   }).returning()
-  await provisionDodoBinding(admin.db, deploymentId, merchant.id)
   const routeVersionId = randomUUID()
   const parsedRoute = commerceRouteSchema.parse({
     routeKey: 'c15b-route', sellerProfileId: supplier.id, merchantAccountId: merchant.id,
@@ -283,7 +281,7 @@ test('Topic 12.1 commerce store, activation and Fastify loopback benchmarks', as
     GOVERNANCE_AUTHORITY_CONNECTION_BUDGET: JSON.stringify({ peakProcesses: 1, otherConnections: 5, reservedConnections: 3, connectionLimit: 100 }),
     PRIVACY_DATABASE_URL: roleUrl(logins.privacy), ELIGIBILITY_DATABASE_URL: roleUrl(logins.eligibility),
     POLICY_DATABASE_URL: roleUrl(logins.policy), COMMERCE_DATABASE_URL: roleUrl(logins.commerce),
-    DEPLOYMENT_ID: deploymentId, DATABASE_POOL_MAX: '4',
+    COMMERCE_CREDENTIALS_JSON: credentialJson, DEPLOYMENT_ID: deploymentId, DATABASE_POOL_MAX: '4',
   }
   const server = await startCommerceBaselineApi(serverBindings, async (url) => {
     const id = new URL(String(url)).pathname.split('/').at(-1)!

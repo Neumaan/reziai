@@ -448,7 +448,7 @@ const controls = [
     assertion: 'restoration of a structurally valid revoked grant denies fail-closed on the absent downstream authority',
   },
   {
-    name: '7.8.1 ordinary login may record verifier evidence',
+    name: '7.8.1 ordinary login may record verifier evidence', pattern: '0017 isolates login/deployment authority',
     file: migration17, tests: ['tests/provider-ingress.test.ts'],
     edits: [[
       'commerce_access.read_dodo_invocation_target(text,uuid)\n  TO resume_provider_verifier;',
@@ -458,13 +458,13 @@ const controls = [
     assertion: 'ordinary login cannot invoke the verifier writer',
   },
   {
-    name: '7.8.1 provider candidate overflow accepted',
+    name: '7.8.1 provider candidate overflow accepted', pattern: '0017 denies an incomplete or overflowing',
     file: migration17, tests: ['tests/provider-ingress.test.ts'],
     edits: [['(SELECT count(*) FROM bound) BETWEEN 1 AND 8', '(SELECT count(*) FROM bound) BETWEEN 1 AND 9']],
     assertion: 'overflow must deny the entire verified candidate set',
   },
   {
-    name: '7.8.1 fresh previous-slot check omitted',
+    name: '7.8.1 fresh previous-slot check omitted', pattern: '0017 expires a previous slot',
     file: migration17, tests: ['tests/provider-ingress.test.ts'],
     edits: [[
       "      OR (source = 'webhook' AND NOT commerce_access.dodo_webhook_live(evidence, keyset, clock_timestamp()))",
@@ -473,7 +473,7 @@ const controls = [
     assertion: 'an old slot that expired while waiting must roll back staged evidence',
   },
   {
-    name: '7.8.1 dispute reservation treats contradictory outcomes independently',
+    name: '7.8.1 dispute reservation treats contradictory outcomes independently', pattern: '0017 serializes dispute versions',
     file: migration17, tests: ['tests/provider-ingress.test.ts'],
     edits: [
       [
@@ -492,7 +492,7 @@ const controls = [
     assertion: 'only the canonical dispute version can enqueue work',
   },
   {
-    name: '7.8.1 provider target sees staged evidence',
+    name: '7.8.1 provider target sees staged evidence', pattern: '0017 does not project a staged observation',
     file: migration17, tests: ['tests/provider-ingress.test.ts'],
     edits: [[
       "      AND current_setting('transaction_isolation') = 'read committed' AND pg_current_xact_id_if_assigned() IS NULL\n      AND EXISTS",
@@ -501,11 +501,11 @@ const controls = [
     assertion: 'the verifier cannot project its own staged evidence',
   },
   {
-    name: '7.8.1 route publication accepts a revoked merchant binding',
+    name: '7.8.1 route publication accepts a revoked merchant binding', pattern: '0017 holds merchant provisioning',
     file: migration17, tests: ['tests/provider-ingress.test.ts'],
     edits: [[
-      'RETURN commerce_access.has_provisioned_merchant_binding(bound_environment, bound_deployment, merchant_id);',
-      'RETURN true;',
+      'RETURN commerce_access.has_provisioned_merchant_binding(bound_environment, bound_deployment, merchant_id)\n    AND',
+      'RETURN',
     ]],
     assertion: 'publication must deny an earlier committed binding revocation',
   },
@@ -518,9 +518,10 @@ const temporary = mkdtempSync(join(tmpdir(), 'rezi-commerce-mutations-'))
 const checkout = join(temporary, 'worktree')
 let added = false
 
-function test(files = ['tests/commerce-store-entrypoints.test.ts']) {
+function test(files = ['tests/commerce-store-entrypoints.test.ts'], pattern) {
   const { status, stdout, stderr, error } = spawnSync(process.execPath,
-    ['--disable-warning=ExperimentalWarning', '--test', '--test-concurrency=1', ...files],
+    ['--disable-warning=ExperimentalWarning', '--test', '--test-concurrency=1',
+      ...(pattern ? ['--test-name-pattern', pattern] : []), ...files],
     { cwd: join(checkout, 'packages/db'), encoding: 'utf8', timeout: 150_000 })
   if (error) throw error
   return { status, output: stdout + stderr }
@@ -549,7 +550,7 @@ try {
     }
     try {
       writeFileSync(file, mutated)
-      const result = test(control.tests)
+      const result = test(control.tests, control.pattern)
       // Accept both the Node 22 structured detail (`error: '<message>'` inside a `---` block)
       // and the Node 24 failure header (`AssertionError [ERR_ASSERTION]: <message>`), so the
       // controls run under either toolchain.
