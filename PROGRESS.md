@@ -318,3 +318,9 @@ The implementation and test head is `f4366c0a4ecc81c4b84fda0e66a3b7dd9eed8e0acec
 - The migration tree at the approved development baseline and reviewed implementation is `ba67cd2dd2a41bbcb8f22f61faec8bfb3a6efab914e7d2929c4299ca2005b10d`, including SQL 0000–0017 and Drizzle metadata.
 
 The three-user guest check is separate from hosted CI. All provider traffic was mocked. PR #247 remains open pending a fresh independent GPT-6.2 Solution review and explicit product-owner merge approval. Checkpoint #242 and follow-up #245 remain pending. No external qualification or production authority is claimed.
+
+### 241 financial evidence remediation
+
+The independent review of `5782db1` closed P1-1 through P1-5 and blocked on P1-6A and P1-6B. Before editing production code, disposable PostgreSQL 16 regressions reproduced both paths. A mismatched checkout session on a known payment recorded a cumulative refund and changed the refund total to 200. An authenticated numeric-zero webhook without qualified charge semantics returned 200 and produced no `unsupported_tax` observation.
+
+P1-6B now requires affirmative tax semantics bound to the signed merchant and payment before producing capture facts. Missing and inconsistent tax retain their existing markers. Ambiguous tax retains the verified charge total and currency. The signed-ingress regression verifies stable observation replay and zero receipts or outbox rows. All 15 webhook and ingress tests passed, including qualified zero-tax settlement and complete positive-tax quarantine.

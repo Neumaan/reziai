@@ -98,9 +98,9 @@ export function createDodoWebhookIngress(options: {
       const version = canonicalDodoTime(data.updated_at)
       const transactionRef = typeof data.payment_id === 'string' ? data.payment_id : undefined
       const checkoutRef = typeof data.checkout_session_id === 'string' ? data.checkout_session_id : undefined
-      const mapped = dodoWebhookEvidence(verified.delivery, proof?.comparablePaymentVersion && proof.businessRef === matched.businessRef &&
-        transactionRef !== undefined && checkoutRef !== undefined && version !== undefined
-        ? { transactionRef, checkoutRef, businessRef: matched.businessRef, comparableVersion: version, chargeTaxSemantics }
+      const mapped = dodoWebhookEvidence(verified.delivery, proof && transactionRef !== undefined
+        ? { transactionRef, checkoutRef, businessRef: matched.businessRef,
+          comparableVersion: proof.comparablePaymentVersion ? version : undefined, chargeTaxSemantics }
         : undefined)
       if (mapped.status !== 'ready_to_record') {
         if (mapped.status === 'ignored') {

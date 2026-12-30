@@ -27,8 +27,8 @@ type Mapping = { status: 'ignored' | 'invalid_request' } | { status: 'mapped'; f
 export type CaptureQualification = {
   transactionRef: string
   businessRef: string
-  checkoutRef: string
-  comparableVersion: string
+  checkoutRef?: string
+  comparableVersion?: string
   chargeTaxSemantics: 'qualified' | 'unqualified'
 }
 
@@ -87,9 +87,12 @@ export function normalizeDodoWebhook(delivery: VerifiedDodoDelivery, capture?: C
   // normalized decimal string ("tax": "0") is ambiguous wire evidence and stays
   // non-authoritative (P1-4), so the capture maps to an unsupported_tax observation.
   const tax = dodoWireMinor(data.tax)
-  if (tax === undefined || BigInt(tax) > BigInt(total)) {
+  const taxQualified = capture?.chargeTaxSemantics === 'qualified' &&
+    capture.businessRef === delivery.candidate.businessRef && capture.transactionRef === data.payment_id
+  const inconsistentTax = tax !== undefined && BigInt(tax) > BigInt(total)
+  if (tax === undefined || inconsistentTax || !taxQualified) {
     return result({ disposition: 'observed', reason: 'unsupported_tax', observed_facts: {
-      tax_evidence: data.tax == null ? 'missing' : tax === undefined ? 'ambiguous' : 'inconsistent',
+      tax_evidence: data.tax == null ? 'missing' : inconsistentTax ? 'inconsistent' : 'ambiguous',
       total_minor: total, currency: code,
     } })
   }

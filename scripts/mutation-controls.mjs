@@ -1065,6 +1065,12 @@ const controls = [
     edits: [["quota.starts.length >= limits.providerStartsPerMinute ||", ""]],
     assertion: 'stricter merchant budget retains earlier starts',
   },
+  {
+    name: '7.8.2 financial evidence signed tax qualification removed', file: 'packages/db/src/dodo-vocabulary.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'signed numeric zero without',
+    edits: [[' || !taxQualified', '']],
+    assertion: 'signed numeric zero with ambiguous tax semantics stays observational',
+  },
 ]
 
 assert.ok(process.env.TEST_DATABASE_URL, 'Provide TEST_DATABASE_URL for a disposable PostgreSQL test cluster')

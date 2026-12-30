@@ -14,7 +14,7 @@ const key = () => Buffer.from('checkpoint 241 disposable webhook signing key')
 
 type Delivery = { id: string; timestamp: number; body: Uint8Array; headers: [string, string][] }
 
-async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0], prefix: string) {
+async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0], prefix: string, taxInclusiveCharge = true) {
   const world = await installBillingWorld(t, prefix, { providerPolicy: true })
   await world.store.checkReadiness()
   await world.admin.db.execute(sql`
@@ -38,7 +38,7 @@ async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0],
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials,
     limiter: createLocalDodoIngressLimiter(),
-    qualifications: [{ businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge: true }],
+    qualifications: [{ businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge }],
     report: (finding) => events.push(finding),
   })
   const sign = (raw: Uint8Array, timestamp = Math.floor(Date.now() / 1000), secret = key(), id = `evt_${randomUUID()}`): Delivery => {
@@ -404,4 +404,41 @@ test('stalled HTTP body expires under live policy and a mid-delivery binding cha
   assert.equal(revoked, true)
   assert.equal(result.status, 503)
   assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.webhook_events`)).rows[0].n, 0)
+})
+
+test('signed numeric zero without qualified charge semantics replays only an unsupported tax observation', async t => {
+  const { world, sign, evidence, handle } = await installIngressWorld(t, 'dodtax', false)
+  const buyer = await world.newBuyer('unqualified')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const { transactionRef, raw } = evidence(world.dispatchRef(checkout))
+  const delivery = sign(raw)
+  const observations = async () => (await world.admin.db.execute(sql`
+    select id, provider_event_id, reason, observed_facts from commerce_access.provider_ingress_observations
+    where transaction_ref = ${transactionRef}`)).rows
+  assert.equal((await handle(delivery)).status, 200)
+  const original = await observations()
+  assert.equal(original[0]?.reason, 'unsupported_tax', 'signed numeric zero with ambiguous tax semantics stays observational')
+  assert.deepEqual(original[0].observed_facts, { tax_evidence: 'ambiguous', total_minor: '1000', currency: 'CAD' })
+  assert.equal(original[0].provider_event_id, `dodo:w:${world.digestHex(delivery.id)}`)
+  assert.equal((await handle(delivery)).status, 200)
+  assert.deepEqual(await observations(), original)
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.webhook_events`)).rows[0].n, 0)
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.billing_outbox_events`)).rows[0].n, 0)
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'pending', payments: 0, grants: 0, ledger: 0 })
+})
+
+test('complete signed positive tax remains a receipt quarantined by the billing worker', async t => {
+  const { world, sign, evidence, handle } = await installIngressWorld(t, 'dodtaxpos')
+  const buyer = await world.newBuyer('positive')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const { raw } = evidence(world.dispatchRef(checkout), { tax: 10 })
+  assert.equal((await handle(sign(raw))).status, 200)
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n
+    from commerce_access.provider_ingress_observations`)).rows[0].n, 0)
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'unsupported_tax')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'pending', payments: 0, grants: 0, ledger: 0 })
 })
