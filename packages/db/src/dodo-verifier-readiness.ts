@@ -31,6 +31,7 @@ export async function checkDodoVerifierReadiness(db: VerifierConnection, scope: 
         where p.oid is null or p.proowner <> n.nspowner or not p.prosecdef
           or p.proconfig is distinct from array['search_path=pg_catalog, pg_temp']
           or has_function_privilege(session_user,p.oid,'EXECUTE') is not true
+          or has_function_privilege(session_user,p.oid,'EXECUTE WITH GRANT OPTION') is distinct from false
           or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) acl
             where acl.privilege_type = 'EXECUTE'
               and acl.grantee not in (p.proowner, to_regrole('resume_provider_verifier')::oid)))

@@ -520,9 +520,8 @@ BEGIN
   -- Closed (provider_type, reason, status) combinations: the observation ledger
   -- persists only states the mapper can actually produce. A status that
   -- contradicts the provider type is rejected before any evidence is stored,
-  -- and each combination permits exactly its own shape: dispute-only fields
-  -- (case_ref, stage) never ride on a payment or refund observation, and a
-  -- dispute observation always carries its case reference and stage.
+  -- and each combination permits only its own fields. An unverified dispute
+  -- retains the reported stage and a verified case reference when present.
   RETURN CASE reason
     WHEN 'unsupported_tax' THEN provider_type = 'payment.succeeded'
       AND NOT facts ? 'status'
@@ -532,12 +531,13 @@ BEGIN
       AND commerce_access.dodo_keys(facts, ARRAY['case_ref','status'], ARRAY['reported_amount_minor','currency'])
       AND facts->>'status' = 'succeeded'
     WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')
-      AND commerce_access.dodo_keys(facts, ARRAY['case_ref','status','stage'], ARRAY['reported_amount_minor','currency'])
+      AND commerce_access.dodo_keys(facts, ARRAY['status','stage'], ARRAY['case_ref','reported_amount_minor','currency'])
       AND facts->>'status' = replace(provider_type, '.', '_')
     WHEN 'provider_version_unverified' THEN commerce_access.dodo_keys(facts,
-      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['case_ref','status','stage']
+      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['status','stage']
         WHEN provider_type IN ('payment.succeeded', 'refund.succeeded') THEN ARRAY['status'] END,
-      ARRAY['reported_amount_minor','currency'])
+      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['case_ref','reported_amount_minor','currency']
+        ELSE ARRAY['reported_amount_minor','currency'] END)
       AND facts->>'status' = CASE WHEN starts_with(provider_type, 'dispute.') THEN replace(provider_type, '.', '_')
         WHEN provider_type IN ('payment.succeeded', 'refund.succeeded') THEN 'succeeded' ELSE NULL END
     ELSE false

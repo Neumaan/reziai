@@ -614,9 +614,6 @@ test('0017 persists only closed observation combinations before any evidence is 
     [{ provider_type: 'payment.succeeded', reason: 'provider_version_unverified',
       observed_facts: { case_ref: 'case_6', status: 'succeeded', reported_amount_minor: '1000', currency: 'CAD' } },
       'a dispute case reference on a payment observation is rejected'],
-    [{ provider_type: 'dispute.lost', reason: 'dispute_outcome_unverified',
-      observed_facts: { status: 'dispute_lost', stage: 'dispute' } },
-      'a dispute observation without its case reference is rejected'],
     [{ provider_type: 'dispute.won', reason: 'provider_version_unverified',
       observed_facts: { case_ref: 'case_7', status: 'dispute_won' } },
       'a dispute observation without its stage is rejected'],
@@ -640,6 +637,52 @@ test('0017 persists only closed observation combinations before any evidence is 
       denied('invalid_request'), denial)
   }
   assert.equal(await observations(), supported.length + 2, 'contradictory observations are never persisted')
+})
+
+test('0017 keeps verified dispute observations with optional case references and stable fact time', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodfacts')
+  const monitor = world.admin.db
+  const buyer = await world.newBuyer('incomplete')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const transactionRef = randomUUID()
+  const timestamp = world.atMinute(1)
+  const observed = (reason: string, caseRef?: string) => ({
+    source: 'reconciliation', provider_type: 'dispute.lost', disposition: 'observed', reason,
+    observed_facts: { status: 'dispute_lost', stage: 'dispute', ...(caseRef ? { case_ref: caseRef } : {}) },
+    ...(caseRef ? { case_ref: caseRef } : {}),
+    business_ref: world.businessRef, transaction_ref: transactionRef, binding_generation: '1',
+    occurred_at: timestamp, provider_fact_time: timestamp, observed_state: 'lost',
+    payload_digest: world.digestHex(JSON.stringify([reason, timestamp, caseRef])),
+    lookup_kind: 'reconcile_checkout', lookup_ref: world.dispatchRef(checkout), api_credential_ref: 'key.1',
+  })
+  for (const reason of ['dispute_outcome_unverified', 'provider_version_unverified']) {
+    const incomplete = observed(reason)
+    const { provider_fact_time: _time, ...missingTime } = incomplete
+    assert.deepEqual(await record(verifier, scope, missingTime), denied('invalid_request'))
+    assert.deepEqual(await record(verifier, scope, { ...incomplete, provider_fact_time: 'not a timestamp' }),
+      denied('invalid_request'), 'an incomplete observation without a stable fact time is denied')
+    assert.deepEqual(await record(verifier, scope, { ...incomplete, observed_state: 'won' }), denied('invalid_request'))
+    assert.deepEqual(await record(verifier, scope, { ...incomplete, case_ref: randomUUID() }), denied('invalid_request'))
+    for (const candidate of [incomplete, observed(reason, randomUUID())]) {
+      const result = await record(verifier, scope, candidate)
+      assert.equal(result.outcome, 'evidence_only', 'an authenticated incomplete dispute is retained without a case reference')
+      assert.ok(result.observation_id)
+      assert.deepEqual(await record(verifier, scope, candidate), result)
+      assert.deepEqual(await one(monitor, sql`select reason, observed_facts, provider_version
+        from commerce_access.provider_ingress_observations where id = ${result.observation_id}`),
+      { reason, observed_facts: candidate.observed_facts, provider_version: null })
+    }
+  }
+  const { reason: _reason, observed_facts: _facts, provider_fact_time: _time, ...base } = observed('dispute_outcome_unverified')
+  assert.deepEqual(await record(verifier, scope, { ...base, disposition: 'ready', event_type: 'dispute.lost',
+    verified_version: timestamp, event_fields: { provider_updated_at: timestamp },
+    dispute_proof: { outcome: 'lost', stage: 'dispute', total_minor: '1000', currency: 'CAD',
+      disputed_amount_minor: '1000', disputed_currency: 'CAD' },
+  }), denied('invalid_request'), 'an actionable dispute still requires a verified case reference')
+  assert.deepEqual(await world.claim(), [])
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id), { state: 'pending', payments: 0, grants: 0, ledger: 0 })
+  assert.deepEqual((await monitor.execute(sql`select event_id from commerce_access.provider_dispute_versions`)).rows, [])
 })
 
 test('0017 binds a full-loss proof to the canonical stored payment before authorizing reversal', async (t) => {
@@ -1681,6 +1724,41 @@ test('0017 keeps readiness exact against unauthorized named grants and PUBLIC pr
     'the governance login loses the rogue column read again')
   // The verifier surface itself stays functional after the probes.
   assert.equal((await record(verifier, scope, webhook(world))).outcome, 'evidence_only')
+})
+
+test('0017 denies delegable runtime EXECUTE grants in both readiness probes', async (t) => {
+  const { world, verifier } = await installProviderWorld(t, 'dodgrant')
+  const { db } = world.admin
+  const scope = { environment: 'test' as const, deploymentId: world.deploymentId }
+  const candidate = sql`commerce_access.read_dodo_verifier_candidates()`
+  await checkDodoVerifierReadiness(verifier, scope)
+  await db.execute(sql`grant execute on function ${candidate} to resume_provider_verifier with grant option`)
+  try {
+    assert.equal((await one(verifier, sql`select has_function_privilege(current_user,
+      'commerce_access.read_dodo_verifier_candidates()', 'EXECUTE WITH GRANT OPTION') AS can_delegate`)).can_delegate, true)
+    await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/,
+      'commerce readiness denies a delegable verifier grant')
+    await assert.rejects(checkDodoVerifierReadiness(verifier, scope), /Provider verifier database role unavailable/,
+      'verifier readiness denies a delegable verifier grant')
+  } finally {
+    await db.execute(sql`revoke grant option for execute on function ${candidate} from resume_provider_verifier`)
+  }
+  await world.store.checkReadiness()
+  await checkDodoVerifierReadiness(verifier, scope)
+
+  const binding = sql`commerce_access.has_provisioned_merchant_binding(public.governance_environment,text,uuid)`
+  await db.execute(sql`grant execute on function ${binding} to resume_commerce_runtime with grant option`)
+  try {
+    assert.equal((await one(world.connect('commerce'), sql`select has_function_privilege(current_user,
+      'commerce_access.has_provisioned_merchant_binding(public.governance_environment,text,uuid)',
+      'EXECUTE WITH GRANT OPTION') AS can_delegate`)).can_delegate, true)
+    await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/,
+      'commerce readiness denies a delegable commerce grant')
+  } finally {
+    await db.execute(sql`revoke grant option for execute on function ${binding} from resume_commerce_runtime`)
+  }
+  await world.store.checkReadiness()
+  await checkDodoVerifierReadiness(verifier, scope)
 })
 
 test('0017 fails closed for an overprivileged verifier login that escapes the verifier role', async (t) => {

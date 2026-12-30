@@ -799,6 +799,7 @@ export function createCommerceStore(db: Database, deployment: {
             or p.proconfig is distinct from array['search_path=pg_catalog, pg_temp']
             or has_function_privilege(current_user, p.oid, 'EXECUTE') is distinct from expected.allowed
             or has_function_privilege(to_regrole(expected.allowed_role), p.oid, 'EXECUTE') is not true
+            or has_function_privilege(to_regrole(expected.allowed_role), p.oid, 'EXECUTE WITH GRANT OPTION') is distinct from false
             or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row
               where grant_row.grantee = 0 and grant_row.privilege_type = 'EXECUTE')
             or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row

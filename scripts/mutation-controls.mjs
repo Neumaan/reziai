@@ -555,22 +555,35 @@ const controls = [
     name: '7.8.1 second remediation: cross-type observation fields accepted',
     file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 persists only closed observation',
     edits: [[
-      "    WHEN 'provider_version_unverified' THEN commerce_access.dodo_keys(facts,\n      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['case_ref','status','stage']\n        WHEN provider_type IN ('payment.succeeded', 'refund.succeeded') THEN ARRAY['status'] END,\n      ARRAY['reported_amount_minor','currency'])",
+      "    WHEN 'provider_version_unverified' THEN commerce_access.dodo_keys(facts,\n      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['status','stage']\n        WHEN provider_type IN ('payment.succeeded', 'refund.succeeded') THEN ARRAY['status'] END,\n      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['case_ref','reported_amount_minor','currency']\n        ELSE ARRAY['reported_amount_minor','currency'] END)",
       "    WHEN 'provider_version_unverified' THEN commerce_access.dodo_keys(facts,\n      ARRAY['status'], ARRAY['case_ref','stage','reported_amount_minor','currency'])",
     ]],
     assertion: 'a dispute stage on a payment observation is rejected',
   },
   {
-    // 7.8.1 second remediation (P2-2): without the required case reference and
-    // stage on every dispute observation, a structurally incomplete dispute
-    // record persists as evidence.
-    name: '7.8.1 second remediation: incomplete dispute observations accepted',
+    // An unqualified dispute has an optional case reference but a required stage.
+    name: '7.8.1 second remediation: missing dispute stage accepted',
     file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 persists only closed observation',
     edits: [[
-      "    WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')\n      AND commerce_access.dodo_keys(facts, ARRAY['case_ref','status','stage'], ARRAY['reported_amount_minor','currency'])",
-      "    WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')\n      AND commerce_access.dodo_keys(facts, ARRAY['status'], ARRAY['case_ref','stage','reported_amount_minor','currency'])",
+      "      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['status','stage']",
+      "      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['status']",
     ]],
-    assertion: 'a dispute observation without its case reference is rejected',
+    assertion: 'a dispute observation without its stage is rejected',
+  },
+  {
+    name: '7.8.1 closure: observation requires an unavailable case reference',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps verified dispute observations',
+    edits: [[
+      "      AND commerce_access.dodo_keys(facts, ARRAY['status','stage'], ARRAY['case_ref','reported_amount_minor','currency'])",
+      "      AND commerce_access.dodo_keys(facts, ARRAY['case_ref','status','stage'], ARRAY['reported_amount_minor','currency'])",
+    ]],
+    assertion: 'an authenticated incomplete dispute is retained without a case reference',
+  },
+  {
+    name: '7.8.1 closure: observation accepts an invalid fact time',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps verified dispute observations',
+    edits: [["commerce_access.dodo_utc(evidence->'provider_fact_time') IS NULL", "false"]],
+    assertion: 'an incomplete observation without a stable fact time is denied',
   },
   {
     // 7.8.1 second remediation (P2-2): without the observed_state agreement, a
@@ -813,6 +826,19 @@ const controls = [
       "",
     ]],
     assertion: 'a missing verifier grant on the candidate reader denies readiness',
+  },
+  {
+    name: '7.8.1 closure: commerce readiness allows delegation',
+    file: commerce, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 denies delegable runtime',
+    edits: [["            or has_function_privilege(to_regrole(expected.allowed_role), p.oid, 'EXECUTE WITH GRANT OPTION') is distinct from false\n", ""]],
+    assertion: 'commerce readiness denies a delegable verifier grant',
+  },
+  {
+    name: '7.8.1 closure: verifier readiness allows delegation',
+    file: 'packages/db/src/dodo-verifier-readiness.ts',
+    tests: ['tests/provider-ingress.test.ts'], pattern: '0017 denies delegable runtime',
+    edits: [["          or has_function_privilege(session_user,p.oid,'EXECUTE WITH GRANT OPTION') is distinct from false\n", ""]],
+    assertion: 'verifier readiness denies a delegable verifier grant',
   },
   {
     name: '7.8.1 route publication accepts a revoked merchant binding', pattern: '0017 holds merchant provisioning',
