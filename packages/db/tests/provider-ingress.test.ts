@@ -1334,8 +1334,10 @@ test('0017 retires a departing slot immediately when no previous slot exists and
     await blockedBy(monitor, waiter, first.pid)
     await first.release()
     await Promise.race([staged.read, second])
+    // A retirement-history FK also takes KEY SHARE. NO KEY UPDATE is compatible
+    // with that incidental lock and detects the explicit merchant lock instead.
     await assert.rejects(owner.execute(sql`
-      select id from public.payment_merchant_accounts where id = ${world.merchantId} for update nowait`),
+      select id from public.payment_merchant_accounts where id = ${world.merchantId} for no key update nowait`),
       (error) => code(error) === '55P03', 'the second rotation retains the merchant lock through the staged keyset update')
   } finally {
     finish.release()
