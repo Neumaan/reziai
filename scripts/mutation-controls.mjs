@@ -891,6 +891,101 @@ const controls = [
     ]],
     assertion: 'retained signed variant replay preserves observation identity after capture',
   },
+  {
+    // 7.8.2 (Topic 7.8 §3.2/A-7): widening the symmetric timestamp skew ceiling by
+    // one second lets a stale signed attempt pass as fresh.
+    name: '7.8.2 ingress skew ceiling widened',
+    file: 'packages/db/src/dodo-webhook.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'signed-envelope boundaries',
+    edits: [['const skewMs = 300_000', 'const skewMs = 301_000']],
+    assertion: 'a stale signed attempt is rejected',
+  },
+  {
+    // 7.8.2 (Topic 7.8 §3.4): dropping the session-reference comparison would let
+    // an unrelated provider session witness a transaction on this checkout.
+    name: '7.8.2 cross-checkout substitution check removed',
+    file: 'packages/db/src/dodo-verifier-service.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'substitution and foreign evidence',
+    edits: [[
+      'sessionRef !== undefined && sessionRef !== knownSession',
+      'false && sessionRef !== knownSession',
+    ]],
+    assertion: 'a mismatched session ref never records',
+  },
+  {
+    // 7.8.2 (Topic 7.8 §3.3): accepting a provider session URL outside the
+    // approved origin would expose a redirect destination the policy never
+    // reviewed.
+    name: '7.8.2 provider URL outside the approved origin accepted',
+    file: 'packages/db/src/dodo-verifier-service.ts',
+    tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'mismatched provider response',
+    edits: [[
+      '!checkoutUrl.startsWith(`${options.providerOrigin}/`) || ',
+      '',
+    ]],
+    assertion: 'a provider URL outside the approved origin never becomes a verified session',
+  },
+  {
+    // 7.8.2 (Topic 7.8 §3.5): dropping the socket mode check lets the caller
+    // connect to a socket the verifier did not provision with 0660.
+    name: '7.8.2 socket mode verification removed',
+    file: 'packages/db/src/dodo-private-invocation.ts',
+    tests: ['tests/dodo-private-invocation.test.ts'], pattern: 'verifies the socket path',
+    edits: [[
+      'if (!socket.isSocket() || (socket.mode & 0o777) !== 0o660) return false',
+      'if (!socket.isSocket()) return false',
+    ]],
+    assertion: 'a socket without the caller-group write bit is refused',
+  },
+  {
+    // 7.8.2 (Topic 7.8 §3.5): accepting a directory the caller group can write
+    // would let commerce substitute the verifier socket path.
+    name: '7.8.2 caller-writable directory accepted',
+    file: 'packages/db/src/dodo-private-invocation.ts',
+    tests: ['tests/dodo-private-invocation.test.ts'], pattern: 'verifies the socket path',
+    edits: [[
+      'if (index === segments.length - 2 && (entry.mode & 0o022) !== 0) return false',
+      'if (index === segments.length - 2 && (entry.mode & 0o022) === 0o022) return false',
+    ]],
+    assertion: 'a caller-writable directory is refused',
+  },
+  {
+    // 7.8.2 (Topic 7.8 §3.3): a malformed provider-operations policy must fail
+    // the whole verifier candidate set closed, not serve stale authority.
+    name: '7.8.2 verifier policy fail-closed removed',
+    file: 'packages/db/src/dodo-verifier.ts',
+    tests: ['tests/dodo-verifier-policy.test.ts'], pattern: 'malformed provider policy',
+    edits: [[
+      "if (!operations.success || row.environment !== rows[0].environment",
+      "if (false || row.environment !== rows[0].environment",
+    ]],
+    assertion: 'a malformed provider policy fails the whole candidate set closed',
+  },
+  {
+    // 7.8.2 (Topic 7.8 §2): the verifier map must resolve only tagged dodo_test_
+    // material; accepting the live tag would carry production credentials.
+    name: '7.8.2 live credential tag accepted',
+    file: 'packages/config/src/commerce-deployment.ts',
+    tests: ['../config/tests/verifier-deployment.test.ts'], pattern: 'tagged Dodo test material',
+    edits: [[
+      "if (!value.startsWith('dodo_test_')) return false",
+      "if (!value.startsWith('dodo_test_') && !value.startsWith('dodo_live_')) return false",
+    ]],
+    assertion: 'credential dodo_live_aaaaaaaaaa is rejected',
+  },
+  {
+    // 7.8.2 (Topic 7.8 §3.4): the reconciliation targets carry no publication or
+    // binding pins by design — the writer revalidates them — so demanding them
+    // up front would deny every verified reconciliation.
+    name: '7.8.2 reconcile pins demanded on unpinned targets',
+    file: 'packages/db/src/dodo-verifier-service.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'zero webhook receipts',
+    edits: [[
+      'target.publicationId !== null && target.bindingGeneration !== null &&',
+      'true &&',
+    ]],
+    assertion: 'the authenticated fetch recorded a fresh receipt',
+  },
 ]
 
 assert.ok(process.env.TEST_DATABASE_URL, 'Provide TEST_DATABASE_URL for a disposable PostgreSQL test cluster')

@@ -206,7 +206,7 @@ test('a mismatched provider response, a stale plan digest and cross-checkout sub
       checkoutId: checkout, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null,
     })
   })
-  assert.equal(hostile.status, 'dispatch_uncertain')
+  assert.equal(hostile.status, 'dispatch_uncertain', 'a provider URL outside the approved origin never becomes a verified session')
   assert.equal(hostile.providerCheckoutRef, undefined)
   assert.deepEqual(await dispatchState(world, checkout), { state: 'pending', dispatch: 'dispatch_started_uncertain', ref: null })
 })
