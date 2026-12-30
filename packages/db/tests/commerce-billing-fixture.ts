@@ -55,7 +55,7 @@ export type BillingWorld = {
   routeVersionId: string
   connect(group: 'governance' | 'bootstrap' | 'policy' | 'eligibility' | 'commerce' | 'authority' | 'identity' | 'privacy', poolMax?: number): Database
   connectOwner(poolMax?: number): Database
-  openVerifier(environment?: 'test' | 'development', deploymentId?: string): Promise<Database>
+  openVerifier(environment?: 'test' | 'development', deploymentId?: string, extraRole?: string): Promise<Database>
   businessRef: string
   upgradeProviderIngress(): Promise<void>
   createOwnerStore(): { store: CommerceStore; db: Database }
@@ -97,8 +97,8 @@ export type BillingWorld = {
   recordedEventId(receipt: { status: string; eventId: string | null }): string
 }
 
-export async function installBillingWorld(t: TestContext, prefix: string, options: { providerPolicy?: boolean; beforeProviderIngress?: boolean } = {}): Promise<BillingWorld> {
-  const { suffix, logins, deploymentId, closers, roleUrl, createLogin, setup, migrationOwner } =
+export async function installBillingWorld(t: TestContext, prefix: string, options: { providerPolicy?: boolean; beforeProviderIngress?: boolean; withoutCredentials?: boolean } = {}): Promise<BillingWorld> {
+  const { suffix, logins, deploymentId, closers, roleUrl, createLogin, setup, migrationOwner, cluster } =
     commerceDisposableFixture(t, prefix)
   const migrationOwnerLogin = migrationOwner
   const admin = await setup(options.beforeProviderIngress ? migrateThrough0016 : undefined)
@@ -121,17 +121,21 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
   const authority = createGovernanceAuthorityConnection({ ...settings, connectionUrl: roleUrl(logins.authority) })
   closers.push(authority.close)
 
-  const credentialJson = JSON.stringify({
-    api: { 'key.1': { provider: 'dodo', value: `dodo_test_${'a'.repeat(40)}` } },
-    webhooks: { 'hook.1': { provider: 'dodo', value: `whsec_${'a'.repeat(40)}` } },
+  // P2-1: a fixture-evidence dodo deployment runs its governance approval,
+  // publication and rollback paths without any provider credential material.
+  const credentials = options.withoutCredentials ? undefined : readCommerceCredentials({
+    APP_ENVIRONMENT: 'test',
+    COMMERCE_CREDENTIALS_JSON: JSON.stringify({
+      api: { 'key.1': { provider: 'dodo', value: `dodo_test_${'a'.repeat(40)}` } },
+      webhooks: { 'hook.1': { provider: 'dodo', value: `whsec_${'a'.repeat(40)}` } },
+    }),
   })
-  const credentials = readCommerceCredentials({ APP_ENVIRONMENT: 'test', COMMERCE_CREDENTIALS_JSON: credentialJson })
   const runtimeContext = verificationRuntimeContext(deployment)
   const storeBinding = {
     environment: 'test' as const, issuer: deployment.issuer, deploymentId,
     runtimeContext: { ...runtimeContext, supportedCapabilities: [...runtimeContext.supportedCapabilities,
       'commerce.seller-routes' as const, 'commerce.offers' as const] },
-    commerceCredentials: credentials,
+    ...(credentials ? { commerceCredentials: credentials } : {}),
   }
 
   // The owner-bound store exercises the owner-only ingress seam; the commerce store is
@@ -679,9 +683,14 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
     })
   }
 
-  async function openVerifier(environment: 'test' | 'development' = 'test', deployment = deploymentId) {
+  async function openVerifier(environment: 'test' | 'development' = 'test', deployment = deploymentId,
+    extraRole?: string) {
     const login = `verifier_${randomUUID().replaceAll('-', '').slice(0, 12)}`
     await createLogin(login, 'resume_provider_verifier')
+    if (extraRole) {
+      // Membership changes are cluster-wide and need the provisioning cluster role.
+      await cluster.db.execute(sql`grant ${sql.identifier(extraRole)} to ${sql.identifier(login)}`)
+    }
     await admin.db.execute(sql`insert into commerce_access.provider_verifier_logins
       (login_name,environment,deployment_id,evidence_class,enabled)
       values (${login},${environment},${deployment},'fixture',true)`)

@@ -943,3 +943,64 @@ test('0017 asserts the successor route registry in canonical merchant order acro
   const committed = await world.currentPublication()
   assert.equal(committed.version, before.version + 1)
 })
+
+test('0017 keeps readiness exact against unauthorized named grants and PUBLIC provider access', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodp2')
+  const { db } = world.admin
+  await world.store.checkReadiness()
+  // An unauthorized named grant on a provider table denies readiness.
+  await db.execute(sql`grant select on commerce_access.provider_ingress_observations to resume_governance_runtime`)
+  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/)
+  await db.execute(sql`revoke select on commerce_access.provider_ingress_observations from resume_governance_runtime`)
+  await world.store.checkReadiness()
+  // PUBLIC access on a provider table denies readiness.
+  await db.execute(sql`grant select on commerce_access.provider_webhook_keysets to public`)
+  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/)
+  await db.execute(sql`revoke select on commerce_access.provider_webhook_keysets from public`)
+  await world.store.checkReadiness()
+  // A named grant on the verifier-only writer denies readiness even though the
+  // commerce role itself still cannot execute it.
+  await db.execute(sql`grant execute on function commerce_access.record_dodo_evidence(uuid,uuid,jsonb)
+    to resume_governance_runtime`)
+  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/)
+  await db.execute(sql`revoke execute on function commerce_access.record_dodo_evidence(uuid,uuid,jsonb)
+    from resume_governance_runtime`)
+  // PUBLIC access on a provider helper denies readiness.
+  await db.execute(sql`grant execute on function commerce_access.dodo_scope() to public`)
+  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/)
+  await db.execute(sql`revoke execute on function commerce_access.dodo_scope() from public`)
+  await world.store.checkReadiness()
+  // The verifier surface itself stays functional after the probes.
+  assert.equal((await record(verifier, scope, webhook(world))).outcome, 'evidence_only')
+})
+
+test('0017 fails closed for an overprivileged verifier login that escapes the verifier role', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodq')
+  const overprivileged = await world.openVerifier('test', world.deploymentId, 'resume_governance_runtime')
+  assert.deepEqual((await overprivileged.execute(sql`select * from commerce_access.read_dodo_verifier_candidates()`)).rows,
+    [], 'a verifier login with an additional role is unbound')
+  assert.deepEqual(await record(overprivileged, scope, webhook(world)), denied('access_denied'))
+  // The correctly bound verifier on the same deployment keeps working.
+  assert.equal((await record(verifier, scope, webhook(world, { transaction_ref: `pay_${randomUUID()}` }))).outcome,
+    'evidence_only')
+})
+
+test('0017 runs governance approval, publication and rollback without provider credentials', async (t) => {
+  const world = await installBillingWorld(t, 'dodcred', { providerPolicy: true, withoutCredentials: true })
+  await world.store.checkReadiness()
+  await world.currentPublication()
+  const commerce = await world.publishCommercePrice(1200)
+  assert.ok(commerce)
+  const commercePublication = await world.currentPublication()
+  const presentation = await world.publishPresentationChange()
+  assert.ok(presentation)
+  const afterPresentation = await world.currentPublication()
+  assert.equal(afterPresentation.version, commercePublication.version + 1)
+  // The rollback target keeps the same catalog as its successor (only the
+  // presentation section differs), so no real credential is needed there either.
+  const rollback = await world.rollbackPublication({ id: commercePublication.id, version: commercePublication.version })
+  assert.ok(rollback)
+  const final = await world.currentPublication()
+  assert.equal(final.version, commercePublication.version + 2)
+  await world.store.checkReadiness()
+})

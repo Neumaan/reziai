@@ -799,6 +799,10 @@ export function createCommerceStore(db: Database, deployment: {
             or has_function_privilege(current_user, p.oid, 'EXECUTE') is distinct from expected.allowed
             or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row
               where grant_row.grantee = 0 and grant_row.privilege_type = 'EXECUTE')
+            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row
+              where grant_row.grantee not in (p.proowner, to_regrole('resume_commerce_runtime')::oid,
+                to_regrole('resume_provider_verifier')::oid)
+                and grant_row.privilege_type = 'EXECUTE')
         )
         and not pg_has_role(current_user, to_regrole('resume_provider_verifier'), 'MEMBER')
         and (select count(*) from pg_class c
@@ -808,9 +812,14 @@ export function createCommerceStore(db: Database, deployment: {
         and not exists (select from pg_class c
           where c.relnamespace = 'commerce_access'::regnamespace and c.relkind in ('r','p','v','m','f')
             and (has_table_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-              or has_any_column_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')))
+              or has_any_column_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+              or exists (select from aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) grant_row
+                where grant_row.grantee <> c.relowner)))
         and not exists (select from pg_proc p where p.pronamespace = 'commerce_access'::regnamespace
-          and starts_with(p.proname, 'dodo_') and has_function_privilege(current_user, p.oid, 'EXECUTE'))
+          and starts_with(p.proname, 'dodo_')
+          and (has_function_privilege(current_user, p.oid, 'EXECUTE')
+            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row
+              where grant_row.grantee <> p.proowner and grant_row.privilege_type = 'EXECUTE')))
         as restricted
       `)
       if (provider[0]?.restricted !== true) throw new Error('Commerce provider database boundary unavailable')
