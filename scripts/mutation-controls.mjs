@@ -501,6 +501,173 @@ const controls = [
     assertion: 'the verifier cannot project its own staged evidence',
   },
   {
+    // 7.8.1 remediation (P1-4): accepting a normalized decimal string as the tax
+    // wire value lets "tax": "0" reach the ready zero-tax capture command.
+    name: '7.8.1 remediation: quoted tax token accepted', file: 'packages/db/src/dodo-vocabulary.ts',
+    tests: ['tests/dodo-webhook.test.ts'],
+    edits: [[
+      'const tax = dodoWireMinor(data.tax)',
+      'const tax = dodoMinor(data.tax)',
+    ]],
+    assertion: 'a quoted tax stays a non-authoritative observation',
+  },
+  {
+    // 7.8.1 remediation (P2-2): a refund observation status outside the closed
+    // combination would persist contradictory evidence.
+    name: '7.8.1 remediation: refund status closure removed',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 persists only closed observation',
+    edits: [[
+      "    WHEN 'refund_total_unverified' THEN provider_type = 'refund.succeeded'\n      AND commerce_access.dodo_keys(facts, ARRAY['case_ref','status'], ARRAY['reported_amount_minor','currency'])\n      AND facts->>'status' = 'succeeded'",
+      "    WHEN 'refund_total_unverified' THEN provider_type = 'refund.succeeded'\n      AND commerce_access.dodo_keys(facts, ARRAY['case_ref','status'], ARRAY['reported_amount_minor','currency'])",
+    ]],
+    assertion: 'a refund status other than succeeded is rejected',
+  },
+  {
+    // 7.8.1 remediation (P2-2): a dispute status that contradicts its provider type
+    // would persist contradictory evidence.
+    name: '7.8.1 remediation: dispute status closure removed',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 persists only closed observation',
+    edits: [[
+      "    WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')\n      AND commerce_access.dodo_keys(facts, ARRAY['status'], ARRAY['case_ref','stage','reported_amount_minor','currency'])\n      AND facts->>'status' = replace(provider_type, '.', '_')",
+      "    WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')\n      AND commerce_access.dodo_keys(facts, ARRAY['status'], ARRAY['case_ref','stage','reported_amount_minor','currency'])",
+    ]],
+    assertion: 'a dispute status contradicting the provider type is rejected',
+  },
+  {
+    // 7.8.1 remediation (P2-2): an observation stage outside the provider vocabulary
+    // would persist contradictory evidence.
+    name: '7.8.1 remediation: observation stage closure removed',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 persists only closed observation',
+    edits: [[
+      "    OR facts ? 'stage' AND (facts->>'stage' IN ('pre_dispute','dispute','pre_arbitration')) IS NOT TRUE THEN",
+      "    THEN",
+    ]],
+    assertion: 'a dispute stage outside the provider vocabulary is rejected',
+  },
+  {
+    // 7.8.1 remediation (P1-1): recording a full loss that arrives before its
+    // capture would authorize a premature financial reversal.
+    name: '7.8.1 remediation: pre-capture full loss recorded',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 binds a full-loss proof',
+    edits: [[
+      "        ELSIF kind = 'dispute.lost' THEN",
+      "        ELSIF kind = 'dispute.lost' AND FALSE THEN",
+    ]],
+    assertion: 'a pre-capture full loss stays a non-authoritative observation',
+  },
+  {
+    // 7.8.1 remediation (P1-1): comparing caller-supplied proof fields instead of
+    // the canonical stored payment would authorize the original defect.
+    name: '7.8.1 remediation: full-loss totals bound to caller proof',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 binds a full-loss proof',
+    edits: [[
+      "          IF evidence->'dispute_proof'->>'total_minor' IS DISTINCT FROM original_total_minor::text",
+      "          IF evidence->'dispute_proof'->>'total_minor' IS DISTINCT FROM evidence->'dispute_proof'->>'disputed_amount_minor'",
+    ]],
+    assertion: 'a full-loss proof with foreign totals never authorizes reversal',
+  },
+  {
+    // 7.8.1 remediation (P1-1): without the downgrade replay, an identical
+    // redelivery manufactures an identity conflict instead of replaying.
+    name: '7.8.1 remediation: full-loss downgrade replay removed',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 binds a full-loss proof',
+    edits: [[
+      "        OR (disposition = 'ready' AND kind = 'dispute.lost'\n          AND original_observation.reason = 'dispute_outcome_unverified'\n          AND original_observation.observed_facts = lost_facts)\n",
+      "",
+    ]],
+    assertion: 'an identical full-loss redelivery replays the same observation',
+  },
+  {
+    // 7.8.1 remediation (P1-2): rejecting the committed resolved state would deny
+    // an in-flight verified fetch after late ingress settled the purchase.
+    name: '7.8.1 remediation: resolved checkout reconciliation rejected',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps the initial checkout lookup',
+    edits: [[
+      "AND c.state IN ('pending', 'requires_resolution', 'resolved')",
+      "AND c.state IN ('pending', 'requires_resolution', 'succeeded')",
+    ]],
+    assertion: 'an in-flight verified fetch records after the checkout committed',
+  },
+  {
+    // 7.8.1 remediation (P1-2): admitting resolved checkouts into the initial
+    // lookup breaks the pending-only start of a verified fetch.
+    name: '7.8.1 remediation: initial lookup admits resolved checkouts',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps the initial checkout lookup',
+    edits: [[
+      "WHERE $1 = 'reconcile_checkout' AND c.id = $2 AND c.state IN ('pending', 'requires_resolution')",
+      "WHERE $1 = 'reconcile_checkout' AND c.id = $2 AND c.state IN ('pending', 'requires_resolution', 'resolved')",
+    ]],
+    assertion: 'the initial checkout lookup stays pending-only after the settlement commits',
+  },
+  {
+    // 7.8.1 remediation (P1-3): omitting the lifetime history check lets a retired
+    // slot reference serve again after further generations.
+    name: '7.8.1 remediation: retired slot lifetime check omitted',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 retires a webhook slot',
+    edits: [[
+      "    IF EXISTS (\n      SELECT FROM commerce_access.provider_webhook_slot_history h",
+      "    IF FALSE AND EXISTS (\n      SELECT FROM commerce_access.provider_webhook_slot_history h",
+    ]],
+    assertion: 'a retired slot must never become current again',
+  },
+  {
+    // 7.8.1 remediation (P1-3): without recording leaving slots, the lifetime
+    // history is empty and reuse becomes undetectable.
+    name: '7.8.1 remediation: leaving slots not recorded',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 retires a webhook slot',
+    edits: [[
+      "    WHERE leaving.slot_ref IS NOT NULL\n      AND leaving.slot_ref <> ALL (ARRAY[NEW.current_slot_ref, NEW.previous_slot_ref])",
+      "    WHERE leaving.slot_ref IS NOT NULL\n      AND leaving.slot_ref IS DISTINCT FROM leaving.slot_ref",
+    ]],
+    assertion: 'a slot that leaves the live row is retired into the lifetime history',
+  },
+  {
+    // 7.8.1 remediation (P1-5): following the settings' route-key order instead of
+    // the canonical merchant order breaks the deterministic two-holder proof.
+    name: '7.8.1 remediation: canonical merchant lock order removed',
+    file: 'packages/db/src/governance.ts', tests: ['tests/provider-ingress.test.ts'],
+    pattern: '0017 asserts the successor route registry',
+    edits: [[
+      "    const ordered = [...next.policies.commerce.routes].sort((left, right) =>\n      compare(left.merchantAccountId, right.merchantAccountId) ||\n      compare(left.sellerProfileId, right.sellerProfileId) ||\n      compare(left.routeVersionId, right.routeVersionId))",
+      "    const ordered = [...next.policies.commerce.routes]",
+    ]],
+    assertion: 'the publication must not hold the canonically last merchant while waiting on the first',
+  },
+  {
+    // 7.8.1 remediation (P1-5): scoping the registry assertion to commerce changes
+    // lets presentation-only and rollback successors carry a revoked binding.
+    name: '7.8.1 remediation: successor registry assertion scoped to commerce',
+    file: 'packages/db/src/governance.ts', tests: ['tests/provider-ingress.test.ts'],
+    pattern: '0017 denies a revoked provider binding',
+    edits: [[
+      "    await assertCommerceRoutes(tx, next, validation, changesCommerce)",
+      "    if (changesCommerce) {\n      await assertCommerceRoutes(tx, next, validation, changesCommerce)\n    }",
+    ]],
+    assertion: 'a presentation-only successor denies the revoked provider binding',
+  },
+  {
+    // 7.8.1 remediation (P2-1): ignoring non-owner grantees on the provider tables
+    // hides unauthorized named grants behind the current login's own privileges.
+    name: '7.8.1 remediation: provider table named grants ignored',
+    file: commerce, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps readiness exact',
+    edits: [[
+      "              or exists (select from aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) grant_row\n                where grant_row.grantee <> c.relowner)))",
+      "              )))",
+    ]],
+    assertion: 'an unauthorized named grant on a provider table denies readiness',
+  },
+  {
+    // 7.8.1 remediation (P2-1): ignoring named grantees on the provider functions
+    // hides an unauthorized grant of the verifier-only writer.
+    name: '7.8.1 remediation: provider function named grants ignored',
+    file: commerce, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps readiness exact',
+    edits: [[
+      "            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row\n              where grant_row.grantee not in (p.proowner, to_regrole('resume_commerce_runtime')::oid,\n                to_regrole('resume_provider_verifier')::oid)\n                and grant_row.privilege_type = 'EXECUTE')\n",
+      "",
+    ]],
+    assertion: 'a named grant on the verifier writer denies readiness',
+  },
+  {
     name: '7.8.1 route publication accepts a revoked merchant binding', pattern: '0017 holds merchant provisioning',
     file: migration17, tests: ['tests/provider-ingress.test.ts'],
     edits: [[

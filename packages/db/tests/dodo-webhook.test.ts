@@ -82,9 +82,9 @@ test('unsupported tax, individual refunds and unqualified dispute outcomes never
   for (const quoted of ['0', '123', '000']) {
     const stringTax = normalizeDodoWebhook(delivery('payment.succeeded', { ...defaultData, tax: quoted }), capture)
     assert.equal(stringTax.status, 'mapped')
-    assert.equal(stringTax.facts.disposition, 'observed')
-    assert.equal(stringTax.facts.reason, 'unsupported_tax')
-    assert.equal(stringTax.facts.observed_facts.tax_evidence, 'ambiguous')
+    assert.equal(stringTax.facts.disposition, 'observed', 'a quoted tax stays a non-authoritative observation')
+    assert.equal(stringTax.facts.reason, 'unsupported_tax', 'a quoted tax stays unsupported')
+    assert.equal(stringTax.facts.observed_facts.tax_evidence, 'ambiguous', 'a quoted tax wire value is ambiguous')
   }
   const numericZero = normalizeDodoWebhook(delivery('payment.succeeded', { ...defaultData, tax: 0 }), capture)
   assert.equal(numericZero.status, 'mapped')

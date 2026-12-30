@@ -558,21 +558,26 @@ test('0017 persists only closed observation combinations before any evidence is 
   assert.equal(await observations(), supported.length)
   // Negative: a status contradicting the closed combinations is rejected before
   // persistence, and a stage outside the provider vocabulary is rejected.
-  for (const contradicted of [
-    { provider_type: 'refund.succeeded', reason: 'refund_total_unverified',
+  for (const [contradicted, denial] of [
+    [{ provider_type: 'refund.succeeded', reason: 'refund_total_unverified',
       observed_facts: { case_ref: 'refund_2', status: 'failed', reported_amount_minor: '1000', currency: 'CAD' } },
-    { provider_type: 'dispute.accepted', reason: 'dispute_outcome_unverified',
+      'a refund status other than succeeded is rejected'],
+    [{ provider_type: 'dispute.accepted', reason: 'dispute_outcome_unverified',
       observed_facts: { case_ref: 'case_3', status: 'dispute_won', stage: 'dispute' } },
-    { provider_type: 'payment.succeeded', reason: 'provider_version_unverified',
+      'a dispute status contradicting the provider type is rejected'],
+    [{ provider_type: 'payment.succeeded', reason: 'provider_version_unverified',
       observed_facts: { status: 'pending', reported_amount_minor: '1000', currency: 'CAD' } },
-    { provider_type: 'dispute.won', reason: 'provider_version_unverified',
+      'a payment status other than succeeded is rejected'],
+    [{ provider_type: 'dispute.won', reason: 'provider_version_unverified',
       observed_facts: { status: 'dispute_won', stage: 'arbitration' } },
-    { provider_type: 'refund.succeeded', reason: 'unsupported_tax',
+      'a dispute stage outside the provider vocabulary is rejected'],
+    [{ provider_type: 'refund.succeeded', reason: 'unsupported_tax',
       observed_facts: { tax_evidence: 'missing', total_minor: '1000', currency: 'CAD' } },
-  ]) {
+      'a type and reason combination the mapper cannot produce is rejected'],
+  ] as [{ provider_type: string; reason: string; observed_facts: Record<string, string> }, string][]) {
     assert.deepEqual(await record(verifier, scope, webhook(world, {
       disposition: 'observed', ...contradicted,
-    })), denied('invalid_request'))
+    })), denied('invalid_request'), denial)
   }
   assert.equal(await observations(), supported.length, 'contradictory observations are never persisted')
 })
@@ -599,7 +604,7 @@ test('0017 binds a full-loss proof to the canonical stored payment before author
   // A full-loss dispute that arrives before its capture never authorizes the
   // financial reversal: it persists as a non-authoritative unverified outcome.
   const premature = await record(verifier, scope, lostProof())
-  assert.equal(premature.outcome, 'evidence_only')
+  assert.equal(premature.outcome, 'evidence_only', 'a pre-capture full loss stays a non-authoritative observation')
   assert.ok(premature.observation_id)
   assert.equal(premature.event_id, null)
   assert.deepEqual(await one(db, sql`select reason, observed_facts from commerce_access.provider_ingress_observations
@@ -612,7 +617,8 @@ test('0017 binds a full-loss proof to the canonical stored payment before author
   assert.deepEqual(await world.claim(), [])
   // A redelivery of the identical delivery replays the same observation instead
   // of manufacturing an identity conflict or a delayed authorization.
-  assert.deepEqual(await record(verifier, scope, lostProof()), premature)
+  assert.deepEqual(await record(verifier, scope, lostProof()), premature,
+    'an identical full-loss redelivery replays the same observation')
 
   // Capture the payment and settle it, then replay a separately bound full loss.
   const raw = Buffer.from(JSON.stringify({
@@ -659,10 +665,9 @@ test('0017 binds a full-loss proof to the canonical stored payment before author
 
   // A full-loss proof whose totals differ from the canonical stored payment is
   // never authorized, even after the capture exists.
-  const foreignTransaction = `pay_${randomUUID()}`
   const otherCase = `case_${randomUUID()}`
   const mismatchProof: Record<string, unknown> = {
-    ...webhook(world, { transaction_ref: foreignTransaction }),
+    ...webhook(world, { transaction_ref: transactionRef }),
     provider_type: 'dispute.lost', disposition: 'ready', event_type: 'dispute.lost',
     verified_version: lostVersion, event_fields: { case_ref: otherCase, provider_updated_at: lostVersion },
     dispute_proof: {
@@ -673,7 +678,7 @@ test('0017 binds a full-loss proof to the canonical stored payment before author
   delete mismatchProof.reason
   delete mismatchProof.observed_facts
   const mismatch = await record(verifier, scope, mismatchProof)
-  assert.equal(mismatch.outcome, 'evidence_only')
+  assert.equal(mismatch.outcome, 'evidence_only', 'a full-loss proof with foreign totals never authorizes reversal')
   assert.equal(await one<{ reason: string }>(db, sql`select reason from commerce_access.provider_ingress_observations
     where id = ${mismatch.observation_id}`).then((row) => row.reason), 'dispute_outcome_unverified')
   assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
@@ -720,7 +725,8 @@ test('0017 keeps the initial checkout lookup pending-only and lets an in-flight 
     { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
   // A committed settlement resolves the checkout: the initial lookup stays
   // pending-only and returns nothing for the resolved checkout.
-  assert.deepEqual((await verifier.execute(lookup)).rows, [])
+  assert.deepEqual((await verifier.execute(lookup)).rows, [],
+    'the initial checkout lookup stays pending-only after the settlement commits')
   // The fetch that started while the checkout was pending may still record its
   // independently verified evidence against the same immutable dispatched
   // checkout after the settlement committed.
@@ -737,7 +743,8 @@ test('0017 keeps the initial checkout lookup pending-only and lets an in-flight 
       total_minor: '1000', tax_minor: '0', subtotal_minor: '1000', tax_treatment: 'zero_tax',
     },
   })
-  assert.equal(reconciliation.outcome, 'recorded')
+  assert.equal(reconciliation.outcome, 'recorded',
+    'an in-flight verified fetch records after the checkout committed')
   // The resolved checkout keeps exactly one payment and one grant: the verified
   // follow-up for the same transaction is acknowledged as an ignored duplicate,
   // never a second payment or grant.
@@ -764,7 +771,8 @@ test('0017 retires a webhook slot for life and keeps the retirement isolated per
   assert.deepEqual(await history(), [])
   // The next rotation retires the slot that leaves the live row, for life.
   await rotateTo('fixture.next')
-  assert.deepEqual(await history(), [{ slot_ref: 'fixture.current', generation: '3' }])
+  assert.deepEqual(await history(), [{ slot_ref: 'fixture.current', generation: '3' }],
+    'a slot that leaves the live row is retired into the lifetime history')
   // Neither the current nor the previous position may take a retired slot back.
   await assert.rejects(rotateTo('fixture.current'), (error) => code(error) === '23514',
     'a retired slot must never become current again')
@@ -950,24 +958,28 @@ test('0017 keeps readiness exact against unauthorized named grants and PUBLIC pr
   await world.store.checkReadiness()
   // An unauthorized named grant on a provider table denies readiness.
   await db.execute(sql`grant select on commerce_access.provider_ingress_observations to resume_governance_runtime`)
-  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/)
+  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/,
+    'an unauthorized named grant on a provider table denies readiness')
   await db.execute(sql`revoke select on commerce_access.provider_ingress_observations from resume_governance_runtime`)
   await world.store.checkReadiness()
   // PUBLIC access on a provider table denies readiness.
   await db.execute(sql`grant select on commerce_access.provider_webhook_keysets to public`)
-  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/)
+  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/,
+    'PUBLIC access on a provider table denies readiness')
   await db.execute(sql`revoke select on commerce_access.provider_webhook_keysets from public`)
   await world.store.checkReadiness()
   // A named grant on the verifier-only writer denies readiness even though the
   // commerce role itself still cannot execute it.
   await db.execute(sql`grant execute on function commerce_access.record_dodo_evidence(uuid,uuid,jsonb)
     to resume_governance_runtime`)
-  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/)
+  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/,
+    'a named grant on the verifier writer denies readiness')
   await db.execute(sql`revoke execute on function commerce_access.record_dodo_evidence(uuid,uuid,jsonb)
     from resume_governance_runtime`)
   // PUBLIC access on a provider helper denies readiness.
   await db.execute(sql`grant execute on function commerce_access.dodo_scope() to public`)
-  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/)
+  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/,
+    'PUBLIC access on a provider helper denies readiness')
   await db.execute(sql`revoke execute on function commerce_access.dodo_scope() from public`)
   await world.store.checkReadiness()
   // The verifier surface itself stays functional after the probes.
