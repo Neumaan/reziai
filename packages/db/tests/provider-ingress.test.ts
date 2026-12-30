@@ -306,12 +306,15 @@ test('0017 serializes dispute versions across authenticated sources in both comm
       await blockedBy(observe, waiter, holder.pid)
     } finally { await holder.release() }
     const losingVariant = await pending
-    assert.equal(losingVariant.outcome, 'evidence_only', 'only the canonical dispute version can enqueue work')
-    assert.equal(losingVariant.event_id, null)
+    assert.equal(losingVariant.outcome, 'evidence_only', 'a conflicting dispute version stays evidence-only')
+    assert.equal(losingVariant.event_id, null, 'a conflicting dispute version never enqueues work')
     assert.deepEqual(await record(other, scope, conflicting), losingVariant)
-    assert.deepEqual(await one(observe, sql`select reason,canonical_dispute_event_id
-      from commerce_access.provider_ingress_observations where id = ${losingVariant.observation_id}`),
-    { reason: 'dispute_version_conflict', canonical_dispute_event_id: holder.result.event_id })
+    assert.equal((await one(observe, sql`select reason,canonical_dispute_event_id
+      from commerce_access.provider_ingress_observations where id = ${losingVariant.observation_id}`)).reason,
+      'dispute_version_conflict', 'only the canonical dispute version can enqueue work')
+    assert.equal((await one(observe, sql`select canonical_dispute_event_id
+      from commerce_access.provider_ingress_observations where id = ${losingVariant.observation_id}`)).canonical_dispute_event_id,
+      holder.result.event_id)
     const equivalent = await record(other, scope, input(conflictingSource, 'won'))
     assert.equal(equivalent.outcome, 'evidence_only')
     assert.equal((await one(observe, sql`select reason from commerce_access.provider_ingress_observations
