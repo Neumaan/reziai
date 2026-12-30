@@ -276,6 +276,11 @@ test('0017 serializes dispute versions across authenticated sources in both comm
   const observe = world.admin.db
   for (const firstSource of ['webhook','reconciliation'] as const) {
     const ref = `pay_${randomUUID()}`
+    const buyer = await world.newBuyer(firstSource)
+    const checkout = await world.admit(buyer)
+    await world.dispatch(checkout)
+    assert.equal((await world.ingressCapture(randomUUID(), checkout, 0, {}, undefined, ref)).status, 'recorded')
+    assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
     const caseRef = `case_${randomUUID()}`
     const version = utc(Date.now() - 1000)
     const base = webhook(world, { transaction_ref: ref })
@@ -322,8 +327,10 @@ test('0017 serializes dispute versions across authenticated sources in both comm
     assert.equal((await one(observe, sql`select reason from commerce_access.provider_ingress_observations
       where id = ${equivalent.observation_id}`)).reason, 'equivalent_dispute_version')
     assert.deepEqual((await observe.execute(sql`select e.event_type from public.webhook_events e
-      join public.billing_outbox_events q on q.webhook_event_id = e.id where e.provider_transaction_ref = ${ref}`)).rows,
+      join public.billing_outbox_events q on q.webhook_event_id = e.id
+      where e.provider_transaction_ref = ${ref} and e.event_type like 'dispute.%'`)).rows,
     [{ event_type: 'dispute.won' }])
+    assert.equal((await world.worker.processBatch()).results[0]?.status, 'deferred')
   }
 })
 
@@ -701,12 +708,13 @@ test('0017 binds a full-loss proof to the canonical stored payment before author
   assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
     { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
 
+  assert.deepEqual(await record(verifier, scope, lostProof()), premature,
+    'a signed full-loss observation stays observational after capture')
   // A fresh full-loss delivery whose proof binds the canonical stored amount and
   // currency authorizes the reversal on the existing billing path.
-  const bound = await record(verifier, scope, {
-    ...lostProof(), webhook_id: `evt_${randomUUID()}`,
-    payload_digest: world.digestHex(`bound-loss-${transactionRef}`),
-  })
+  const boundProof = { ...lostProof(), webhook_id: `evt_${randomUUID()}`,
+    payload_digest: world.digestHex(`bound-loss-${transactionRef}`) }
+  const bound = await record(verifier, scope, boundProof)
   assert.equal(bound.outcome, 'recorded')
   assert.equal((await world.worker.processBatch()).results[0]?.reason, 'processed')
   const refunded = await world.paymentRow(checkout)
@@ -715,6 +723,21 @@ test('0017 binds a full-loss proof to the canonical stored payment before author
   assert.equal(refunded.refund_minor, '1000')
   assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
     { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+  // An unqualified variant of an existing signed receipt must be retained
+  // without invoking the billing conflict writer. A qualified variant still
+  // takes the established conflict path.
+  const qualified = { ...boundProof, payload_digest: world.digestHex(`qualified-variant-${transactionRef}`) }
+  const unqualified = { ...lostProof({ total_minor: '999', disputed_amount_minor: '999' }),
+    webhook_id: boundProof.webhook_id, payload_digest: world.digestHex(`unqualified-variant-${transactionRef}`) }
+  const observational = await record(verifier, scope, unqualified)
+  assert.equal(observational.outcome, 'evidence_only')
+  assert.deepEqual(await record(verifier, scope, unqualified), observational)
+  assert.deepEqual((await db.execute(sql`select id from public.billing_event_conflicts`)).rows, [])
+  const conflict = await record(verifier, scope, qualified)
+  assert.equal(conflict.outcome, 'conflict')
+  assert.equal(conflict.event_id, bound.event_id)
+  assert.deepEqual(await record(verifier, scope, qualified), conflict)
+  assert.deepEqual(await world.claim(), [])
 
   // A full-loss proof whose totals differ from the canonical stored payment is
   // never authorized, even after the capture exists.
@@ -780,8 +803,11 @@ test('0017 keeps an unbound loss observation separate from fresh actionable reco
   assert.equal(passBefore.status, 'effective')
   const settled = await world.paymentRow(checkout)
   assert.ok(settled)
-  for (const mismatch of [evidence('lost', '999'), evidence('lost', '1000', 'USD')]) {
+  const mismatches = [evidence('lost', '999'), evidence('lost', '1000', 'USD')]
+  const mismatchObservations: Receipt[] = []
+  for (const mismatch of mismatches) {
     const rejected = await record(other, scope, mismatch)
+    mismatchObservations.push(rejected)
     assert.ok(rejected.observation_id)
     assert.deepEqual(rejected, { ...denied('evidence_only'), observation_id: rejected.observation_id })
   }
@@ -825,12 +851,78 @@ test('0017 keeps an unbound loss observation separate from fresh actionable reco
   assert.deepEqual(await world.storedCounts(checkout, buyer.account.id), countsAfter)
   assert.deepEqual(await record(other, scope, loss), { ...denied('duplicate'), event_id: receiptId })
   assert.deepEqual(await record(other, scope, evidence('won')), rejected)
+  for (const [index, mismatch] of mismatches.entries()) {
+    assert.deepEqual(await record(other, scope, mismatch), mismatchObservations[index],
+      'an unqualified observation replays unchanged after a ready loss')
+  }
+  assert.deepEqual((await monitor.execute(sql`select id from public.billing_event_conflicts`)).rows, [])
   assert.deepEqual(await world.claim(), [])
   assert.deepEqual(await world.store.effectivePass(world.actor(buyer), world.actor(buyer)), passAfter)
   assert.deepEqual(await world.storedCounts(checkout, buyer.account.id), countsAfter)
   assert.deepEqual(await observationRow(), original)
   assert.deepEqual((await monitor.execute(sql`select event_id from commerce_access.provider_dispute_versions`)).rows,
     [{ event_id: receiptId }])
+})
+
+test('0017 binds non-capture reconciliation to the selected dispatched purchase', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodpin')
+  const monitor = world.admin.db
+  const first = await world.newBuyer('target')
+  const second = await world.newBuyer('other')
+  const target = await world.admit(first)
+  const other = await world.admit(second)
+  for (const checkout of [target, other]) await world.dispatch(checkout)
+  const session = world.dispatchRef(target)
+  const ownTransaction = randomUUID()
+  const otherTransaction = randomUUID()
+  const capture = (checkout: string, transaction: string) =>
+    world.ingressCapture(randomUUID(), checkout, 0, {}, undefined, transaction)
+  const proof = (eventType: 'dispute.lost' | 'dispute.won' | 'payment.refunded',
+    transaction: string, lookupRef = session, caseRef = randomUUID()) => {
+    const version = world.atMinute(1)
+    const refund = eventType === 'payment.refunded'
+    const outcome = eventType.split('.')[1]
+    return {
+      source: 'reconciliation', provider_type: refund ? 'refund.succeeded' : eventType, event_type: eventType,
+      disposition: 'ready', verified_version: version, occurred_at: version, case_ref: caseRef,
+      observed_state: refund ? 'succeeded' : outcome, api_credential_ref: 'key.1', business_ref: world.businessRef,
+      binding_generation: '1', transaction_ref: transaction, lookup_kind: 'reconcile_checkout', lookup_ref: lookupRef,
+      payload_digest: world.digestHex(JSON.stringify([eventType, transaction, lookupRef, caseRef])),
+      event_fields: { case_ref: caseRef, provider_updated_at: version,
+        ...(refund ? { refund_amount_minor: '1000', currency: 'CAD' } : {}) },
+      ...(refund ? {} : { dispute_proof: { case_ref: caseRef, outcome, stage: 'dispute',
+        total_minor: '1000', currency: 'CAD', disputed_amount_minor: '1000', disputed_currency: 'CAD' } }),
+    }
+  }
+
+  // A pending dispatch does not authorize financial work before the capture exists.
+  const loss = proof('dispute.lost', ownTransaction)
+  assert.equal((await record(verifier, scope, loss)).outcome, 'evidence_only')
+  assert.deepEqual(await world.claim(), [])
+  assert.equal((await capture(other, otherTransaction)).status, 'recorded')
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  const otherPayment = await world.paymentRow(other)
+  for (const eventType of ['dispute.lost', 'dispute.won', 'payment.refunded'] as const) {
+    assert.deepEqual(await record(verifier, scope, proof(eventType, otherTransaction)), denied('binding_changed'),
+      'a financial event for a different checkout under the same merchant is denied')
+  }
+  assert.deepEqual(await record(verifier, scope, proof('dispute.lost', ownTransaction, 'wrong-session')),
+    denied('binding_changed'))
+  assert.deepEqual(await world.claim(), [])
+  assert.deepEqual(await world.paymentRow(other), otherPayment)
+  assert.deepEqual(await world.storedCounts(target, first.account.id), { state: 'pending', payments: 0, grants: 0, ledger: 0 })
+
+  assert.equal((await capture(target, ownTransaction)).status, 'recorded')
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  assert.deepEqual(await record(verifier, scope, proof('dispute.lost', ownTransaction, world.dispatchRef(other))),
+    denied('binding_changed'))
+  assert.equal((await record(verifier, scope, loss)).outcome, 'recorded')
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'processed')
+  assert.equal((await world.paymentRow(target))?.status, 'refunded')
+  assert.deepEqual(await world.paymentRow(other), otherPayment)
+  assert.deepEqual(await world.storedCounts(target, first.account.id), { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+  assert.deepEqual(await world.storedCounts(other, second.account.id), { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+  assert.deepEqual((await monitor.execute(sql`select id from public.billing_event_conflicts`)).rows, [])
 })
 
 test('0017 keeps the initial checkout lookup pending-only and lets an in-flight fetch record after commit', async (t) => {

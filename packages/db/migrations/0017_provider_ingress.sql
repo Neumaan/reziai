@@ -618,6 +618,12 @@ CREATE FUNCTION commerce_access.dodo_reconciliation_binding(
         AND c.provider_checkout_ref = evidence->>'lookup_ref' AND d.provider_checkout_ref = c.provider_checkout_ref
         AND d.dispatch_state = 'dispatched'
         AND commerce_access.dodo_route_approved(scope.environment, scope.deployment_id, merchant_id, c.route_version_id)
+        -- Either side of the purchase binding may already exist after capture.
+        -- An unrelated session cannot witness a transaction on another checkout.
+        AND NOT EXISTS (SELECT FROM public.payments p WHERE p.merchant_account_id = merchant_id
+          AND p.provider_transaction_ref = evidence->>'transaction_ref' AND p.checkout_id <> c.id)
+        AND NOT EXISTS (SELECT FROM public.payments p WHERE p.checkout_id = c.id
+          AND p.provider_transaction_ref IS DISTINCT FROM evidence->>'transaction_ref')
         AND (evidence->>'event_type' IS DISTINCT FROM 'payment.captured'
           OR evidence->'event_fields'->>'provider_checkout_ref' = c.provider_checkout_ref)
     )
@@ -651,14 +657,16 @@ DECLARE
   verified_at timestamptz;
   occurred timestamptz;
   evidence_id text;
-  observed_loss_id text;
+  unqualified_id text;
   source_lock integer;
   identity_parts text[];
   proof_digest bytea;
   digest bytea;
   fields jsonb;
   facts jsonb;
-  lost_facts jsonb;
+  unqualified_facts jsonb;
+  unqualified_reason text;
+  checkout_adjustment boolean;
   original_total_minor bigint;
   original_currency char(3);
   provider_kind text;
@@ -757,21 +765,28 @@ BEGIN
     IF starts_with(kind,'dispute.') THEN
       proof_digest := sha256(convert_to((evidence->'dispute_proof')::text,'UTF8'));
     END IF;
-    IF kind = 'dispute.lost' THEN
-      -- The non-authoritative form a full-loss proof takes when it cannot bind the
-      -- canonical stored payment (P1-1). Reconstructed deterministically so a
-      -- redelivery of the same delivery replays as this observation.
-      lost_facts := jsonb_build_object('case_ref', case_id, 'status', 'dispute_lost',
-        'stage', evidence->'dispute_proof'->>'stage',
-        'reported_amount_minor', evidence->'dispute_proof'->>'disputed_amount_minor',
-        'currency', evidence->'dispute_proof'->>'disputed_currency');
-      IF NOT commerce_access.dodo_observed_facts(provider_kind, 'dispute_outcome_unverified', lost_facts) THEN
+    checkout_adjustment := source = 'reconciliation' AND evidence->>'lookup_kind' = 'reconcile_checkout'
+      AND kind <> 'payment.captured';
+    IF kind = 'dispute.lost' OR checkout_adjustment THEN
+      IF kind = 'payment.refunded' THEN
+        unqualified_reason := 'refund_total_unverified';
+        -- A cumulative total without the original purchase is not an individual refund fact.
+        unqualified_facts := jsonb_build_object('case_ref', case_id, 'status', 'succeeded',
+          'currency', fields->>'currency');
+      ELSE
+        unqualified_reason := 'dispute_outcome_unverified';
+        unqualified_facts := jsonb_strip_nulls(jsonb_build_object(
+          'case_ref', case_id, 'status', replace(provider_kind,'.','_'), 'stage', evidence->'dispute_proof'->>'stage',
+          'reported_amount_minor', evidence->'dispute_proof'->>'disputed_amount_minor',
+          'currency', evidence->'dispute_proof'->>'disputed_currency'));
+      END IF;
+      IF commerce_access.dodo_observed_facts(provider_kind, unqualified_reason, unqualified_facts) IS NOT TRUE THEN
         RETURN QUERY SELECT 'invalid_request'::text, NULL::uuid, NULL::uuid, NULL::uuid; RETURN;
       END IF;
       IF source = 'reconciliation' THEN
-        observed_loss_id := 'dodo:r:' || encode(sha256(convert_to(array_to_json(ARRAY[
+        unqualified_id := 'dodo:r:' || encode(sha256(convert_to(array_to_json(ARRAY[
           'observed',provider_kind,$1::text,incoming_transaction_ref,case_id,
-          'dispute_outcome_unverified',version_text,evidence->>'payload_digest'
+          unqualified_reason,version_text,evidence->>'payload_digest'
         ])::text,'UTF8')), 'hex');
       END IF;
     END IF;
@@ -833,11 +848,31 @@ BEGIN
   -- the actual keys also gives a consistent order if unrelated hashes collide.
   FOR source_lock IN
     SELECT DISTINCT hashtext($1::text || ':' || identity.id)
-    FROM (VALUES (evidence_id), (observed_loss_id)) identity(id)
+    FROM (VALUES (evidence_id), (unqualified_id)) identity(id)
     WHERE identity.id IS NOT NULL ORDER BY 1
   LOOP
     PERFORM pg_advisory_xact_lock(7817, source_lock);
   END LOOP;
+  -- Reconcile a fresh candidate against the committed purchase before looking
+  -- up receipts. A non-applicable candidate must resolve in the observation
+  -- ledger even when another candidate already recorded the ready identity.
+  -- This read takes no #2 lock. Established purchase pins are immutable.
+  IF unqualified_reason IS NOT NULL THEN
+    SELECT p.total_minor, p.currency INTO original_total_minor, original_currency
+      FROM public.payments p
+      CROSS JOIN LATERAL commerce_access.billing_original_capture(scope.environment, p) original
+      WHERE p.merchant_account_id = $1 AND p.provider_transaction_ref = incoming_transaction_ref
+        AND original.id IS NOT NULL;
+    IF (checkout_adjustment AND original_total_minor IS NULL)
+      OR (kind = 'dispute.lost' AND (
+        evidence->'dispute_proof'->>'total_minor' IS DISTINCT FROM original_total_minor::text
+        OR evidence->'dispute_proof'->>'currency' IS DISTINCT FROM original_currency::text)) THEN
+      disposition := 'observed';
+      why := unqualified_reason;
+      facts := unqualified_facts;
+      evidence_id := coalesce(unqualified_id, evidence_id);
+    END IF;
+  END IF;
   SELECT e.id INTO first_receipt FROM public.webhook_events e WHERE e.merchant_account_id = $1 AND e.provider_event_id = evidence_id;
   SELECT o.* INTO original_observation FROM commerce_access.provider_ingress_observations o
     WHERE o.merchant_account_id = $1 AND o.provider_event_id = evidence_id
@@ -863,7 +898,7 @@ BEGIN
             sha256(convert_to(jsonb_build_array(kind, fields, encode(proof_digest,'hex'))::text,'UTF8')),'hex'))
         OR (disposition = 'ready' AND kind = 'dispute.lost'
           AND original_observation.reason = 'dispute_outcome_unverified'
-          AND original_observation.observed_facts = lost_facts)
+          AND original_observation.observed_facts = unqualified_facts)
       ) THEN
       outcome := 'evidence_only';
       observation_id := original_observation.id;
@@ -894,44 +929,6 @@ BEGIN
             = (kind,fields,proof_digest) THEN 'equivalent_dispute_version' ELSE 'dispute_version_conflict' END;
           facts := jsonb_build_object('case_ref', case_id, 'evidence_fingerprint', encode(
             sha256(convert_to(jsonb_build_array(kind,fields,encode(proof_digest,'hex'))::text,'UTF8')),'hex'));
-        ELSIF kind = 'dispute.lost' THEN
-          -- P1-1: a first full-loss authorization must bind the canonical stored
-          -- original payment amount and currency. Comparing caller-supplied proof
-          -- fields alone never authorizes the financial reversal: a dispute that
-          -- arrives before its capture, over a legacy payment, or with totals
-          -- unlike the stored original payment records as a non-authoritative
-          -- unverified outcome instead of a ready full-loss receipt.
-          SELECT p.total_minor, p.currency INTO original_total_minor, original_currency
-            FROM public.payments p
-            CROSS JOIN LATERAL commerce_access.billing_original_capture(scope.environment, p) original
-            WHERE p.merchant_account_id = $1 AND p.provider_transaction_ref = incoming_transaction_ref
-              AND original.id IS NOT NULL;
-          IF evidence->'dispute_proof'->>'total_minor' IS DISTINCT FROM original_total_minor::text
-            OR evidence->'dispute_proof'->>'currency' IS DISTINCT FROM original_currency::text THEN
-            why := 'dispute_outcome_unverified';
-            facts := lost_facts;
-            IF observed_loss_id IS NOT NULL THEN
-              -- A fresh reconciliation may become applicable after capture. Keep
-              -- the original observation under its own immutable identity.
-              evidence_id := observed_loss_id;
-              SELECT o.* INTO original_observation FROM commerce_access.provider_ingress_observations o
-                WHERE o.merchant_account_id = $1 AND o.provider_event_id = evidence_id
-                  AND o.original_event_id IS NULL AND o.original_observation_id IS NULL;
-              IF original_observation.id IS NOT NULL THEN
-                IF (original_observation.provider_type, original_observation.transaction_ref,
-                    original_observation.occurred_at, original_observation.payload_digest,
-                    original_observation.reason, original_observation.observed_facts)
-                  IS NOT DISTINCT FROM (provider_kind, incoming_transaction_ref, occurred, digest, why, facts) THEN
-                  observation_id := original_observation.id;
-                ELSE
-                  linked_observation := original_observation.id;
-                  facts := jsonb_build_object('variant_disposition','observed','variant_reason',why,
-                    'variant_event_type',NULL,'reported',facts);
-                  why := 'identity_conflict';
-                END IF;
-              END IF;
-            END IF;
-          END IF;
         END IF;
       END IF;
       IF why IS NULL THEN
@@ -946,7 +943,7 @@ BEGIN
           INSERT INTO commerce_access.provider_dispute_versions VALUES
             (scope.environment,$1,incoming_transaction_ref,case_id,verified_at,kind,fields,proof_digest,event_id);
         END IF;
-      ELSIF observation_id IS NULL THEN
+      ELSE
         INSERT INTO commerce_access.provider_ingress_observations AS o
           (environment,merchant_account_id,provider_event_id,source,provider_type,transaction_ref,occurred_at,provider_version,
            payload_digest,reason,observed_facts,original_event_id,original_observation_id,canonical_dispute_event_id,received_at)
@@ -961,8 +958,6 @@ BEGIN
             ($1,evidence_id,provider_kind,incoming_transaction_ref,occurred,verified_at,digest,why,facts,
               linked_receipt,linked_observation,canonical_dispute);
         END IF;
-      END IF;
-      IF why IS NOT NULL THEN
         outcome := 'evidence_only';
       END IF;
     END IF;

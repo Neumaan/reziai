@@ -601,8 +601,8 @@ const controls = [
     name: '7.8.1 remediation: pre-capture full loss recorded',
     file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 binds a full-loss proof',
     edits: [[
-      "        ELSIF kind = 'dispute.lost' THEN",
-      "        ELSIF kind = 'dispute.lost' AND FALSE THEN",
+      "  IF unqualified_reason IS NOT NULL THEN",
+      "  IF unqualified_reason IS NOT NULL AND FALSE THEN",
     ]],
     assertion: 'a pre-capture full loss stays a non-authoritative observation',
   },
@@ -612,8 +612,8 @@ const controls = [
     name: '7.8.1 remediation: full-loss totals bound to caller proof',
     file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 binds a full-loss proof',
     edits: [[
-      "          IF evidence->'dispute_proof'->>'total_minor' IS DISTINCT FROM original_total_minor::text",
-      "          IF evidence->'dispute_proof'->>'total_minor' IS DISTINCT FROM evidence->'dispute_proof'->>'disputed_amount_minor'",
+      "        evidence->'dispute_proof'->>'total_minor' IS DISTINCT FROM original_total_minor::text",
+      "        evidence->'dispute_proof'->>'total_minor' IS DISTINCT FROM evidence->'dispute_proof'->>'disputed_amount_minor'",
     ]],
     assertion: 'a full-loss proof with foreign totals never authorizes reversal',
   },
@@ -623,19 +623,39 @@ const controls = [
     name: '7.8.1 remediation: full-loss downgrade replay removed',
     file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 binds a full-loss proof',
     edits: [[
-      "        OR (disposition = 'ready' AND kind = 'dispute.lost'\n          AND original_observation.reason = 'dispute_outcome_unverified'\n          AND original_observation.observed_facts = lost_facts)\n",
+      "        OR (disposition = 'ready' AND kind = 'dispute.lost'\n          AND original_observation.reason = 'dispute_outcome_unverified'\n          AND original_observation.observed_facts = unqualified_facts)\n",
       "",
     ]],
-    assertion: 'an identical full-loss redelivery replays the same observation',
+    assertion: 'a signed full-loss observation stays observational after capture',
   },
   {
     name: '7.8.1 final remediation: unbound loss occupies the ready identity',
     file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps an unbound loss observation',
     edits: [[
-      "            IF observed_loss_id IS NOT NULL THEN",
-      "            IF observed_loss_id IS NOT NULL AND FALSE THEN",
+      "      evidence_id := coalesce(unqualified_id, evidence_id);",
+      "      evidence_id := evidence_id;",
     ]],
     assertion: 'fresh reconciliation of the same version can record one bound loss',
+  },
+  {
+    name: '7.8.1 closure: ready receipt preempts unqualified replay',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps an unbound loss observation',
+    edits: [[
+      "  IF unqualified_reason IS NOT NULL THEN",
+      "  IF unqualified_reason IS NOT NULL AND NOT EXISTS (SELECT FROM public.webhook_events e\n" +
+        "    WHERE e.merchant_account_id = $1 AND e.provider_event_id = evidence_id) THEN",
+    ]],
+    assertion: 'an unqualified observation replays unchanged after a ready loss',
+  },
+  {
+    name: '7.8.1 closure: checkout target accepts another purchase',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 binds non-capture reconciliation',
+    edits: [[
+      "        AND NOT EXISTS (SELECT FROM public.payments p WHERE p.merchant_account_id = merchant_id\n" +
+        "          AND p.provider_transaction_ref = evidence->>'transaction_ref' AND p.checkout_id <> c.id)",
+      "",
+    ]],
+    assertion: 'a financial event for a different checkout under the same merchant is denied',
   },
   {
     // 7.8.1 remediation (P1-2): rejecting the committed resolved state would deny
