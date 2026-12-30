@@ -16,7 +16,7 @@ import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-
 const utc = (time = Date.now()) => new Date(time).toISOString().replace('Z', '000Z')
 const signingKey = () => Buffer.from('checkpoint 241 disposable webhook signing key')
 
-type ProviderState = { mode?: 'stall' | 'oversize' | 'truncated' | 'retry'; merchant: string; requests: string[]; sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
+type ProviderState = { beforePaymentRead?: () => Promise<void>; mode?: 'stall' | 'oversize' | 'truncated' | 'retry'; merchant: string; requests: string[]; sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
 type Delivery = { id: string; timestamp: number; body: Uint8Array; headers: [string, string][] }
 
 function mockTransport(state: ProviderState) {
@@ -42,6 +42,7 @@ function mockTransport(state: ProviderState) {
       state.nextFetchFails = false
       return { ok: false as const, reason: 'timeout' as const }
     }
+    if (request.path.startsWith('/payments/')) await state.beforePaymentRead?.()
     const identifier = decodeURIComponent(request.path.split('/').pop() ?? '')
     const session = state.sessions.get(identifier)
     if (!session) return { ok: true as const, status: 404, complete: true, body: Buffer.alloc(0) }
@@ -525,4 +526,81 @@ test('payment proof preserves unrounded wire tokens and rejects ambiguous totals
     assert.equal(observe('100', token)?.disposition, 'observed')
     assert.equal(observe(token, '0')?.disposition, 'observed')
   }
+})
+
+test('comparison reconciliation requires the canonical checkout session before recording or replay', async t => {
+  const { world, client, succeededSession, provider, proof, counts } = await installDriverWorld(t, 'dodcmp')
+  const buyer = await world.newBuyer('comparison')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const transaction = succeededSession(checkout, randomUUID())
+  const payment = provider.sessions.get(transaction)!
+  const capture = await client.invoke('reconcile_checkout', checkout)
+  assert.equal(capture.status, 'recorded')
+  assert.equal((await world.worker.processBatch()).results[0].reason, 'settled')
+  const receipt = () => client.invoke('reconcile_receipt', capture.eventId!)
+  payment.refund = { business_id: world.businessRef, payment_id: transaction, case_id: randomUUID(), currency: 'CAD',
+    amount: 50, cumulative_amount: 200, updated_at: utc(), status: 'succeeded' }
+  proof.completeCumulativeRefund = false
+  const observed = await receipt()
+  assert.equal(observed.status, 'evidence_only')
+  const observation = () => client.invoke('reconcile_observation', observed.observationId!)
+  proof.completeCumulativeRefund = true
+
+  const session = payment.checkout_session_id
+  payment.checkout_session_id = 'other-session'
+  for (const compare of [receipt, observation]) {
+    const result = await compare()
+    if (result.status === 'recorded') await world.worker.processBatch()
+    assert.deepEqual([result.status, (await world.paymentRow(checkout))?.refund_minor], ['binding_conflict', '0'],
+      'conflicting comparison session denies evidence and refund')
+  }
+  assert.equal(await counts.webhookEvents(), 1)
+  assert.equal(await counts.observations(), 1)
+  assert.deepEqual(await world.claim(), [])
+
+  payment.checkout_session_id = session
+  const refund = await observation()
+  assert.equal(refund.status, 'recorded')
+  const replay = await receipt()
+  assert.equal(replay.status, 'duplicate')
+  assert.equal(replay.eventId, refund.eventId)
+  await world.worker.processBatch()
+  assert.equal((await world.paymentRow(checkout))?.refund_minor, '200')
+  assert.equal((await observation()).eventId, refund.eventId)
+  assert.equal(await counts.webhookEvents(), 2)
+  assert.deepEqual(await world.claim(), [])
+})
+
+test('comparison rechecks a session pinned by settlement during provider I/O', async t => {
+  const { world, client, succeededSession, provider, counts, deliver, sign, webhookPayment } = await installDriverWorld(t, 'dodpinrace')
+  const buyer = await world.newBuyer('during-fetch')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const transaction = succeededSession(checkout, randomUUID())
+  const payment = provider.sessions.get(transaction)!
+  assert.equal((await deliver(sign(webhookPayment(checkout, transaction)))).status, 200)
+  const capture = (await world.admin.db.execute<{ id: string }>(sql`
+    select id from public.webhook_events where provider_transaction_ref = ${transaction}`)).rows[0]
+  payment.checkout_session_id = 'other-session'
+  delete payment.tax
+  let workerResult: string | undefined
+  provider.beforePaymentRead = async () => {
+    workerResult = (await world.worker.processBatch()).results[0]?.reason
+  }
+
+  const denied = await client.invoke('reconcile_receipt', capture.id)
+  assert.equal(workerResult, 'settled')
+  assert.equal(denied.status, 'binding_conflict', 'commit-time comparison rejects a newly pinned conflicting session')
+  assert.equal(await counts.observations(), 0)
+  assert.equal(await counts.webhookEvents(), 1)
+  assert.equal((await world.paymentRow(checkout))?.refund_minor, '0')
+  assert.deepEqual(await world.claim(), [])
+
+  provider.beforePaymentRead = undefined
+  payment.checkout_session_id = world.dispatchRef(checkout)
+  const accepted = await client.invoke('reconcile_receipt', capture.id)
+  assert.equal(accepted.status, 'evidence_only')
+  assert.ok(accepted.observationId)
+  assert.equal((await client.invoke('reconcile_observation', accepted.observationId)).observationId, accepted.observationId)
 })

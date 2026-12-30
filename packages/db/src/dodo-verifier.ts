@@ -154,7 +154,7 @@ export function verifierSigningCandidates(scope: VerifierScope, credentials: Ver
 }
 
 export type VerifierEvidenceReceipt = {
-  outcome: 'recorded' | 'duplicate' | 'conflict' | 'evidence_only' | 'access_denied' | 'invalid_request' | 'binding_changed'
+  outcome: 'recorded' | 'duplicate' | 'conflict' | 'evidence_only' | 'access_denied' | 'invalid_request' | 'binding_changed' | 'binding_conflict'
   eventId: string | null
   conflictId: string | null
   observationId: string | null
@@ -167,11 +167,11 @@ export async function recordVerifierEvidence(db: VerifierConnection, merchantAcc
     from commerce_access.record_dodo_evidence(
       ${merchantAccountId}::uuid, ${expectedPublicationId}::uuid, ${JSON.stringify(evidence)}::jsonb)`)
   if (!receipt || !['recorded', 'duplicate', 'conflict', 'evidence_only', 'access_denied',
-      'invalid_request', 'binding_changed'].includes(receipt.outcome) ||
+      'invalid_request', 'binding_changed', 'binding_conflict'].includes(receipt.outcome) ||
       (receipt.eventId !== null && typeof receipt.eventId !== 'string') ||
       (receipt.conflictId !== null && typeof receipt.conflictId !== 'string') ||
       (receipt.observationId !== null && typeof receipt.observationId !== 'string') ||
-      (['access_denied', 'invalid_request', 'binding_changed'].includes(receipt.outcome) &&
+      (['access_denied', 'invalid_request', 'binding_changed', 'binding_conflict'].includes(receipt.outcome) &&
         (receipt.eventId !== null || receipt.conflictId !== null || receipt.observationId !== null))) {
     throw new Error('Provider evidence receipt unavailable')
   }

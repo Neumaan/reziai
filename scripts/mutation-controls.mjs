@@ -1071,6 +1071,13 @@ const controls = [
     edits: [[' || !taxQualified', '']],
     assertion: 'signed numeric zero with ambiguous tax semantics stays observational',
   },
+  {
+    name: '7.8.2 financial evidence canonical session recheck removed',
+    file: 'packages/db/migrations/0018_dodo_comparison_session.sql',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'comparison rechecks a session',
+    edits: [['AND commerce_access.dodo_comparison_session_matches(scope, $1, evidence) IS NOT TRUE', 'AND false']],
+    assertion: 'commit-time comparison rejects a newly pinned conflicting session',
+  },
 ]
 
 assert.ok(process.env.TEST_DATABASE_URL, 'Provide TEST_DATABASE_URL for a disposable PostgreSQL test cluster')

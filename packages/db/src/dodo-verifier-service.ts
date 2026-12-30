@@ -366,7 +366,7 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     // The authenticated provider fetch: a known session uses the documented
     // known-ID lookup; a known transaction uses the merchant's authenticated
     // payment detail. The result is compared to the scoped target.
-    const knownSession = request.operation === 'reconcile_checkout' ? target.providerCheckoutRef : null
+    const knownSession = target.providerCheckoutRef
     const knownTransaction = request.operation !== 'reconcile_checkout' ? target.providerTransactionRef : null
     if ((knownSession === null || knownSession === '') && (knownTransaction === null || knownTransaction === '')) {
       return refuse(request, 'access_denied')
@@ -374,7 +374,7 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     const send = outbound(request, candidate)
     const get = (path: string) => send({ method: 'GET', path }).catch(() => undefined)
     let paymentId = knownTransaction
-    if (knownSession !== null) {
+    if (request.operation === 'reconcile_checkout' && knownSession !== null) {
       const session = await get('/checkouts/' + encodeURIComponent(knownSession))
       if (!session) return refuse(request, 'provider_unavailable')
       const sessionRef = session.checkout_session_id
@@ -391,12 +391,19 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
         !dodoText(payment.checkout_session_id) || (knownSession && payment.checkout_session_id !== knownSession)) {
       return refuse(request, 'binding_conflict')
     }
-    const facts = paymentProof(payment, options.financialProof?.find(p => p.businessRef === candidate.providerMerchantRef))
+    const proof = options.financialProof?.find(p => p.businessRef === candidate.providerMerchantRef)
+    // A pre-capture comparison can report evidence but cannot authorize an
+    // adjustment until the original payment has a canonical session pin.
+    const facts = paymentProof(payment, proof && knownSession === null
+      ? { ...proof, completeCumulativeRefund: false, comparableDisputeTransition: false }
+      : proof)
     if (!facts) return refuse(request, 'provider_unavailable')
     const evidence = {
       ...facts, source: 'reconciliation', business_ref: candidate.providerMerchantRef,
       binding_generation: candidate.bindingGeneration, lookup_kind: request.operation,
-      lookup_ref: knownSession ?? paymentId, api_credential_ref: candidate.apiCredentialRef,
+      lookup_ref: request.operation === 'reconcile_checkout' ? knownSession : paymentId,
+      ...(request.operation === 'reconcile_checkout' ? {} : { comparison_checkout_ref: payment.checkout_session_id }),
+      api_credential_ref: candidate.apiCredentialRef,
     }
     let receipt: Awaited<ReturnType<typeof recordVerifierEvidence>>
     try {
@@ -407,6 +414,7 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     }
     if (receipt.outcome === 'access_denied') return refuse(request, 'access_denied')
     if (receipt.outcome === 'invalid_request') return refuse(request, 'invalid_request')
+    if (receipt.outcome === 'binding_conflict') return refuse(request, 'binding_conflict')
     if (receipt.outcome === 'binding_changed') return refuse(request, 'provider_unavailable')
     if (receipt.outcome === 'evidence_only') {
       return { version: 1, operation: request.operation, invocationId: request.invocationId,
