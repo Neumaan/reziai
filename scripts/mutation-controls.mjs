@@ -689,10 +689,45 @@ const controls = [
     name: '7.8.1 remediation: provider function named grants ignored',
     file: commerce, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps readiness exact',
     edits: [[
-      "            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row\n              where grant_row.grantee not in (p.proowner, to_regrole('resume_commerce_runtime')::oid,\n                to_regrole('resume_provider_verifier')::oid)\n                and grant_row.privilege_type = 'EXECUTE')\n",
+      "            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row\n              where grant_row.grantee <> p.proowner\n                and grant_row.grantee <> to_regrole(expected.allowed_role)::oid\n                and grant_row.privilege_type = 'EXECUTE')\n",
       "",
     ]],
     assertion: 'a named grant on the verifier writer denies readiness',
+  },
+  {
+    // 7.8.1 second remediation (P2-1): a uniform runtime-role allowlist on all four
+    // provider functions accepts a cross-role grant of the commerce reader to
+    // the verifier runtime.
+    name: '7.8.1 second remediation: cross-role provider function grant accepted',
+    file: commerce, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps readiness exact',
+    edits: [[
+      "            or has_function_privilege(to_regrole(expected.allowed_role), p.oid, 'EXECUTE') is not true\n            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row\n              where grant_row.grantee = 0 and grant_row.privilege_type = 'EXECUTE')\n            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row\n              where grant_row.grantee <> p.proowner\n                and grant_row.grantee <> to_regrole(expected.allowed_role)::oid\n                and grant_row.privilege_type = 'EXECUTE')",
+      "            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row\n              where grant_row.grantee = 0 and grant_row.privilege_type = 'EXECUTE')\n            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row\n              where grant_row.grantee not in (p.proowner, to_regrole('resume_commerce_runtime')::oid,\n                to_regrole('resume_provider_verifier')::oid)\n                and grant_row.privilege_type = 'EXECUTE')",
+    ]],
+    assertion: 'a cross-role grant on the commerce reader denies readiness',
+  },
+  {
+    // 7.8.1 second remediation (P2-1): without the named column ACL scan, a column
+    // grant to an unrelated role hides behind the table-level restrictions.
+    name: '7.8.1 second remediation: provider column grants ignored',
+    file: commerce, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps readiness exact',
+    edits: [[
+      "        and not exists (select from pg_attribute a\n          join pg_class c on c.oid = a.attrelid\n          where c.relnamespace = 'commerce_access'::regnamespace and c.relkind in ('r','p','v','m','f')\n            and c.relname in ('provider_verifier_logins','provider_merchant_bindings','provider_webhook_keysets',\n              'provider_webhook_slot_history','provider_ingress_observations','provider_dispute_versions')\n            and a.attacl is not null\n            and exists (select from aclexplode(a.attacl) grant_row\n              where grant_row.grantee <> c.relowner))\n",
+      "",
+    ]],
+    assertion: 'a named column grant on a provider table denies readiness',
+  },
+  {
+    // 7.8.1 second remediation (P2-1): without the positive allowed-grant check, a
+    // revoked verifier grant leaves the verifier surface broken while the
+    // readiness boundary still passes.
+    name: '7.8.1 second remediation: missing provider grant accepted',
+    file: commerce, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps readiness exact',
+    edits: [[
+      "            or has_function_privilege(to_regrole(expected.allowed_role), p.oid, 'EXECUTE') is not true\n",
+      "",
+    ]],
+    assertion: 'a missing verifier grant on the candidate reader denies readiness',
   },
   {
     name: '7.8.1 route publication accepts a revoked merchant binding', pattern: '0017 holds merchant provisioning',

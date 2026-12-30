@@ -247,7 +247,6 @@ test('0017 retains current authority locks through commit and rechecks rotation 
   // Recording first. Retirement takes the same merchant lock as provisioning.
   const evidence = { ...webhook(world), key_generation: '2', matched_slot_refs: ['fixture.new'] }
   const recording = await holdBillingTransaction(verifier, (tx) => record(tx, scope, evidence))
-  assert.equal(recording.result.outcome, 'evidence_only')
   const started = latch()
   let ownerPid = 0
   const retiring = owner.transaction(async (tx) => {
@@ -257,6 +256,9 @@ test('0017 retains current authority locks through commit and rechecks rotation 
     await tx.execute(sql`update public.payment_merchant_accounts set state = 'retired' where id = ${world.merchantId}`)
   })
   try {
+    // The first assertion stays inside the cleanup guard so an assertion failure
+    // still releases both held transactions (P2-1 fixture cleanup).
+    assert.equal(recording.result.outcome, 'evidence_only')
     await Promise.race([started.read, retiring])
     await blockedBy(monitor, ownerPid, recording.pid)
   } finally {
@@ -1234,6 +1236,57 @@ test('0017 keeps readiness exact against unauthorized named grants and PUBLIC pr
     'PUBLIC access on a provider helper denies readiness')
   await db.execute(sql`revoke execute on function commerce_access.dodo_scope() from public`)
   await world.store.checkReadiness()
+  // An exact per-signature allowed grant: the commerce reader must not be
+  // executable by the verifier runtime even though each signature allows one
+  // of the two runtime roles. The actual verifier login really gains the
+  // unauthorized call while the grant is live.
+  await db.execute(sql`grant execute on function
+    commerce_access.has_provisioned_merchant_binding(public.governance_environment,text,uuid)
+    to resume_provider_verifier`)
+  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/,
+    'a cross-role grant on the commerce reader denies readiness')
+  assert.equal((await verifier.execute(sql`select commerce_access.has_provisioned_merchant_binding(
+    'test',${world.deploymentId},${world.merchantId}::uuid) as bound`)).rows[0].bound, true,
+    'the rogue verifier grant is actually exercisable by the verifier login')
+  await db.execute(sql`revoke execute on function
+    commerce_access.has_provisioned_merchant_binding(public.governance_environment,text,uuid)
+    from resume_provider_verifier`)
+  await world.store.checkReadiness()
+  await assert.rejects(verifier.execute(sql`select commerce_access.has_provisioned_merchant_binding(
+    'test',${world.deploymentId},${world.merchantId}::uuid) as bound`), (error) => code(error) === '42501',
+    'the verifier login loses the unauthorized call again')
+  // Removing the single allowed grant on a verifier function denies readiness,
+  // and the actual verifier login loses the read until the grant is restored.
+  await db.execute(sql`revoke execute on function commerce_access.read_dodo_verifier_candidates()
+    from resume_provider_verifier`)
+  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/,
+    'a missing verifier grant on the candidate reader denies readiness')
+  await assert.rejects(verifier.execute(sql`select * from commerce_access.read_dodo_verifier_candidates()`),
+    (error) => code(error) === '42501', 'the verifier login cannot read candidates without its grant')
+  await db.execute(sql`grant execute on function commerce_access.read_dodo_verifier_candidates()
+    to resume_provider_verifier`)
+  await world.store.checkReadiness()
+  assert.equal((await verifier.execute(sql`select * from commerce_access.read_dodo_verifier_candidates()`)).rows.length,
+    1, 'the restored verifier grant serves the candidate read again')
+  // A named column ACL on a provider table denies readiness even though no
+  // table-level grant exists: the actual governance login really gains that
+  // single column while the grant is live.
+  await db.execute(sql`grant select (merchant_account_id) on commerce_access.provider_webhook_keysets
+    to resume_governance_runtime`)
+  await assert.rejects(world.store.checkReadiness(), /Commerce provider database boundary unavailable/,
+    'a named column grant on a provider table denies readiness')
+  const governance = world.connect('governance')
+  assert.equal((await governance.execute(sql`select merchant_account_id from
+    commerce_access.provider_webhook_keysets`)).rows.length, 1,
+    'the rogue column grant is actually exercisable by the governance login')
+  await assert.rejects(governance.execute(sql`select generation from commerce_access.provider_webhook_keysets`),
+    (error) => code(error) === '42501', 'the column grant exposes only its named column')
+  await db.execute(sql`revoke select (merchant_account_id) on commerce_access.provider_webhook_keysets
+    from resume_governance_runtime`)
+  await world.store.checkReadiness()
+  await assert.rejects(governance.execute(sql`select merchant_account_id from
+    commerce_access.provider_webhook_keysets`), (error) => code(error) === '42501',
+    'the governance login loses the rogue column read again')
   // The verifier surface itself stays functional after the probes.
   assert.equal((await record(verifier, scope, webhook(world))).outcome, 'evidence_only')
 })

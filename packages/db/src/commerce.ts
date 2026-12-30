@@ -785,11 +785,12 @@ export function createCommerceStore(db: Database, deployment: {
       `)
       if (billing[0]?.restricted !== true) throw new Error('Commerce database role unavailable or overprivileged')
       const { rows: provider } = await db.execute<{ restricted: boolean }>(sql`
-        with expected(signature, allowed) as (values
-          ('commerce_access.has_provisioned_merchant_binding(public.governance_environment,text,uuid)', true),
-          ('commerce_access.read_dodo_verifier_candidates()', false),
-          ('commerce_access.record_dodo_evidence(uuid,uuid,jsonb)', false),
-          ('commerce_access.read_dodo_invocation_target(text,uuid)', false)
+        with expected(signature, allowed, allowed_role) as (values
+          ('commerce_access.has_provisioned_merchant_binding(public.governance_environment,text,uuid)', true,
+            'resume_commerce_runtime'),
+          ('commerce_access.read_dodo_verifier_candidates()', false, 'resume_provider_verifier'),
+          ('commerce_access.record_dodo_evidence(uuid,uuid,jsonb)', false, 'resume_provider_verifier'),
+          ('commerce_access.read_dodo_invocation_target(text,uuid)', false, 'resume_provider_verifier')
         )
         select not exists (
           select from expected left join pg_proc p on p.oid = to_regprocedure(expected.signature)
@@ -797,11 +798,12 @@ export function createCommerceStore(db: Database, deployment: {
           where p.oid is null or p.proowner <> n.nspowner or not p.prosecdef
             or p.proconfig is distinct from array['search_path=pg_catalog, pg_temp']
             or has_function_privilege(current_user, p.oid, 'EXECUTE') is distinct from expected.allowed
+            or has_function_privilege(to_regrole(expected.allowed_role), p.oid, 'EXECUTE') is not true
             or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row
               where grant_row.grantee = 0 and grant_row.privilege_type = 'EXECUTE')
             or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row
-              where grant_row.grantee not in (p.proowner, to_regrole('resume_commerce_runtime')::oid,
-                to_regrole('resume_provider_verifier')::oid)
+              where grant_row.grantee <> p.proowner
+                and grant_row.grantee <> to_regrole(expected.allowed_role)::oid
                 and grant_row.privilege_type = 'EXECUTE')
         )
         and not pg_has_role(current_user, to_regrole('resume_provider_verifier'), 'MEMBER')
@@ -815,6 +817,14 @@ export function createCommerceStore(db: Database, deployment: {
               or has_any_column_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
               or exists (select from aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) grant_row
                 where grant_row.grantee <> c.relowner)))
+        and not exists (select from pg_attribute a
+          join pg_class c on c.oid = a.attrelid
+          where c.relnamespace = 'commerce_access'::regnamespace and c.relkind in ('r','p','v','m','f')
+            and c.relname in ('provider_verifier_logins','provider_merchant_bindings','provider_webhook_keysets',
+              'provider_webhook_slot_history','provider_ingress_observations','provider_dispute_versions')
+            and a.attacl is not null
+            and exists (select from aclexplode(a.attacl) grant_row
+              where grant_row.grantee <> c.relowner))
         and not exists (select from pg_proc p where p.pronamespace = 'commerce_access'::regnamespace
           and starts_with(p.proname, 'dodo_')
           and (has_function_privilege(current_user, p.oid, 'EXECUTE')
