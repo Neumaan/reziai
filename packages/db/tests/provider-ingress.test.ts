@@ -881,6 +881,8 @@ test('0017 replays retained signed variants by immutable identity across capture
   assert.notEqual(retainedA.observation_id, capturedA.event_id)
   assert.deepEqual(await record(verifier, scope, variantA), retainedA,
     'retained signed variant replay is idempotent before settlement')
+  assert.deepEqual(await record(verifier, scope, captureA), { ...capturedA, outcome: 'duplicate' },
+    'original ready receipt replay is duplicate before settlement')
   assert.deepEqual(await one(monitor, sql`
     select reason, original_event_id, original_observation_id
     from commerce_access.provider_ingress_observations where id = ${retainedA.observation_id}`),
@@ -921,6 +923,8 @@ test('0017 replays retained signed variants by immutable identity across capture
     observations: settledA.observations, conflicts: settledA.conflicts,
     receipts: settledA.receipts, queue: settledA.queue,
   }, beforeSettlement, 'settlement does not change evidence or conflict counts')
+  assert.deepEqual(await record(verifier, scope, captureA), { ...capturedA, outcome: 'duplicate' },
+    'original ready receipt replay remains duplicate after settlement')
   assert.deepEqual(await record(verifier, scope, variantA), retainedA,
     'retained signed variant replay preserves observation identity after settlement')
   assert.deepEqual(await totals(), settledA, 'exact replay leaves observation, receipt and conflict counts unchanged')
@@ -966,6 +970,8 @@ test('0017 replays retained signed variants by immutable identity across capture
     select reason, original_event_id, original_observation_id
     from commerce_access.provider_ingress_observations where id = ${originalB.observation_id}`),
   { reason: 'dispute_outcome_unverified', original_event_id: null, original_observation_id: null })
+  assert.deepEqual(await record(verifier, scope, originalBProof), originalB,
+    'original observation replay preserves observation identity before capture')
   const retainedB = await record(verifier, scope, variantBProof)
   assert.equal(retainedB.outcome, 'evidence_only', 'a pre-capture variant of an observation stays observational')
   assert.ok(retainedB.observation_id)
