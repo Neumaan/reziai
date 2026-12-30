@@ -565,8 +565,12 @@ const controls = [
     name: '7.8.1 second remediation: missing dispute stage accepted',
     file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 persists only closed observation',
     edits: [[
-      "      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['status','stage']",
-      "      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['status']",
+      "      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['status','stage']\n" +
+        "        WHEN provider_type IN ('payment.succeeded', 'refund.succeeded') THEN ARRAY['status'] END,\n" +
+        "      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['case_ref','reported_amount_minor','currency']",
+      "      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['status']\n" +
+        "        WHEN provider_type IN ('payment.succeeded', 'refund.succeeded') THEN ARRAY['status'] END,\n" +
+        "      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['case_ref','stage','reported_amount_minor','currency']",
     ]],
     assertion: 'a dispute observation without its stage is rejected',
   },
