@@ -1222,6 +1222,148 @@ test('0017 denies a revoked provider binding on every successor that retains com
   assert.equal(rolled.version, commercePublication.version + 3)
 })
 
+test('0017 protects retained-commerce successors under the restricted SQL writers', async (t) => {
+  const { world } = await installProviderWorld(t, 'doddirect')
+  const monitor = world.admin.db
+  const publisher = world.connect('governance', 1)
+  const authority = world.connect('authority', 1)
+  const owner = world.connectOwner(1)
+  const publicationRef = (publication: { id: string; version: number }) => ({ kind: 'published', publication })
+  const snapshot = (id: string) => one<{
+    settings: { presentation: { brand: Record<string, string> }; governance: {
+      roles: { permissions: { action: string; section?: string }[] }[]
+      environment?: string; version?: string
+    } }
+    catalog_id: string
+  }>(monitor, sql`
+    select p.catalog_id, s.settings from public.config_publications p
+    join public.settings_versions s on s.environment = p.environment and s.id = p.settings_id
+    where p.environment = 'test' and p.id = ${id}`)
+  async function setBinding(tx: Executor, revoked: boolean) {
+    await tx.execute(sql`select id from public.payment_merchant_accounts where id = ${world.merchantId} for update`)
+    await tx.execute(sql`update commerce_access.provider_merchant_bindings
+      set generation = generation + 1, revoked_at = case when ${revoked} then clock_timestamp() else null end
+      where deployment_id = ${world.deploymentId} and merchant_account_id = ${world.merchantId}`)
+  }
+  function writerContext() {
+    const actor = world.governanceActor()
+    return JSON.stringify({
+      environment: 'test', deployment: world.deploymentId, issuer: actor.identity.issuer,
+      actorId: actor.accountId, subject: actor.identity.subject, policyVersion: actor.identityPolicyVersion,
+      expiresAt: new Date(actor.sessionExpiresAt).toISOString(), deadline: new Date(actor.deadline).toISOString(),
+    })
+  }
+  async function successor(action: 'settings.publish' | 'settings.rollback', highlight: string,
+    target?: { id: string; version: number }) {
+    const active = await world.currentPublication()
+    const { settings, catalog_id: catalogId } = await snapshot(target?.id ?? active.id)
+    if (!target) settings.presentation.brand['--rs-brand-highlight'] = highlight
+    const reason = 'Retained commerce SQL writer fixture'
+    const expectedActivePublication = publicationRef(active)
+    const request = target
+      ? { requestId: randomUUID(), reason, expectedActivePublication, target: publicationRef(target) }
+      : { requestId: randomUUID(), reason, proposal: { schemaVersion: 1, reason, expectedActivePublication,
+        changes: [{ section: 'presentation', values: settings.presentation.brand }] } }
+    const publicationId = randomUUID()
+    const settingsId = randomUUID()
+    const candidate = JSON.stringify({ settings, settingsId, catalogId, publicationId, summary: {} })
+    return { publicationId, settingsId, write: (tx: Executor) => one(tx, sql`
+      select governance_access.write_settings_publication(${writerContext()}::jsonb,
+        ${action}, ${JSON.stringify(request)}::jsonb, ${candidate}::jsonb) AS receipt`).catch((error: unknown) => {
+        throw error instanceof Error && error.cause ? error.cause : error
+      }) }
+  }
+  const deniedRoute = (error: unknown) => code(error) === '55000'
+    && error instanceof Error && /Route qualification unavailable/.test(String(error.cause ?? error))
+  const initial = await world.currentPublication()
+  const seed = await successor('settings.publish', '#FFDD88')
+  await seed.write(publisher)
+  assert.equal((await world.currentPublication()).id, seed.publicationId)
+
+  // A healthy authorized call commits first. An owner following merchant-before-
+  // binding order must wait for the writer to release its authority locks.
+  for (const action of ['settings.publish', 'settings.rollback'] as const) {
+    const target = action === 'settings.rollback' ? initial : undefined
+    const plan = await successor(action, '#FFCC88', target)
+    const held = await holdBillingTransaction(publisher, plan.write)
+    let revokerPid = 0
+    const revoking = latch()
+    const revocation = owner.transaction(async (tx) => {
+      revokerPid = await pid(tx)
+      revoking.release()
+      await setBinding(tx, true)
+    })
+    void revocation.catch(() => {})
+    try {
+      await Promise.race([revoking.read, revocation])
+      await blockedBy(monitor, revokerPid, held.pid)
+    } finally {
+      await held.release()
+      await revocation
+    }
+    assert.equal((await world.currentPublication()).id, plan.publicationId)
+    assert.equal((await snapshot(plan.publicationId)).catalog_id, (await snapshot(initial.id)).catalog_id)
+    await owner.transaction((tx) => setBinding(tx, false))
+    if (action === 'settings.rollback') {
+      const update = await successor('settings.publish', '#FFDD88')
+      await update.write(publisher)
+    }
+  }
+
+  // A committed revocation before the restricted successor must make the
+  // successor and its settings, audit and outbox roll back together.
+  const before = await world.currentPublication()
+  async function assertRolledBack({ publicationId, settingsId }: { publicationId: string; settingsId: string }) {
+    assert.deepEqual(await world.currentPublication(), before)
+    assert.deepEqual(await one(monitor, sql`select
+      exists(select from public.config_publications where id = ${publicationId}) as publication,
+      exists(select from public.settings_versions where id = ${settingsId}) as settings,
+      exists(select from public.operator_actions where target_id = ${publicationId}) as audit,
+      exists(select from public.outbox_events where aggregate_id = ${publicationId}) as outbox`),
+    { publication: false, settings: false, audit: false, outbox: false })
+  }
+  for (const action of ['settings.publish', 'settings.rollback'] as const) {
+    const plan = await successor(action, '#FFCC88', action === 'settings.rollback' ? initial : undefined)
+    const revokeFirst = await holdBillingTransaction(owner, (tx) => setBinding(tx, true))
+    let writerPid = 0
+    const writing = latch()
+    const attempted = publisher.transaction(async (tx) => {
+      writerPid = await pid(tx)
+      writing.release()
+      return plan.write(tx)
+    })
+    const rejected = assert.rejects(attempted, deniedRoute, 'restricted SQL writer must deny a revoked retained route')
+    void rejected.catch(() => {})
+    try {
+      await Promise.race([writing.read, attempted])
+      await blockedBy(monitor, writerPid, revokeFirst.pid)
+    } finally {
+      await revokeFirst.release()
+      await rejected
+    }
+    await assertRolledBack(plan)
+    await owner.transaction((tx) => setBinding(tx, false))
+  }
+
+  // The dedicated authority login can also publish a governance-only successor
+  // carrying the active commerce routes. Its entry point must apply the same gate.
+  const { settings: { governance: policy } } = await snapshot(before.id)
+  delete policy.environment
+  delete policy.version
+  policy.roles[0].permissions = policy.roles[0].permissions.filter((permission) =>
+    permission.action !== 'settings.history.read' || permission.section !== 'privacy')
+  const policyRequest = () => JSON.stringify({ requestId: randomUUID(), reason: 'Retained route on governance change',
+    policy, expectedActivePublication: publicationRef(before) })
+  const activate = () => one(authority, sql`select governance_access.activate_governance_policy(
+    ${writerContext()}::jsonb, ${policyRequest()}::jsonb) AS receipt`)
+  await owner.transaction((tx) => setBinding(tx, true))
+  await assert.rejects(activate, deniedRoute, 'authority SQL writer must deny a revoked retained route')
+  assert.deepEqual(await world.currentPublication(), before)
+  await owner.transaction((tx) => setBinding(tx, false))
+  await activate()
+  assert.equal((await world.currentPublication()).version, before.version + 1)
+})
+
 test('0017 asserts the successor route registry in canonical merchant order across independent sessions', async (t) => {
   const { world } = await installProviderWorld(t, 'dodk')
   const { db } = world.admin

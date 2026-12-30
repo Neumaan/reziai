@@ -720,6 +720,24 @@ const controls = [
     assertion: 'a presentation-only successor denies the revoked provider binding',
   },
   {
+    name: '7.8.1 final remediation: protected settings writer skips retained routes',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 protects retained-commerce successors under',
+    edits: [[
+      "  IF settings ? 'commerce' THEN\n    PERFORM governance_access.check_candidate_routes(env, deployment, settings);",
+      "  IF settings ? 'commerce' AND 'commerce' = ANY(sections) THEN\n    PERFORM governance_access.check_candidate_routes(env, deployment, settings);",
+    ]],
+    assertion: 'restricted SQL writer must deny a revoked retained route',
+  },
+  {
+    name: '7.8.1 final remediation: authority writer skips retained routes',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 protects retained-commerce successors under',
+    edits: [[
+      "  IF (state->'settings') ? 'commerce' THEN\n    PERFORM governance_access.check_candidate_routes(env, context->>'deployment', state->'settings');",
+      "  IF FALSE THEN\n    PERFORM governance_access.check_candidate_routes(env, context->>'deployment', state->'settings');",
+    ]],
+    assertion: 'authority SQL writer must deny a revoked retained route',
+  },
+  {
     // 7.8.1 remediation (P2-1): ignoring non-owner grantees on the provider tables
     // hides unauthorized named grants behind the current login's own privileges.
     name: '7.8.1 remediation: provider table named grants ignored',

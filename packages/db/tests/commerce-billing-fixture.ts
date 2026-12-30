@@ -61,6 +61,9 @@ export type BillingWorld = {
   createOwnerStore(): { store: CommerceStore; db: Database }
   createCommerceStore(poolMax?: number): { store: CommerceStore; db: Database }
   governanceDb: Database
+  governanceActor(): ReturnType<typeof context> & {
+    identity: BillingPerson['identity']; accountId: string; identityPolicyVersion: string; sessionExpiresAt: number
+  }
   policyDb: Database
   eligibilityDb: Database
   price: { id: string; amount_minor: string; catalog_id: string }
@@ -713,7 +716,7 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
     connectOwner,
     createOwnerStore,
     createCommerceStore: createCommerceStoreOnPool,
-    governanceDb, policyDb, eligibilityDb,
+    governanceDb, governanceActor: govActor, policyDb, eligibilityDb,
     price,
     newMerchant, newBuyer, attest, accept, admit, dispatch, dispatchRef,
     ingressCapture, ingressKind, claim, lookup, queueRow, receiptRow, paymentRow, storedCounts,

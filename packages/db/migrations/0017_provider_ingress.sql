@@ -1062,6 +1062,223 @@ BEGIN
 END
 $$;
 --> statement-breakpoint
+CREATE OR REPLACE FUNCTION governance_access.check_publication_sections(
+  env public.governance_environment, deployment text, settings jsonb, sections text[]
+) RETURNS void LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  legal_payload jsonb;
+  privacy_evidence jsonb;
+  now_ms bigint := floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint;
+BEGIN
+  IF 'legal' = ANY(sections) AND settings ? 'legal' THEN
+    legal_payload := policy_access.active_legal_snapshot(env, deployment);
+    IF policy_access.is_legal_snapshot_valid(env, legal_payload->'snapshot', legal_payload->'legalQualification',
+      legal_payload->'bundleSnapshot', now_ms) IS NOT TRUE THEN
+      RAISE EXCEPTION 'Legal qualification unavailable' USING ERRCODE = '55000';
+    END IF;
+  END IF;
+  IF 'eligibility' = ANY(sections) AND settings ? 'eligibility' AND EXISTS (
+    SELECT FROM jsonb_array_elements(settings->'eligibility'->'markets') market
+    LEFT JOIN public.identity_qualifications q ON q.environment = env AND q.deployment_id = deployment
+      AND q.id = market.value->>'qualification'
+    WHERE eligibility_access.is_market_qualified(env, market.value, jsonb_build_array(q.evidence), now_ms) IS NOT TRUE
+  ) THEN
+    RAISE EXCEPTION 'Eligibility qualification unavailable' USING ERRCODE = '55000';
+  END IF;
+  IF 'privacy' = ANY(sections) AND settings ? 'privacy' THEN
+    SELECT evidence INTO privacy_evidence FROM public.identity_qualifications q
+      WHERE q.environment = env AND q.deployment_id = deployment AND q.id = 'privacy-controls.1';
+    IF privacy_evidence->>'id' IS DISTINCT FROM 'privacy-controls.1'
+      OR privacy_evidence->>'kind' IS DISTINCT FROM 'privacy-controls'
+      OR privacy_evidence->>'source' IS DISTINCT FROM 'local-publication'
+      OR privacy_evidence->>'environment' IS DISTINCT FROM env::text
+      OR privacy_evidence->>'status' IS DISTINCT FROM 'current'
+      OR (privacy_evidence ? 'expiresAtMs' AND
+        ((privacy_evidence->>'expiresAtMs')::bigint > now_ms) IS NOT TRUE) THEN
+      RAISE EXCEPTION 'Privacy qualification unavailable' USING ERRCODE = '55000';
+    END IF;
+  END IF;
+  -- A retained route remains subject to the same registry and binding checks.
+  -- The writer already holds the predecessor/successor #6 and #7 lock union.
+  -- Only the existing section checks above govern legal and eligibility changes.
+  IF settings ? 'commerce' THEN
+    PERFORM governance_access.check_candidate_routes(env, deployment, settings);
+  END IF;
+END
+$$;
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION governance_access.authorize_command(context jsonb, action text, request jsonb)
+RETURNS jsonb LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  env public.governance_environment := (context->>'environment')::public.governance_environment;
+  actor uuid := (context->>'actorId')::uuid;
+  target_account uuid := (request->>'accountId')::uuid;
+  state jsonb;
+  policy jsonb;
+  permissions jsonb;
+  role_name text;
+  role jsonb;
+  assignment public.privileged_role_assignments;
+  is_founder boolean;
+BEGIN
+  IF action = 'governance.role.revoke' THEN
+    -- Resolve the authoritative target only once the environment guard is held.
+    PERFORM governance_access.command_login(context, 'resume_governance_authority');
+    PERFORM pg_advisory_xact_lock(hashtextextended('resume-studio:configuration:' || env::text, 0));
+    SELECT * INTO assignment FROM public.privileged_role_assignments a
+      WHERE a.environment = env AND a.id = (request->>'assignmentId')::uuid;
+    target_account := assignment.account_id;
+  END IF;
+  state := governance_access.command_authority(context, 'resume_governance_authority', ARRAY[target_account]);
+  policy := state->'settings'->'governance';
+  SELECT coalesce(jsonb_agg(p), '[]') INTO permissions FROM governance_access.account_permissions(env, policy, actor) p;
+  SELECT EXISTS (SELECT FROM public.privileged_role_assignments a
+      CROSS JOIN LATERAL jsonb_array_elements(policy->'roles') r
+      WHERE a.environment = env AND a.account_id = actor AND a.revoked_at IS NULL AND a.role_kind = 'founder'
+        AND r.value->>'id' = a.role_id AND r.value->>'kind' = 'founder') INTO is_founder;
+  CASE action
+    WHEN 'commerce.approve' THEN
+      IF actor IS DISTINCT FROM (state->>'owner')::uuid
+        OR NOT EXISTS (SELECT FROM governance_access.eligible_owner_roles(env, policy, actor, context->>'issuer')) THEN
+        RAISE EXCEPTION 'Current owner required' USING ERRCODE = '42501';
+      END IF;
+      IF (request->>'expectedDesignation')::integer IS DISTINCT FROM (state->>'ownerVersion')::integer THEN
+        RAISE EXCEPTION 'Owner designation changed' USING ERRCODE = '23505';
+      END IF;
+    WHEN 'governance.owner.transfer' THEN
+      IF NOT is_founder OR NOT permissions @> '[{"action":"governance.owner.transfer"}]' THEN
+        RAISE EXCEPTION 'Transfer denied' USING ERRCODE = '42501';
+      END IF;
+      IF NOT EXISTS (SELECT FROM governance_access.eligible_owner_roles(env, policy, target_account, context->>'issuer') r
+        WHERE permissions @> jsonb_build_array(jsonb_build_object('action','governance.role.grant','role',r))) THEN
+        RAISE EXCEPTION 'Target unavailable' USING ERRCODE = 'P0002';
+      END IF;
+    WHEN 'governance.role.grant' THEN
+      role_name := request->>'roleId';
+      IF target_account IS NOT DISTINCT FROM actor OR NOT permissions @>
+        jsonb_build_array(jsonb_build_object('action',action,'role',role_name)) THEN
+        RAISE EXCEPTION 'Grant denied' USING ERRCODE = '42501';
+      END IF;
+      SELECT value INTO role FROM jsonb_array_elements(policy->'roles') WHERE value->>'id' = role_name;
+      IF role IS NULL OR NOT EXISTS (SELECT FROM public.accounts a JOIN public.auth_identities i ON i.account_id = a.id
+        WHERE a.id = target_account AND a.state = 'active' AND a.deleted_at IS NULL AND i.provider = 'clerk'
+          AND i.issuer = context->>'issuer' AND i.revoked_at IS NULL) THEN
+        RAISE EXCEPTION 'Target unavailable' USING ERRCODE = 'P0002';
+      END IF;
+      IF EXISTS (SELECT FROM governance_access.role_permissions(policy, ARRAY[role_name]) permission
+        WHERE NOT permissions @> jsonb_build_array(permission))
+        OR (role->>'kind' = 'founder' AND (NOT is_founder OR governance_access.lock_founder_evidence(
+          env, context->>'deployment', target_account) IS NULL)) THEN
+        RAISE EXCEPTION 'Delegation denied' USING ERRCODE = '42501';
+      END IF;
+    WHEN 'governance.role.revoke' THEN
+      IF NOT permissions @> '[{"action":"governance.role.revoke"}]' THEN
+        RAISE EXCEPTION 'Revocation denied' USING ERRCODE = '42501';
+      END IF;
+      IF assignment.id IS NULL OR NOT permissions @>
+        jsonb_build_array(jsonb_build_object('action',action,'role',assignment.role_id)) THEN
+        RAISE EXCEPTION 'Assignment unavailable' USING ERRCODE = 'P0002';
+      END IF;
+    WHEN 'governance.policy.change' THEN
+      IF NOT is_founder OR NOT permissions @> '[{"action":"governance.policy.change"}]' THEN
+        RAISE EXCEPTION 'Policy activation denied' USING ERRCODE = '42501';
+      END IF;
+    ELSE
+      RAISE EXCEPTION 'Unknown authority command' USING ERRCODE = '22023';
+  END CASE;
+  IF action = 'governance.policy.change' AND (state->'settings') ? 'commerce' THEN
+    -- Policy activation carries forward the active routes. Take the whole
+    -- qualification set in sorted order before any seller, merchant or binding lock.
+    PERFORM governance_access.lock_publication_evidence(env, context->>'deployment', state->'settings', state->'settings');
+  ELSE
+    PERFORM governance_access.lock_identity_qualification(env, context->>'deployment', state->'settings'->'identity'->>'qualification');
+  END IF;
+  PERFORM governance_access.assert_identity_policy(context, state->'settings', (state->>'id')::uuid, (state->>'catalogId')::uuid);
+  PERFORM governance_access.command_time(context);
+  RETURN state;
+END
+$$;
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION governance_access.activate_governance_policy(context jsonb, request jsonb)
+RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+  env public.governance_environment := (context->>'environment')::public.governance_environment;
+  actor uuid := (context->>'actorId')::uuid;
+  state jsonb;
+  old_policy jsonb;
+  new_policy jsonb;
+  permissions jsonb;
+  member_roles text[];
+  predecessor public.config_publications;
+  audit public.operator_actions;
+  publication_id uuid := gen_random_uuid();
+BEGIN
+  state := governance_access.authorize_command(context, 'governance.policy.change', request);
+  old_policy := state->'settings'->'governance';
+  audit := governance_access.command_replay(env, actor, 'governance.policy.change', request,
+    governance_access.legacy_settings_digest('governance.policy.change', request || jsonb_build_object('environment', env)));
+  IF audit.id IS NOT NULL THEN
+    PERFORM governance_access.finish_command(context, state);
+    RETURN governance_access.command_receipt(audit);
+  END IF;
+  SELECT * INTO STRICT predecessor FROM public.config_publications WHERE environment = env AND id = (state->>'id')::uuid;
+  IF (request->'expectedActivePublication'->'publication'->>'id')::uuid IS DISTINCT FROM predecessor.id
+    OR (request->'expectedActivePublication'->'publication'->>'version')::integer IS DISTINCT FROM predecessor.version THEN
+    RAISE EXCEPTION 'Active predecessor changed' USING ERRCODE = '23505';
+  END IF;
+  IF jsonb_typeof(request->'policy') IS DISTINCT FROM 'object' OR request->'policy' ?| ARRAY['version','environment']
+    OR governance_access.normalized_role_policy(request->'policy') IS NOT DISTINCT FROM
+      governance_access.normalized_role_policy(old_policy - ARRAY['version','environment']) THEN
+    RAISE EXCEPTION 'Invalid role-policy change' USING ERRCODE = '22023';
+  END IF;
+  new_policy := governance_access.normalized_role_policy(request->'policy') ||
+    jsonb_build_object('version', gen_random_uuid(), 'environment', env);
+  SELECT coalesce(jsonb_agg(p), '[]') INTO permissions FROM governance_access.account_permissions(env, old_policy, actor) p;
+  SELECT array_agg(a.role_id) INTO member_roles FROM public.privileged_role_assignments a
+    WHERE a.environment = env AND a.account_id = actor AND a.revoked_at IS NULL;
+  IF EXISTS (
+    SELECT FROM jsonb_array_elements(new_policy->'roles') r
+    WHERE EXISTS (
+      SELECT FROM jsonb_array_elements(old_policy->'roles') old
+      WHERE old.value->>'id' = r.value->>'id' AND old.value->>'kind' IS DISTINCT FROM r.value->>'kind'
+    ) OR (NOT EXISTS (SELECT FROM jsonb_array_elements(old_policy->'roles') old WHERE old.value->>'id' = r.value->>'id')
+      AND EXISTS (SELECT FROM public.settings_versions s CROSS JOIN LATERAL jsonb_array_elements(s.settings->'governance'->'roles') prior
+        WHERE s.environment = env AND prior.value->>'id' = r.value->>'id'))
+    OR EXISTS (SELECT FROM governance_access.role_permissions(new_policy, ARRAY[r.value->>'id']) p
+      WHERE NOT permissions @> jsonb_build_array(p) AND NOT EXISTS (
+        SELECT FROM governance_access.role_permissions(old_policy, ARRAY[r.value->>'id']) old_p WHERE old_p = p))
+  ) OR EXISTS (
+    SELECT FROM public.privileged_role_assignments a WHERE a.environment = env AND a.revoked_at IS NULL
+      AND NOT EXISTS (SELECT FROM jsonb_array_elements(new_policy->'roles') r
+        WHERE r.value->>'id' = a.role_id AND r.value->>'kind' = a.role_kind)
+  ) OR EXISTS (
+    SELECT FROM governance_access.role_permissions(new_policy, member_roles) p
+    WHERE NOT EXISTS (SELECT FROM governance_access.role_permissions(old_policy, member_roles) prior WHERE prior = p)
+  ) OR EXISTS (
+    SELECT FROM governance_access.account_permissions(env, new_policy, actor) p
+    WHERE NOT permissions @> jsonb_build_array(p)
+  ) OR EXISTS (
+    SELECT FROM jsonb_array_elements_text(new_policy->'ownerRoles') r
+    WHERE NOT old_policy->'ownerRoles' ? r AND (r = ANY(member_roles) OR
+      NOT permissions @> jsonb_build_array(jsonb_build_object('action','governance.role.grant','role',r)))
+  ) THEN
+    RAISE EXCEPTION 'Governed role-policy change exceeds authority' USING ERRCODE = '42501';
+  END IF;
+  PERFORM governance_access.assert_continuity(env, new_policy, (state->>'owner')::uuid, context->>'issuer');
+  audit := governance_access.command_audit(env, actor, 'governance.policy.change', request, publication_id,
+    jsonb_build_object('priorPolicyVersion', old_policy->'version', 'policyVersion', new_policy->'version'));
+  PERFORM governance_access.store_publication(env, actor, predecessor, publication_id, gen_random_uuid(),
+    predecessor.catalog_id, jsonb_set(state->'settings', '{governance}', new_policy), audit.id, NULL);
+  SET CONSTRAINTS public.freeze_publication_catalog IMMEDIATE;
+  IF audit.id IS NULL THEN RAISE EXCEPTION 'Command audit unavailable' USING ERRCODE = '55000'; END IF;
+  IF (state->'settings') ? 'commerce' THEN
+    PERFORM governance_access.check_candidate_routes(env, context->>'deployment', state->'settings');
+  END IF;
+  PERFORM governance_access.finish_command(context, state);
+  RETURN governance_access.command_receipt(audit);
+END
+$$;
+--> statement-breakpoint
 CREATE OR REPLACE FUNCTION commerce_access.read_ledger_comparison(bound_environment public.governance_environment, since timestamptz)
 RETURNS TABLE (merchant_account_id uuid, event_id uuid, provider_event_id text, provider_transaction_ref text,
   event_type text, payment_id uuid, observed_at timestamptz, disposition text)
