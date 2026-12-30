@@ -31,7 +31,7 @@ export type BillingReconciliationDisposition = {
 
 export type BillingReconciliationPrivateClient = {
   fetchAndRecord(operation: 'reconcile_checkout' | 'reconcile_receipt' | 'reconcile_observation',
-    localId: string): Promise<BillingReconciliationDisposition>
+    localId: string, context: IdentityContext): Promise<BillingReconciliationDisposition>
 }
 
 export type BillingReconciliationOutcome = {
@@ -89,7 +89,7 @@ export function createBillingReconciliation(
       const handled: BillingReconciliationOutcome[] = []
       for (const obligation of obligations) {
         if (obligation.kind !== 'checkout') continue
-        const disposition = await privateClient!.fetchAndRecord('reconcile_checkout', obligation.recordId)
+        const disposition = await privateClient!.fetchAndRecord('reconcile_checkout', obligation.recordId, context)
         handled.push({
           obligation: { kind: obligation.kind, recordId: obligation.recordId, reason: obligation.reason },
           status: disposition.status, eventId: disposition.eventId, conflictId: disposition.conflictId,
@@ -112,14 +112,14 @@ export function createBillingReconciliation(
       const handled: BillingReconciliationOutcome[] = []
       for (const row of rows) {
         if (row.eventType === 'provider.observation') {
-          const disposition = await privateClient!.fetchAndRecord('reconcile_observation', row.eventId)
+          const disposition = await privateClient!.fetchAndRecord('reconcile_observation', row.eventId, context)
           handled.push({
             obligation: { kind: 'observation', recordId: row.eventId, reason: row.disposition },
             status: disposition.status, eventId: disposition.eventId, conflictId: disposition.conflictId,
             observationId: disposition.observationId,
           })
         } else if (row.disposition !== 'processed') {
-          const disposition = await privateClient!.fetchAndRecord('reconcile_receipt', row.eventId)
+          const disposition = await privateClient!.fetchAndRecord('reconcile_receipt', row.eventId, context)
           handled.push({
             obligation: { kind: 'receipt', recordId: row.eventId, reason: row.disposition },
             status: disposition.status, eventId: disposition.eventId, conflictId: disposition.conflictId,

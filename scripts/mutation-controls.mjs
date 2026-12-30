@@ -907,7 +907,7 @@ const controls = [
     file: 'packages/db/src/dodo-verifier-service.ts',
     tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'substitution and foreign evidence',
     edits: [[
-      'sessionRef !== undefined && sessionRef !== knownSession',
+      'sessionRef !== knownSession',
       'false && sessionRef !== knownSession',
     ]],
     assertion: 'a mismatched session ref never records',

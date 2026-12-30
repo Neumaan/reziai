@@ -39,6 +39,7 @@ export type PrivateRequest = {
   deadlineMs: number
   planDigest?: string
   signal?: AbortSignal
+  receivedMs?: number
 }
 
 export type PrivateResponse = {
@@ -231,6 +232,7 @@ export function createDodoPrivateClient(options: PrivateSocketBinding & { remain
   }
 
   async function invoke(operation: Exclude<PrivateOperation, 'checkout_create'>, localId: string, extra: {
+    context?: IdentityContext
     invocationId?: string
     planDigest?: string
   } = {}): Promise<PrivateResponse> {
@@ -241,12 +243,16 @@ export function createDodoPrivateClient(options: PrivateSocketBinding & { remain
     const budget = options.remainingBudgetMs?.() ?? privateHardCeilingMs
     const request: PrivateRequest = {
       version: 1, operation, invocationId, localId,
-      deadlineMs: Math.min(Date.now() + budget, Date.now() + privateHardCeilingMs),
+      deadlineMs: Math.min(extra.context?.deadline ?? Infinity, Date.now() + budget, Date.now() + privateHardCeilingMs),
       ...(extra.planDigest !== undefined ? { planDigest: extra.planDigest } : {}),
     }
     const socket = await openSocket(request.deadlineMs)
     if (!socket) return { version: 1, operation, invocationId, localId, status: refused }
+    const abort = () => socket.destroy()
+    extra.context?.signal.addEventListener('abort', abort, { once: true })
+    if (extra.context?.signal.aborted) abort()
     const response = await exchange(socket, request)
+    extra.context?.signal.removeEventListener('abort', abort)
     socket.destroy()
     if (response === undefined) return { version: 1, operation, invocationId, localId, status: refused }
     return response
@@ -305,15 +311,15 @@ export function createDodoPrivateClient(options: PrivateSocketBinding & { remain
 // and records the evidence under its own authority; only the committed
 // disposition crosses back over the socket boundary.
 export function createBillingReconciliationPrivateClient(client: {
-  invoke(operation: 'reconcile_checkout' | 'reconcile_receipt' | 'reconcile_observation', localId: string): Promise<PrivateResponse>
+  invoke(operation: 'reconcile_checkout' | 'reconcile_receipt' | 'reconcile_observation', localId: string, extra: { context: IdentityContext }): Promise<PrivateResponse>
 }): {
-  fetchAndRecord(operation: 'reconcile_checkout' | 'reconcile_receipt' | 'reconcile_observation', localId: string): Promise<{
+  fetchAndRecord(operation: 'reconcile_checkout' | 'reconcile_receipt' | 'reconcile_observation', localId: string, context: IdentityContext): Promise<{
     status: string; eventId?: string; conflictId?: string; observationId?: string
   }>
 } {
   return {
-    async fetchAndRecord(operation, localId) {
-      const response = await client.invoke(operation, localId)
+    async fetchAndRecord(operation, localId, context) {
+      const response = await client.invoke(operation, localId, { context })
       return { status: response.status, eventId: response.eventId, conflictId: response.conflictId,
         observationId: response.observationId }
     },
@@ -373,7 +379,7 @@ export function createDodoPrivateServer(options: PrivateSocketBinding & { handle
         const unexpected = () => socket.destroy()
         socket.once('data', unexpected)
         socket.resume()
-        const response = await options.handlers.handleOperation({ ...request, deadlineMs, signal }, plan)
+        const response = await options.handlers.handleOperation({ ...request, deadlineMs, signal, receivedMs: deadline - privateHardCeilingMs }, plan)
         socket.pause()
         socket.off('data', unexpected)
         if (signal.aborted || closing || socket.destroyed || Date.now() >= deadlineMs || response === 'close') return

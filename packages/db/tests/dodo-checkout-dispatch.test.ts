@@ -20,13 +20,14 @@ type MockProvider = {
 
 function mockTransport(state: MockProvider) {
   return async (request: DodoProviderTransportRequest) => {
+    request.connected()
     state.requests.push(request)
     if (state.failNext) {
       state.failNext = false
       return { ok: false as const, reason: 'timeout' as const }
     }
     const session = state.sessionFor(request)
-    return { ok: true as const, status: 201, body: session }
+    return { ok: true as const, status: 201, complete: true, body: Buffer.from(JSON.stringify(session)) }
   }
 }
 

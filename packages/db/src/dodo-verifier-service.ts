@@ -1,6 +1,9 @@
+import { createDodoOutbound, type DodoProviderTransport } from './dodo-outbound.ts'
+export type { DodoProviderTransportRequest } from './dodo-outbound.ts'
+import { paymentProof, type DodoProof } from './dodo-payment-proof.ts'
 import type { VerifierCredentials } from '@resume-studio/config/commerce-deployment'
 import { createHash } from 'node:crypto'
-import { canonicalDodoTime } from './dodo-webhook.ts'
+import { canonicalDodoTime, dodoText } from './dodo-webhook.ts'
 import {
   createDodoPrivateServer, type PrivateSocketBinding, type PrivateOperation, type PrivateRequest, type PrivateResponse,
 } from './dodo-private-invocation.ts'
@@ -14,26 +17,11 @@ import {
 // short-lived database connections — one command at a time, no idle session,
 // and no connection, lease or lock held across a provider call. The one-use
 // checkout plan and its continuation travel on a single socket connection.
-export type DodoProviderTransportRequest = {
-  origin: string
-  method: 'GET' | 'POST'
-  path: string
-  idempotencyKey?: string
-  body?: string
-  deadlineMs: number
-  signal?: AbortSignal
-}
-
-export type DodoProviderTransportResult =
-  | { ok: true; status: number; body: unknown }
-  | { ok: false; reason: 'unavailable' | 'timeout' | 'malformed' }
-
-export type DodoProviderTransport = (request: DodoProviderTransportRequest) => Promise<DodoProviderTransportResult>
-
 export type DodoVerifierServiceOptions = PrivateSocketBinding & {
   commands: VerifierCommands
   deployment: { environment: 'test' | 'development'; deploymentId: string }
   credentials: VerifierCredentials
+  financialProof?: readonly DodoProof[]
   transport: DodoProviderTransport
   // The reviewed server policy for the checkout composition: the provider
   // origin and the exact approved return/cancel destinations. Arbitrary
@@ -167,7 +155,8 @@ export function computeCheckoutPlan(input: {
 }
 
 export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
-  const { commands, deployment, credentials, transport } = options
+  const { commands, deployment, credentials } = options
+  const outbound = createDodoOutbound(options)
 
   function refuse(request: PrivateRequest, status: string): PrivateResponse {
     return { version: 1, operation: request.operation, invocationId: request.invocationId,
@@ -305,22 +294,13 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     if (sha256(canonicalArray([options.providerOrigin, 'POST', '/checkouts', body, key])) !== plan.providerRequestDigest) {
       return refuse(request, 'dispatch_uncertain')
     }
-    let result: DodoProviderTransportResult
-    try {
-      result = await transport({
-        origin: options.providerOrigin, method: 'POST', path: '/checkouts',
-        idempotencyKey: `checkout:${plan.checkoutId}`, body,
-        deadlineMs: request.deadlineMs,
-      })
-    } catch {
-      return refuse(request, 'dispatch_uncertain')
-    }
-    if (!result.ok) return refuse(request, 'dispatch_uncertain')
-    const session = result.body as { business_id?: unknown; id?: unknown; expires_at?: unknown; url?: unknown }
+    const session = await outbound(request, candidate)({ method: 'POST', path: '/checkouts',
+      idempotencyKey: key, body }, Date.parse(plan.sendByUtc)).catch(() => undefined)
+    if (!session) return refuse(request, 'dispatch_uncertain')
     const providerCheckoutRef = typeof session.id === 'string' ? session.id : undefined
     const sessionExpiresAtUtc = typeof session.expires_at === 'string' ? canonicalDodoTime(session.expires_at) : undefined
     const checkoutUrl = typeof session.url === 'string' ? session.url : undefined
-    if (!session || session.business_id !== candidate.providerMerchantRef || result.status < 200 || result.status >= 300 || !providerCheckoutRef ||
+    if (session.business_id !== candidate.providerMerchantRef || !dodoText(providerCheckoutRef) ||
         Buffer.byteLength(providerCheckoutRef) < 1 || Buffer.byteLength(providerCheckoutRef) > maxSessionRefBytes ||
         !sessionExpiresAtUtc || Date.parse(sessionExpiresAtUtc) <= Date.now() ||
         sessionExpiresAtUtc > plan.quoteExpiresAtUtc || Date.parse(sessionExpiresAtUtc) > Date.now() + plan.ttlMinutes * 60_000 ||
@@ -378,81 +358,32 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     if ((knownSession === null || knownSession === '') && (knownTransaction === null || knownTransaction === '')) {
       return refuse(request, 'access_denied')
     }
-    const path = knownSession !== null ? `/checkouts/${encodeURIComponent(knownSession)}`
-      : `/payments/${encodeURIComponent(knownTransaction as string)}`
-    let result: DodoProviderTransportResult
-    try {
-      result = await transport({
-        origin: options.providerOrigin, method: 'GET', path,
-        deadlineMs: request.deadlineMs,
-      })
-    } catch {
-      return refuse(request, 'provider_unavailable')
+    const send = outbound(request, candidate)
+    const get = (path: string) => send({ method: 'GET', path }).catch(() => undefined)
+    let paymentId = knownTransaction
+    if (knownSession !== null) {
+      const session = await get('/checkouts/' + encodeURIComponent(knownSession))
+      if (!session) return refuse(request, 'provider_unavailable')
+      const sessionRef = session.checkout_session_id
+      if (session.business_id !== candidate.providerMerchantRef || sessionRef !== knownSession) {
+        return refuse(request, 'binding_conflict')
+      }
+      if (!dodoText(session.payment_id)) return refuse(request, 'provider_unavailable')
+      paymentId = session.payment_id
     }
-    if (!result.ok) return refuse(request, 'provider_unavailable')
-    const providerState = result.body as Record<string, unknown>
-    // Foreign or inconsistent evidence yields binding_conflict without recording.
-    const business = typeof providerState.business_id === 'string' ? providerState.business_id : undefined
-    if (!business || business !== candidate.providerMerchantRef) return refuse(request, 'binding_conflict')
-    const data = providerState.data as Record<string, unknown> | undefined
-    const paymentId = typeof data?.payment_id === 'string' ? data.payment_id
-      : typeof providerState.payment_id === 'string' ? providerState.payment_id : undefined
-    const sessionRef = typeof data?.checkout_session_id === 'string' ? data.checkout_session_id
-      : typeof providerState.checkout_session_id === 'string' ? providerState.checkout_session_id : undefined
-    if (knownSession !== null && sessionRef !== undefined && sessionRef !== knownSession) {
+    if (!paymentId) return refuse(request, 'access_denied')
+    const payment = await get('/payments/' + encodeURIComponent(paymentId))
+    if (!payment) return refuse(request, 'provider_unavailable')
+    if (payment.business_id !== candidate.providerMerchantRef || payment.payment_id !== paymentId ||
+        !dodoText(payment.checkout_session_id) || (knownSession && payment.checkout_session_id !== knownSession)) {
       return refuse(request, 'binding_conflict')
     }
-    if (knownTransaction !== null && paymentId !== undefined && paymentId !== knownTransaction) {
-      return refuse(request, 'binding_conflict')
-    }
-
-    // Record the verified snapshot in its reconciliation namespace. For
-    // authenticated facts with incomplete evidence, the bounded observation
-    // is recorded instead. The 0017 writer revalidates the binding, the
-    // active publication and the observed provenance itself.
-    const updatedAt = typeof data?.updated_at === 'string' ? canonicalDodoTime(data.updated_at)
-      : typeof providerState.updated_at === 'string' ? canonicalDodoTime(providerState.updated_at) : undefined
-    const status = typeof data?.status === 'string' ? data.status
-      : typeof providerState.status === 'string' ? providerState.status : undefined
-    const totalAmount = data?.total_amount ?? providerState.total_amount
-    const tax = data?.tax ?? providerState.tax
-    const currency = data?.currency ?? providerState.currency
-    const transactionRef = paymentId ?? knownTransaction ?? target.providerTransactionRef ?? ''
-    if (transactionRef === '' || !status || !updatedAt) return refuse(request, 'provider_unavailable')
-    const numericTotal = typeof totalAmount === 'number' ? String(totalAmount) : undefined
-    const numericTax = typeof tax === 'number' ? String(tax) : undefined
-    const currencyCode = typeof currency === 'string' ? currency : undefined
-    let evidence: Record<string, unknown>
-    if (numericTotal !== undefined && numericTax !== undefined && currencyCode !== undefined &&
-        status === 'succeeded' && sessionRef !== undefined) {
-      evidence = {
-        source: 'reconciliation', provider_type: 'payment.succeeded', disposition: 'ready',
-        event_type: 'payment.captured', verified_version: updatedAt, business_ref: candidate.providerMerchantRef,
-        binding_generation: candidate.bindingGeneration, transaction_ref: transactionRef,
-        occurred_at: updatedAt, payload_digest: sha256(canonicalArray(['verified', 'payment.captured',
-          target.merchantAccountId, transactionRef, sessionRef, status, updatedAt])),
-        lookup_kind: request.operation, lookup_ref: knownSession ?? transactionRef,
-        api_credential_ref: candidate.apiCredentialRef, observed_state: 'succeeded',
-        event_fields: {
-          provider_checkout_ref: sessionRef, provider_updated_at: updatedAt, currency: currencyCode,
-          total_minor: numericTotal, tax_minor: numericTax,
-          subtotal_minor: String(Number(numericTotal) - Number(numericTax)),
-          tax_treatment: numericTax === '0' ? 'zero_tax' : 'unqualified',
-        },
-      }
-    } else {
-      evidence = {
-        source: 'reconciliation', provider_type: 'payment.succeeded', disposition: 'observed',
-        reason: 'provider_version_unverified',
-        observed_facts: { status: status === 'succeeded' ? 'succeeded' : 'pending' },
-        business_ref: candidate.providerMerchantRef, binding_generation: candidate.bindingGeneration,
-        transaction_ref: transactionRef, occurred_at: updatedAt,
-        payload_digest: sha256(canonicalArray(['observed', 'payment.succeeded',
-          target.merchantAccountId, transactionRef, String(status), updatedAt])),
-        lookup_kind: request.operation, lookup_ref: knownSession ?? transactionRef,
-        api_credential_ref: candidate.apiCredentialRef, observed_state: status === 'succeeded' ? 'succeeded' : 'pending',
-        provider_fact_time: updatedAt,
-      }
+    const facts = paymentProof(payment, options.financialProof?.find(p => p.businessRef === candidate.providerMerchantRef))
+    if (!facts) return refuse(request, 'provider_unavailable')
+    const evidence = {
+      ...facts, source: 'reconciliation', business_ref: candidate.providerMerchantRef,
+      binding_generation: candidate.bindingGeneration, lookup_kind: request.operation,
+      lookup_ref: knownSession ?? paymentId, api_credential_ref: candidate.apiCredentialRef,
     }
     let receipt: Awaited<ReturnType<typeof recordVerifierEvidence>>
     try {

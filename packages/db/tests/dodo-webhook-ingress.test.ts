@@ -38,7 +38,7 @@ async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0],
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials,
     limiter: createLocalDodoIngressLimiter(),
-    chargeTaxSemantics: 'qualified',
+    qualification: { businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge: true },
     report: (finding) => events.push(finding),
   })
   const sign = (raw: Uint8Array, timestamp = Math.floor(Date.now() / 1000), secret = key(), id = `evt_${randomUUID()}`): Delivery => {
@@ -352,4 +352,16 @@ test('equal expiration times retain independent admission leases', async () => {
   const third = await reserve()
   await assert.rejects(reserve(), DodoIngressLimited, 'equal expirations retain the other lease')
   await Promise.all([second(), third()])
+})
+
+test('signed dispute without case identity remains observational at stable fact time', async t => {
+  const { world, handle, sign } = await installIngressWorld(t, 'dodincomplete')
+  const raw = Buffer.from(JSON.stringify({ type: 'dispute.lost', business_id: world.businessRef, timestamp: utc(),
+    data: { payload_type: 'Dispute', payment_id: randomUUID(), dispute_status: 'dispute_lost',
+      dispute_stage: 'dispute', currency: 'CAD', amount: '1000', created_at: utc(), respond_by: utc() } }))
+  const delivery = sign(raw)
+  assert.equal((await handle(delivery)).status, 200)
+  assert.equal((await handle(delivery)).status, 200)
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from commerce_access.provider_ingress_observations`)).rows[0].n, 1)
+  assert.deepEqual(await world.claim(), [])
 })

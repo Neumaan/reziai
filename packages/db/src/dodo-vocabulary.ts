@@ -65,7 +65,7 @@ export function normalizeDodoWebhook(delivery: VerifiedDodoDelivery, capture?: C
   if (disputeTypes.has(type)) {
     const amount = dodoMinor(data.amount)
     const code = currency(data.currency)
-    if (data.payload_type !== 'Dispute' || !dodoText(data.dispute_id) || amount === undefined || code === undefined ||
+    if (data.payload_type !== 'Dispute' || (data.dispute_id != null && !dodoText(data.dispute_id)) || amount === undefined || code === undefined ||
         data.dispute_status !== type.replace('.', '_') || typeof data.dispute_stage !== 'string' ||
         !disputeStages.has(data.dispute_stage) || !canonicalDodoTime(data.respond_by)) return { status: 'invalid_request' }
     // Signed dispute messages do not establish the original charge or a
@@ -73,7 +73,7 @@ export function normalizeDodoWebhook(delivery: VerifiedDodoDelivery, capture?: C
     return result({ disposition: 'observed',
       reason: ['dispute.opened','dispute.won','dispute.lost'].includes(type)
         ? 'provider_version_unverified' : 'dispute_outcome_unverified',
-      observed_facts: { case_ref: data.dispute_id, status: data.dispute_status, stage: data.dispute_stage,
+      observed_facts: { ...(data.dispute_id ? { case_ref: data.dispute_id } : {}), status: data.dispute_status, stage: data.dispute_stage,
         ...observedAmount(amount, code) } })
   }
   // Only unquoted numeric JSON tokens can authorize an actionable charge: a

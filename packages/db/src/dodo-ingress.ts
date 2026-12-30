@@ -42,15 +42,10 @@ export function createDodoWebhookIngress(options: {
   deployment: { environment: 'test' | 'development'; deploymentId: string }
   credentials: VerifierCredentials
   limiter: DodoIngressLimiter
-  // D9: the bounded zero-tax verification is fixture-only. A real test
-  // composition keeps 'unqualified' until the market tax and frozen-quote
-  // contract is separately qualified, so a positive-tax or unqualified capture
-  // never reaches a zero-tax settlement.
-  chargeTaxSemantics?: 'qualified' | 'unqualified'
+  qualification?: { businessRef: string; comparablePaymentVersion: true; taxInclusiveCharge: boolean }
   report?: (finding: { event: string; detail: string }) => void
 }) {
   const { commands, deployment, credentials, limiter } = options
-  const chargeTaxSemantics = options.chargeTaxSemantics ?? 'unqualified'
   const report = options.report ?? (() => {})
   const unavailable = (): DodoIngressResult => ({ status: 503, disposition: 'unavailable' })
 
@@ -97,20 +92,19 @@ export function createDodoWebhookIngress(options: {
       const matched = signing.find((candidate) => candidate.merchantAccountId === verified.delivery.candidate.merchantAccountId)
       if (!matched) return unavailable()
 
-      // §4.2: the verified delivery itself supplies the capture qualification —
-      // the signed provider statements about the payment, session and update
-      // version, bound to the matched merchant's immutable business reference.
-      // The fixture composition carries the bounded D9 zero-tax verification.
+      const proof = options.qualification
+      const chargeTaxSemantics = proof?.taxInclusiveCharge ? 'qualified' as const : 'unqualified' as const
       const data = verified.delivery.data
       const version = canonicalDodoTime(data.updated_at)
       const transactionRef = typeof data.payment_id === 'string' ? data.payment_id : undefined
       const checkoutRef = typeof data.checkout_session_id === 'string' ? data.checkout_session_id : undefined
-      const mapped = dodoWebhookEvidence(verified.delivery, transactionRef !== undefined && checkoutRef !== undefined && version !== undefined
+      const mapped = dodoWebhookEvidence(verified.delivery, proof?.comparablePaymentVersion && proof.businessRef === matched.businessRef &&
+        transactionRef !== undefined && checkoutRef !== undefined && version !== undefined
         ? { transactionRef, checkoutRef, businessRef: matched.businessRef, comparableVersion: version, chargeTaxSemantics }
         : undefined)
       if (mapped.status !== 'ready_to_record') {
         if (mapped.status === 'ignored') {
-          report({ event: 'provider.ingress.out_of_scope', detail: verified.delivery.type })
+          report({ event: 'provider.ingress.out_of_scope', detail: 'unsupported_event' })
           return { status: 200, disposition: 'ignored' }
         }
         return { status: 400, disposition: 'rejected' }

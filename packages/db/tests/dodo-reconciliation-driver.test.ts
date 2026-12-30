@@ -16,19 +16,36 @@ import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-
 const utc = (time = Date.now()) => new Date(time).toISOString().replace('Z', '000Z')
 const signingKey = () => Buffer.from('checkpoint 241 disposable webhook signing key')
 
-type ProviderState = { sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
+type ProviderState = { mode?: 'stall' | 'oversize' | 'truncated' | 'retry'; merchant: string; requests: string[]; sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
 type Delivery = { id: string; timestamp: number; body: Uint8Array; headers: [string, string][] }
 
 function mockTransport(state: ProviderState) {
-  return async (request: DodoProviderTransportRequest) => {
+  return async (request: DodoProviderTransportRequest, auth: { permission: string; apiKey: string; merchantAccountId: string }) => {
+    if (state.mode === 'stall') {
+      await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+      return { ok: false as const, reason: 'timeout' as const }
+    }
+    request.connected()
+    if (auth.permission !== 'read' || auth.merchantAccountId !== state.merchant ||
+        auth.apiKey !== 'dodo_test_' + 'a'.repeat(40)) throw new Error('wrong read authority')
+    state.requests.push(request.path)
+    if (state.mode === 'oversize' || state.mode === 'truncated') {
+      const bytes = Buffer.from(JSON.stringify(state.sessions.get(request.path.split('/').pop()!) ?? {}))
+      return { ok: true as const, status: 200, complete: state.mode !== 'truncated',
+        body: state.mode === 'oversize' ? Buffer.concat([bytes, Buffer.alloc(256 * 1024, 32)]) : bytes }
+    }
+    if (state.mode === 'retry') {
+      state.mode = undefined
+      return { ok: false as const, reason: 'unavailable' as const, retryAfterMs: 1 }
+    }
     if (state.nextFetchFails) {
       state.nextFetchFails = false
       return { ok: false as const, reason: 'timeout' as const }
     }
     const identifier = decodeURIComponent(request.path.split('/').pop() ?? '')
     const session = state.sessions.get(identifier)
-    if (!session) return { ok: true as const, status: 404, body: { message: 'not found' } }
-    return { ok: true as const, status: 200, body: session }
+    if (!session) return { ok: true as const, status: 404, complete: true, body: Buffer.alloc(0) }
+    return { ok: true as const, status: 200, complete: true, body: Buffer.from(JSON.stringify(session)) }
   }
 }
 
@@ -55,9 +72,11 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
   await mkdir(socketDirectory, { recursive: true, mode: 0o750 })
   await chmod(socketDirectory, 0o750)
   t.after(() => rm(root, { recursive: true, force: true }))
-  const provider: ProviderState = { sessions: new Map(), nextFetchFails: false }
+  const provider: ProviderState = { merchant: world.merchantId, requests: [], sessions: new Map(), nextFetchFails: false }
+  const proof = { businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge: true,
+    completeCumulativeRefund: true, comparableDisputeTransition: true }
   const service = createDodoVerifierService({ ...localIdentity,
-    commands,
+    commands, financialProof: [proof],
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials,
     socketDirectory,
@@ -89,7 +108,7 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
       status: 'succeeded', total_amount: 1000, tax: 0, currency: 'CAD',
       updated_at: utc(), created_at: utc(), ...changes,
     }
-    provider.sessions.set(ref, body)
+    provider.sessions.set(ref, { business_id: world.businessRef, checkout_session_id: ref, payment_id: transactionRef })
     provider.sessions.set(transactionRef, body)
     return transactionRef
   }
@@ -99,7 +118,7 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials,
     limiter: createLocalDodoIngressLimiter(),
-    chargeTaxSemantics: 'qualified',
+    qualification: { businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge: true },
   })
   const sign = (raw: Uint8Array, timestamp = Math.floor(Date.now() / 1000), secret = signingKey(), id = `evt_${randomUUID()}`): Delivery => {
     const signature = createHmac('sha256', secret).update(`${id}.${timestamp}.`).update(raw).digest('base64')
@@ -127,7 +146,7 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
   const expireQuote = (checkoutId: string) => world.admin.db.execute(sql`
     update public.checkouts set expires_at = clock_timestamp() - interval '1 minute' where id = ${checkoutId}`)
 
-  return { world, driver, driverStore, provider, succeededSession, ingress, sign, webhookPayment, deliver, counts, expireQuote }
+  return { world, proof, client, driver, driverStore, provider, succeededSession, ingress, sign, webhookPayment, deliver, counts, expireQuote }
 }
 
 test('a committed dispatched checkout recovers from its obligation with zero webhook receipts', async (t) => {
@@ -375,4 +394,132 @@ test('an unconfigured verifier keeps the ordinary reads and fails closed', async
   const obligations = await unconfigured.readObligations(world.actor(), 20)
   assert.ok(obligations.some((obligation) => obligation.kind === 'checkout' && obligation.recordId === checkout))
   assert.equal(await (await world.admin.db.execute(sql`select count(*)::int as count from public.webhook_events`)).rows[0].count, 0)
+})
+
+test('same-version changed economics retain distinct immutable observations', async t => {
+  const { world, driver, succeededSession, counts, expireQuote } = await installDriverWorld(t, 'dodchg')
+  const checkout = await world.admit(await world.newBuyer('changed'))
+  await world.dispatch(checkout)
+  await expireQuote(checkout)
+  const transaction = randomUUID()
+  const version = utc()
+  async function observe(total: number) {
+    succeededSession(checkout, transaction, { tax: undefined, total_amount: total, updated_at: version })
+    const result = (await driver.reconcileObligations(world.actor(), 20)).handled[0]
+    assert.equal(result.status, 'evidence_only')
+    return result.observationId
+  }
+  const original = await observe(999)
+  assert.notEqual(await observe(1000), original, 'reported economics participate in observation identity')
+  assert.equal(await observe(999), original)
+  assert.equal(await counts.observations(), 2)
+  assert.equal(await counts.webhookEvents(), 0)
+})
+
+test('independent payment lookup requires identity and affirmative financial proof', async t => {
+  const { world, client, succeededSession, provider, proof, counts } = await installDriverWorld(t, 'dodproof')
+  const checkout = await world.admit(await world.newBuyer('proof'))
+  await world.dispatch(checkout)
+  const txn = succeededSession(checkout, randomUUID())
+  const payment = provider.sessions.get(txn)!
+  const invoke = () => client.invoke('reconcile_checkout', checkout)
+  for (const key of ['payment_id','business_id','checkout_session_id']) {
+    const saved = payment[key]
+    delete payment[key]
+    assert.equal((await invoke()).status, 'binding_conflict', 'missing payment identity never borrows a local pin')
+    payment[key] = saved
+  }
+  assert.equal(provider.requests.filter(p => p === '/payments/' + txn).length, 3)
+  proof.taxInclusiveCharge = false
+  assert.equal((await invoke()).status, 'evidence_only', 'numeric zero without tax proof remains observational')
+  proof.taxInclusiveCharge = true
+  proof.comparablePaymentVersion = false
+  assert.equal((await invoke()).status, 'evidence_only', 'unqualified version remains observational')
+  assert.equal(await counts.webhookEvents(), 0)
+})
+
+test('authenticated cumulative refunds and dispute transitions use the canonical worker and case reservation', async t => {
+  const { world, client, succeededSession, provider, proof } = await installDriverWorld(t, 'dodadj')
+  const buyer = await world.newBuyer('case')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const txn = succeededSession(checkout, randomUUID())
+  const payment = provider.sessions.get(txn)!
+  const receipt = await client.invoke('reconcile_checkout', checkout)
+  assert.equal(receipt.status, 'recorded')
+  assert.equal((await world.worker.processBatch()).results[0].reason, 'settled')
+  const invoke = () => client.invoke('reconcile_receipt', receipt.eventId!)
+  const detail = { business_id: world.businessRef, payment_id: txn, case_id: randomUUID(), currency: 'CAD',
+    amount: 50, cumulative_amount: 200, updated_at: utc(), status: 'succeeded' }
+  payment.refund = detail
+  proof.completeCumulativeRefund = false
+  assert.equal((await invoke()).status, 'evidence_only')
+  proof.completeCumulativeRefund = true
+  const refund = await invoke()
+  assert.equal(refund.status, 'recorded')
+  assert.equal((await invoke()).eventId, refund.eventId)
+  const row = (await world.admin.db.execute(sql`select event_fields from public.billing_event_facts where webhook_event_id = ${refund.eventId}`)).rows[0]
+  assert.equal(String((row.event_fields as Record<string, unknown>).refund_amount_minor), '200', 'cumulative authority excludes individual amount')
+  delete payment.refund
+  const dispute = { ...detail, case_id: randomUUID(), updated_at: utc(), stage: 'dispute', status: 'lost' }
+  payment.dispute = dispute
+  assert.equal((await invoke()).status, 'evidence_only')
+  dispute.amount = 1000
+  assert.equal((await invoke()).status, 'recorded')
+  dispute.status = 'won'
+  const opposite = await invoke()
+  assert.equal(opposite.status, 'evidence_only')
+  const conflict = (await world.admin.db.execute(sql`select reason from commerce_access.provider_ingress_observations
+    where id = ${opposite.observationId}`)).rows[0]
+  assert.equal(conflict.reason, 'dispute_version_conflict')
+  assert.equal((await world.storedCounts(checkout, buyer.account.id)).grants, 1)
+})
+
+test('current outbound limits count starts across publication and rollback and bound incomplete responses', async t => {
+  const { providerOperationCeilings } = await import('@resume-studio/config/provider-operations')
+  const { world, provider, client, succeededSession, counts } = await installDriverWorld(t, 'dodlim')
+  const checkout = await world.admit(await world.newBuyer('limits'))
+  await world.dispatch(checkout)
+  succeededSession(checkout, randomUUID())
+  const lookup = () => client.invoke('reconcile_checkout', checkout)
+  for (const mode of ['oversize', 'truncated'] as const) {
+    provider.mode = mode
+    assert.equal((await lookup()).status, 'provider_unavailable')
+  }
+  assert.equal(await counts.webhookEvents(), 0)
+  const before = await world.currentPublication()
+  await world.publishCommercePrice(1000, { ...providerOperationCeilings, providerStartsPerMinute: 2 })
+  provider.mode = undefined
+  assert.equal((await lookup()).status, 'provider_unavailable')
+  assert.equal(provider.requests.length, 2, 'stricter merchant budget retains earlier starts')
+  await world.rollbackPublication(before)
+  provider.mode = 'retry'
+  const start = performance.now()
+  assert.equal((await lookup()).status, 'recorded')
+  assert.ok(performance.now() - start >= 250)
+  assert.equal(provider.requests.length, 5)
+  await world.publishCommercePrice(1001, { ...providerOperationCeilings, providerConnectMs: 40 })
+  provider.mode = 'stall'
+  const stalled = performance.now()
+  assert.equal((await lookup()).status, 'provider_unavailable')
+  assert.ok(performance.now() - stalled < 2000, 'live connect deadline cancels a stalled transport')
+})
+
+test('payment proof preserves unrounded wire tokens and rejects ambiguous totals and tax', async () => {
+  const { paymentProof } = await import('../src/dodo-payment-proof.ts')
+  const { parseStrictJson, jsonObject } = await import('../src/dodo-webhook.ts')
+  const observe = (total: string, tax: string) => {
+    const parsed = parseStrictJson(Buffer.from(`{"business_id":"b","payment_id":"p","checkout_session_id":"c","status":"succeeded","total_amount":${total},"tax":${tax},"currency":"CAD","updated_at":"2026-01-01T00:00:00.123456Z"}`))
+    assert.ok(jsonObject(parsed))
+    return paymentProof(parsed, { businessRef: 'b', comparablePaymentVersion: true, taxInclusiveCharge: true,
+      comparableDisputeTransition: false, completeCumulativeRefund: false })
+  }
+  const large = observe('9223372036854775807', '2')
+  assert.ok(large?.disposition === 'ready')
+  assert.equal(large.event_fields.subtotal_minor, '9223372036854775805')
+  assert.equal(large.occurred_at, '2026-01-01T00:00:00.123456Z')
+  for (const token of ['"0"', '0.0', '0e0', '-0', '9223372036854775808']) {
+    assert.equal(observe('100', token)?.disposition, 'observed')
+    assert.equal(observe(token, '0')?.disposition, 'observed')
+  }
 })
