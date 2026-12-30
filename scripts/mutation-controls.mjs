@@ -944,8 +944,8 @@ const controls = [
     file: 'packages/db/src/dodo-private-invocation.ts',
     tests: ['tests/dodo-private-invocation.test.ts'], pattern: 'verifies the socket path',
     edits: [[
-      'if (index === segments.length - 2 && (entry.mode & 0o022) !== 0) return false',
-      'if (index === segments.length - 2 && (entry.mode & 0o022) === 0o022) return false',
+      'if ((entry.mode & 0o022) !== 0) return false',
+      'if ((entry.mode & 0o022) === 0o022) return false',
     ]],
     assertion: 'a caller-writable directory is refused',
   },

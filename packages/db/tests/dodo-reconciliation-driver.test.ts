@@ -1,3 +1,4 @@
+const localIdentity = { expectedVerifierUid: process.getuid!(), callerGid: process.getgid!(), launcherUid: process.getuid!() }
 import { createVerifierCommands } from '../src/dodo-verifier.ts'
 import assert from 'node:assert/strict'
 import { createHmac, randomUUID } from 'node:crypto'
@@ -49,13 +50,13 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
         slots: { 'fixture.current': `whsec_${signingKey().toString('base64')}`, 'fixture.new': 'whsec_' + Buffer.alloc(32, 42).toString('base64') } },
     }),
   })
-  const root = `/tmp/rs-dodo-reconcile-${randomUUID().replaceAll('-', '').slice(0, 12)}`
-  const socketDirectory = `${root}/${world.deploymentId}/verifier`
-  await mkdir(socketDirectory, { recursive: true })
+  const root = `/tmp/rs-rc-${randomUUID().replaceAll('-', '').slice(0, 12)}`
+  const socketDirectory = `${root}/test/${world.deploymentId}/verifier`
+  await mkdir(socketDirectory, { recursive: true, mode: 0o750 })
   await chmod(socketDirectory, 0o750)
   t.after(() => rm(root, { recursive: true, force: true }))
   const provider: ProviderState = { sessions: new Map(), nextFetchFails: false }
-  const service = createDodoVerifierService({
+  const service = createDodoVerifierService({ ...localIdentity,
     commands,
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials,
@@ -66,7 +67,7 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
   })
   await service.listen()
   t.after(() => service.close())
-  const client = createDodoPrivateClient({
+  const client = createDodoPrivateClient({ ...localIdentity,
     socketDirectory, deployment: { environment: 'test', deploymentId: world.deploymentId },
   })
 

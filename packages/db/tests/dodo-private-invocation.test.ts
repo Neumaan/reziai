@@ -1,3 +1,4 @@
+const localIdentity = { expectedVerifierUid: process.getuid!(), callerGid: process.getgid!(), launcherUid: process.getuid!() }
 import assert from 'node:assert/strict'
 import { fork } from 'node:child_process'
 import { readFileSync } from 'node:fs'
@@ -9,7 +10,7 @@ import { sql } from 'drizzle-orm'
 import { fileURLToPath } from 'node:url'
 import { installBillingWorld } from './commerce-billing-fixture.ts'
 import {
-  createDodoPrivateClient, createDodoPrivateServer, encodePrivateFrame, parsePrivateRequest,
+  createDodoPrivateClient, createDodoPrivateServer, encodePrivateFrame, parsePrivateRequest, parsePrivateResponse,
   privateConnectionCeiling, privateFrameMaxBytes, type PrivateRequest, type PrivateResponse,
 } from '../src/dodo-private-invocation.ts'
 import { createVerifierCommands, readVerifierScope } from '../src/dodo-verifier.ts'
@@ -26,6 +27,8 @@ test('the private wire codec accepts only the exact closed request schema', () =
   assert.equal(parsePrivateRequest(JSON.stringify({ ...okayRequest(), operation: 'checkout_create', planDigest: 'a'.repeat(64) })).request?.planDigest, 'a'.repeat(64))
   for (const malformed of [
     JSON.stringify({ ...okayRequest(), unknown: true }),
+    JSON.stringify(okayRequest()).replace('{', '{"version":1,'),
+    JSON.stringify(okayRequest()).replace('{', '{"\\u0076ersion":1,'),
     JSON.stringify({ ...okayRequest(), version: 2 }),
     JSON.stringify({ ...okayRequest(), operation: 'not_an_operation' }),
     JSON.stringify({ ...okayRequest(), invocationId: 'not-a-uuid' }),
@@ -51,9 +54,9 @@ test('the private wire codec accepts only the exact closed request schema', () =
 })
 
 test('the private socket enforces deployment-specific permissions, framing and one-operation exchanges', async (t) => {
-  const root = `/tmp/rs-dodo-private-${randomUUID().replaceAll('-', '').slice(0, 12)}`
-  const socketDirectory = `${root}/srv-checkpoint.241/verifier`
-  await mkdir(socketDirectory, { recursive: true })
+  const root = `/tmp/rs-pr-${randomUUID().replaceAll('-', '').slice(0, 12)}`
+  const socketDirectory = `${root}/test/srv-checkpoint.241/verifier`
+  await mkdir(socketDirectory, { recursive: true, mode: 0o750 })
   // The trusted service launcher provisions the deployment-specific
   // directory: traversable by the verifier and the per-deployment caller
   // group, never writable by that group.
@@ -62,14 +65,17 @@ test('the private socket enforces deployment-specific permissions, framing and o
 
   const served: PrivateRequest[] = []
   const deployment = { environment: 'test' as const, deploymentId: 'srv-checkpoint.241' }
-  const server = createDodoPrivateServer({
+  const server = createDodoPrivateServer({ ...localIdentity,
     socketDirectory, deployment,
     handlers: {
       async handleOperation(request) {
         served.push(request)
+        if (request.operation === 'checkout_create') return { version: 1, operation: request.operation,
+          invocationId: request.invocationId, localId: request.localId, status: 'dispatch_uncertain' }
         if (request.operation === 'checkout_prepare') {
           return { version: 1, operation: request.operation, invocationId: request.invocationId,
-            localId: request.localId, status: 'prepared', planDigest: 'a'.repeat(64) }
+            localId: request.localId, status: 'prepared', checkoutRequestId: uuid(), merchantAccountId: uuid(),
+            sendByUtc: '2099-01-01T00:00:00.000000Z', planDigest: 'a'.repeat(64) }
         }
         return { version: 1, operation: request.operation, invocationId: request.invocationId,
           localId: request.localId, status: 'evidence_only', observationId: uuid() }
@@ -79,7 +85,7 @@ test('the private socket enforces deployment-specific permissions, framing and o
   await server.listen()
   t.after(() => server.close())
 
-  const client = createDodoPrivateClient({ socketDirectory, deployment, expectedVerifierUid: process.getuid?.() ?? -1 })
+  const client = createDodoPrivateClient({ ...localIdentity, socketDirectory, deployment, expectedVerifierUid: process.getuid?.() ?? -1 })
   const socketStat = await import('node:fs/promises').then((fs) => fs.stat(server.socketPath))
   assert.equal((socketStat.mode & 0o777), 0o660, 'the socket is owned by the verifier with mode 0660')
   assert.equal(socketStat.uid, process.getuid?.() ?? -1, 'the serving process owns the socket')
@@ -102,8 +108,9 @@ test('the private socket enforces deployment-specific permissions, framing and o
   const raw = connectSocket(server.socketPath)
   await new Promise<void>((done) => raw.once('connect', done))
   const invocationId = uuid()
+  const deadlineMs = Date.now() + 8_000
   raw.write(encodePrivateFrame({ version: 1, operation: 'checkout_prepare', invocationId,
-    localId: prepareId, deadlineMs: Date.now() + 8_000 }))
+    localId: prepareId, deadlineMs }))
   const planFrame = await readOne(raw)
   const plan = JSON.parse(planFrame.payload.toString('utf8')) as PrivateResponse
   assert.equal(plan.status, 'prepared')
@@ -112,7 +119,7 @@ test('the private socket enforces deployment-specific permissions, framing and o
   assert.equal(plan.invocationId, invocationId)
   // The continuation must repeat the original invocation and checkout.
   const continuation = { version: 1, operation: 'checkout_create', invocationId,
-    localId: prepareId, deadlineMs: Date.now() + 8_000, planDigest: 'a'.repeat(64) }
+    localId: prepareId, deadlineMs, planDigest: 'a'.repeat(64) }
   raw.write(encodePrivateFrame(continuation))
   const createFrame = await readOne(raw)
   const created = JSON.parse(createFrame.payload.toString('utf8')) as PrivateResponse
@@ -149,7 +156,7 @@ test('the private socket enforces deployment-specific permissions, framing and o
   await new Promise<void>((done) => phaseProbe.once('connect', done))
   const phaseInvocation = uuid()
   phaseProbe.write(encodePrivateFrame({ version: 1, operation: 'checkout_prepare',
-    invocationId: phaseInvocation, localId: prepareId, deadlineMs: Date.now() + 8_000 }))
+    invocationId: phaseInvocation, localId: prepareId, deadlineMs }))
   await readOne(phaseProbe)
   phaseProbe.write(encodePrivateFrame({ version: 1, operation: 'reconcile_receipt',
     invocationId: phaseInvocation, localId: uuid(), deadlineMs: Date.now() + 8_000 }))
@@ -200,7 +207,7 @@ test('the private socket enforces deployment-specific permissions, framing and o
   for (let index = 0; index < privateConnectionCeiling; index++) {
     const socket = connectSocket(server.socketPath)
     await new Promise<void>((done) => socket.once('connect', done))
-    socket.write(encodePrivateFrame({ ...okayRequest(), deadlineMs: Date.now() + 3_000 }))
+    socket.write(encodePrivateFrame(okayRequest()).subarray(0, 3))
     held.push(socket)
   }
   const fifth = connectSocket(server.socketPath)
@@ -217,25 +224,25 @@ test('the private socket enforces deployment-specific permissions, framing and o
 })
 
 test('the client verifies the socket path, modes and deployment binding before connecting', async (t) => {
-  const root = `/tmp/rs-dodo-private-${randomUUID().replaceAll('-', '').slice(0, 12)}`
+  const root = `/tmp/rs-pr-${randomUUID().replaceAll('-', '').slice(0, 12)}`
   const deployment = { environment: 'test' as const, deploymentId: 'srv-checkpoint.241' }
-  const socketDirectory = `${root}/srv-checkpoint.241/verifier`
-  await mkdir(socketDirectory, { recursive: true })
+  const socketDirectory = `${root}/test/srv-checkpoint.241/verifier`
+  await mkdir(socketDirectory, { recursive: true, mode: 0o750 })
   // The trusted service launcher provisions the deployment-specific
   // directory: traversable by the verifier and the per-deployment caller
   // group, never writable by that group.
   await chmod(socketDirectory, 0o750)
   t.after(() => rm(root, { recursive: true, force: true }))
-  const server = createDodoPrivateServer({
+  const server = createDodoPrivateServer({ ...localIdentity,
     socketDirectory, deployment,
     handlers: { async handleOperation(request) {
       return { version: 1, operation: request.operation, invocationId: request.invocationId,
-        localId: request.localId, status: 'evidence_only' }
+        localId: request.localId, status: 'evidence_only', observationId: uuid() }
     } },
   })
   await server.listen()
   t.after(() => server.close())
-  const working = createDodoPrivateClient({ socketDirectory, deployment, expectedVerifierUid: process.getuid?.() ?? -1 })
+  const working = createDodoPrivateClient({ ...localIdentity, socketDirectory, deployment, expectedVerifierUid: process.getuid?.() ?? -1 })
   assert.equal((await working.invoke('reconcile_observation', uuid())).status, 'evidence_only')
 
   // A wrong socket mode is refused before connecting.
@@ -245,20 +252,20 @@ test('the client verifies the socket path, modes and deployment binding before c
   await chmod(server.socketPath, 0o660)
 
   // A wrong owner is refused before connecting.
-  const wrongOwner = createDodoPrivateClient({ socketDirectory, deployment, expectedVerifierUid: 12_345 })
+  const wrongOwner = createDodoPrivateClient({ ...localIdentity, socketDirectory, deployment, expectedVerifierUid: 12_345 })
   assert.equal((await wrongOwner.invoke('reconcile_observation', uuid())).status, 'provider_unavailable',
     'a socket owned by another user is refused')
 
   // A symlinked directory component is refused before connecting.
   const aliased = `${root}/alias.1`
   await symlink(socketDirectory, aliased)
-  const symlinked = createDodoPrivateClient({ socketDirectory: aliased, deployment })
+  const symlinked = createDodoPrivateClient({ ...localIdentity, socketDirectory: aliased, deployment })
   assert.equal((await symlinked.invoke('reconcile_observation', uuid())).status, 'provider_unavailable',
     'a symlinked path component is refused')
 
   // A directory writable by the caller group is refused.
   await chmod(socketDirectory, 0o770)
-  const groupWritable = createDodoPrivateClient({ socketDirectory, deployment })
+  const groupWritable = createDodoPrivateClient({ ...localIdentity, socketDirectory, deployment })
   assert.equal((await groupWritable.invoke('reconcile_observation', uuid())).status, 'provider_unavailable',
     'a caller-writable directory is refused')
   await chmod(socketDirectory, 0o750)
@@ -266,15 +273,15 @@ test('the client verifies the socket path, modes and deployment binding before c
   // The kernel enforces the socket mode on connect: with no access bits at
   // all, even the owning process is denied.
   await chmod(server.socketPath, 0o000)
-  const kernelDenied = createDodoPrivateClient({ socketDirectory, deployment })
+  const kernelDenied = createDodoPrivateClient({ ...localIdentity, socketDirectory, deployment })
   assert.equal((await kernelDenied.invoke('reconcile_observation', uuid())).status, 'provider_unavailable',
     'the kernel pathname check denies a modeless socket')
   await chmod(server.socketPath, 0o660)
 
   // A cross-deployment directory with no listener leaves the client
   // unavailable: no fallback to any other socket.
-  const foreign = createDodoPrivateClient({
-    socketDirectory: `${root}/srv-other-deployment/verifier`, deployment: {
+  const foreign = createDodoPrivateClient({ ...localIdentity,
+    socketDirectory: `${root}/test/srv-other-deployment/verifier`, deployment: {
       environment: 'test', deploymentId: 'srv-other-deployment',
     },
   })
@@ -295,9 +302,9 @@ test('the verifier runs as an isolated process with its own restricted login and
     values ('test',${world.merchantId},1,'fixture.current')
   `)
   const verifierUrl = await world.verifierUrl()
-  const root = `/tmp/rs-dodo-private-${randomUUID().replaceAll('-', '').slice(0, 12)}`
-  const socketDirectory = `${root}/${world.deploymentId}/verifier`
-  await mkdir(socketDirectory, { recursive: true })
+  const root = `/tmp/rs-pr-${randomUUID().replaceAll('-', '').slice(0, 12)}`
+  const socketDirectory = `${root}/test/${world.deploymentId}/verifier`
+  await mkdir(socketDirectory, { recursive: true, mode: 0o750 })
   // The trusted service launcher provisions the deployment-specific
   // directory: traversable by the verifier and the per-deployment caller
   // group, never writable by that group.
@@ -348,7 +355,7 @@ test('the verifier runs as an isolated process with its own restricted login and
   assert.deepEqual(environmentKeys.filter((key) => key.startsWith('VERIFIER_')), [],
     'the verifier configuration never sits in the process environment')
 
-  const client = createDodoPrivateClient({
+  const client = createDodoPrivateClient({ ...localIdentity,
     socketDirectory, deployment: { environment: 'test', deploymentId: world.deploymentId },
     expectedVerifierUid: started.uid,
   })
@@ -398,3 +405,52 @@ function readOne(socket: import('node:net').Socket): Promise<{ payload: Buffer }
     socket.once('error', reject)
   })
 }
+
+test('private replies enforce phase, exact fields and fatal UTF-8', () => {
+  const request = okayRequest()
+  const { deadlineMs: _, ...echo } = request
+  const reply = { ...echo, status: 'recorded', eventId: uuid() }
+  const parse = (value: unknown) => parsePrivateResponse(encodePrivateFrame(value).subarray(4), request)
+  assert.equal(parse(reply)?.eventId, reply.eventId)
+  for (const invalid of [{ ...reply, checkoutUrl: 'extra' }, { ...echo, status: 'recorded' },
+    { ...reply, invocationId: uuid() }, { ...reply, status: 'verified_session' }, { ...reply, eventId: 1 }]) {
+    assert.equal(parse(invalid), undefined, 'only the exact response for this phase is accepted')
+  }
+  const bytes = Buffer.from(JSON.stringify(request))
+  bytes[10] = 0xff
+  assert.equal(parsePrivateRequest(bytes).error, 'invalid_request')
+  assert.equal(parsePrivateRequest(JSON.stringify(request).replace('{', '{"version":1,')).error,
+    'invalid_request', 'duplicate wire keys fail before decoding')
+})
+
+test('disconnected work retains admission until cancellation completes and shutdown drains it', async t => {
+  const root = '/tmp/rs-' + uuid()
+  const binding = { ...localIdentity, socketDirectory: root + '/test/srv-241/verifier',
+    deployment: { environment: 'test' as const, deploymentId: 'srv-241' } }
+  await mkdir(binding.socketDirectory, { recursive: true, mode: 0o750 })
+  t.after(() => rm(root, { recursive: true, force: true }))
+  let release!: () => void
+  let notify!: (signal: AbortSignal) => void
+  const work = new Promise<void>(resolve => { release = resolve })
+  const entered = new Promise<AbortSignal>(resolve => { notify = resolve })
+  const server = createDodoPrivateServer({ ...binding, handlers: { async handleOperation(request) {
+    notify(request.signal!)
+    await work
+    return 'close'
+  } } })
+  await server.listen()
+  const socket = connectSocket(server.socketPath)
+  try {
+    socket.write(encodePrivateFrame(okayRequest()))
+    const signal = await entered
+    socket.destroy()
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+    assert.equal(server.admittedCount(), 1, 'disconnect cannot free active work')
+  } finally {
+    socket.destroy()
+    const stopped = server.close()
+    release()
+    await stopped
+  }
+  assert.equal(server.admittedCount(), 0)
+})

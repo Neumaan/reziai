@@ -1,6 +1,8 @@
+import { canonicalDodoTime, dodoText, dodoWireMinor, jsonObject, parseStrictJson } from './dodo-webhook.ts'
+import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { connect as connectSocket, createServer as createNetServer, type Server, type Socket } from 'node:net'
-import { chmod, lstat, stat, unlink } from 'node:fs/promises'
+import { chmod, lstat } from 'node:fs/promises'
 
 // Topic 7.8 §3.5: the private commerce-to-verifier invocation. One operation
 // per socket connection, with two request/response exchanges only for a
@@ -34,6 +36,7 @@ export type PrivateRequest = {
   localId: string
   deadlineMs: number
   planDigest?: string
+  signal?: AbortSignal
 }
 
 export type PrivateResponse = {
@@ -56,53 +59,67 @@ export type PrivateResponse = {
   observationId?: string
 }
 
-export function parsePrivateRequest(frame: string): { request: PrivateRequest; error?: undefined } | { request?: undefined; error: 'invalid_request' } {
-  let decoded: unknown
+function decode(frame: Uint8Array) {
+  if (frame.length < 1 || frame.length > privateFrameMaxBytes) throw new Error('Invalid private frame')
+  const value = parseStrictJson(frame)
+  if (!jsonObject(value) || dodoWireMinor(value.version) !== '1') throw new Error('Invalid private message')
+  return value
+}
+
+function exact(value: object, fields: string[]) {
+  const keys = ['version', 'operation', 'invocationId', 'localId', ...fields]
+  return keys.length === Object.keys(value).length && keys.every(key => Object.hasOwn(value, key))
+}
+
+const uuid = (value: unknown): value is string => typeof value === 'string' && uuidPattern.test(value)
+const digest = (value: unknown): value is string => typeof value === 'string' && digestPattern.test(value)
+const instant = (value: unknown): value is string => typeof value === 'string' && canonicalDodoTime(value) === value
+
+export function parsePrivateRequest(frame: string | Uint8Array): { request: PrivateRequest; error?: undefined } |
+    { request?: undefined; error: 'invalid_request' } {
   try {
-    decoded = JSON.parse(frame)
-  } catch {
-    return { error: 'invalid_request' }
-  }
-  if (typeof decoded !== 'object' || decoded === null || Array.isArray(decoded)) return { error: 'invalid_request' }
-  const object = decoded as Record<string, unknown>
-  const keys = Object.keys(object)
-  const operation = object.operation as PrivateOperation
-  if (object.version !== 1 || !privateOperations.includes(operation) ||
-      !['operation', 'invocationId', 'localId'].every((key) =>
-        typeof object[key] === 'string' && object[key].length > 0 && object[key].length <= 256)) {
-    return { error: 'invalid_request' }
-  }
-  // Duplicate or unknown keys are rejected: exactly the base fields, plus
-  // planDigest only on a checkout_create continuation.
-  const allowedKeys = new Set(['version', 'operation', 'invocationId', 'localId', 'deadlineMs',
-    ...(operation === 'checkout_create' ? ['planDigest'] : [])])
-  if (keys.length !== new Set(keys).size || keys.some((key) => !allowedKeys.has(key))) {
-    return { error: 'invalid_request' }
-  }
-  if (operation === 'checkout_create' && !Object.hasOwn(object, 'planDigest')) {
-    return { error: 'invalid_request' }
-  }
-  if (!uuidPattern.test(object.invocationId as string) || !uuidPattern.test(object.localId as string)) {
-    return { error: 'invalid_request' }
-  }
-  // deadlineMs is a positive safe-integer UTC epoch millisecond deadline,
-  // carried as a canonical JSON number.
-  if (typeof object.deadlineMs !== 'number' || !Number.isSafeInteger(object.deadlineMs) ||
-      object.deadlineMs <= 0) {
-    return { error: 'invalid_request' }
-  }
-  const deadlineMs = object.deadlineMs
-  const request: PrivateRequest = {
-    version: 1, operation,
-    invocationId: object.invocationId as string, localId: object.localId as string, deadlineMs,
-  }
-  if (Object.hasOwn(object, 'planDigest')) {
-    if (typeof object.planDigest !== 'string' || !digestPattern.test(object.planDigest)) {
-      return { error: 'invalid_request' }
+    const value = decode(typeof frame === 'string' ? Buffer.from(frame) : frame)
+    const operation = value.operation as PrivateOperation
+    const create = operation === 'checkout_create'
+    const deadlineMs = Number(dodoWireMinor(value.deadlineMs))
+    if (privateOperations.includes(operation) && uuid(value.invocationId) && uuid(value.localId) &&
+        exact(value, create ? ['deadlineMs', 'planDigest'] : ['deadlineMs']) &&
+        Number.isSafeInteger(deadlineMs) && deadlineMs > 0 && (!create || digest(value.planDigest))) {
+      return { request: { version: 1, operation, invocationId: value.invocationId, localId: value.localId,
+        deadlineMs, ...(create ? { planDigest: value.planDigest as string } : {}) } }
     }
-    request.planDigest = object.planDigest
-  }
-  return { request }
+  } catch { /* All malformed wire inputs share one denial. */ }
+  return { error: 'invalid_request' }
+}
+
+export function parsePrivateResponse(frame: Uint8Array, request: PrivateRequest): PrivateResponse | undefined {
+  try {
+    const value = decode(frame)
+    if (value.operation !== request.operation || value.localId !== request.localId ||
+        value.invocationId !== request.invocationId || typeof value.status !== 'string') return
+    const fields = (...keys: string[]) => exact(value, ['status', ...keys])
+    const status = value.status
+    const checkout = request.operation.startsWith('checkout_')
+    const binding = uuid(value.checkoutRequestId) && uuid(value.merchantAccountId) && digest(value.planDigest)
+    const reference = ['checkoutRequestId', 'merchantAccountId', 'planDigest']
+    if (['invalid_request', 'access_denied', 'binding_conflict', 'provider_unavailable'].includes(status) ||
+        (status === 'dispatch_uncertain' && request.operation === 'checkout_create') ||
+        (status === 'checkout_unavailable' && request.operation === 'checkout_prepare')) {
+      if (!fields()) return
+    } else if (request.operation === 'checkout_prepare') {
+      if (status !== 'prepared' || !binding || !fields(...reference, 'sendByUtc') || !instant(value.sendByUtc)) return
+    } else if (request.operation === 'checkout_create') {
+      if (status !== 'verified_session' || !binding || value.planDigest !== request.planDigest ||
+          !fields(...reference, 'providerCheckoutRef', 'sessionExpiresAtUtc', 'checkoutUrl') ||
+          !instant(value.sessionExpiresAtUtc) || !dodoText(value.providerCheckoutRef) ||
+          !dodoText(value.checkoutUrl, 2048) || URL.parse(value.checkoutUrl)?.protocol !== 'https:') return
+    } else if (!checkout) {
+      const id = status === 'recorded' || status === 'duplicate' ? 'eventId' :
+        status === 'conflict' ? 'conflictId' : status === 'evidence_only' ? 'observationId' : undefined
+      if (!id || !fields(id) || !uuid(value[id])) return
+    }
+    return { ...value, version: 1 } as unknown as PrivateResponse
+  } catch { return }
 }
 
 export function encodePrivateFrame(value: unknown): Buffer {
@@ -115,131 +132,100 @@ export function encodePrivateFrame(value: unknown): Buffer {
   return Buffer.concat([header, payload])
 }
 
-type Frame = { payload: Buffer } | 'closed' | 'oversized' | 'malformed' | 'timeout'
+export type PrivateSocketBinding = {
+  socketDirectory: string
+  deployment: { environment: 'test' | 'development'; deploymentId: string }
+  expectedVerifierUid: number
+  callerGid: number
+  launcherUid: number
+}
 
-function readFrame(socket: Socket): Promise<Frame> {
-  return new Promise((resolve) => {
-    const chunks: Buffer[] = []
+async function validPath(binding: PrivateSocketBinding, existing: boolean) {
+  const { socketDirectory, deployment, expectedVerifierUid, callerGid, launcherUid } = binding
+  const path = socketDirectory + '/' + socketFileName
+  if (process.platform !== 'linux' || expectedVerifierUid <= 0 || callerGid <= 0 ||
+      !socketDirectory.endsWith(`/${deployment.environment}/${deployment.deploymentId}/verifier`) ||
+      !path.startsWith('/') || Buffer.byteLength(path) > 107) return false
+  let walked = ''
+  try {
+    for (const part of socketDirectory.slice(1).split('/')) {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(part)) return false
+      walked += '/' + part
+      const entry = await lstat(walked)
+      if (!entry.isDirectory() || ![0, launcherUid, expectedVerifierUid].includes(entry.uid)) return false
+      // A root-owned sticky temporary root protects the launcher-owned child.
+      if (walked === '/tmp' && entry.uid === 0 && (entry.mode & 0o1000)) continue
+      if ((entry.mode & 0o022) !== 0) return false
+      if (walked === socketDirectory && (entry.uid !== expectedVerifierUid || entry.gid !== callerGid ||
+          (entry.mode & 0o755) !== 0o750)) return false
+    }
+    if (!existing) return true
+    const socket = await lstat(path)
+    if (!socket.isSocket() || (socket.mode & 0o777) !== 0o660) return false
+    return socket.uid === expectedVerifierUid && socket.gid === callerGid
+  } catch { return false }
+}
+
+function readFrame(socket: Socket): Promise<Buffer | undefined> {
+  if (socket.destroyed || socket.readableEnded) return Promise.resolve(undefined)
+  return new Promise(resolve => {
+    const bytes = Buffer.allocUnsafe(4 + privateFrameMaxBytes)
     let size = 0
-    let expected = 0
-    let settled = false
-    const finish = (value: Frame) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      if (value !== 'timeout') socket.destroy()
-      resolve(value)
+    function finish(payload?: Buffer) {
+      socket.off('data', data)
+      socket.off('close', closed)
+      socket.off('end', closed)
+      socket.pause()
+      resolve(payload)
     }
-    const cleanup = () => {
-      socket.off('data', onData)
-      socket.off('close', onClose)
-      socket.off('error', onClose)
-      socket.off('timeout', onTimeout)
+    const closed = () => finish()
+    function data(chunk: Buffer) {
+      if (size + chunk.length > bytes.length) return finish()
+      size += chunk.copy(bytes, size)
+      if (size < 4) return
+      const expected = bytes.readUInt32BE()
+      if (expected === 0 || expected > privateFrameMaxBytes || size > expected + 4) return finish()
+      if (size === expected + 4) finish(bytes.subarray(4, size))
     }
-    const onData = (chunk: Buffer) => {
-      chunks.push(chunk)
-      size += chunk.length
-      if (size > 4 + privateFrameMaxBytes) return finish('oversized')
-      const merged = Buffer.concat(chunks)
-      if (expected === 0) {
-        if (merged.length < 4) return
-        expected = merged.readUInt32BE(0)
-        if (expected < 1 || expected > privateFrameMaxBytes) return finish('oversized')
-      }
-      if (size === 4 + expected) {
-        const payload = merged.subarray(4)
-        settled = true
-        cleanup()
-        resolve({ payload })
-      } else if (size > 4 + expected) {
-        finish('malformed')
-      }
-    }
-    const onClose = () => finish('closed')
-    const onTimeout = () => finish('timeout')
-    socket.on('data', onData)
-    socket.once('close', onClose)
-    socket.once('error', onClose)
-    socket.once('timeout', onTimeout)
+    socket.once('close', closed)
+    socket.once('end', closed)
+    socket.on('data', data)
+    socket.resume()
   })
 }
 
-// The caller-side client. The socket directory is deployment-specific; the
-// client verifies the absolute non-symlink path, the socket's ownership and
-// its 0660 mode before connecting, and refuses a mismatched deployment
-// binding instead of falling back to any other socket.
-export function createDodoPrivateClient(options: {
-  socketDirectory: string
-  deployment: { environment: 'test' | 'development'; deploymentId: string }
-  expectedVerifierUid?: number
-  remainingBudgetMs?: () => number
-}) {
-  const socketPath = `${options.socketDirectory.replace(/\/+$/, '')}/${socketFileName}`
+function guard(socket: Socket, duration: number) {
+  const abort = new AbortController()
+  const stop = () => { abort.abort(); socket.destroy() }
+  const timer = setTimeout(stop, Math.max(0, duration))
+  socket.on('error', stop)
+  socket.once('close', () => { clearTimeout(timer); abort.abort() })
+  return abort.signal
+}
+
+export function createDodoPrivateClient(options: PrivateSocketBinding & { remainingBudgetMs?: () => number }) {
+  const socketPath = options.socketDirectory + '/' + socketFileName
   const refused = 'provider_unavailable'
+  const verifySocketPath = () => validPath(options, true)
 
-  async function verifySocketPath(): Promise<boolean> {
-    if (!socketPath.startsWith('/')) return false
-    const segments = socketPath.slice(1).split('/')
-    let walked = ''
-    for (const [index, segment] of segments.slice(0, -1).entries()) {
-      walked += `/${segment}`
-      try {
-        const entry = await lstat(walked)
-        if (entry.isSymbolicLink() || !entry.isDirectory()) return false
-        // The deployment-specific socket directory is never writable by the
-        // caller group; system ancestors rely on their own protections.
-        if (index === segments.length - 2 && (entry.mode & 0o022) !== 0) return false
-      } catch {
-        return false
-      }
-    }
-    try {
-      const socket = await stat(socketPath)
-      if (!socket.isSocket() || (socket.mode & 0o777) !== 0o660) return false
-      if (options.expectedVerifierUid !== undefined && socket.uid !== options.expectedVerifierUid) return false
-    } catch {
-      return false
-    }
-    return true
-  }
-
-  async function openSocket(): Promise<Socket | undefined> {
+  async function openSocket(deadline: number): Promise<Socket | undefined> {
+    if (Date.now() >= deadline) return
     const socket = connectSocket(socketPath)
-    socket.setTimeout(privateHardCeilingMs)
-    const connected = await new Promise<boolean>((resolve) => {
-      socket.once('connect', () => resolve(true))
-      socket.once('error', () => resolve(false))
-      const timer = setTimeout(() => resolve(false), privateHardCeilingMs)
-      timer.unref?.()
-    })
-    if (!connected) {
-      socket.destroy()
-      return undefined
-    }
-    return socket
+    const signal = guard(socket, deadline - Date.now())
+    try {
+      await once(socket, 'connect', { signal })
+      if (Date.now() < deadline) return socket
+    } catch { /* Unavailable listener. */ }
+    socket.destroy()
   }
 
   async function exchange(socket: Socket, request: PrivateRequest): Promise<PrivateResponse | undefined> {
-    socket.write(encodePrivateFrame(request))
-    const frame = await readFrame(socket)
-    if (typeof frame === 'object') {
-      let decoded: unknown
-      try {
-        decoded = JSON.parse(frame.payload.toString('utf8'))
-      } catch {
-        return undefined
-      }
-      const object = decoded as Record<string, unknown>
-      if (typeof decoded !== 'object' || decoded === null || Array.isArray(decoded) || object.version !== 1 ||
-          typeof object.status !== 'string' || object.operation !== request.operation ||
-          object.invocationId !== request.invocationId || object.localId !== request.localId) {
-        // A response from another invocation, phase or malformed shape is
-        // discarded and the outcome stays unavailable.
-        return undefined
-      }
-      return object as PrivateResponse
-    }
-    return undefined
+    if (socket.destroyed || Date.now() >= request.deadlineMs) return
+    try {
+      socket.write(encodePrivateFrame(request))
+      const frame = await readFrame(socket)
+      if (frame && Date.now() < request.deadlineMs) return parsePrivateResponse(frame, request)
+    } catch { /* A lost response conveys no authority. */ }
   }
 
   async function invoke(operation: PrivateOperation, localId: string, extra: {
@@ -256,9 +242,10 @@ export function createDodoPrivateClient(options: {
       deadlineMs: Math.min(Date.now() + budget, Date.now() + privateHardCeilingMs),
       ...(extra.planDigest !== undefined ? { planDigest: extra.planDigest } : {}),
     }
-    const socket = await openSocket()
+    const socket = await openSocket(request.deadlineMs)
     if (!socket) return { version: 1, operation, invocationId, localId, status: refused }
     const response = await exchange(socket, request)
+    socket.destroy()
     if (response === undefined) return { version: 1, operation, invocationId, localId, status: refused }
     return response
   }
@@ -276,8 +263,9 @@ export function createDodoPrivateClient(options: {
     const invocationId = randomUUID()
     const budget = options.remainingBudgetMs?.() ?? privateHardCeilingMs
     const deadlineMs = Math.min(Date.now() + budget, Date.now() + privateHardCeilingMs)
-    const socket = await openSocket()
+    const socket = await openSocket(deadlineMs)
     if (!socket) return answer(refused, '', 'checkout_prepare')
+    try {
     const plan = await exchange(socket, { version: 1, operation: 'checkout_prepare',
       invocationId, localId: checkoutId, deadlineMs })
     if (plan === undefined) return answer(refused, invocationId, 'checkout_prepare')
@@ -295,6 +283,7 @@ export function createDodoPrivateClient(options: {
       invocationId, localId: checkoutId, deadlineMs, planDigest: plan.planDigest })
     if (result === undefined) return answer('dispatch_uncertain', invocationId, 'checkout_create')
     return result
+    } finally { socket.destroy() }
   }
 
   return { invoke, checkoutSession, socketPath }
@@ -330,106 +319,105 @@ export type PrivateOperationHandlers = {
 // admitted concurrently, the framing is bounded, and the socket is closed on
 // malformed size, unknown keys, extra frames, invalid types or an unexpected
 // phase.
-export function createDodoPrivateServer(options: {
-  socketDirectory: string
-  deployment: { environment: 'test' | 'development'; deploymentId: string }
-  handlers: PrivateOperationHandlers
-  now?: () => number
-}) {
-  const socketPath = `${options.socketDirectory.replace(/\/+$/, '')}/${socketFileName}`
-  const now = options.now ?? Date.now
+export function createDodoPrivateServer(options: PrivateSocketBinding & { handlers: PrivateOperationHandlers }) {
+  const socketPath = options.socketDirectory + '/' + socketFileName
   let server: Server | undefined
   let closing = false
-  const admitted = new Set<Socket>()
-  const inFlight = new Set<Promise<unknown>>()
+  const admitted = new Map<Socket, Promise<void>>()
+  const preparations = new Set<string>()
 
-  async function serveConnection(socket: Socket, state: {
-    phase: 'expect-request' | 'expect-continuation' | 'closed'
-    invocationId?: string
-    localId?: string
-    heldPlan?: unknown
-  }) {
-    socket.setTimeout(privateHardCeilingMs)
-    while (state.phase !== 'closed') {
-      const frame = await readFrame(socket)
-      if (typeof frame !== 'object') return
-      const parsed = parsePrivateRequest(frame.payload.toString('utf8'))
-      if (!parsed.request) return
-      const request = parsed.request
-      // A checkout creation is reachable only as the continuation of the
-      // original invocation and checkout on this connection.
-      if (state.phase === 'expect-request' && request.operation === 'checkout_create') return
-      if (state.phase === 'expect-continuation' &&
-          (request.operation !== 'checkout_create' || request.invocationId !== state.invocationId ||
-            request.localId !== state.localId || request.planDigest === undefined)) {
-        return
+  async function serve(socket: Socket) {
+    const started = performance.now()
+    const deadline = Date.now() + privateHardCeilingMs
+    const signal = guard(socket, privateHardCeilingMs)
+    let first: PrivateRequest | undefined
+    let held: unknown
+    let reserved: string | undefined
+    let timer: NodeJS.Timeout | undefined
+    try {
+      for (let phase = 0; phase < 2; phase++) {
+        const frame = await readFrame(socket)
+        if (!frame || closing || signal.aborted) return
+        const { request } = parsePrivateRequest(frame)
+        if (!request) return
+        if (!first) {
+          if (request.operation === 'checkout_create') return
+          first = request
+          const duration = Math.min(deadline, request.deadlineMs) - Date.now()
+          if (duration <= 0) return
+          timer = setTimeout(() => socket.destroy(), duration)
+        } else if (request.operation !== 'checkout_create' || request.localId !== first.localId ||
+          request.invocationId !== first.invocationId || request.deadlineMs !== first.deadlineMs) return
+        const deadlineMs = Math.min(request.deadlineMs, deadline)
+        if (deadlineMs <= Date.now() || performance.now() - started >= privateHardCeilingMs) return
+        const preparing = request.operation === 'checkout_prepare'
+        if (preparing) {
+          if (preparations.has(request.localId)) return
+          reserved = request.localId
+          preparations.add(reserved)
+        }
+        const plan = held
+        held = undefined
+        // Keep reading FIN and reject pipelining while the handler is running.
+        const unexpected = () => socket.destroy()
+        socket.once('data', unexpected)
+        socket.resume()
+        const response = await options.handlers.handleOperation({ ...request, deadlineMs, signal }, plan)
+        socket.pause()
+        socket.off('data', unexpected)
+        if (signal.aborted || closing || socket.destroyed || Date.now() >= deadlineMs || response === 'close') return
+        const { held: next, ...wire } = response
+        const encoded = encodePrivateFrame(wire)
+        if (!parsePrivateResponse(encoded.subarray(4), request)) return
+        await new Promise<void>(resolve => socket.write(encoded, () => resolve()))
+        if (!preparing || response.status !== 'prepared') return
+        held = next
       }
-      // The monotonic remaining budget is clamped at admission and never
-      // extended, even if the wall clock changes.
-      const effectiveDeadline = Math.min(request.deadlineMs, now() + privateHardCeilingMs)
-      if (effectiveDeadline <= now()) return
-      const operation = options.handlers.handleOperation(
-        { ...request, deadlineMs: effectiveDeadline }, state.heldPlan)
-      const tracked = operation.finally(() => {
-        inFlight.delete(tracked)
-      })
-      inFlight.add(tracked)
-      const response = await tracked
-      if (response === 'close' || response === undefined) return
-      if (state.phase === 'expect-request' && request.operation === 'checkout_prepare') {
-        state.phase = response.status === 'prepared' ? 'expect-continuation' : 'closed'
-        state.invocationId = request.invocationId
-        state.localId = request.localId
-        state.heldPlan = response.held
-      } else {
-        state.phase = 'closed'
-        state.heldPlan = undefined
-      }
-      const { held: _held, ...framed } = response
-      void _held
-      await new Promise<void>((resolve) => socket.write(encodePrivateFrame(framed), () => resolve()))
-      if (state.phase === 'closed') {
-        socket.end()
-        return
-      }
+    } finally {
+      clearTimeout(timer)
+      if (reserved) preparations.delete(reserved)
     }
   }
 
   return {
     socketPath,
     async listen() {
-      const created = await new Promise<Server>((resolve, reject) => {
-        const candidate = createNetServer()
-        candidate.once('error', reject)
-        candidate.listen(socketPath, () => resolve(candidate))
-      })
-      server = created
-      await chmod(socketPath, 0o660)
-      created.on('connection', (socket: Socket) => {
-        if (closing || admitted.size >= privateConnectionCeiling) {
+      if (server || closing || process.getuid?.() !== options.expectedVerifierUid || !await validPath(options, false)) {
+        throw new Error('Invalid verifier socket provisioning')
+      }
+      // Never reclaim another instance's socket or unlink a stale path.
+      const candidate = createNetServer()
+      candidate.on('connection', socket => {
+        if (closing || server !== candidate || admitted.size >= privateConnectionCeiling) {
           socket.destroy()
           return
         }
-        admitted.add(socket)
-        socket.once('close', () => admitted.delete(socket))
-        void serveConnection(socket, { phase: 'expect-request' })
-          .catch(() => undefined)
-          .finally(() => {
-            admitted.delete(socket)
-            socket.destroy()
-          })
+        const done = serve(socket).catch(() => {}).finally(() => {
+          socket.destroy()
+          admitted.delete(socket)
+        })
+        admitted.set(socket, done)
       })
-      return socketPath
+      candidate.listen(socketPath)
+      await once(candidate, 'listening')
+      try {
+        await chmod(socketPath, 0o660)
+        if (!await validPath(options, true)) throw new Error('Invalid socket owner or mode')
+        server = candidate
+        return socketPath
+      } catch (error) {
+        candidate.close()
+        throw error
+      }
     },
     async close() {
       closing = true
-      await Promise.allSettled([...inFlight])
-      await new Promise<void>((resolve) => {
-        if (!server) return resolve()
-        server.close(() => resolve())
-        for (const socket of admitted) socket.destroy()
+      const stopped = new Promise<void>(resolve => {
+        if (server?.listening) server.close(() => resolve())
+        else resolve()
       })
-      await unlink(socketPath).catch(() => undefined)
+      for (const socket of admitted.keys()) socket.destroy()
+      await Promise.all([stopped, ...admitted.values()])
     },
     admittedCount: () => admitted.size,
   }

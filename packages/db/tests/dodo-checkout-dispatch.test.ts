@@ -1,3 +1,4 @@
+const localIdentity = { expectedVerifierUid: process.getuid!(), callerGid: process.getgid!(), launcherUid: process.getuid!() }
 import { createVerifierCommands } from '../src/dodo-verifier.ts'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -47,9 +48,9 @@ async function installCheckoutWorld(t: Parameters<typeof installBillingWorld>[0]
         slots: { 'fixture.current': `whsec_${'a'.repeat(40)}`, 'fixture.new': 'whsec_' + Buffer.alloc(32, 42).toString('base64') } },
     }),
   })
-  const root = `/tmp/rs-dodo-checkout-${randomUUID().replaceAll('-', '').slice(0, 12)}`
-  const socketDirectory = `${root}/${world.deploymentId}/verifier`
-  await mkdir(socketDirectory, { recursive: true })
+  const root = `/tmp/rs-ck-${randomUUID().replaceAll('-', '').slice(0, 12)}`
+  const socketDirectory = `${root}/test/${world.deploymentId}/verifier`
+  await mkdir(socketDirectory, { recursive: true, mode: 0o750 })
   await chmod(socketDirectory, 0o750)
   t.after(() => rm(root, { recursive: true, force: true }))
   const provider: MockProvider = {
@@ -64,7 +65,7 @@ async function installCheckoutWorld(t: Parameters<typeof installBillingWorld>[0]
       }
     },
   }
-  const service = createDodoVerifierService({
+  const service = createDodoVerifierService({ ...localIdentity,
     commands,
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials,
@@ -75,7 +76,7 @@ async function installCheckoutWorld(t: Parameters<typeof installBillingWorld>[0]
   })
   await service.listen()
   t.after(() => service.close())
-  const client = createDodoPrivateClient({
+  const client = createDodoPrivateClient({ ...localIdentity,
     socketDirectory, deployment: { environment: 'test', deploymentId: world.deploymentId },
   })
   return { world, client, provider, credentials, verifierUrl }
@@ -236,4 +237,32 @@ test('the plan digest is deterministic over the frozen tuple and the provider re
   assert.equal(first.merchantAccountId, world.merchantId)
   // The checkout remains not_dispatched: a plan alone persists nothing.
   assert.deepEqual(await dispatchState(world, checkout), { state: 'pending', dispatch: 'not_dispatched', ref: null })
+})
+
+test('concurrent callers cannot prepare two live plans for one checkout', async t => {
+  const { world, client, provider } = await installCheckoutWorld(t, 'dodcp')
+  const checkout = await world.admit(await world.newBuyer('concurrent'))
+  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() + interval '2 hours'
+    where id = ${checkout}`)
+  let announce!: () => void
+  let release!: () => void
+  const ready = new Promise<void>(resolve => { announce = resolve })
+  const hold = new Promise<void>(resolve => { release = resolve })
+  let calls = 0
+  const first = client.checkoutSession(checkout, async () => {
+    calls++
+    announce()
+    await hold
+    throw new Error('stop before dispatch')
+  })
+  try {
+    await Promise.race([first, ready])
+    assert.equal(calls, 1)
+    await client.checkoutSession(checkout, async () => { calls++; throw new Error('duplicate') })
+    assert.equal(calls, 1, 'only one live preparation per checkout')
+    assert.equal(provider.requests.length, 0)
+  } finally {
+    release()
+    await first
+  }
 })

@@ -1,3 +1,4 @@
+const localIdentity = { expectedVerifierUid: process.getuid!(), callerGid: process.getgid!(), launcherUid: process.getuid!() }
 // The isolated verifier child process for the S1/S2 fixtures. It runs as a
 // separate process under the host's non-root service user, receives only the
 // verifier's own environment (its restricted database login) plus its
@@ -37,7 +38,7 @@ process.on('message', function start(message) {
     },
   }
 
-  const server = createDodoPrivateServer({
+  const server = createDodoPrivateServer({ ...localIdentity,
     socketDirectory: configuration.socketDirectory,
     deployment: { environment: configuration.environment, deploymentId: configuration.deploymentId },
     handlers: {

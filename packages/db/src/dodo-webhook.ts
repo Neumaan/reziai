@@ -102,7 +102,7 @@ export function canonicalDodoTime(value: unknown): string | undefined {
 
 // Tokenize numbers before native JSON parsing could round them, and reject
 // duplicate decoded keys at every depth. Size is bounded by the raw transport.
-function parseStrictJson(raw: Uint8Array): StrictJson {
+export function parseStrictJson(raw: Uint8Array): StrictJson {
   const text = utf8.decode(raw)
   const token = /[\x20\x09\x0a\x0d]*("(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[\[\]{},:])/y
   let position = 0

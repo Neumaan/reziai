@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import type { DatabaseDeployment } from '@resume-studio/config/deployment'
 import { canonicalDodoTime } from './dodo-webhook.ts'
 import {
-  createDodoPrivateServer, type PrivateOperation, type PrivateRequest, type PrivateResponse,
+  createDodoPrivateServer, type PrivateSocketBinding, type PrivateOperation, type PrivateRequest, type PrivateResponse,
 } from './dodo-private-invocation.ts'
 import {
   type VerifierCommands, readVerifierInvocationTarget, readVerifierScope, recordVerifierEvidence,
@@ -31,11 +31,10 @@ export type DodoProviderTransportResult =
 
 export type DodoProviderTransport = (request: DodoProviderTransportRequest) => Promise<DodoProviderTransportResult>
 
-export type DodoVerifierServiceOptions = {
+export type DodoVerifierServiceOptions = PrivateSocketBinding & {
   commands: VerifierCommands
   deployment: { environment: 'test' | 'development'; deploymentId: string }
   credentials: VerifierCredentials
-  socketDirectory: string
   transport: DodoProviderTransport
   // The reviewed server policy for the checkout composition: the provider
   // origin and the exact approved return/cancel destinations. Arbitrary
@@ -450,7 +449,8 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
   }
 
   const server = createDodoPrivateServer({
-    socketDirectory: options.socketDirectory,
+    socketDirectory: options.socketDirectory, expectedVerifierUid: options.expectedVerifierUid,
+    callerGid: options.callerGid, launcherUid: options.launcherUid,
     deployment,
     handlers: {
       async handleOperation(request: PrivateRequest, heldPlan?: unknown): Promise<PrivateResponse | 'close'> {
