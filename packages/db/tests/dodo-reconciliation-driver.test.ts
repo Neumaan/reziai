@@ -118,7 +118,7 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials,
     limiter: createLocalDodoIngressLimiter(),
-    qualification: { businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge: true },
+    qualifications: [{ businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge: true }],
   })
   const sign = (raw: Uint8Array, timestamp = Math.floor(Date.now() / 1000), secret = signingKey(), id = `evt_${randomUUID()}`): Delivery => {
     const signature = createHmac('sha256', secret).update(`${id}.${timestamp}.`).update(raw).digest('base64')

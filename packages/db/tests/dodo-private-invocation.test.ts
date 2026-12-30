@@ -1,19 +1,13 @@
 const localIdentity = { expectedVerifierUid: process.getuid!(), callerGid: process.getgid!(), launcherUid: process.getuid!() }
 import assert from 'node:assert/strict'
-import { fork } from 'node:child_process'
-import { readFileSync } from 'node:fs'
 import { connect as connectSocket } from 'node:net'
 import { chmod, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
-import { sql } from 'drizzle-orm'
-import { fileURLToPath } from 'node:url'
-import { installBillingWorld } from './commerce-billing-fixture.ts'
 import {
   createDodoPrivateClient, createDodoPrivateServer, encodePrivateFrame, parsePrivateRequest, parsePrivateResponse,
   privateConnectionCeiling, privateFrameMaxBytes, type PrivateRequest, type PrivateResponse,
 } from '../src/dodo-private-invocation.ts'
-import { createVerifierCommands, readVerifierScope } from '../src/dodo-verifier.ts'
 
 const uuid = () => randomUUID()
 const okayRequest = (): PrivateRequest => ({
@@ -294,100 +288,6 @@ test('the client verifies the socket path, modes and deployment binding before c
     'a stopped verifier leaves the private client unavailable')
 })
 
-test('the verifier runs as an isolated process with its own restricted login and holds no connection across its command', async (t) => {
-  const world = await installBillingWorld(t, 'dodpriv', { providerPolicy: true })
-  await world.store.checkReadiness()
-  await world.admin.db.execute(sql`
-    insert into commerce_access.provider_webhook_keysets (environment,merchant_account_id,generation,current_slot_ref)
-    values ('test',${world.merchantId},1,'fixture.current')
-  `)
-  const verifierUrl = await world.verifierUrl()
-  const root = `/tmp/rs-pr-${randomUUID().replaceAll('-', '').slice(0, 12)}`
-  const socketDirectory = `${root}/test/${world.deploymentId}/verifier`
-  await mkdir(socketDirectory, { recursive: true, mode: 0o750 })
-  // The trusted service launcher provisions the deployment-specific
-  // directory: traversable by the verifier and the per-deployment caller
-  // group, never writable by that group.
-  await chmod(socketDirectory, 0o750)
-  t.after(() => rm(root, { recursive: true, force: true }))
-
-  // The child process receives its configuration — the restricted database
-  // login, the deployment binding, the socket directory and its signing
-  // secret — over the fork IPC channel from the trusted launcher. Its
-  // environment is empty: no ordinary credential material and no verifier
-  // secret ever crosses the process boundary through the environment.
-  const child = fork(fileURLToPath(new URL('./dodo-verifier-child.ts', import.meta.url)), {
-    cwd: fileURLToPath(new URL('../', import.meta.url)),
-    env: {},
-    stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
-  })
-  t.after(() => {
-    child.kill()
-  })
-  child.send(JSON.stringify({
-    configuration: {
-      environment: 'test', deploymentId: world.deploymentId,
-      databaseUrl: verifierUrl, socketDirectory,
-      webhookSecret: `whsec_${'a'.repeat(40)}`,
-    },
-  }))
-  const started = await new Promise<{ uid: number; pid: number }>((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('verifier child did not start')), 10_000)
-    child.on('message', (message) => {
-      const parsed = JSON.parse(String(message)) as { event: string; uid?: number; pid?: number }
-      if (parsed.event === 'listening') {
-        clearTimeout(timeout)
-        resolve({ uid: parsed.uid ?? -1, pid: parsed.pid ?? -1 })
-      }
-    })
-    child.on('error', reject)
-    child.stderr?.on('data', (chunk) => process.stderr.write(chunk))
-  })
-  assert.equal(started.uid, process.getuid?.() ?? -1, 'the verifier child runs under the host service user')
-  assert.notEqual(started.uid, 0, 'the verifier child is not root')
-  // The live child's actual environment, observed from the outside: the
-  // verifier holds no commerce credential material and keeps its own
-  // configuration out of the environment entirely.
-  const environmentKeys = readFileSync(`/proc/${started.pid}/environ`, 'utf8').split('\0')
-    .filter((entry) => entry.length > 0).map((entry) => entry.slice(0, entry.indexOf('=') === -1 ? undefined : entry.indexOf('=')))
-  assert.deepEqual(environmentKeys.filter((key) => key.startsWith('COMMERCE_')), [],
-    'no ordinary commerce credential material crosses into the verifier process')
-  assert.deepEqual(environmentKeys.filter((key) => key.startsWith('VERIFIER_')), [],
-    'the verifier configuration never sits in the process environment')
-
-  const client = createDodoPrivateClient({ ...localIdentity,
-    socketDirectory, deployment: { environment: 'test', deploymentId: world.deploymentId },
-    expectedVerifierUid: started.uid,
-  })
-  const response = await client.invoke('reconcile_checkout', world.price.id === '' ? uuid() : uuid())
-  assert.equal(response.status, 'evidence_only')
-  assert.ok(response.observationId)
-
-  // While the command runs, the verifier holds no database connection: the
-  // child's short-lived connection closes before its handler resolves. The
-  // admin monitor proves no verifier backend is active during provider I/O.
-  const verifierLogin = new URL(verifierUrl).username
-  const observed = await world.admin.db.execute<{ count: number }>(sql`
-    select count(*)::int as count from pg_stat_activity
-    where datname = current_database() and usename = ${verifierLogin}`)
-  assert.equal(observed.rows[0].count, 0, 'no idle verifier session survives the command')
-
-  // The restricted login proves the same scope the #240 authority allows.
-  const commands = createVerifierCommands({ connectionUrl: verifierUrl, timeoutMs: 5_000 })
-  t.after(commands.close)
-  const scope = await commands.run({ deadlineMs: Date.now() + 5_000 }, readVerifierScope)
-  assert.equal(scope.candidates[0].merchantAccountId, world.merchantId)
-
-  // Termination: the child exits cleanly and unlinks its socket.
-  const exited = new Promise<number>((resolve) => child.on('exit', (code) => resolve(code ?? -1)))
-  child.kill('SIGTERM')
-  assert.equal(await exited, 0, 'the verifier child tears down cleanly')
-  const socketGone = await import('node:fs/promises').then((fs) =>
-    fs.stat(`${socketDirectory}/dodo-verifier.sock`).then(() => false, () => true))
-  assert.ok(socketGone, 'the stopped verifier leaves no socket behind')
-  await writeFile(`${socketDirectory}/.keep`, 'kept')
-})
-
 function readOne(socket: import('node:net').Socket): Promise<{ payload: Buffer }> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
@@ -453,4 +353,14 @@ test('disconnected work retains admission until cancellation completes and shutd
     await stopped
   }
   assert.equal(server.admittedCount(), 0)
+})
+
+test('launcher rejects shared service users before distributing credentials', async () => {
+  const { checkDistinctServices } = await import('../src/dodo-service-identity.ts')
+  const binding = { deployment: { environment: 'test' as const, deploymentId: 'srv-test' },
+    socketDirectory: '/run/test/srv-test/verifier', commerceUid: 41002, expectedVerifierUid: 41001, callerGid: 42002, launcherUid: 0 }
+  checkDistinctServices(binding)
+  assert.throws(() => checkDistinctServices({ ...binding, commerceUid: binding.expectedVerifierUid }),
+    /Invalid service identity/, 'shared service uid denied before credential transfer')
+  assert.throws(() => checkDistinctServices({ ...binding, expectedVerifierUid: 0 }))
 })

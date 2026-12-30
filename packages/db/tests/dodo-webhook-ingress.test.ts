@@ -38,7 +38,7 @@ async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0],
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials,
     limiter: createLocalDodoIngressLimiter(),
-    qualification: { businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge: true },
+    qualifications: [{ businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge: true }],
     report: (finding) => events.push(finding),
   })
   const sign = (raw: Uint8Array, timestamp = Math.floor(Date.now() / 1000), secret = key(), id = `evt_${randomUUID()}`): Delivery => {

@@ -26,6 +26,7 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --disable-warning=ExperimentalWarning --test tests/drizzle-drift.test.ts",
     "generate": "drizzle-kit generate",
+    "test:process": "node --test tests/dodo-process-isolation.ts",
     "test:postgres": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 tests/*.test.ts"
   },
   "dependencies": {

@@ -57,6 +57,7 @@ export type BillingWorld = {
   connect(group: 'governance' | 'bootstrap' | 'policy' | 'eligibility' | 'commerce' | 'authority' | 'identity' | 'privacy', poolMax?: number): Database
   connectOwner(poolMax?: number): Database
   openVerifier(environment?: 'test' | 'development', deploymentId?: string, extraRole?: string): Promise<Database>
+  isolatedServices(): Promise<{ verifierUrl: string; commerceUrl: string; context: Pick<Parameters<typeof createCommerceStore>[1], 'issuer' | 'runtimeContext'> }>
   verifierUrl(environment?: 'test' | 'development', deploymentId?: string, extraRole?: string): Promise<string>
   businessRef: string
   upgradeProviderIngress(): Promise<void>
@@ -104,7 +105,7 @@ export type BillingWorld = {
 
 export async function installBillingWorld(t: TestContext, prefix: string, options: { providerPolicy?: boolean; beforeProviderIngress?: boolean; withoutCredentials?: boolean } = {}): Promise<BillingWorld> {
   const { suffix, logins, deploymentId, closers, roleUrl, createLogin, setup, migrationOwner, cluster } =
-    commerceDisposableFixture(t, prefix)
+    commerceDisposableFixture(t, prefix, options.withoutCredentials)
   const migrationOwnerLogin = migrationOwner
   const admin = await setup(options.beforeProviderIngress ? migrateThrough0016 : undefined)
   const connect = (group: keyof typeof logins, poolMax?: number) => {
@@ -743,6 +744,11 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
   }
 
   return {
+    async isolatedServices() {
+      if (!options.withoutCredentials) throw new Error('Isolated fixture required')
+      return { verifierUrl: await verifierUrl(), commerceUrl: roleUrl(logins.commerce),
+        context: { issuer: storeBinding.issuer, runtimeContext: storeBinding.runtimeContext } }
+    },
     suffix, deploymentId, logins, openVerifier, verifierUrl, upgradeProviderIngress, businessRef: merchant.providerMerchantRef,
     admin: { db: admin.db, close: admin.close },
     store, ownerStore, workerStore, governanceStore, worker,

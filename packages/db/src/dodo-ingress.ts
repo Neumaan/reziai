@@ -42,7 +42,7 @@ export function createDodoWebhookIngress(options: {
   deployment: { environment: 'test' | 'development'; deploymentId: string }
   credentials: VerifierCredentials
   limiter: DodoIngressLimiter
-  qualification?: { businessRef: string; comparablePaymentVersion: true; taxInclusiveCharge: boolean }
+  qualifications?: readonly { businessRef: string; comparablePaymentVersion: boolean; taxInclusiveCharge: boolean }[]
   report?: (finding: { event: string; detail: string }) => void
 }) {
   const { commands, deployment, credentials, limiter } = options
@@ -92,7 +92,7 @@ export function createDodoWebhookIngress(options: {
       const matched = signing.find((candidate) => candidate.merchantAccountId === verified.delivery.candidate.merchantAccountId)
       if (!matched) return unavailable()
 
-      const proof = options.qualification
+      const proof = options.qualifications?.find(q => q.businessRef === matched.businessRef)
       const chargeTaxSemantics = proof?.taxInclusiveCharge ? 'qualified' as const : 'unqualified' as const
       const data = verified.delivery.data
       const version = canonicalDodoTime(data.updated_at)
