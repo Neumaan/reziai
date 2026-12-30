@@ -632,7 +632,7 @@ const controls = [
       "          ...new Set([...draftCommerceQualifications(json),\n            ...(state.runtime.policies.commerce?.routes.map(({ qualification }) => qualification) ?? [])]))",
       "          ...draftCommerceQualifications(json))",
     ]],
-    assertion: 'a re-provisioned binding publishes a presentation successor',
+    assertion: 'a presentation successor publishes while the binding is intact',
   },
   {
     // 7.8.1 remediation (P1-5): scoping the registry assertion to commerce changes

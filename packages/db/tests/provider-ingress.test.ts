@@ -810,7 +810,8 @@ test('0017 denies a revoked provider binding on every successor that retains com
   const commercePublication = await world.currentPublication()
   // A first presentation successor commits while the binding is intact, so the
   // revoked-binding denials below run against a distinct rollback target.
-  await world.publishPresentationChange()
+  const initial = await world.publishPresentationChange().then(() => 'published', () => 'denied')
+  assert.equal(initial, 'published', 'a presentation successor publishes while the binding is intact')
   const revoke = () => db.execute(sql`update commerce_access.provider_merchant_bindings
     set revoked_at = clock_timestamp() where deployment_id = ${world.deploymentId} and merchant_account_id = ${world.merchantId}`)
   await revoke()
