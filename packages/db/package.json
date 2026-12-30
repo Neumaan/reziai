@@ -16,7 +16,9 @@
     "./refresh": "./src/refresh.ts",
     "./privacy": "./src/privacy.ts",
     "./eligibility": "./src/eligibility.ts",
-    "./policy": "./src/policy.ts"
+    "./policy": "./src/policy.ts",
+    "./dodo-ingress": "./src/dodo-ingress.ts",
+    "./dodo-ingress-limiter": "./src/dodo-ingress-limiter.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

@@ -94,15 +94,30 @@ type CandidateRow = {
   key_generation: string | bigint
   current_slot_ref: string
   previous_slot_ref: string | null
-  previous_valid_until: Date | null
+  previous_valid_until: Date | string | null
   binding_generation: string | bigint
   publication_id: string
   settings_schema_version: number
   provider_operations: unknown
 }
 
-const canonicalInstant = (value: Date | null) =>
-  value === null ? null : new Date(value.getTime() + value.getMilliseconds() % 1).toISOString().replace(/(\.\d{3})Z$/, '$1000Z')
+// node-postgres through drizzle returns timestamptz values as strings to
+// preserve precision. Normalize either representation to the canonical
+// six-fraction UTC instant used across the provider contracts.
+const canonicalInstant = (value: Date | string | null): string | null => {
+  if (value === null) return null
+  let date: Date
+  if (value instanceof Date) {
+    date = value
+  } else {
+    // PostgreSQL renders a bare ±HH offset without minutes; ISO-8601 needs
+    // the explicit ±HH:MM form for Date parsing.
+    const text = value.trim().replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00')
+    date = new Date(text)
+  }
+  if (!Number.isFinite(date.getTime())) throw new Error('Provider verifier scope unavailable')
+  return date.toISOString().replace('Z', '000Z')
+}
 
 export async function readVerifierScope(db: VerifierConnection): Promise<VerifierScope> {
   const { rows } = await db.execute<CandidateRow>(sql`select * from commerce_access.read_dodo_verifier_candidates()`)
