@@ -85,9 +85,11 @@ const dodoTestCredential = z.string().refine((value) => {
 const signingMaterial = z.string().max(512).refine(value => {
   if (!value.startsWith('whsec_')) return false
   const encoded = value.slice(6)
-  const decoded = Buffer.from(encoded, 'base64')
-  const canonical = decoded.toString('base64')
-  return decoded.length >= 16 && (encoded === canonical || encoded === canonical.replace(/=+$/, ''))
+  try {
+    const decoded = atob(encoded)
+    const canonical = btoa(decoded)
+    return decoded.length >= 16 && (encoded === canonical || encoded === canonical.replace(/=+$/, ''))
+  } catch { return false }
 })
 
 const verifierCredentialBindings = z.record(reference, z.strictObject({
