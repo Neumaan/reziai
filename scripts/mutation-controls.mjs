@@ -828,6 +828,26 @@ const controls = [
     assertion: 'a missing verifier grant on the candidate reader denies readiness',
   },
   {
+    name: '7.8.1 closure: wrong capture becomes canonical',
+    file: 'packages/db/tests/provider-ingress.test.ts', tests: ['tests/provider-ingress.test.ts'],
+    pattern: '0017 races an independently verified fetch',
+    edits: [["        await fetch.release()\n        assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')",
+      "        await incoming.release()\n        assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')"]],
+    assertion: 'the first committed reconciliation receipt is the canonical settlement provenance',
+  },
+  {
+    name: '7.8.1 closure: second rotation loses its merchant lock',
+    file: 'packages/db/tests/provider-ingress.test.ts', tests: ['tests/provider-ingress.test.ts'],
+    pattern: '0017 retires a departing slot immediately',
+    edits: [[
+      "      await rotateTo(tx, 'fixture.concurrent.b', utc(Date.now() - 1000))",
+      "      await tx.execute(sql`update commerce_access.provider_webhook_keysets\n" +
+        "        set generation = generation + 1, current_slot_ref = 'fixture.concurrent.b', previous_slot_ref = current_slot_ref,\n" +
+        "          rotated_at = ${utc(Date.now() - 1000)}::timestamptz where merchant_account_id = ${world.merchantId}`)",
+    ]],
+    assertion: 'the second rotation retains the merchant lock through the staged keyset update',
+  },
+  {
     name: '7.8.1 closure: commerce readiness allows delegation',
     file: commerce, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 denies delegable runtime',
     edits: [["            or has_function_privilege(to_regrole(expected.allowed_role), p.oid, 'EXECUTE WITH GRANT OPTION') is distinct from false\n", ""]],

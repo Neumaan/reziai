@@ -940,7 +940,12 @@ test('0017 binds non-capture reconciliation to the selected dispatched purchase'
 
   // A pending dispatch does not authorize financial work before the capture exists.
   const loss = proof('dispute.lost', ownTransaction)
-  assert.equal((await record(verifier, scope, loss)).outcome, 'evidence_only')
+  const earlyLoss = await record(verifier, scope, loss)
+  assert.equal(earlyLoss.outcome, 'evidence_only')
+  for (const eventType of ['dispute.won', 'payment.refunded'] as const) {
+    assert.equal((await record(verifier, scope, proof(eventType, ownTransaction))).outcome,
+      'evidence_only', 'a checkout adjustment without canonical capture stays observational')
+  }
   assert.deepEqual(await world.claim(), [])
   assert.equal((await capture(other, otherTransaction)).status, 'recorded')
   assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
@@ -955,8 +960,16 @@ test('0017 binds non-capture reconciliation to the selected dispatched purchase'
   assert.deepEqual(await world.paymentRow(other), otherPayment)
   assert.deepEqual(await world.storedCounts(target, first.account.id), { state: 'pending', payments: 0, grants: 0, ledger: 0 })
 
-  assert.equal((await capture(target, ownTransaction)).status, 'recorded')
-  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  // Settlement can also commit while an observation transaction is open. It
+  // neither upgrades that observation nor needs a lock from the verifier.
+  const observed = await holdBillingTransaction(verifier, (tx) => record(tx, scope, loss))
+  try {
+    assert.deepEqual(observed.result, earlyLoss)
+    assert.equal((await capture(target, ownTransaction)).status, 'recorded')
+    assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  } finally {
+    await observed.release()
+  }
   assert.deepEqual(await record(verifier, scope, proof('dispute.lost', ownTransaction, world.dispatchRef(other))),
     denied('binding_changed'))
   assert.equal((await record(verifier, scope, loss)).outcome, 'recorded')
@@ -1089,42 +1102,43 @@ test('0017 races an independently verified fetch against webhook settlement in b
       }, { merchant: world.merchantId, checkoutRef },
         'the fetch target is bound to the exact merchant and dispatched checkout')
     }
+    const provenance = () => one(world.admin.db, sql`
+      select origin.payment_id, origin.webhook_event_id, origin.application_txid::text,
+        p.checkout_id, p.account_id, p.merchant_account_id, p.provider_transaction_ref,
+        p.total_minor::text, p.currency, c.provider_checkout_ref, c.route_version_id, c.catalog_price_id,
+        d.provider_checkout_ref as dispatch_ref
+      from public.billing_settlement_provenance origin
+      join public.payments p on p.id = origin.payment_id
+      join public.checkouts c on c.id = p.checkout_id
+      join public.checkout_dispatch_state d on d.checkout_id = c.id
+      where p.checkout_id = ${checkout}`)
+    let canonical: Record<string, unknown>
+    let expectedReceipt: string | null
     if (order === 'reconciliation-first') {
-      // The fetch opens first on its own restricted session, reads the pending
-      // target, records its verified receipt, and stays in flight while the
-      // independent webhook receipt lands. It commits strictly before the
-      // settlement worker runs, so the reconciliation receipt is the one the
-      // settlement authority processes first.
       const fetch = await holdBillingTransaction(verifier, async (tx) => {
         bound((await tx.execute(lookup)).rows as { merchant_account_id: string; provider_checkout_ref: string | null }[])
         return record(tx, scope, fetchEvidence())
       })
-      let written: Receipt | undefined
+      let incoming: Awaited<ReturnType<typeof holdBillingTransaction<Receipt>>> | undefined
       try {
         assert.equal(fetch.result.outcome, 'recorded')
-        written = await record(other, scope, captured.evidence)
-        assert.equal(written.outcome, 'recorded')
-      } finally {
+        incoming = await holdBillingTransaction(other, (tx) => record(tx, scope, captured.evidence))
+        assert.equal(incoming.result.outcome, 'recorded')
+        // Both receipts are staged. Until the webhook transaction is released,
+        // only reconciliation can settle.
         await fetch.release()
+        assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+        canonical = await provenance()
+        expectedReceipt = fetch.result.event_id
+        assert.equal(canonical.webhook_event_id, expectedReceipt,
+          'the first committed reconciliation receipt is the canonical settlement provenance')
+      } finally {
+        await Promise.all([fetch.release(), incoming?.release()])
       }
-      const batch = await world.worker.processBatch()
-      assert.deepEqual([...batch.results.map((row) => row.reason)].sort(), ['ignored', 'settled'],
-        'the reconciliation-first order settles exactly one receipt and acknowledges the other as an ignored duplicate')
-      const payment = await world.paymentRow(checkout)
-      assert.ok(payment)
-      assert.deepEqual({ total: payment.total_minor, currency: payment.currency }, { total: '1000', currency: 'CAD' },
-        'the settlement binds the frozen purchase amount and currency')
-      assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
-        { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
-      assert.deepEqual(await record(other, scope, captured.evidence), { ...written, outcome: 'duplicate' },
-        'the original webhook receipt stays immutable after the race')
-      assert.deepEqual(await record(verifier, scope, fetchEvidence()), { ...fetch.result, outcome: 'duplicate' },
-        'the original reconciliation receipt stays immutable after the race')
+      assert.equal((await world.worker.processBatch()).results[0]?.reason, 'ignored')
+      assert.deepEqual(await record(other, scope, captured.evidence), { ...incoming.result, outcome: 'duplicate' })
+      assert.deepEqual(await record(verifier, scope, fetchEvidence()), { ...fetch.result, outcome: 'duplicate' })
     } else {
-      // Settlement-first: the fetch opens and reads the pending target, then is
-      // held at a deterministic barrier while the independent webhook receipt
-      // and the settlement worker commit against the same immutable dispatched
-      // checkout. The still-open fetch then records its verified evidence.
       const started = latch()
       const gate = latch()
       const fetch = verifier.transaction(async (tx) => {
@@ -1133,30 +1147,41 @@ test('0017 races an independently verified fetch against webhook settlement in b
         await gate.read
         return record(tx, scope, fetchEvidence())
       })
+      void fetch.catch(() => {})
+      let incoming: Receipt
       try {
-        await started.read
-        assert.equal((await record(other, scope, captured.evidence)).outcome, 'recorded')
+        await Promise.race([started.read, fetch])
+        incoming = await record(other, scope, captured.evidence)
+        assert.equal(incoming.outcome, 'recorded')
         assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
-        assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
-          { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+        canonical = await provenance()
+        expectedReceipt = incoming.event_id
+        assert.equal(canonical.webhook_event_id, expectedReceipt,
+          'the first committed webhook receipt is the canonical settlement provenance')
       } finally {
         gate.release()
+        await fetch
       }
       const receipt = await fetch
       assert.equal(receipt.outcome, 'recorded',
         'an in-flight verified fetch records after the settlement committed')
-      const followUp = await world.worker.processBatch()
-      assert.equal(followUp.results[0]?.reason, 'ignored',
-        'the settled purchase acknowledges the verified follow-up as an ignored duplicate')
-      const payment = await world.paymentRow(checkout)
-      assert.ok(payment)
-      assert.deepEqual({ total: payment.total_minor, currency: payment.currency }, { total: '1000', currency: 'CAD' },
-        'the settlement binds the frozen purchase amount and currency')
-      assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
-        { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
-      assert.deepEqual(await record(verifier, scope, fetchEvidence()), { ...receipt, outcome: 'duplicate' },
-        'the original reconciliation receipt stays immutable after the race')
+      assert.equal((await world.worker.processBatch()).results[0]?.reason, 'ignored')
+      assert.deepEqual(await record(other, scope, captured.evidence), { ...incoming, outcome: 'duplicate' })
+      assert.deepEqual(await record(verifier, scope, fetchEvidence()), { ...receipt, outcome: 'duplicate' })
     }
+    const payment = await world.paymentRow(checkout)
+    assert.ok(payment)
+    assert.ok(canonical.application_txid)
+    assert.deepEqual(canonical, {
+      payment_id: payment.id, webhook_event_id: expectedReceipt, application_txid: canonical.application_txid,
+      checkout_id: checkout, account_id: buyer.account.id, merchant_account_id: world.merchantId,
+      provider_transaction_ref: transactionRef, total_minor: '1000', currency: 'CAD',
+      provider_checkout_ref: checkoutRef, dispatch_ref: checkoutRef,
+      route_version_id: world.routeVersionId, catalog_price_id: world.price.id,
+    })
+    assert.deepEqual(await provenance(), canonical, 'settlement provenance stays immutable across replay')
+    assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+      { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
   }
 })
 
@@ -1281,16 +1306,34 @@ test('0017 retires a departing slot immediately when no previous slot exists and
   // Concurrent rotation: a second independent owner session waits on the
   // actual merchant lock while the first rotation is still in flight, then
   // records its own departure exactly once.
-  const first = await holdBillingTransaction(owner, (tx) => rotateTo(tx, 'fixture.concurrent.a', utc(Date.now() - 1500)))
   const secondOwner = world.connectOwner(1)
-  const waiter = await pid(secondOwner)
-  const second = rotateTo(secondOwner, 'fixture.concurrent.b', utc(Date.now() - 1000))
+  const started = latch()
+  const staged = latch()
+  const finish = latch()
+  let waiter = 0
+  let second: Promise<unknown> | undefined
+  const first = await holdBillingTransaction(owner, (tx) => rotateTo(tx, 'fixture.concurrent.a', utc(Date.now() - 1500)))
   try {
+    second = secondOwner.transaction(async (tx) => {
+      await tx.execute(sql`set local statement_timeout = '10s'`)
+      waiter = await pid(tx)
+      started.release()
+      await rotateTo(tx, 'fixture.concurrent.b', utc(Date.now() - 1000))
+      staged.release()
+      await finish.read
+    })
+    void second.catch(() => {})
+    await Promise.race([started.read, second])
     await blockedBy(monitor, waiter, first.pid)
-  } finally {
     await first.release()
+    await Promise.race([staged.read, second])
+    await assert.rejects(owner.execute(sql`
+      select id from public.payment_merchant_accounts where id = ${world.merchantId} for update nowait`),
+      (error) => code(error) === '55P03', 'the second rotation retains the merchant lock through the staged keyset update')
+  } finally {
+    finish.release()
+    await Promise.all([first.release(), second])
   }
-  await second
   assert.deepEqual(await history(), [{ slot_ref: 'fixture.current', generation: '3' },
     { slot_ref: 'fixture.revoked', generation: '5' }, { slot_ref: 'fixture.second', generation: '6' },
     { slot_ref: 'fixture.third', generation: '7' }],
