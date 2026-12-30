@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { fork } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { connect as connectSocket } from 'node:net'
 import { chmod, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
@@ -303,45 +304,49 @@ test('the verifier runs as an isolated process with its own restricted login and
   await chmod(socketDirectory, 0o750)
   t.after(() => rm(root, { recursive: true, force: true }))
 
-  // The child process receives only the verifier's environment: its
-  // restricted database login and its socket directory. No ordinary
-  // credential material crosses the process boundary.
+  // The child process receives its configuration — the restricted database
+  // login, the deployment binding, the socket directory and its signing
+  // secret — over the fork IPC channel from the trusted launcher. Its
+  // environment is empty: no ordinary credential material and no verifier
+  // secret ever crosses the process boundary through the environment.
   const child = fork(fileURLToPath(new URL('./dodo-verifier-child.ts', import.meta.url)), {
     cwd: fileURLToPath(new URL('../', import.meta.url)),
-    env: {
-      PATH: process.env.PATH ?? '',
-      VERIFIER_ENVIRONMENT: 'test',
-      VERIFIER_DEPLOYMENT_ID: world.deploymentId,
-      VERIFIER_DATABASE_URL: verifierUrl,
-      VERIFIER_SOCKET_DIR: socketDirectory,
-      VERIFIER_WEBHOOK_SECRET: `whsec_${'a'.repeat(40)}`,
-    },
+    env: {},
     stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
   })
   t.after(() => {
     child.kill()
   })
-  const started = await new Promise<{ uid: number; environmentKeys: string[]; commerceKeys: string[] }>((resolve, reject) => {
+  child.send(JSON.stringify({
+    configuration: {
+      environment: 'test', deploymentId: world.deploymentId,
+      databaseUrl: verifierUrl, socketDirectory,
+      webhookSecret: `whsec_${'a'.repeat(40)}`,
+    },
+  }))
+  const started = await new Promise<{ uid: number; pid: number }>((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error('verifier child did not start')), 10_000)
     child.on('message', (message) => {
-      const parsed = JSON.parse(String(message)) as {
-        event: string; uid?: number; environmentKeys?: string[]; commerceKeys?: string[]
-      }
+      const parsed = JSON.parse(String(message)) as { event: string; uid?: number; pid?: number }
       if (parsed.event === 'listening') {
         clearTimeout(timeout)
-        resolve({ uid: parsed.uid ?? -1, environmentKeys: parsed.environmentKeys ?? [], commerceKeys: parsed.commerceKeys ?? [] })
+        resolve({ uid: parsed.uid ?? -1, pid: parsed.pid ?? -1 })
       }
     })
     child.on('error', reject)
     child.stderr?.on('data', (chunk) => process.stderr.write(chunk))
   })
-  assert.deepEqual(started.commerceKeys, [],
-    'no ordinary commerce credential material crosses into the verifier process')
   assert.equal(started.uid, process.getuid?.() ?? -1, 'the verifier child runs under the host service user')
   assert.notEqual(started.uid, 0, 'the verifier child is not root')
-  assert.deepEqual(started.environmentKeys, ['VERIFIER_DATABASE_URL', 'VERIFIER_DEPLOYMENT_ID',
-    'VERIFIER_ENVIRONMENT', 'VERIFIER_SOCKET_DIR', 'VERIFIER_WEBHOOK_SECRET'].sort(),
-    'the child holds exactly the verifier environment: its restricted login, its deployment and its socket directory')
+  // The live child's actual environment, observed from the outside: the
+  // verifier holds no commerce credential material and keeps its own
+  // configuration out of the environment entirely.
+  const environmentKeys = readFileSync(`/proc/${started.pid}/environ`, 'utf8').split('\0')
+    .filter((entry) => entry.length > 0).map((entry) => entry.slice(0, entry.indexOf('=') === -1 ? undefined : entry.indexOf('=')))
+  assert.deepEqual(environmentKeys.filter((key) => key.startsWith('COMMERCE_')), [],
+    'no ordinary commerce credential material crosses into the verifier process')
+  assert.deepEqual(environmentKeys.filter((key) => key.startsWith('VERIFIER_')), [],
+    'the verifier configuration never sits in the process environment')
 
   const client = createDodoPrivateClient({
     socketDirectory, deployment: { environment: 'test', deploymentId: world.deploymentId },
