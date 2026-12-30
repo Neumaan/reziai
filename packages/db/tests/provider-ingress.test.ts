@@ -780,7 +780,7 @@ test('0017 binds a full-loss proof to the canonical stored payment before author
   const unqualified = { ...lostProof({ total_minor: '999', disputed_amount_minor: '999' }),
     webhook_id: boundProof.webhook_id, payload_digest: world.digestHex(`unqualified-variant-${transactionRef}`) }
   const observational = await record(verifier, scope, unqualified)
-  assert.equal(observational.outcome, 'evidence_only')
+  assert.equal(observational.outcome, 'evidence_only', 'a full-loss proof with foreign totals never authorizes reversal')
   assert.deepEqual(await record(verifier, scope, unqualified), observational)
   assert.deepEqual((await db.execute(sql`select id from public.billing_event_conflicts`)).rows, [])
   const conflict = await record(verifier, scope, qualified)
