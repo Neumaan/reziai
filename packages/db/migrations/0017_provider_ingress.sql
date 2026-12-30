@@ -1,18 +1,18 @@
 ALTER TABLE "webhook_events" ADD CONSTRAINT "webhook_events_merchant_receipt" UNIQUE("merchant_account_id","id");
 --> statement-breakpoint
 CREATE TABLE "commerce_access"."provider_dispute_versions" (
-	"environment" "governance_environment" NOT NULL,
-	"merchant_account_id" uuid NOT NULL,
-	"transaction_ref" text NOT NULL,
-	"case_ref" text NOT NULL,
-	"verified_version" timestamp with time zone NOT NULL,
-	"event_type" text NOT NULL,
-	"facts" jsonb NOT NULL,
-	"proof_digest" "bytea" NOT NULL,
-	"event_id" uuid NOT NULL,
-	CONSTRAINT "provider_dispute_versions_pkey" PRIMARY KEY("environment","merchant_account_id","transaction_ref","case_ref","verified_version"),
-	CONSTRAINT "provider_dispute_event_unique" UNIQUE("event_id"),
-	CONSTRAINT "provider_dispute_version_shape" CHECK ("commerce_access"."provider_dispute_versions"."environment" IN ('test', 'development')
+        "environment" "governance_environment" NOT NULL,
+        "merchant_account_id" uuid NOT NULL,
+        "transaction_ref" text NOT NULL,
+        "case_ref" text NOT NULL,
+        "verified_version" timestamp with time zone NOT NULL,
+        "event_type" text NOT NULL,
+        "facts" jsonb NOT NULL,
+        "proof_digest" "bytea" NOT NULL,
+        "event_id" uuid NOT NULL,
+        CONSTRAINT "provider_dispute_versions_pkey" PRIMARY KEY("environment","merchant_account_id","transaction_ref","case_ref","verified_version"),
+        CONSTRAINT "provider_dispute_event_unique" UNIQUE("event_id"),
+        CONSTRAINT "provider_dispute_version_shape" CHECK ("commerce_access"."provider_dispute_versions"."environment" IN ('test', 'development')
     AND octet_length("commerce_access"."provider_dispute_versions"."transaction_ref") BETWEEN 1 AND 256
     AND octet_length("commerce_access"."provider_dispute_versions"."case_ref") BETWEEN 1 AND 256 AND isfinite("commerce_access"."provider_dispute_versions"."verified_version")
     AND "commerce_access"."provider_dispute_versions"."event_type" IN ('dispute.opened', 'dispute.won', 'dispute.lost')
@@ -21,25 +21,25 @@ CREATE TABLE "commerce_access"."provider_dispute_versions" (
 );
 --> statement-breakpoint
 CREATE TABLE "commerce_access"."provider_ingress_observations" (
-	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
-	"environment" "governance_environment" NOT NULL,
-	"merchant_account_id" uuid NOT NULL,
-	"provider_event_id" text NOT NULL,
-	"source" text NOT NULL,
-	"provider_type" text NOT NULL,
-	"transaction_ref" text NOT NULL,
-	"occurred_at" timestamp with time zone NOT NULL,
-	"provider_version" timestamp with time zone,
-	"payload_digest" "bytea" NOT NULL,
-	"reason" text NOT NULL,
-	"observed_facts" jsonb NOT NULL,
-	"original_event_id" uuid,
-	"original_observation_id" uuid,
-	"canonical_dispute_event_id" uuid,
-	"received_at" timestamp with time zone NOT NULL,
-	CONSTRAINT "provider_observation_merchant_id" UNIQUE("merchant_account_id","id"),
-	CONSTRAINT "provider_observation_variant_key" UNIQUE NULLS NOT DISTINCT("merchant_account_id","provider_event_id","provider_type","transaction_ref","occurred_at","provider_version","payload_digest","reason","observed_facts","original_event_id","original_observation_id","canonical_dispute_event_id"),
-	CONSTRAINT "provider_observation_shape" CHECK ("commerce_access"."provider_ingress_observations"."environment" IN ('test', 'development')
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+        "environment" "governance_environment" NOT NULL,
+        "merchant_account_id" uuid NOT NULL,
+        "provider_event_id" text NOT NULL,
+        "source" text NOT NULL,
+        "provider_type" text NOT NULL,
+        "transaction_ref" text NOT NULL,
+        "occurred_at" timestamp with time zone NOT NULL,
+        "provider_version" timestamp with time zone,
+        "payload_digest" "bytea" NOT NULL,
+        "reason" text NOT NULL,
+        "observed_facts" jsonb NOT NULL,
+        "original_event_id" uuid,
+        "original_observation_id" uuid,
+        "canonical_dispute_event_id" uuid,
+        "received_at" timestamp with time zone NOT NULL,
+        CONSTRAINT "provider_observation_merchant_id" UNIQUE("merchant_account_id","id"),
+        CONSTRAINT "provider_observation_variant_key" UNIQUE NULLS NOT DISTINCT("merchant_account_id","provider_event_id","provider_type","transaction_ref","occurred_at","provider_version","payload_digest","reason","observed_facts","original_event_id","original_observation_id","canonical_dispute_event_id"),
+        CONSTRAINT "provider_observation_shape" CHECK ("commerce_access"."provider_ingress_observations"."environment" IN ('test', 'development')
     AND (("commerce_access"."provider_ingress_observations"."source" = 'webhook' AND "commerce_access"."provider_ingress_observations"."provider_event_id" ~ '^dodo:w:[0-9a-f]{64}$')
       OR ("commerce_access"."provider_ingress_observations"."source" = 'reconciliation' AND "commerce_access"."provider_ingress_observations"."provider_event_id" ~ '^dodo:r:[0-9a-f]{64}$'))
     AND "commerce_access"."provider_ingress_observations"."provider_type" ~ '^[a-z][a-z0-9_.]{0,63}$'
@@ -56,18 +56,18 @@ CREATE TABLE "commerce_access"."provider_ingress_observations" (
 );
 --> statement-breakpoint
 CREATE TABLE "commerce_access"."provider_merchant_bindings" (
-	"environment" "governance_environment" NOT NULL,
-	"deployment_id" text NOT NULL,
-	"merchant_account_id" uuid NOT NULL,
-	"provider" text NOT NULL,
-	"api_credential_ref" text NOT NULL,
-	"webhook_secret_ref" text NOT NULL,
-	"generation" bigint NOT NULL,
-	"evidence_class" text NOT NULL,
-	"provisioning_ref" text NOT NULL,
-	"revoked_at" timestamp with time zone,
-	CONSTRAINT "provider_merchant_bindings_pkey" PRIMARY KEY("environment","deployment_id","merchant_account_id"),
-	CONSTRAINT "provider_merchant_binding_shape" CHECK ("commerce_access"."provider_merchant_bindings"."environment" IN ('test', 'development')
+        "environment" "governance_environment" NOT NULL,
+        "deployment_id" text NOT NULL,
+        "merchant_account_id" uuid NOT NULL,
+        "provider" text NOT NULL,
+        "api_credential_ref" text NOT NULL,
+        "webhook_secret_ref" text NOT NULL,
+        "generation" bigint NOT NULL,
+        "evidence_class" text NOT NULL,
+        "provisioning_ref" text NOT NULL,
+        "revoked_at" timestamp with time zone,
+        CONSTRAINT "provider_merchant_bindings_pkey" PRIMARY KEY("environment","deployment_id","merchant_account_id"),
+        CONSTRAINT "provider_merchant_binding_shape" CHECK ("commerce_access"."provider_merchant_bindings"."environment" IN ('test', 'development')
     AND "commerce_access"."provider_merchant_bindings"."deployment_id" ~ '^[a-z0-9][a-z0-9.-]{1,63}$' AND "commerce_access"."provider_merchant_bindings"."provider" = 'dodo'
     AND "commerce_access"."provider_merchant_bindings"."generation" > 0 AND "commerce_access"."provider_merchant_bindings"."evidence_class" IN ('fixture', 'dodo_test')
     AND "commerce_access"."provider_merchant_bindings"."api_credential_ref" ~ '^[a-z][a-z0-9.-]{0,63}$'
@@ -77,27 +77,27 @@ CREATE TABLE "commerce_access"."provider_merchant_bindings" (
 );
 --> statement-breakpoint
 CREATE TABLE "commerce_access"."provider_verifier_logins" (
-	"login_name" "name" PRIMARY KEY NOT NULL,
-	"environment" "governance_environment" NOT NULL,
-	"deployment_id" text NOT NULL,
-	"evidence_class" text NOT NULL,
-	"enabled" boolean DEFAULT false NOT NULL,
-	CONSTRAINT "provider_verifier_login_scope" CHECK ("commerce_access"."provider_verifier_logins"."environment" IN ('test', 'development')
+        "login_name" "name" PRIMARY KEY NOT NULL,
+        "environment" "governance_environment" NOT NULL,
+        "deployment_id" text NOT NULL,
+        "evidence_class" text NOT NULL,
+        "enabled" boolean DEFAULT false NOT NULL,
+        CONSTRAINT "provider_verifier_login_scope" CHECK ("commerce_access"."provider_verifier_logins"."environment" IN ('test', 'development')
     AND "commerce_access"."provider_verifier_logins"."deployment_id" ~ '^[a-z0-9][a-z0-9.-]{1,63}$'
     AND "commerce_access"."provider_verifier_logins"."evidence_class" IN ('fixture', 'dodo_test'))
 );
 --> statement-breakpoint
 CREATE TABLE "commerce_access"."provider_webhook_keysets" (
-	"environment" "governance_environment" NOT NULL,
-	"merchant_account_id" uuid NOT NULL,
-	"generation" bigint NOT NULL,
-	"current_slot_ref" text NOT NULL,
-	"previous_slot_ref" text,
-	"rotated_at" timestamp with time zone,
-	"previous_revoked_at" timestamp with time zone,
-	"current_revoked_at" timestamp with time zone,
-	CONSTRAINT "provider_webhook_keysets_pkey" PRIMARY KEY("environment","merchant_account_id"),
-	CONSTRAINT "provider_webhook_keyset_shape" CHECK ("commerce_access"."provider_webhook_keysets"."environment" IN ('test', 'development') AND "commerce_access"."provider_webhook_keysets"."generation" > 0
+        "environment" "governance_environment" NOT NULL,
+        "merchant_account_id" uuid NOT NULL,
+        "generation" bigint NOT NULL,
+        "current_slot_ref" text NOT NULL,
+        "previous_slot_ref" text,
+        "rotated_at" timestamp with time zone,
+        "previous_revoked_at" timestamp with time zone,
+        "current_revoked_at" timestamp with time zone,
+        CONSTRAINT "provider_webhook_keysets_pkey" PRIMARY KEY("environment","merchant_account_id"),
+        CONSTRAINT "provider_webhook_keyset_shape" CHECK ("commerce_access"."provider_webhook_keysets"."environment" IN ('test', 'development') AND "commerce_access"."provider_webhook_keysets"."generation" > 0
     AND "commerce_access"."provider_webhook_keysets"."current_slot_ref" ~ '^[a-z][a-z0-9.-]{0,63}$'
     AND (("commerce_access"."provider_webhook_keysets"."previous_slot_ref" IS NULL AND "commerce_access"."provider_webhook_keysets"."rotated_at" IS NULL AND "commerce_access"."provider_webhook_keysets"."previous_revoked_at" IS NULL)
       OR ("commerce_access"."provider_webhook_keysets"."previous_slot_ref" ~ '^[a-z][a-z0-9.-]{0,63}$'
@@ -475,20 +475,27 @@ BEGIN
     OR facts ? 'case_ref' AND NOT commerce_access.dodo_text(facts->'case_ref')
     OR facts ? 'status' AND (commerce_access.dodo_text(facts->'status', 64)
       AND facts->>'status' ~ '^[a-z][a-z0-9_.-]{0,63}$') IS NOT TRUE
-    OR facts ? 'stage' AND (commerce_access.dodo_text(facts->'stage', 64)
-      AND facts->>'stage' ~ '^[a-z][a-z0-9_.-]{0,63}$') IS NOT TRUE THEN
+    OR facts ? 'stage' AND (facts->>'stage' IN ('pre_dispute','dispute','pre_arbitration')) IS NOT TRUE THEN
     RETURN false;
   END IF;
+  -- Closed (provider_type, reason, status) combinations: the observation ledger
+  -- persists only states the mapper can actually produce. A status that
+  -- contradicts the provider type is rejected before any evidence is stored.
   RETURN CASE reason
     WHEN 'unsupported_tax' THEN provider_type = 'payment.succeeded'
+      AND NOT facts ? 'status'
       AND commerce_access.dodo_keys(facts, ARRAY['tax_evidence'], ARRAY['total_minor','currency'])
       AND (facts->>'tax_evidence' IN ('missing','ambiguous','inconsistent')) IS TRUE
     WHEN 'refund_total_unverified' THEN provider_type = 'refund.succeeded'
       AND commerce_access.dodo_keys(facts, ARRAY['case_ref','status'], ARRAY['reported_amount_minor','currency'])
+      AND facts->>'status' = 'succeeded'
     WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')
       AND commerce_access.dodo_keys(facts, ARRAY['status'], ARRAY['case_ref','stage','reported_amount_minor','currency'])
+      AND facts->>'status' = replace(provider_type, '.', '_')
     WHEN 'provider_version_unverified' THEN commerce_access.dodo_keys(
       facts, ARRAY['status'], ARRAY['case_ref','stage','reported_amount_minor','currency'])
+      AND facts->>'status' = CASE WHEN starts_with(provider_type, 'dispute.') THEN replace(provider_type, '.', '_')
+        WHEN provider_type IN ('payment.succeeded', 'refund.succeeded') THEN 'succeeded' ELSE NULL END
     ELSE false
   END;
 END
@@ -559,9 +566,11 @@ CREATE FUNCTION commerce_access.dodo_reconciliation_binding(
   SELECT CASE evidence->>'lookup_kind'
     WHEN 'reconcile_checkout' THEN EXISTS (
       SELECT FROM public.checkouts c JOIN public.checkout_dispatch_state d ON d.checkout_id = c.id
-      -- An independently verified fetch may commit after late ingress settled
-      -- the purchase. Revalidate immutable dispatch, not present eligibility.
-      WHERE c.merchant_account_id = merchant_id AND c.state IN ('pending', 'requires_resolution', 'succeeded')
+      -- An independently verified fetch may commit after late ingress settled the
+      -- purchase (a committed settlement resolves the checkout). Revalidate the
+      -- immutable dispatch and the states the initial pending-only lookup can
+      -- pass through, never present eligibility.
+      WHERE c.merchant_account_id = merchant_id AND c.state IN ('pending', 'requires_resolution', 'resolved')
         AND c.provider_checkout_ref = evidence->>'lookup_ref' AND d.provider_checkout_ref = c.provider_checkout_ref
         AND d.dispatch_state = 'dispatched'
         AND commerce_access.dodo_route_approved(scope.environment, scope.deployment_id, merchant_id, c.route_version_id)
@@ -603,6 +612,9 @@ DECLARE
   digest bytea;
   fields jsonb;
   facts jsonb;
+  lost_facts jsonb;
+  original_total_minor bigint;
+  original_currency char(3);
   provider_kind text;
   kind text;
   why text;
@@ -699,6 +711,18 @@ BEGIN
     IF starts_with(kind,'dispute.') THEN
       proof_digest := sha256(convert_to((evidence->'dispute_proof')::text,'UTF8'));
     END IF;
+    IF kind = 'dispute.lost' THEN
+      -- The non-authoritative form a full-loss proof takes when it cannot bind the
+      -- canonical stored payment (P1-1). Reconstructed deterministically so a
+      -- redelivery of the same delivery replays as this observation.
+      lost_facts := jsonb_build_object('case_ref', case_id, 'status', 'dispute_lost',
+        'stage', evidence->'dispute_proof'->>'stage',
+        'reported_amount_minor', evidence->'dispute_proof'->>'disputed_amount_minor',
+        'currency', evidence->'dispute_proof'->>'disputed_currency');
+      IF NOT commerce_access.dodo_observed_facts(provider_kind, 'dispute_outcome_unverified', lost_facts) THEN
+        RETURN QUERY SELECT 'invalid_request'::text, NULL::uuid, NULL::uuid, NULL::uuid; RETURN;
+      END IF;
+    END IF;
   ELSE
     facts := evidence->'observed_facts';
     IF NOT commerce_access.dodo_observed_facts(provider_kind, why, facts)
@@ -772,6 +796,9 @@ BEGIN
         OR (disposition = 'ready' AND original_observation.reason IN ('equivalent_dispute_version','dispute_version_conflict')
           AND original_observation.observed_facts->>'evidence_fingerprint' = encode(
             sha256(convert_to(jsonb_build_array(kind, fields, encode(proof_digest,'hex'))::text,'UTF8')),'hex'))
+        OR (disposition = 'ready' AND kind = 'dispute.lost'
+          AND original_observation.reason = 'dispute_outcome_unverified'
+          AND original_observation.observed_facts = lost_facts)
       ) THEN
       outcome := 'evidence_only';
       observation_id := original_observation.id;
@@ -802,6 +829,23 @@ BEGIN
             = (kind,fields,proof_digest) THEN 'equivalent_dispute_version' ELSE 'dispute_version_conflict' END;
           facts := jsonb_build_object('case_ref', case_id, 'evidence_fingerprint', encode(
             sha256(convert_to(jsonb_build_array(kind,fields,encode(proof_digest,'hex'))::text,'UTF8')),'hex'));
+        ELSIF kind = 'dispute.lost' THEN
+          -- P1-1: a first full-loss authorization must bind the canonical stored
+          -- original payment amount and currency. Comparing caller-supplied proof
+          -- fields alone never authorizes the financial reversal: a dispute that
+          -- arrives before its capture, over a legacy payment, or with totals
+          -- unlike the stored original payment records as a non-authoritative
+          -- unverified outcome instead of a ready full-loss receipt.
+          SELECT p.total_minor, p.currency INTO original_total_minor, original_currency
+            FROM public.payments p
+            CROSS JOIN LATERAL commerce_access.billing_original_capture(scope.environment, p) original
+            WHERE p.merchant_account_id = $1 AND p.provider_transaction_ref = incoming_transaction_ref
+              AND original.id IS NOT NULL;
+          IF evidence->'dispute_proof'->>'total_minor' IS DISTINCT FROM original_total_minor::text
+            OR evidence->'dispute_proof'->>'currency' IS DISTINCT FROM original_currency::text THEN
+            why := 'dispute_outcome_unverified';
+            facts := lost_facts;
+          END IF;
         END IF;
       END IF;
       IF why IS NULL THEN

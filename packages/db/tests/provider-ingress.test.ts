@@ -529,3 +529,220 @@ test('0017 denies an incomplete or overflowing authoritative candidate set witho
   }
   await world.store.checkReadiness()
 })
+
+test('0017 persists only closed observation combinations before any evidence is stored', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodo')
+  const { db } = world.admin
+  const observations = async () => (await one<{ count: number }>(db,
+    sql`select count(*)::int AS count from commerce_access.provider_ingress_observations`)).count
+  // Positive: every supported (provider_type, reason, status) combination records.
+  const supported = [
+    { provider_type: 'refund.succeeded', reason: 'refund_total_unverified',
+      observed_facts: { case_ref: 'refund_1', status: 'succeeded', reported_amount_minor: '1000', currency: 'CAD' } },
+    { provider_type: 'dispute.accepted', reason: 'dispute_outcome_unverified',
+      observed_facts: { case_ref: 'case_1', status: 'dispute_accepted', stage: 'pre_dispute', reported_amount_minor: '1000', currency: 'CAD' } },
+    { provider_type: 'dispute.lost', reason: 'dispute_outcome_unverified',
+      observed_facts: { case_ref: 'case_2', status: 'dispute_lost', stage: 'dispute' } },
+    { provider_type: 'payment.succeeded', reason: 'provider_version_unverified',
+      observed_facts: { status: 'succeeded', reported_amount_minor: '1000', currency: 'CAD' } },
+    { provider_type: 'dispute.won', reason: 'provider_version_unverified',
+      observed_facts: { status: 'dispute_won', stage: 'pre_arbitration' } },
+  ]
+  for (const facts of supported) {
+    const recorded = await record(verifier, scope, webhook(world, {
+      disposition: 'observed', ...facts,
+    }))
+    assert.equal(recorded.outcome, 'evidence_only')
+    assert.ok(recorded.observation_id)
+  }
+  assert.equal(await observations(), supported.length)
+  // Negative: a status contradicting the closed combinations is rejected before
+  // persistence, and a stage outside the provider vocabulary is rejected.
+  for (const contradicted of [
+    { provider_type: 'refund.succeeded', reason: 'refund_total_unverified',
+      observed_facts: { case_ref: 'refund_2', status: 'failed', reported_amount_minor: '1000', currency: 'CAD' } },
+    { provider_type: 'dispute.accepted', reason: 'dispute_outcome_unverified',
+      observed_facts: { case_ref: 'case_3', status: 'dispute_won', stage: 'dispute' } },
+    { provider_type: 'payment.succeeded', reason: 'provider_version_unverified',
+      observed_facts: { status: 'pending', reported_amount_minor: '1000', currency: 'CAD' } },
+    { provider_type: 'dispute.won', reason: 'provider_version_unverified',
+      observed_facts: { status: 'dispute_won', stage: 'arbitration' } },
+    { provider_type: 'refund.succeeded', reason: 'unsupported_tax',
+      observed_facts: { tax_evidence: 'missing', total_minor: '1000', currency: 'CAD' } },
+  ]) {
+    assert.deepEqual(await record(verifier, scope, webhook(world, {
+      disposition: 'observed', ...contradicted,
+    })), denied('invalid_request'))
+  }
+  assert.equal(await observations(), supported.length, 'contradictory observations are never persisted')
+})
+
+test('0017 binds a full-loss proof to the canonical stored payment before authorizing reversal', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodf')
+  const { db } = world.admin
+  const buyer = await world.newBuyer('lossbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const transactionRef = `pay_${randomUUID()}`
+  const caseRef = `case_${randomUUID()}`
+  const captureVersion = utc()
+  const lostVersion = utc(Date.now() + 3000)
+  const { reason: _reason, observed_facts: _facts, ...signed } = webhook(world, { transaction_ref: transactionRef })
+  const lostProof = (changes: Record<string, unknown> = {}) => ({
+    ...signed, provider_type: 'dispute.lost', disposition: 'ready', event_type: 'dispute.lost',
+    verified_version: lostVersion, event_fields: { case_ref: caseRef, provider_updated_at: lostVersion },
+    dispute_proof: {
+      case_ref: caseRef, outcome: 'lost', stage: 'dispute', total_minor: '1000', currency: 'CAD',
+      disputed_amount_minor: '1000', disputed_currency: 'CAD', ...changes,
+    },
+  })
+  // A full-loss dispute that arrives before its capture never authorizes the
+  // financial reversal: it persists as a non-authoritative unverified outcome.
+  const premature = await record(verifier, scope, lostProof())
+  assert.equal(premature.outcome, 'evidence_only')
+  assert.ok(premature.observation_id)
+  assert.equal(premature.event_id, null)
+  assert.deepEqual(await one(db, sql`select reason, observed_facts from commerce_access.provider_ingress_observations
+    where id = ${premature.observation_id}`), {
+    reason: 'dispute_outcome_unverified',
+    observed_facts: { case_ref: caseRef, status: 'dispute_lost', stage: 'dispute',
+      reported_amount_minor: '1000', currency: 'CAD' },
+  })
+  assert.equal((await one<{ count: number }>(db, sql`select count(*)::int AS count from public.webhook_events`)).count, 0)
+  assert.deepEqual(await world.claim(), [])
+  // A redelivery of the identical delivery replays the same observation instead
+  // of manufacturing an identity conflict or a delayed authorization.
+  assert.deepEqual(await record(verifier, scope, lostProof()), premature)
+
+  // Capture the payment and settle it, then replay a separately bound full loss.
+  const raw = Buffer.from(JSON.stringify({
+    type: 'payment.succeeded', business_id: world.businessRef, timestamp: captureVersion,
+    data: { payload_type: 'Payment', payment_id: transactionRef, status: 'succeeded', total_amount: 1000, tax: 0,
+      currency: 'CAD', checkout_session_id: world.dispatchRef(checkout), created_at: captureVersion,
+      updated_at: captureVersion },
+  }))
+  const key = Buffer.from('checkpoint 240 disposable webhook signing key')
+  const timestamp = String(Math.floor(Date.now() / 1000))
+  const id = `evt_${randomUUID()}`
+  const signature = createHmac('sha256', key).update(`${id}.${timestamp}.`).update(raw).digest('base64')
+  const verified = verifyDodoWebhook([
+    ['webhook-id', id], ['webhook-timestamp', timestamp], ['webhook-signature', `v1,${signature}`],
+  ], raw, [{
+    merchantAccountId: world.merchantId, businessRef: world.businessRef, bindingGeneration: '1',
+    keyGeneration: '1', current: { ref: 'fixture.current', secret: `whsec_${key.toString('base64')}` },
+  }], Date.now())
+  assert.equal(verified.status, 'verified')
+  const captured = dodoWebhookEvidence(verified.delivery, {
+    transactionRef, checkoutRef: world.dispatchRef(checkout), businessRef: world.businessRef,
+    comparableVersion: captureVersion, chargeTaxSemantics: 'qualified',
+  })
+  assert.equal(captured.status, 'ready_to_record')
+  assert.equal((await record(verifier, scope, captured.evidence)).outcome, 'recorded')
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+
+  // A fresh full-loss delivery whose proof binds the canonical stored amount and
+  // currency authorizes the reversal on the existing billing path.
+  const bound = await record(verifier, scope, {
+    ...lostProof(), webhook_id: `evt_${randomUUID()}`,
+    payload_digest: world.digestHex(`bound-loss-${transactionRef}`),
+  })
+  assert.equal(bound.outcome, 'recorded')
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'processed')
+  const refunded = await world.paymentRow(checkout)
+  assert.ok(refunded)
+  assert.equal(refunded.status, 'refunded')
+  assert.equal(refunded.refund_minor, '1000')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+
+  // A full-loss proof whose totals differ from the canonical stored payment is
+  // never authorized, even after the capture exists.
+  const foreignTransaction = `pay_${randomUUID()}`
+  const otherCase = `case_${randomUUID()}`
+  const mismatchProof: Record<string, unknown> = {
+    ...webhook(world, { transaction_ref: foreignTransaction }),
+    provider_type: 'dispute.lost', disposition: 'ready', event_type: 'dispute.lost',
+    verified_version: lostVersion, event_fields: { case_ref: otherCase, provider_updated_at: lostVersion },
+    dispute_proof: {
+      case_ref: otherCase, outcome: 'lost', stage: 'dispute', total_minor: '2000', currency: 'CAD',
+      disputed_amount_minor: '2000', disputed_currency: 'CAD',
+    },
+  }
+  delete mismatchProof.reason
+  delete mismatchProof.observed_facts
+  const mismatch = await record(verifier, scope, mismatchProof)
+  assert.equal(mismatch.outcome, 'evidence_only')
+  assert.equal(await one<{ reason: string }>(db, sql`select reason from commerce_access.provider_ingress_observations
+    where id = ${mismatch.observation_id}`).then((row) => row.reason), 'dispute_outcome_unverified')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+})
+
+test('0017 keeps the initial checkout lookup pending-only and lets an in-flight fetch record after commit', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dods')
+  const { db } = world.admin
+  const buyer = await world.newBuyer('settlebuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const lookup = sql`select * from commerce_access.read_dodo_invocation_target('reconcile_checkout',${checkout})`
+  // The initial lookup is pending-only: the dispatched pending checkout projects.
+  const target = await one(verifier, lookup)
+  assert.equal(target.provider_checkout_ref, world.dispatchRef(checkout))
+  const transactionRef = `pay_${randomUUID()}`
+  const captureVersion = utc()
+  const raw = Buffer.from(JSON.stringify({
+    type: 'payment.succeeded', business_id: world.businessRef, timestamp: captureVersion,
+    data: { payload_type: 'Payment', payment_id: transactionRef, status: 'succeeded', total_amount: 1000, tax: 0,
+      currency: 'CAD', checkout_session_id: world.dispatchRef(checkout), created_at: captureVersion,
+      updated_at: captureVersion },
+  }))
+  const key = Buffer.from('checkpoint 240 disposable webhook signing key')
+  const timestamp = String(Math.floor(Date.now() / 1000))
+  const id = `evt_${randomUUID()}`
+  const signature = createHmac('sha256', key).update(`${id}.${timestamp}.`).update(raw).digest('base64')
+  const verified = verifyDodoWebhook([
+    ['webhook-id', id], ['webhook-timestamp', timestamp], ['webhook-signature', `v1,${signature}`],
+  ], raw, [{
+    merchantAccountId: world.merchantId, businessRef: world.businessRef, bindingGeneration: '1',
+    keyGeneration: '1', current: { ref: 'fixture.current', secret: `whsec_${key.toString('base64')}` },
+  }], Date.now())
+  assert.equal(verified.status, 'verified')
+  const captured = dodoWebhookEvidence(verified.delivery, {
+    transactionRef, checkoutRef: world.dispatchRef(checkout), businessRef: world.businessRef,
+    comparableVersion: captureVersion, chargeTaxSemantics: 'qualified',
+  })
+  assert.equal(captured.status, 'ready_to_record')
+  assert.equal((await record(verifier, scope, captured.evidence)).outcome, 'recorded')
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+  // A committed settlement resolves the checkout: the initial lookup stays
+  // pending-only and returns nothing for the resolved checkout.
+  assert.deepEqual((await verifier.execute(lookup)).rows, [])
+  // The fetch that started while the checkout was pending may still record its
+  // independently verified evidence against the same immutable dispatched
+  // checkout after the settlement committed.
+  const fetchVersion = utc(Date.now() + 5000)
+  const reconciliation = await record(verifier, scope, {
+    source: 'reconciliation', provider_type: 'payment.succeeded', disposition: 'ready',
+    event_type: 'payment.captured', verified_version: fetchVersion, business_ref: world.businessRef,
+    binding_generation: '1', transaction_ref: transactionRef, occurred_at: fetchVersion,
+    payload_digest: world.digestHex(`settlement-fetch-${transactionRef}`),
+    lookup_kind: 'reconcile_checkout', lookup_ref: world.dispatchRef(checkout),
+    api_credential_ref: 'key.1', observed_state: 'succeeded',
+    event_fields: {
+      provider_checkout_ref: world.dispatchRef(checkout), provider_updated_at: fetchVersion, currency: 'CAD',
+      total_minor: '1000', tax_minor: '0', subtotal_minor: '1000', tax_treatment: 'zero_tax',
+    },
+  })
+  assert.equal(reconciliation.outcome, 'recorded')
+  // The resolved checkout keeps exactly one payment and one grant: the verified
+  // follow-up for the same transaction is acknowledged as an ignored duplicate,
+  // never a second payment or grant.
+  const batch = await world.worker.processBatch()
+  assert.equal(batch.results[0]?.reason, 'ignored')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+})
