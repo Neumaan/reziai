@@ -344,6 +344,10 @@ test('0017 preserves populated 0016 receipts, ledgers and obligations and does n
   const checkout = await world.admit(buyer)
   await world.dispatch(checkout)
   const ref = `prior_${randomUUID()}`
+  // The new loss must be otherwise applicable to discriminate the historical
+  // case-version guard from the separate no-canonical-capture denial.
+  assert.equal((await world.ingressCapture('fixture-historical-capture', checkout, 0, {}, undefined, ref)).status, 'recorded')
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
   const caseRef = `case_${randomUUID()}`
   const old = await world.ingressKind('fixture-historical-won', checkout, 'won', 10, undefined, undefined, ref, caseRef)
   assert.equal(old.status, 'recorded')
@@ -353,6 +357,9 @@ test('0017 preserves populated 0016 receipts, ledgers and obligations and does n
     (select jsonb_agg(to_jsonb(q) order by q.webhook_event_id) from public.billing_outbox_events q) AS queue,
     (select jsonb_agg(to_jsonb(q) order by q.id) from public.outbox_events q) AS configuration_queue,
     (select jsonb_agg(to_jsonb(c) order by c.id) from public.checkouts c) AS checkouts,
+    (select jsonb_agg(to_jsonb(p) order by p.id) from public.payments p) AS payments,
+    (select jsonb_agg(to_jsonb(g) order by g.id) from public.access_grants g) AS grants,
+    (select jsonb_agg(to_jsonb(sp) order by sp.payment_id) from public.billing_settlement_provenance sp) AS provenance,
     (select jsonb_agg(to_jsonb(d) order by d.checkout_id) from public.checkout_dispatch_state d) AS dispatch`)
   const before = await stored()
   await world.upgradeProviderIngress()
