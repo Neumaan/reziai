@@ -519,7 +519,10 @@ BEGIN
   END IF;
   -- Closed (provider_type, reason, status) combinations: the observation ledger
   -- persists only states the mapper can actually produce. A status that
-  -- contradicts the provider type is rejected before any evidence is stored.
+  -- contradicts the provider type is rejected before any evidence is stored,
+  -- and each combination permits exactly its own shape: dispute-only fields
+  -- (case_ref, stage) never ride on a payment or refund observation, and a
+  -- dispute observation always carries its case reference and stage.
   RETURN CASE reason
     WHEN 'unsupported_tax' THEN provider_type = 'payment.succeeded'
       AND NOT facts ? 'status'
@@ -529,10 +532,12 @@ BEGIN
       AND commerce_access.dodo_keys(facts, ARRAY['case_ref','status'], ARRAY['reported_amount_minor','currency'])
       AND facts->>'status' = 'succeeded'
     WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')
-      AND commerce_access.dodo_keys(facts, ARRAY['status'], ARRAY['case_ref','stage','reported_amount_minor','currency'])
+      AND commerce_access.dodo_keys(facts, ARRAY['case_ref','status','stage'], ARRAY['reported_amount_minor','currency'])
       AND facts->>'status' = replace(provider_type, '.', '_')
-    WHEN 'provider_version_unverified' THEN commerce_access.dodo_keys(
-      facts, ARRAY['status'], ARRAY['case_ref','stage','reported_amount_minor','currency'])
+    WHEN 'provider_version_unverified' THEN commerce_access.dodo_keys(facts,
+      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['case_ref','status','stage']
+        WHEN provider_type IN ('payment.succeeded', 'refund.succeeded') THEN ARRAY['status'] END,
+      ARRAY['reported_amount_minor','currency'])
       AND facts->>'status' = CASE WHEN starts_with(provider_type, 'dispute.') THEN replace(provider_type, '.', '_')
         WHEN provider_type IN ('payment.succeeded', 'refund.succeeded') THEN 'succeeded' ELSE NULL END
     ELSE false
@@ -764,9 +769,14 @@ BEGIN
     END IF;
   ELSE
     facts := evidence->'observed_facts';
+    -- A reconciliation observation reports the provider's own state through
+    -- observed_state: it must agree with the normalized facts of its provider
+    -- type, so a contradictory state is rejected before any evidence is stored.
     IF NOT commerce_access.dodo_observed_facts(provider_kind, why, facts)
       OR (source = 'reconciliation' AND (commerce_access.dodo_utc(evidence->'provider_fact_time') IS NULL
-        OR evidence->>'case_ref' IS DISTINCT FROM facts->>'case_ref')) THEN
+        OR evidence->>'case_ref' IS DISTINCT FROM facts->>'case_ref'
+        OR evidence->>'observed_state' IS DISTINCT FROM CASE WHEN starts_with(provider_kind, 'dispute.')
+          THEN substring(provider_kind FROM 9) ELSE 'succeeded' END)) THEN
       RETURN QUERY SELECT 'invalid_request'::text, NULL::uuid, NULL::uuid, NULL::uuid; RETURN;
     END IF;
     identity_parts := ARRAY['observed',provider_kind,$1::text,incoming_transaction_ref,coalesce(evidence->>'case_ref',''),

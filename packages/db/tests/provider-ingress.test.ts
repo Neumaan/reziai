@@ -551,7 +551,7 @@ test('0017 persists only closed observation combinations before any evidence is 
     { provider_type: 'payment.succeeded', reason: 'provider_version_unverified',
       observed_facts: { status: 'succeeded', reported_amount_minor: '1000', currency: 'CAD' } },
     { provider_type: 'dispute.won', reason: 'provider_version_unverified',
-      observed_facts: { status: 'dispute_won', stage: 'pre_arbitration' } },
+      observed_facts: { case_ref: 'case_4', status: 'dispute_won', stage: 'pre_arbitration' } },
   ]
   for (const facts of supported) {
     const recorded = await record(verifier, scope, webhook(world, {
@@ -560,9 +560,31 @@ test('0017 persists only closed observation combinations before any evidence is 
     assert.equal(recorded.outcome, 'evidence_only')
     assert.ok(recorded.observation_id)
   }
-  assert.equal(await observations(), supported.length)
+  // Positive: an observed reconciliation over a recorded transaction reports the
+  // provider's own state and records its own distinct evidence-only observation.
+  const observedTransaction = `pay_${randomUUID()}`
+  assert.equal((await record(verifier, scope, webhook(world, {
+    disposition: 'observed', transaction_ref: observedTransaction,
+    provider_type: 'payment.succeeded', reason: 'provider_version_unverified',
+    observed_facts: { status: 'succeeded', reported_amount_minor: '1000', currency: 'CAD' },
+  }))).outcome, 'evidence_only')
+  const observedReconciliation = (changes: Record<string, unknown> = {}) => ({
+    source: 'reconciliation', provider_type: 'payment.succeeded', disposition: 'observed',
+    reason: 'provider_version_unverified',
+    observed_facts: { status: 'succeeded', reported_amount_minor: '1000', currency: 'CAD' },
+    business_ref: world.businessRef, transaction_ref: observedTransaction, binding_generation: '1',
+    occurred_at: utc(), payload_digest: world.digestHex(`observed-reconciliation-${observedTransaction}`),
+    lookup_kind: 'reconcile_observation', lookup_ref: observedTransaction,
+    api_credential_ref: 'key.1', observed_state: 'succeeded', provider_fact_time: utc(), ...changes,
+  })
+  const reconciled = await record(verifier, scope, observedReconciliation())
+  assert.equal(reconciled.outcome, 'evidence_only')
+  assert.ok(reconciled.observation_id)
+  assert.equal(await observations(), supported.length + 2)
   // Negative: a status contradicting the closed combinations is rejected before
-  // persistence, and a stage outside the provider vocabulary is rejected.
+  // persistence, a stage outside the provider vocabulary is rejected, and the
+  // exact per-shape closure rejects cross-type fields, missing required fields
+  // and unexpected fields.
   for (const [contradicted, denial] of [
     [{ provider_type: 'refund.succeeded', reason: 'refund_total_unverified',
       observed_facts: { case_ref: 'refund_2', status: 'failed', reported_amount_minor: '1000', currency: 'CAD' } },
@@ -574,17 +596,43 @@ test('0017 persists only closed observation combinations before any evidence is 
       observed_facts: { status: 'pending', reported_amount_minor: '1000', currency: 'CAD' } },
       'a payment status other than succeeded is rejected'],
     [{ provider_type: 'dispute.won', reason: 'provider_version_unverified',
-      observed_facts: { status: 'dispute_won', stage: 'arbitration' } },
+      observed_facts: { case_ref: 'case_5', status: 'dispute_won', stage: 'arbitration' } },
       'a dispute stage outside the provider vocabulary is rejected'],
     [{ provider_type: 'refund.succeeded', reason: 'unsupported_tax',
       observed_facts: { tax_evidence: 'missing', total_minor: '1000', currency: 'CAD' } },
       'a type and reason combination the mapper cannot produce is rejected'],
+    [{ provider_type: 'payment.succeeded', reason: 'provider_version_unverified',
+      observed_facts: { status: 'succeeded', stage: 'dispute', reported_amount_minor: '1000', currency: 'CAD' } },
+      'a dispute stage on a payment observation is rejected'],
+    [{ provider_type: 'payment.succeeded', reason: 'provider_version_unverified',
+      observed_facts: { case_ref: 'case_6', status: 'succeeded', reported_amount_minor: '1000', currency: 'CAD' } },
+      'a dispute case reference on a payment observation is rejected'],
+    [{ provider_type: 'dispute.lost', reason: 'dispute_outcome_unverified',
+      observed_facts: { status: 'dispute_lost', stage: 'dispute' } },
+      'a dispute observation without its case reference is rejected'],
+    [{ provider_type: 'dispute.won', reason: 'provider_version_unverified',
+      observed_facts: { case_ref: 'case_7', status: 'dispute_won' } },
+      'a dispute observation without its stage is rejected'],
+    [{ provider_type: 'payment.succeeded', reason: 'unsupported_tax',
+      observed_facts: { tax_evidence: 'missing', total_minor: '1000', currency: 'CAD', status: 'succeeded' } },
+      'an unexpected field on a payment tax observation is rejected'],
   ] as [{ provider_type: string; reason: string; observed_facts: Record<string, string> }, string][]) {
     assert.deepEqual(await record(verifier, scope, webhook(world, {
       disposition: 'observed', ...contradicted,
     })), denied('invalid_request'), denial)
   }
-  assert.equal(await observations(), supported.length, 'contradictory observations are never persisted')
+  // Negative: a reconciliation observation whose reported provider state
+  // contradicts its normalized facts is rejected before any evidence is stored.
+  for (const [contradicted, denial] of [
+    [{ observed_state: 'failed' }, 'a payment reconciliation state other than succeeded is rejected'],
+    [{ observed_state: 'dispute_won' }, 'a reconciliation state contradicting the provider type is rejected'],
+    [{ observed_state: 'succeeded', observed_facts: { status: 'pending', reported_amount_minor: '1000', currency: 'CAD' } },
+      'a reconciliation state contradicting the normalized facts is rejected'],
+  ] as [Record<string, unknown>, string][]) {
+    assert.deepEqual(await record(verifier, scope, observedReconciliation(contradicted)),
+      denied('invalid_request'), denial)
+  }
+  assert.equal(await observations(), supported.length + 2, 'contradictory observations are never persisted')
 })
 
 test('0017 binds a full-loss proof to the canonical stored payment before authorizing reversal', async (t) => {

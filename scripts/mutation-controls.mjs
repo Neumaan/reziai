@@ -541,10 +541,45 @@ const controls = [
     name: '7.8.1 remediation: dispute status closure removed',
     file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 persists only closed observation',
     edits: [[
-      "    WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')\n      AND commerce_access.dodo_keys(facts, ARRAY['status'], ARRAY['case_ref','stage','reported_amount_minor','currency'])\n      AND facts->>'status' = replace(provider_type, '.', '_')",
-      "    WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')\n      AND commerce_access.dodo_keys(facts, ARRAY['status'], ARRAY['case_ref','stage','reported_amount_minor','currency'])",
+      "    WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')\n      AND commerce_access.dodo_keys(facts, ARRAY['case_ref','status','stage'], ARRAY['reported_amount_minor','currency'])\n      AND facts->>'status' = replace(provider_type, '.', '_')",
+      "    WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')\n      AND commerce_access.dodo_keys(facts, ARRAY['case_ref','status','stage'], ARRAY['reported_amount_minor','currency'])",
     ]],
     assertion: 'a dispute status contradicting the provider type is rejected',
+  },
+  {
+    // 7.8.1 second remediation (P2-2): a uniform observed-facts key shape lets a
+    // payment observation carry dispute-only fields (stage or case_ref).
+    name: '7.8.1 second remediation: cross-type observation fields accepted',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 persists only closed observation',
+    edits: [[
+      "    WHEN 'provider_version_unverified' THEN commerce_access.dodo_keys(facts,\n      CASE WHEN starts_with(provider_type, 'dispute.') THEN ARRAY['case_ref','status','stage']\n        WHEN provider_type IN ('payment.succeeded', 'refund.succeeded') THEN ARRAY['status'] END,\n      ARRAY['reported_amount_minor','currency'])",
+      "    WHEN 'provider_version_unverified' THEN commerce_access.dodo_keys(facts,\n      ARRAY['status'], ARRAY['case_ref','stage','reported_amount_minor','currency'])",
+    ]],
+    assertion: 'a dispute stage on a payment observation is rejected',
+  },
+  {
+    // 7.8.1 second remediation (P2-2): without the required case reference and
+    // stage on every dispute observation, a structurally incomplete dispute
+    // record persists as evidence.
+    name: '7.8.1 second remediation: incomplete dispute observations accepted',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 persists only closed observation',
+    edits: [[
+      "    WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')\n      AND commerce_access.dodo_keys(facts, ARRAY['case_ref','status','stage'], ARRAY['reported_amount_minor','currency'])",
+      "    WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')\n      AND commerce_access.dodo_keys(facts, ARRAY['status'], ARRAY['case_ref','stage','reported_amount_minor','currency'])",
+    ]],
+    assertion: 'a dispute observation without its case reference is rejected',
+  },
+  {
+    // 7.8.1 second remediation (P2-2): without the observed_state agreement, a
+    // reconciliation observation reports a provider state that contradicts its
+    // normalized facts and still persists.
+    name: '7.8.1 second remediation: contradictory reconciliation state accepted',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 persists only closed observation',
+    edits: [[
+      "        OR evidence->>'observed_state' IS DISTINCT FROM CASE WHEN starts_with(provider_kind, 'dispute.')\n          THEN substring(provider_kind FROM 9) ELSE 'succeeded' END)) THEN",
+      "        OR false)) THEN",
+    ]],
+    assertion: 'a payment reconciliation state other than succeeded is rejected',
   },
   {
     // 7.8.1 remediation (P2-2): an observation stage outside the provider vocabulary
