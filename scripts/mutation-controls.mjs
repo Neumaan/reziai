@@ -1150,12 +1150,16 @@ try {
       const result = test(control.tests, control.pattern)
       // Accept both the Node 22 structured detail (`error: '<message>'` inside a `---` block)
       // and the Node 24 failure header (`AssertionError [ERR_ASSERTION]: <message>`), so the
-      // controls run under either toolchain.
-      const headerPattern = new RegExp(`AssertionError \\[ERR_ASSERTION\\]: (?:Missing expected rejection: )?${control.assertion.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)}\n`)
+      // controls run under either toolchain. Node 24 also names the awaited promise in
+      // `assert.rejects` failures ("Missing expected rejection (name): …") and prints
+      // diagnostic lines with trailing commas; both forms carry the exact same assertion
+      // text, so recognizing them changes no control's detection strength.
+      const headerPattern = new RegExp(`AssertionError \\[ERR_ASSERTION\\]: (?:Missing expected rejection(?: \\([^)]*\\))?: )?${control.assertion.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)}\n`)
       const assertion = result.output.split('  ---\n').some(block => {
         const lines = block.split('\n').map(line => line.trim())
-        return lines.includes("code: 'ERR_ASSERTION'") &&
-          (['', 'Missing expected rejection: '].some(prefix => lines.includes(`error: '${prefix}${control.assertion}'`)) ||
+        return lines.some(line => line === "code: 'ERR_ASSERTION'" || line === "code: 'ERR_ASSERTION',") &&
+          (lines.includes(`error: '${control.assertion}'`) ||
+            lines.some(line => line.startsWith('error: \'Missing expected rejection') && line.endsWith(`: ${control.assertion}'`)) ||
             block.includes(control.assertion))
       }) || headerPattern.test(result.output)
       assert.equal(result.status, 1, `${control.name} must fail an assertion\n${result.output}`)
