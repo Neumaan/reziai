@@ -245,7 +245,7 @@ export const billingObligation = z.strictObject({
 })
 export type BillingObligation = z.output<typeof billingObligation>
 
-export const ledgerComparisonRow = z.strictObject({
+const ledgerComparisonFields = z.strictObject({
   merchantAccountId: z.uuid(),
   eventId: z.uuid(),
   providerEventId: billingProviderEventId,
@@ -255,6 +255,19 @@ export const ledgerComparisonRow = z.strictObject({
   observedAt: z.iso.datetime(),
   disposition: z.string().min(1).max(64),
 })
+export const ledgerComparisonRow = z.union([
+  ledgerComparisonFields,
+  ledgerComparisonFields.extend({
+    providerEventId: z.string().regex(/^dodo:[wr]:[0-9a-f]{64}$/),
+    providerTransactionRef: billingProviderTransactionRef,
+    eventType: z.literal('provider.observation'),
+    paymentId: z.null(),
+    disposition: z.enum([
+      'unsupported_tax', 'refund_total_unverified', 'dispute_outcome_unverified', 'provider_version_unverified',
+      'identity_conflict', 'equivalent_dispute_version', 'dispute_version_conflict',
+    ]),
+  }),
+])
 export type LedgerComparisonRow = z.output<typeof ledgerComparisonRow>
 
 // §3 item 2: billing-only delivery fencing outcomes.

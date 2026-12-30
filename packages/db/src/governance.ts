@@ -29,6 +29,10 @@ import { createPublicationStore, createRegistryContext } from './publication.ts'
 export { PublicationDeploymentDenied } from './publication.ts'
 import { operatorActions, privilegedRoleAssignments as assignments, releaseOwnerDesignations as designations } from './schema.ts'
 
+function compare(left: string, right: string) {
+  return left < right ? -1 : left > right ? 1 : 0
+}
+
 type Database = ReturnType<typeof connectDatabase>['db']
 type Tx = IdentityTransaction
 type Assignment = typeof assignments.$inferSelect
@@ -403,9 +407,11 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     next: PublishedSnapshot, validation: RuntimeContext) {
     const changesCommerce = !sameCommercePolicyContent(current.policies.commerce, next.policies.commerce)
     requireCondition(changesCommerce === Boolean(authored.commerceTransition), 'access_denied')
-    if (changesCommerce) {
-      await assertCommerceRoutes(tx, next, validation)
-    }
+    // Every successor that retains a commerce section asserts its route registry at
+    // the commit seam (P1-5): a presentation-only update or a rollback carries the
+    // same provider route integrity as a commerce publication, so a revoked or
+    // unprovisioned binding denies the successor of any kind.
+    await assertCommerceRoutes(tx, next, validation, changesCommerce)
     const projection = readRuntime(next, validation)
     requireCondition(!sections.includes('privacy') || !next.policies.privacy || projection.privacy, 'unavailable')
     requireCondition(!sections.includes('eligibility') || !next.policies.eligibility ||
@@ -419,11 +425,26 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     return receipt
   }
 
-  async function assertCommerceRoutes(tx: Tx, next: PublishedSnapshot, validation: RuntimeContext) {
+  async function assertCommerceRoutes(tx: Tx, next: PublishedSnapshot, validation: RuntimeContext,
+    changesCommerce: boolean) {
     if (!next.policies.commerce) return
-    const commerce = readRuntime(next, validation).commerce
-    requireCondition(commerce && (!next.policies.commerce.offers || commerce.offers), 'unavailable')
-    for (const route of next.policies.commerce.routes) {
+    if (changesCommerce) {
+      // Topic 12.1 §2.2: a publication that changes commerce must project its own
+      // offers against the authoritative registry before committing. Successors
+      // that only retain commerce assert the registry itself (P1-5) without
+      // demanding a live offers projection, which a legal or eligibility
+      // successor may legitimately leave unavailable.
+      const commerce = readRuntime(next, validation).commerce
+      requireCondition(commerce && (!next.policies.commerce.offers || commerce.offers), 'unavailable')
+    }
+    // The protected writer locks merchants and sellers in canonical UUID order
+    // (migration 0011/0012 lock discipline), so the application-side assertion
+    // follows the same order regardless of the settings' route-key order (P1-5).
+    const ordered = [...next.policies.commerce.routes].sort((left, right) =>
+      compare(left.merchantAccountId, right.merchantAccountId) ||
+      compare(left.sellerProfileId, right.sellerProfileId) ||
+      compare(left.routeVersionId, right.routeVersionId))
+    for (const route of ordered) {
       const evidence = validation.commerceQualifications?.find(({ id }) => id === route.qualification)
       const { rows } = await tx.execute<{ qualified: boolean; api_credential_ref: string; webhook_secret_ref: string }>(sql`
         select commerce_access.assert_registry_route(${environment}, ${deploymentId},
@@ -432,8 +453,10 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         from public.payment_merchant_accounts m where m.environment = ${environment} and m.id = ${route.merchantAccountId}
       `)
       requireCondition(rows[0]?.qualified === true, 'unavailable')
-      requireCondition(deployment.commerceCredentials?.matches(route.provider, rows[0].api_credential_ref,
-        rows[0].webhook_secret_ref), 'unavailable')
+      if (route.provider !== 'dodo') {
+        requireCondition(deployment.commerceCredentials?.matches(route.provider, rows[0].api_credential_ref,
+          rows[0].webhook_secret_ref), 'unavailable')
+      }
     }
   }
 
@@ -787,11 +810,15 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         const json = JSON.stringify(proposal)
         // Publication keeps the unfiltered context here and asserts the authoritative route
         // registry at the commit seam instead (assertCommerceRoutes; Topic 12.1 §2.2).
+        // The successor's retained commerce routes are loaded too, so a draft that
+        // changes another section still asserts its registry (P1-5).
         const validation = await publication.context(tx, state.runtime.policies.identity?.qualification,
           draftQualification(json),
           ...(state.runtime.policies.eligibility?.markets.map(({ qualification }) => qualification) ?? []),
           ...draftEligibilityQualifications(json), privacyQualificationId,
-          state.runtime.policies.legal?.qualification, draftLegalQualification(json), ...draftCommerceQualifications(json))
+          state.runtime.policies.legal?.qualification, draftLegalQualification(json),
+          ...new Set([...draftCommerceQualifications(json),
+            ...(state.runtime.policies.commerce?.routes.map(({ qualification }) => qualification) ?? [])]))
         const result = validateDraft(json, { base: state.runtime, runtime: validation, allowedSections: sections })
         requireCondition(result.status === 'valid', result.status === 'stale' ? 'conflict' :
           result.status === 'unavailable' ? 'unavailable' : 'invalid_request')
@@ -919,7 +946,7 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     },
 
     async approveCommerce(actor: Actor, input: unknown) {
-      requireCondition(deployment.commerceCredentials, 'unavailable')
+      requireCondition(deployment.runtimeContext.supportedCapabilities.includes('commerce.seller-routes'), 'unavailable')
       const approval = commerceApprovalInput.safeParse(input)
       requireCondition(approval.success, 'invalid_request')
       return authorityCommand<Receipt>(actor, 'record_commerce_approval', approval.data)

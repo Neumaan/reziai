@@ -31,6 +31,7 @@ interface Fixture {
   merchantId: string
   admit(): Promise<Checkout>
   prepareForUpgrade(): Promise<void>
+  afterUpgrade(): Promise<void>
 }
 
 function pgCode(error: unknown): string | undefined {
@@ -102,6 +103,7 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
   const beforeContract = (await configurationContract()).rows
   await migrateDatabase(fixture.ownerSettings)
   await migrateDatabase(fixture.ownerSettings)
+  await fixture.afterUpgrade()
   assert.deepEqual((await Promise.all([payments(), configurationOutbox(), ledger()])).map((result) => result.rows),
     before.map((result) => result.rows))
   assert.deepEqual((await configurationContract()).rows, beforeContract)

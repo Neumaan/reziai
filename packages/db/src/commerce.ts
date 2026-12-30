@@ -484,6 +484,11 @@ function requireProviderTimestamp(value: string): string {
   return value
 }
 
+const providerObservationReasons = new Set([
+  'unsupported_tax', 'refund_total_unverified', 'dispute_outcome_unverified', 'provider_version_unverified',
+  'identity_conflict', 'equivalent_dispute_version', 'dispute_version_conflict',
+])
+
 const billingEventTypeValues = new Set([
   'payment.captured', 'payment.refunded', 'dispute.opened', 'dispute.won', 'dispute.lost',
 ])
@@ -679,7 +684,7 @@ export function createCommerceStore(db: Database, deployment: {
   deploymentId: string
   issuer: string
   runtimeContext: RuntimeContext
-}, credentials: ReturnType<typeof readCommerceCredentials>) {
+}, credentials?: ReturnType<typeof readCommerceCredentials>) {
   const { environment, deploymentId, issuer, runtimeContext } = deployment
   const identity = assertBoundIdentityDeployment(runtimeContext, environment, issuer, 'Commerce deployment mismatch')
   const binding = sql`${environment}, ${deploymentId}, ${issuer}, ${identity.providerMaxSessionAgeMs}::bigint,
@@ -687,7 +692,7 @@ export function createCommerceStore(db: Database, deployment: {
 
   function parseRoute(row: RouteRow) {
     const route = commerceRouteSchema.parse(row.route)
-    if (!credentials.matches(route.provider, row.api_credential_ref, row.webhook_secret_ref)) {
+    if (route.provider !== 'dodo' && !credentials?.matches(route.provider, row.api_credential_ref, row.webhook_secret_ref)) {
       throw new Error('Commerce credential binding unavailable')
     }
     return route
@@ -779,10 +784,60 @@ export function createCommerceStore(db: Database, deployment: {
         ) as restricted
       `)
       if (billing[0]?.restricted !== true) throw new Error('Commerce database role unavailable or overprivileged')
+      const { rows: provider } = await db.execute<{ restricted: boolean }>(sql`
+        with expected(signature, allowed, allowed_role) as (values
+          ('commerce_access.has_provisioned_merchant_binding(public.governance_environment,text,uuid)', true,
+            'resume_commerce_runtime'),
+          ('commerce_access.read_dodo_verifier_candidates()', false, 'resume_provider_verifier'),
+          ('commerce_access.record_dodo_evidence(uuid,uuid,jsonb)', false, 'resume_provider_verifier'),
+          ('commerce_access.read_dodo_invocation_target(text,uuid)', false, 'resume_provider_verifier')
+        )
+        select not exists (
+          select from expected left join pg_proc p on p.oid = to_regprocedure(expected.signature)
+          join pg_namespace n on n.nspname = 'commerce_access'
+          where p.oid is null or p.proowner <> n.nspowner or not p.prosecdef
+            or p.proconfig is distinct from array['search_path=pg_catalog, pg_temp']
+            or has_function_privilege(current_user, p.oid, 'EXECUTE') is distinct from expected.allowed
+            or has_function_privilege(to_regrole(expected.allowed_role), p.oid, 'EXECUTE') is not true
+            or has_function_privilege(to_regrole(expected.allowed_role), p.oid, 'EXECUTE WITH GRANT OPTION') is distinct from false
+            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row
+              where grant_row.grantee = 0 and grant_row.privilege_type = 'EXECUTE')
+            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row
+              where grant_row.grantee <> p.proowner
+                and grant_row.grantee <> to_regrole(expected.allowed_role)::oid
+                and grant_row.privilege_type = 'EXECUTE')
+        )
+        and not pg_has_role(current_user, to_regrole('resume_provider_verifier'), 'MEMBER')
+        and (select count(*) from pg_class c
+          where c.relnamespace = 'commerce_access'::regnamespace and c.relkind in ('r','p','v','m','f')
+            and c.relname in ('provider_verifier_logins','provider_merchant_bindings','provider_webhook_keysets',
+              'provider_webhook_slot_history','provider_ingress_observations','provider_dispute_versions')) = 6
+        and not exists (select from pg_class c
+          where c.relnamespace = 'commerce_access'::regnamespace and c.relkind in ('r','p','v','m','f')
+            and (has_table_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+              or has_any_column_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+              or exists (select from aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) grant_row
+                where grant_row.grantee <> c.relowner)))
+        and not exists (select from pg_attribute a
+          join pg_class c on c.oid = a.attrelid
+          where c.relnamespace = 'commerce_access'::regnamespace and c.relkind in ('r','p','v','m','f')
+            and c.relname in ('provider_verifier_logins','provider_merchant_bindings','provider_webhook_keysets',
+              'provider_webhook_slot_history','provider_ingress_observations','provider_dispute_versions')
+            and a.attacl is not null
+            and exists (select from aclexplode(a.attacl) grant_row
+              where grant_row.grantee <> c.relowner))
+        and not exists (select from pg_proc p where p.pronamespace = 'commerce_access'::regnamespace
+          and starts_with(p.proname, 'dodo_')
+          and (has_function_privilege(current_user, p.oid, 'EXECUTE')
+            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row
+              where grant_row.grantee <> p.proowner and grant_row.privilege_type = 'EXECUTE')))
+        as restricted
+      `)
+      if (provider[0]?.restricted !== true) throw new Error('Commerce provider database boundary unavailable')
       const { rows: required } = await db.execute<Pick<MerchantRow, 'provider' | 'api_credential_ref' | 'webhook_secret_ref'>>(sql`
         select * from commerce_access.required_credentials(${environment}, ${deploymentId})
       `)
-      if (required.some((row) => !credentials.matches(row.provider, row.api_credential_ref, row.webhook_secret_ref))) {
+      if (required.some((row) => row.provider !== 'dodo' && !credentials?.matches(row.provider, row.api_credential_ref, row.webhook_secret_ref))) {
         throw new Error('Commerce credential binding unavailable')
       }
     },
@@ -808,7 +863,15 @@ export function createCommerceStore(db: Database, deployment: {
         select * from commerce_access.resolve_originating_merchant(${environment}, ${merchantId}::uuid)
       `)
       const merchant = rows[0]
-      if (merchant && credentials.matches(merchant.provider, merchant.api_credential_ref, merchant.webhook_secret_ref)) return merchant
+      if (!merchant) return undefined
+      if (merchant.provider !== 'dodo') {
+        return credentials?.matches(merchant.provider, merchant.api_credential_ref, merchant.webhook_secret_ref) ? merchant : undefined
+      }
+      const binding = await db.execute<{ provisioned: boolean }>(sql`
+        select commerce_access.has_provisioned_merchant_binding(${environment}, ${deploymentId}, ${merchant.merchant_id}::uuid)
+          as provisioned
+      `)
+      return binding.rows[0]?.provisioned === true ? merchant : undefined
     },
 
     // The early-resolution fast path (Topic 12.1 §3 item 6): advisory only — it can reject
@@ -1456,8 +1519,14 @@ export function createCommerceStore(db: Database, deployment: {
           select * from commerce_access.read_ledger_comparison(${environment}, ${since})
         `)
         return rows.map((row) => {
+          const observation = row.event_type === 'provider.observation'
           if (!uuidPattern.test(row.merchant_account_id) || !uuidPattern.test(row.event_id) ||
-              !billingEventTypeValues.has(row.event_type) ||
+              (!observation && !billingEventTypeValues.has(row.event_type)) ||
+              (observation && (row.payment_id !== null ||
+                !/^dodo:[wr]:[0-9a-f]{64}$/.test(row.provider_event_id) ||
+                typeof row.provider_transaction_ref !== 'string' ||
+                Buffer.byteLength(row.provider_transaction_ref) < 1 || Buffer.byteLength(row.provider_transaction_ref) > 256 ||
+                !providerObservationReasons.has(row.disposition))) ||
               (row.payment_id !== null && !uuidPattern.test(row.payment_id)) ||
               typeof row.provider_event_id !== 'string' || row.provider_event_id.length < 1 ||
               !row.observed_at || !Number.isFinite(new Date(row.observed_at).getTime()) ||

@@ -1,3 +1,4 @@
+import { provisionDodoBinding } from './provider-fixture.ts'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
@@ -147,7 +148,7 @@ test('publishes and replaces a qualified Merchant of Record route through restri
       ${JSON.stringify(plan)}::jsonb)`)
   await bootstrap.bootstrap(context(), plan)
   const serverBindings = {
-    ...fixtureBindings, ...credentialBindings,
+    ...fixtureBindings,
     DATABASE_URL: connectionUrl('identity'), GOVERNANCE_DATABASE_URL: connectionUrl('governance'),
     GOVERNANCE_AUTHORITY_DATABASE_URL: connectionUrl('authority'),
     DATABASE_POOL_MAX: '1',
@@ -181,6 +182,7 @@ test('publishes and replaces a qualified Merchant of Record route through restri
       environment: 'test', sellerId: seller.id, provider: 'dodo', providerMerchantRef: `fixture-merchant-${version}`,
       apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state: 'active',
     }).returning()
+    await provisionDodoBinding(admin.db, deploymentId, merchant.id)
     const id = randomUUID()
     const route = commerceRouteSchema.parse({
       routeKey: 'fixture-route', sellerProfileId: seller.id, merchantAccountId: merchant.id,
@@ -359,9 +361,14 @@ test('publishes and replaces a qualified Merchant of Record route through restri
   await admin.db.execute(sql`revoke resume_commerce_runtime from ${sql.identifier(logins.policy)}`)
   assert.equal((await server.app.inject('/readyz')).statusCode, 200)
   await assert.rejects(createConfiguredApiServer({
-    ...serverBindings,
-    COMMERCE_CREDENTIALS_JSON: credentialJson.replace('key.1', 'key.2'),
-  }, serverOptions), /API startup failed while initializing the database or identity service/)
+    ...serverBindings, COMMERCE_CREDENTIALS_JSON: credentialJson,
+  }, serverOptions), /COMMERCE_CREDENTIALS_JSON/)
+  await admin.db.execute(sql`update commerce_access.provider_merchant_bindings set revoked_at = now()
+    where deployment_id = ${deploymentId} and merchant_account_id = ${first.merchant.id}`)
+  await assert.rejects(createConfiguredApiServer(serverBindings, serverOptions),
+    /API startup failed while initializing the database or identity service/)
+  await admin.db.execute(sql`update commerce_access.provider_merchant_bindings set revoked_at = null,
+    generation = generation + 1 where deployment_id = ${deploymentId} and merchant_account_id = ${first.merchant.id}`)
 
   const samples = []
   for (let index = 0; index < 25; index++) {

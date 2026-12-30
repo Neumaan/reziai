@@ -1,3 +1,4 @@
+import { provisionDodoBinding } from './provider-fixture.ts'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
@@ -9,7 +10,7 @@ import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-
 import { settingsHistory } from '../../api-contract/src/governance.ts'
 import { deployment } from '../../auth/tests/fixtures.ts'
 import { eligibilityPolicyFixture, eligibilityQualificationsFixture, syntheticMarketA } from '../../config/tests/eligibility-fixture.ts'
-import { legalPolicyFixture, legalQualificationFixture } from '../../config/tests/legal-fixture.ts'
+import { legalDraftFixture, legalPolicyFixture, legalQualificationFixture } from '../../config/tests/legal-fixture.ts'
 import { privacyPolicyFixture, privacyQualificationFixture } from '../../config/tests/privacy-fixture.ts'
 import { connectDatabase } from '../src/client.ts'
 import { createGovernanceAuthorityConnection, createPublicationGovernance, GovernanceError } from '../src/governance.ts'
@@ -123,7 +124,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     roles: [{ id: 'founder', kind: 'founder', permissions: [
       { action: 'governance.policy.change' }, { action: 'governance.history.read' },
       { action: 'commerce.seller.transition', section: 'commerce' },
-      ...['commerce', 'presentation'].flatMap((section) => ['settings.validate', 'settings.publish', 'settings.rollback',
+      ...['commerce', 'presentation', 'legal'].flatMap((section) => ['settings.validate', 'settings.publish', 'settings.rollback',
         'settings.history.read'].map((action) => ({ action, section }))),
     ] }],
   }
@@ -176,6 +177,7 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
       environment: 'test', sellerId: supplier.id, provider: 'dodo', providerMerchantRef: `fixture-merchant-${version}`,
       apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state: 'active',
     }).returning()
+    await provisionDodoBinding(admin.db, deploymentId, merchant.id)
     const id = randomUUID()
     const route = commerceRouteSchema.parse({
       routeKey: 'fixture-route', sellerProfileId: supplier.id, merchantAccountId: merchant.id,
@@ -785,15 +787,12 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     assert.ok(Number.isInteger(pid))
   })
 
-  await t.test('a route expiring during the projector lock wait cannot produce an offer projection (#211)', async () => {
-    // A fresh route whose qualification evidence carries a finite expiry: registered first so
-    // the evidence (and its expiresAtMs) is committed before any projector starts. Replacing
-    // the active route set retires the outgoing fourth route, so the cutover carries its
-    // verified reconciliation (the established pattern for registry withdrawals). The expiry
-    // horizon (2.5s) keeps the projector's total lock wait well under the 5s pool statement
-    // timeout while still ordering the projector's start before the expiry instant.
-    const expiryMs = Date.now() + 2_500
-    const fifth = await registerRoute(5, 'Fifth Route Merchant of Record', expiryMs)
+  await t.test('a legal acceptance expiring during the projector lock wait cannot produce an offer projection (#211)', async () => {
+    // The fourth route's qualification was revoked by the previous subtest, so stage a
+    // fresh route (registered with no finite expiry) and cut the active route set over
+    // to it, carrying the outgoing fourth route's verified reconciliation (the
+    // established pattern for registry withdrawals).
+    const fifth = await registerRoute(5, 'Fifth Route Merchant of Record')
     const [reconciliationD] = await admin.db.insert(settlementReconciliations).values({
       environment: 'test', merchantAccountId: fourth.merchant.id, routeVersionId: fourth.route.routeVersionId,
       coverageRef: 'fixture-coverage.4', balances: [], openObligationsDisposition: 'originating-merchant',
@@ -804,39 +803,76 @@ test('offers stay isolated from unrelated reads, registry-qualified and rollback
     await (await cutover(fifth.route, offersFifth, commercePolicyFor(offersD, fourth.route),
       { [fourth.route.routeVersionId]: reconciliationD.id }))()
     const version = await activeOffersVersion()
-    // Sanity: the expiring route is still current, so the projection serves its offers.
+    // Sanity: the fifth route is current, so the projection serves its offers.
     assert.deepEqual(await publicOffersProjection(),
       expectedProjection(2500, fifth.route.sellerOfRecord.label, version!))
 
-    // The projector parks inside assert_registry_route on the fifth merchant row; while it
-    // waits, the shared server clock passes the route's expiry instant. The evidence stays
+    // The expiring dependency is a dedicated legal acceptance qualification whose
+    // expiry only the TypeScript projector judges. The active route registry carries
+    // no expiry, so the SQL registry assertion inside assert_registry_route — which
+    // re-reads its own post-wait clock — stays satisfied on both the original
+    // projector and one whose TypeScript clock read was hoisted above the lock waits:
+    // the projector's own post-wait clock read is then the only freshness gate (#211).
+    const expiryMs = Date.now() + 3_000
+    const expiringQualification = 'legal-policy-acceptance.2'
+    await admin.db.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
+      values ('test', ${deploymentId}, ${expiringQualification}, ${JSON.stringify(legalQualificationFixture('test',
+        legalPolicyFixture('test', { qualification: expiringQualification }),
+        { source: 'local-publication', expiresAtMs: expiryMs }))}::jsonb)`)
+    await governance.publishSettings(actor(), {
+      requestId: randomUUID(),
+      proposal: {
+        schemaVersion: 1, reason: 'Publish an expiring legal acceptance',
+        expectedActivePublication: await activeReference(),
+        changes: [{ section: 'legal', values: legalDraftFixture({ qualification: expiringQualification }) }],
+      },
+    })
+    // The expiring legal acceptance is still unexpired, so the projection still serves.
+    assert.deepEqual(await publicOffersProjection(),
+      expectedProjection(2500, fifth.route.sellerOfRecord.label, version!))
+
+    // The projector parks on the expiring legal acceptance's qualification row; while
+    // it waits, the shared server clock passes the expiry instant. The evidence stays
     // 'current' and locked the whole time — only the clock moves past expiresAtMs. The
-    // holder rolls back (not commits) so the parked wait completes on the unchanged row
-    // version without re-running the registry assertion: the projector's own post-wait
-    // clock read is then the only freshness gate (#211).
-    const hold = rowHoldRollback((tx) => tx.execute(
-      sql`update payment_merchant_accounts set state = 'active' where id = ${fifth.merchant.id}`))
-    const merchantPid = await hold.locked.promise
+    // holder rolls back (not commits) so the parked wait completes on the unchanged row.
+    const hold = rowHoldRollback((tx) => tx.execute(sql`
+      update identity_qualifications set evidence = evidence
+      where environment = 'test' and deployment_id = ${deploymentId} and id = ${expiringQualification}`))
+    const qualifierPid = await hold.locked.promise
     try {
       const projection = publicOffersProjection()
-      const projector = await sessionBlockedBy(merchantPid, /assert_registry_route/)
-      assert.ok(projector.blockers.includes(merchantPid))
+      const projector = await sessionBlockedBy(qualifierPid, /lock_identity_qualification/)
+      assert.ok(projector.blockers.includes(qualifierPid))
+      assert.ok(Date.now() < expiryMs, 'the projector must park before the legal acceptance expires')
       const deadline = Date.now() + 20_000
       for (;;) {
         const { rows } = await admin.db.execute<{ now_ms: string }>(sql`
           select (floor(extract(epoch from clock_timestamp()) * 1000))::bigint::text as now_ms
         `)
         if (Number(rows[0]!.now_ms) > expiryMs) break
-        if (Date.now() > deadline) throw new Error('server clock did not reach the route expiry in time')
+        if (Date.now() > deadline) throw new Error('server clock did not reach the legal acceptance expiry in time')
         await new Promise((done) => setTimeout(done, 50))
       }
       hold.release.resolve()
       await assert.rejects(hold.held, /row hold rolled back/)
-      // The post-wait clock read must judge the route expired: no offer projection.
-      assert.equal(await projection, undefined, 'a route expiring during the projector lock wait must not project')
+      // The post-wait clock read must judge the legal acceptance expired: no offer projection.
+      assert.equal(await projection, undefined, 'a legal acceptance expiring during the projector lock wait must not project')
     } finally {
       hold.release.resolve()
     }
+    // The expiry was fixture-only: a successor restoring the standing legal acceptance
+    // serves the active offers again.
+    await governance.publishSettings(actor(), {
+      requestId: randomUUID(),
+      proposal: {
+        schemaVersion: 1, reason: 'Restore the standing legal acceptance',
+        expectedActivePublication: await activeReference(),
+        changes: [{ section: 'legal', values: legalDraftFixture() }],
+      },
+    })
+    const restored = await activeOffersVersion()
+    assert.deepEqual(await publicOffersProjection(),
+      expectedProjection(2500, fifth.route.sellerOfRecord.label, restored!))
     // The shared authentication read stays qualified-identity-only throughout the race.
     const shared = await store.read()
     assert.ok(shared.identity)

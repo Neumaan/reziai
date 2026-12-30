@@ -120,6 +120,13 @@
       "when": 1798531200000,
       "tag": "0016_fence_deferred_billing_claims",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1798578580803,
+      "tag": "0017_provider_ingress",
+      "breakpoints": true
     }
   ]
 }

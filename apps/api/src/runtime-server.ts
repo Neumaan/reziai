@@ -4,7 +4,7 @@ import {
   readServerDatabaseDeployments,
 } from '@resume-studio/config/deployment'
 import { readIdentityPolicy } from '@resume-studio/config/auth-policy'
-import { readCommerceCredentials } from '@resume-studio/config/commerce-deployment'
+import { readOrdinaryCommerceCredentials } from '@resume-studio/config/commerce-deployment'
 import type { PublicOffersProjection } from '@resume-studio/config/commerce-offers'
 import { seedLegalProjectionSnapshot, seedProjectionSnapshot } from '@resume-studio/config/projection'
 import { readRuntime, verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
@@ -40,7 +40,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
   if (hasCapabilityDb && !identityDeployment) {
     throw new DeploymentConfigError(['AUTH_MODE'])
   }
-  const commerceCredentials = databases.commerce ? readCommerceCredentials(bindings) : undefined
+  const commerceCredentials = databases.commerce ? readOrdinaryCommerceCredentials(bindings) : undefined
 
   const pools: ReturnType<typeof connectDatabase>[] = []
   const identityPool = connectDatabase(databases.identity)
@@ -165,7 +165,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
           policyStore = createPolicyStore(policyPool.db, publicationConfig)
           readinessChecks.push(policyStore.checkReadiness)
         }
-        if (commercePool && commerceCredentials) {
+        if (commercePool) {
           commerce = createCommerceStore(commercePool.db, publicationConfig, commerceCredentials)
           readinessChecks.push(commerce.checkReadiness)
         }

@@ -1,3 +1,4 @@
+import { provisionDodoBinding } from './provider-fixture.ts'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import type { TestContext } from 'node:test'
@@ -214,6 +215,7 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
     environment: 'test', sellerId: supplier.id, provider: 'dodo', providerMerchantRef: `c66s-merchant-${suffix}`,
     apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1', state: 'active',
   }).returning()
+  await provisionDodoBinding(admin.db, deploymentId, merchant.id)
   const routeVersionId = randomUUID()
   const { commerceRouteApprovalDigest, commerceRouteSchema, commercePolicySchema, commerceTransitionDigest } =
     await import('@resume-studio/config/commerce-route')
