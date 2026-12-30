@@ -156,8 +156,11 @@ const controls = [
     assertion: 'the committed terminal application must complete delivery',
   },
   {
-    // #211: hoisting the projector clock read above the lock waits lets a route whose
-    // expiresAtMs passes during a lock wait still project on the stale pre-wait clock.
+    // #211: hoisting the projector clock read above the lock waits lets a dependency
+    // whose expiresAtMs passes during a lock wait still project on the stale pre-wait
+    // clock. The discriminating fixture expires the legal acceptance qualification —
+    // judged only by the TypeScript post-wait clock — because the route registry
+    // assertion re-reads its own SQL clock and would mask a hoisted TypeScript read.
     name: 'Projector clock freshness', file: publication, tests: ['tests/commerce-offers.test.ts'],
     edits: [
       [
@@ -169,7 +172,7 @@ const controls = [
         '        // 3. Read the clock after the last lock wait so expiries are judged freshly, and\n        //    project only if dependencies and offers remain qualified.',
       ],
     ],
-    assertion: 'a route expiring during the projector lock wait must not project',
+    assertion: 'a legal acceptance expiring during the projector lock wait must not project',
   },
   {
     // #212: without the holder-failure propagation, a holder-query rejection before
