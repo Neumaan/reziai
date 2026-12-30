@@ -277,7 +277,7 @@ test('only qualified charges, fresh start receipts and confirmed persistence all
     const receipt = await world.workerStore.recordDispatchTransition(ctx, input)
     return { ...receipt, status: 'duplicate' }
   })
-  assert.equal(duplicate.status, 'dispatch_uncertain')
+  assert.equal(duplicate.status, 'dispatch_uncertain', 'duplicate start cannot authorize creation')
   assert.equal(provider.requests.length, 0, 'duplicate start cannot authorize creation')
   for (const persist of [false, true]) {
     const id = await world.admit(await world.newBuyer('persist' + String(persist)))

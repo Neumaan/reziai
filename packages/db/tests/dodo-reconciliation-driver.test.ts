@@ -490,7 +490,7 @@ test('current outbound limits count starts across publication and rollback and b
   const before = await world.currentPublication()
   await world.publishCommercePrice(1000, { ...providerOperationCeilings, providerStartsPerMinute: 2 })
   provider.mode = undefined
-  assert.equal((await lookup()).status, 'provider_unavailable')
+  assert.equal((await lookup()).status, 'provider_unavailable', 'stricter merchant budget retains earlier starts')
   assert.equal(provider.requests.length, 2, 'stricter merchant budget retains earlier starts')
   await world.rollbackPublication(before)
   provider.mode = 'retry'

@@ -987,6 +987,84 @@ const controls = [
     ]],
     assertion: 'the authenticated fetch recorded a fresh receipt',
   },
+  {
+    name: '7.8.2 remediation shared uid', file: 'packages/db/src/dodo-service-identity.ts',
+    tests: ['tests/dodo-private-invocation.test.ts'], pattern: 'launcher rejects',
+    edits: [["commerceUid === expectedVerifierUid || ", ""]],
+    assertion: 'shared service uid denied before credential transfer',
+  },
+  {
+    name: '7.8.2 remediation slot selection', file: 'packages/db/src/dodo-verifier.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'rotated or revoked slot',
+    edits: [["resolved?.slot(candidate.currentSlotRef)", "resolved?.slot(candidate.previousSlotRef ? candidate.currentSlotRef : 'fixture.current')"]],
+    assertion: 'revoked previous material cannot sign as current',
+  },
+  {
+    name: '7.8.2 remediation live ingress', file: 'packages/db/src/dodo-ingress.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'live source budget',
+    edits: [["release.apply(scope.providerOperations)", "void release"]],
+    assertion: 'published source limit applies to signed ingress',
+  },
+  {
+    name: '7.8.2 remediation lease release', file: 'packages/db/src/dodo-ingress-limiter.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'equal expiration',
+    edits: [["bucket.active.delete(entry)", "bucket.active.clear()"]],
+    assertion: 'equal expirations retain the other lease',
+  },
+  {
+    name: '7.8.2 remediation database timeout', file: 'packages/db/src/dodo-verifier.ts',
+    tests: ['tests/dodo-verifier-policy.test.ts'], pattern: 'earlier database budget',
+    edits: [["Math.min(budget.deadlineMs, Date.now() + database.timeoutMs)", "budget.deadlineMs"]],
+    assertion: 'database command is bounded after acquisition',
+  },
+  {
+    name: '7.8.2 remediation response correlation', file: 'packages/db/src/dodo-private-invocation.ts',
+    tests: ['tests/dodo-private-invocation.test.ts'], pattern: 'private replies',
+    edits: [["value.invocationId !== request.invocationId || ", ""]],
+    assertion: 'only the exact response for this phase is accepted',
+  },
+  {
+    name: '7.8.2 remediation exclusive prepare', file: 'packages/db/src/dodo-private-invocation.ts',
+    tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'concurrent callers',
+    edits: [["if (preparations.has(request.localId)) return", ""]],
+    assertion: 'only one live preparation per checkout',
+  },
+  {
+    name: '7.8.2 remediation duplicate start', file: 'packages/db/src/dodo-private-invocation.ts',
+    tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'only qualified charges',
+    edits: [["start.status !== 'recorded' || ", ""]],
+    assertion: 'duplicate start cannot authorize creation',
+  },
+  {
+    name: '7.8.2 remediation observation economics', file: 'packages/db/src/dodo-payment-proof.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'same-version changed economics',
+    edits: [["total: wire(data.total_amount)", "total: null"]],
+    assertion: 'reported economics participate in observation identity',
+  },
+  {
+    name: '7.8.2 remediation tax qualification', file: 'packages/db/src/dodo-payment-proof.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'independent payment lookup',
+    edits: [["!trusted?.taxInclusiveCharge || ", ""]],
+    assertion: 'numeric zero without tax proof remains observational',
+  },
+  {
+    name: '7.8.2 remediation payment identity', file: 'packages/db/src/dodo-verifier-service.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'independent payment lookup',
+    edits: [["payment.payment_id !== paymentId ||", "payment.payment_id && payment.payment_id !== paymentId ||"]],
+    assertion: 'missing payment identity never borrows a local pin',
+  },
+  {
+    name: '7.8.2 remediation cumulative refund', file: 'packages/db/src/dodo-payment-proof.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'authenticated cumulative',
+    edits: [["cumulativeMinor: cumulative", "cumulativeMinor: amount!"]],
+    assertion: 'cumulative authority excludes individual amount',
+  },
+  {
+    name: '7.8.2 remediation outbound starts', file: 'packages/db/src/dodo-outbound.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'current outbound limits',
+    edits: [["quota.starts.length >= limits.providerStartsPerMinute ||", ""]],
+    assertion: 'stricter merchant budget retains earlier starts',
+  },
 ]
 
 assert.ok(process.env.TEST_DATABASE_URL, 'Provide TEST_DATABASE_URL for a disposable PostgreSQL test cluster')
@@ -996,11 +1074,11 @@ const temporary = mkdtempSync(join(tmpdir(), 'rezi-commerce-mutations-'))
 const checkout = join(temporary, 'worktree')
 let added = false
 
-function test(files = ['tests/commerce-store-entrypoints.test.ts'], pattern) {
+function test(files = ['tests/commerce-store-entrypoints.test.ts'], pattern, timeout = 150_000) {
   const { status, stdout, stderr, error } = spawnSync(process.execPath,
     ['--disable-warning=ExperimentalWarning', '--test', '--test-concurrency=1',
       ...(pattern ? ['--test-name-pattern', pattern] : []), ...files],
-    { cwd: join(checkout, 'packages/db'), encoding: 'utf8', timeout: 150_000 })
+    { cwd: join(checkout, 'packages/db'), encoding: 'utf8', timeout })
   if (error) throw error
   return { status, output: stdout + stderr }
 }
@@ -1014,7 +1092,7 @@ try {
   added = true
   execFileSync('pnpm', ['install', '--offline', '--frozen-lockfile', '--ignore-scripts'],
     { cwd: checkout, env: { ...process.env, CI: 'true' }, stdio: 'inherit', timeout: 120_000 })
-  const baseline = test(baselineFiles)
+  const baseline = test(baselineFiles, undefined, 900_000)
   assert.equal(baseline.status, 0, baseline.output)
   console.log(`Baseline ${ref}: pass`)
 
