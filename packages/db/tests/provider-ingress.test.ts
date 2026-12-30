@@ -757,6 +757,129 @@ test('0017 keeps the initial checkout lookup pending-only and lets an in-flight 
     { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
 })
 
+test('0017 races an independently verified fetch against webhook settlement in both commit orders', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodv')
+  const other = await world.openVerifier()
+  for (const order of ['reconciliation-first', 'settlement-first'] as const) {
+    const buyer = await world.newBuyer(order === 'reconciliation-first' ? 'racebuyera' : 'racebuyerb')
+    const checkout = await world.admit(buyer)
+    await world.dispatch(checkout)
+    const checkoutRef = world.dispatchRef(checkout)
+    const transactionRef = `pay_${randomUUID()}`
+    const captureVersion = utc()
+    const raw = Buffer.from(JSON.stringify({
+      type: 'payment.succeeded', business_id: world.businessRef, timestamp: captureVersion,
+      data: { payload_type: 'Payment', payment_id: transactionRef, status: 'succeeded', total_amount: 1000, tax: 0,
+        currency: 'CAD', checkout_session_id: checkoutRef, created_at: captureVersion, updated_at: captureVersion },
+    }))
+    const key = Buffer.from('checkpoint 240 disposable webhook signing key')
+    const timestamp = String(Math.floor(Date.now() / 1000))
+    const id = `evt_${randomUUID()}`
+    const signature = createHmac('sha256', key).update(`${id}.${timestamp}.`).update(raw).digest('base64')
+    const verified = verifyDodoWebhook([
+      ['webhook-id', id], ['webhook-timestamp', timestamp], ['webhook-signature', `v1,${signature}`],
+    ], raw, [{
+      merchantAccountId: world.merchantId, businessRef: world.businessRef, bindingGeneration: '1',
+      keyGeneration: '1', current: { ref: 'fixture.current', secret: `whsec_${key.toString('base64')}` },
+    }], Date.now())
+    assert.equal(verified.status, 'verified')
+    const captured = dodoWebhookEvidence(verified.delivery, {
+      transactionRef, checkoutRef, businessRef: world.businessRef,
+      comparableVersion: captureVersion, chargeTaxSemantics: 'qualified',
+    })
+    assert.equal(captured.status, 'ready_to_record')
+    const fetchVersion = utc(Date.now() + 5000)
+    const fetchEvidence = () => ({
+      source: 'reconciliation', provider_type: 'payment.succeeded', disposition: 'ready',
+      event_type: 'payment.captured', verified_version: fetchVersion, business_ref: world.businessRef,
+      binding_generation: '1', transaction_ref: transactionRef, occurred_at: fetchVersion,
+      payload_digest: world.digestHex(`race-fetch-${transactionRef}`),
+      lookup_kind: 'reconcile_checkout', lookup_ref: checkoutRef, api_credential_ref: 'key.1',
+      observed_state: 'succeeded',
+      event_fields: {
+        provider_checkout_ref: checkoutRef, provider_updated_at: fetchVersion, currency: 'CAD',
+        total_minor: '1000', tax_minor: '0', subtotal_minor: '1000', tax_treatment: 'zero_tax',
+      },
+    })
+    const lookup = sql`select * from commerce_access.read_dodo_invocation_target('reconcile_checkout',${checkout})`
+    const bound = (rows: { merchant_account_id: string; provider_checkout_ref: string | null }[]) => {
+      assert.equal(rows.length, 1, 'the pending-only initial lookup projects the dispatched checkout')
+      assert.deepEqual({
+        merchant: rows[0].merchant_account_id, checkoutRef: rows[0].provider_checkout_ref,
+      }, { merchant: world.merchantId, checkoutRef },
+        'the fetch target is bound to the exact merchant and dispatched checkout')
+    }
+    if (order === 'reconciliation-first') {
+      // The fetch opens first on its own restricted session, reads the pending
+      // target, records its verified receipt, and stays in flight while the
+      // independent webhook receipt lands. It commits strictly before the
+      // settlement worker runs, so the reconciliation receipt is the one the
+      // settlement authority processes first.
+      const fetch = await holdBillingTransaction(verifier, async (tx) => {
+        bound((await tx.execute(lookup)).rows as { merchant_account_id: string; provider_checkout_ref: string | null }[])
+        return record(tx, scope, fetchEvidence())
+      })
+      let written: Receipt | undefined
+      try {
+        assert.equal(fetch.result.outcome, 'recorded')
+        written = await record(other, scope, captured.evidence)
+        assert.equal(written.outcome, 'recorded')
+      } finally {
+        await fetch.release()
+      }
+      const batch = await world.worker.processBatch()
+      assert.deepEqual([...batch.results.map((row) => row.reason)].sort(), ['ignored', 'settled'],
+        'the reconciliation-first order settles exactly one receipt and acknowledges the other as an ignored duplicate')
+      const payment = await world.paymentRow(checkout)
+      assert.ok(payment)
+      assert.deepEqual({ total: payment.total_minor, currency: payment.currency }, { total: '1000', currency: 'CAD' },
+        'the settlement binds the frozen purchase amount and currency')
+      assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+        { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+      assert.deepEqual(await record(other, scope, captured.evidence), { ...written, outcome: 'duplicate' },
+        'the original webhook receipt stays immutable after the race')
+      assert.deepEqual(await record(verifier, scope, fetchEvidence()), { ...fetch.result, outcome: 'duplicate' },
+        'the original reconciliation receipt stays immutable after the race')
+    } else {
+      // Settlement-first: the fetch opens and reads the pending target, then is
+      // held at a deterministic barrier while the independent webhook receipt
+      // and the settlement worker commit against the same immutable dispatched
+      // checkout. The still-open fetch then records its verified evidence.
+      const started = latch()
+      const gate = latch()
+      const fetch = verifier.transaction(async (tx) => {
+        bound((await tx.execute(lookup)).rows as { merchant_account_id: string; provider_checkout_ref: string | null }[])
+        started.release()
+        await gate.read
+        return record(tx, scope, fetchEvidence())
+      })
+      try {
+        await started.read
+        assert.equal((await record(other, scope, captured.evidence)).outcome, 'recorded')
+        assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+        assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+          { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+      } finally {
+        gate.release()
+      }
+      const receipt = await fetch
+      assert.equal(receipt.outcome, 'recorded',
+        'an in-flight verified fetch records after the settlement committed')
+      const followUp = await world.worker.processBatch()
+      assert.equal(followUp.results[0]?.reason, 'ignored',
+        'the settled purchase acknowledges the verified follow-up as an ignored duplicate')
+      const payment = await world.paymentRow(checkout)
+      assert.ok(payment)
+      assert.deepEqual({ total: payment.total_minor, currency: payment.currency }, { total: '1000', currency: 'CAD' },
+        'the settlement binds the frozen purchase amount and currency')
+      assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+        { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+      assert.deepEqual(await record(verifier, scope, fetchEvidence()), { ...receipt, outcome: 'duplicate' },
+        'the original reconciliation receipt stays immutable after the race')
+    }
+  }
+})
+
 test('0017 retires a webhook slot for life and keeps the retirement isolated per merchant', async (t) => {
   const { world, verifier, scope } = await installProviderWorld(t, 'dodh')
   const { db } = world.admin
