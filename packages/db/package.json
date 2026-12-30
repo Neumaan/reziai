@@ -18,7 +18,8 @@
     "./eligibility": "./src/eligibility.ts",
     "./policy": "./src/policy.ts",
     "./dodo-ingress": "./src/dodo-ingress.ts",
-    "./dodo-ingress-limiter": "./src/dodo-ingress-limiter.ts"
+    "./dodo-ingress-limiter": "./src/dodo-ingress-limiter.ts",
+    "./dodo-private-invocation": "./src/dodo-private-invocation.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
