@@ -820,10 +820,13 @@ test('0017 denies a revoked provider binding on every successor that retains com
     /unavailable/, 'a rollback successor denies the revoked provider binding')
   await db.execute(sql`update commerce_access.provider_merchant_bindings set generation = 2, revoked_at = null
     where deployment_id = ${world.deploymentId} and merchant_account_id = ${world.merchantId}`)
-  await world.publishPresentationChange('#FDF2E9')
+  const presented = await world.publishPresentationChange('#FDF2E9').then(() => 'published', () => 'denied')
+  assert.equal(presented, 'published', 'a re-provisioned binding publishes a presentation successor')
   const presentation = await world.currentPublication()
   assert.equal(presentation.version, commercePublication.version + 2)
-  await world.rollbackPublication({ id: commercePublication.id, version: commercePublication.version })
+  const rolledBack = await world.rollbackPublication({ id: commercePublication.id, version: commercePublication.version })
+    .then(() => 'rolled', () => 'denied')
+  assert.equal(rolledBack, 'rolled', 'a re-provisioned binding publishes a rollback successor')
   const rolled = await world.currentPublication()
   assert.equal(rolled.version, commercePublication.version + 3)
 })
@@ -936,8 +939,7 @@ test('0017 asserts the successor route registry in canonical merchant order acro
   }
   const before = await world.currentPublication()
   try {
-    const publisherPid = await waitOn(holder.pid)
-    void publisherPid
+    void await waitOn(holder.pid)
     // While the publication waits on the canonically first merchant, the canonically
     // last merchant must still be lockable: the publication has not reached it yet.
     const probe = await monitor.transaction(async (tx) => {

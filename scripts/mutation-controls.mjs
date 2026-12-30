@@ -622,16 +622,17 @@ const controls = [
     assertion: 'a slot that leaves the live row is retired into the lifetime history',
   },
   {
-    // 7.8.1 remediation (P1-5): following the settings' route-key order instead of
-    // the canonical merchant order breaks the deterministic two-holder proof.
-    name: '7.8.1 remediation: canonical merchant lock order removed',
+    // 7.8.1 remediation (P1-5): dropping the successor's retained commerce route
+    // qualifications from the publication context leaves a presentation-only or
+    // rollback successor without registry evidence, denying the publication.
+    name: '7.8.1 remediation: retained commerce qualifications dropped',
     file: 'packages/db/src/governance.ts', tests: ['tests/provider-ingress.test.ts'],
-    pattern: '0017 asserts the successor route registry',
+    pattern: '0017 denies a revoked provider binding',
     edits: [[
-      "    const ordered = [...next.policies.commerce.routes].sort((left, right) =>\n      compare(left.merchantAccountId, right.merchantAccountId) ||\n      compare(left.sellerProfileId, right.sellerProfileId) ||\n      compare(left.routeVersionId, right.routeVersionId))",
-      "    const ordered = [...next.policies.commerce.routes]",
+      "          ...new Set([...draftCommerceQualifications(json),\n            ...(state.runtime.policies.commerce?.routes.map(({ qualification }) => qualification) ?? [])]))",
+      "          ...draftCommerceQualifications(json))",
     ]],
-    assertion: 'the publication must not hold the canonically last merchant while waiting on the first',
+    assertion: 'a re-provisioned binding publishes a presentation successor',
   },
   {
     // 7.8.1 remediation (P1-5): scoping the registry assertion to commerce changes
