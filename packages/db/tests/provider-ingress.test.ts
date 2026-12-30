@@ -1205,10 +1205,25 @@ test('0017 denies a revoked provider binding on every successor that retains com
   const revoke = () => db.execute(sql`update commerce_access.provider_merchant_bindings
     set revoked_at = clock_timestamp() where deployment_id = ${world.deploymentId} and merchant_account_id = ${world.merchantId}`)
   await revoke()
-  await assert.rejects(world.publishPresentationChange('#EFF7F6'), /unavailable/,
-    'a presentation-only successor denies the revoked provider binding')
-  await assert.rejects(world.rollbackPublication({ id: commercePublication.id, version: commercePublication.version }),
-    /unavailable/, 'a rollback successor denies the revoked provider binding')
+  // The protected SQL writer independently denies the same route at its final
+  // check. Detect a missing application precheck before that backstop runs.
+  await db.execute(sql`
+    create function commerce_access.fixture_unexpected_successor() returns trigger
+    language plpgsql as $$ begin
+      raise exception 'Application route precheck was skipped' using errcode = '42501';
+    end $$;
+    create trigger fixture_unexpected_successor before insert on public.config_publications
+      for each row execute function commerce_access.fixture_unexpected_successor()
+  `)
+  try {
+    await assert.rejects(world.publishPresentationChange('#EFF7F6'), /unavailable/,
+      'a presentation-only successor denies the revoked provider binding')
+    await assert.rejects(world.rollbackPublication({ id: commercePublication.id, version: commercePublication.version }),
+      /unavailable/, 'a rollback successor denies the revoked provider binding')
+  } finally {
+    await db.execute(sql`drop trigger fixture_unexpected_successor on public.config_publications;
+      drop function commerce_access.fixture_unexpected_successor()`)
+  }
   await db.execute(sql`update commerce_access.provider_merchant_bindings set generation = 2, revoked_at = null
     where deployment_id = ${world.deploymentId} and merchant_account_id = ${world.merchantId}`)
   const presented = await world.publishPresentationChange('#FDF2E9').then(() => 'published', () => 'denied')

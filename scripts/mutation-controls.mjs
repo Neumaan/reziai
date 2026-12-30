@@ -708,8 +708,8 @@ const controls = [
     assertion: 'a presentation successor publishes while the binding is intact',
   },
   {
-    // 7.8.1 remediation (P1-5): scoping the registry assertion to commerce changes
-    // lets presentation-only and rollback successors carry a revoked binding.
+    // 7.8.1 remediation (P1-5): without the application precheck, a successor
+    // with a revoked binding reaches the writer and its independent SQL guard.
     name: '7.8.1 remediation: successor registry assertion scoped to commerce',
     file: 'packages/db/src/governance.ts', tests: ['tests/provider-ingress.test.ts'],
     pattern: '0017 denies a revoked provider binding',
