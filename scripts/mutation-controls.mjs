@@ -544,8 +544,8 @@ const controls = [
     name: '7.8.1 remediation: dispute status closure removed',
     file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 persists only closed observation',
     edits: [[
-      "    WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')\n      AND commerce_access.dodo_keys(facts, ARRAY['case_ref','status','stage'], ARRAY['reported_amount_minor','currency'])\n      AND facts->>'status' = replace(provider_type, '.', '_')",
-      "    WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')\n      AND commerce_access.dodo_keys(facts, ARRAY['case_ref','status','stage'], ARRAY['reported_amount_minor','currency'])",
+      "    WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')\n      AND commerce_access.dodo_keys(facts, ARRAY['status','stage'], ARRAY['case_ref','reported_amount_minor','currency'])\n      AND facts->>'status' = replace(provider_type, '.', '_')",
+      "    WHEN 'dispute_outcome_unverified' THEN starts_with(provider_type, 'dispute.')\n      AND commerce_access.dodo_keys(facts, ARRAY['status','stage'], ARRAY['case_ref','reported_amount_minor','currency'])",
     ]],
     assertion: 'a dispute status contradicting the provider type is rejected',
   },
@@ -799,7 +799,7 @@ const controls = [
     name: '7.8.1 second remediation: cross-role provider function grant accepted',
     file: commerce, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps readiness exact',
     edits: [[
-      "            or has_function_privilege(to_regrole(expected.allowed_role), p.oid, 'EXECUTE') is not true\n            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row\n              where grant_row.grantee = 0 and grant_row.privilege_type = 'EXECUTE')\n            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row\n              where grant_row.grantee <> p.proowner\n                and grant_row.grantee <> to_regrole(expected.allowed_role)::oid\n                and grant_row.privilege_type = 'EXECUTE')",
+      "            or has_function_privilege(to_regrole(expected.allowed_role), p.oid, 'EXECUTE') is not true\n            or has_function_privilege(to_regrole(expected.allowed_role), p.oid, 'EXECUTE WITH GRANT OPTION') is distinct from false\n            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row\n              where grant_row.grantee = 0 and grant_row.privilege_type = 'EXECUTE')\n            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row\n              where grant_row.grantee <> p.proowner\n                and grant_row.grantee <> to_regrole(expected.allowed_role)::oid\n                and grant_row.privilege_type = 'EXECUTE')",
       "            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row\n              where grant_row.grantee = 0 and grant_row.privilege_type = 'EXECUTE')\n            or exists (select from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) grant_row\n              where grant_row.grantee not in (p.proowner, to_regrole('resume_commerce_runtime')::oid,\n                to_regrole('resume_provider_verifier')::oid)\n                and grant_row.privilege_type = 'EXECUTE')",
     ]],
     assertion: 'a cross-role grant on the commerce reader denies readiness',
