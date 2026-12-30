@@ -1,4 +1,4 @@
-import { canonicalDodoTime, dodoMinor, dodoText } from './dodo-webhook.ts'
+import { canonicalDodoTime, dodoMinor, dodoText, dodoWireMinor } from './dodo-webhook.ts'
 import type { VerifiedDodoDelivery } from './dodo-webhook.ts'
 
 const disputeTypes = new Set([
@@ -80,7 +80,10 @@ export function normalizeDodoWebhook(delivery: VerifiedDodoDelivery, capture?: C
   const code = currency(data.currency)
   if (data.payload_type !== 'Payment' || data.status !== 'succeeded' || total === undefined || code === undefined ||
       (data.checkout_session_id != null && !dodoText(data.checkout_session_id))) return { status: 'invalid_request' }
-  const tax = dodoMinor(data.tax)
+  // Only an unquoted numeric JSON token can authorize an actionable tax amount. A
+  // normalized decimal string ("tax": "0") is ambiguous wire evidence and stays
+  // non-authoritative (P1-4), so the capture maps to an unsupported_tax observation.
+  const tax = dodoWireMinor(data.tax)
   if (tax === undefined || BigInt(tax) > BigInt(total)) {
     return result({ disposition: 'observed', reason: 'unsupported_tax', observed_facts: {
       tax_evidence: data.tax == null ? 'missing' : tax === undefined ? 'ambiguous' : 'inconsistent',

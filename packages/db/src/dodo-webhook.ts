@@ -82,6 +82,14 @@ export function dodoMinor(value: unknown): string | undefined {
     BigInt(token) <= 9223372036854775807n ? token : undefined
 }
 
+// Provider wire amounts arrive as unquoted JSON number tokens. A quoted decimal
+// string is a normalized value from another surface, not a wire observation, so it
+// never establishes the authoritative zero on the capture path: only a numeric
+// JSON token can produce an actionable tax amount (P1-4 wire-type discipline).
+export function dodoWireMinor(value: unknown): string | undefined {
+  return value instanceof JsonNumber ? dodoMinor(value) : undefined
+}
+
 export function canonicalDodoTime(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?Z$/.exec(value)

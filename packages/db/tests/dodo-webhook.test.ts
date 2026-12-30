@@ -76,6 +76,21 @@ test('unsupported tax, individual refunds and unqualified dispute outcomes never
     assert.equal(result.facts.disposition, 'observed')
     assert.deepEqual(result.facts.observed_facts, { tax_evidence: expected, total_minor: '1000', currency: 'CAD' })
   }
+  // P1-4 wire-type discipline: a quoted decimal tax is a normalized string, not a
+  // numeric JSON token, so neither "0" nor "123" may reach the ready zero-tax or
+  // positive-tax capture command. Both stay ambiguous unsupported_tax observations.
+  for (const quoted of ['0', '123', '000']) {
+    const stringTax = normalizeDodoWebhook(delivery('payment.succeeded', { ...defaultData, tax: quoted }), capture)
+    assert.equal(stringTax.status, 'mapped')
+    assert.equal(stringTax.facts.disposition, 'observed')
+    assert.equal(stringTax.facts.reason, 'unsupported_tax')
+    assert.equal(stringTax.facts.observed_facts.tax_evidence, 'ambiguous')
+  }
+  const numericZero = normalizeDodoWebhook(delivery('payment.succeeded', { ...defaultData, tax: 0 }), capture)
+  assert.equal(numericZero.status, 'mapped')
+  assert.equal(numericZero.facts.disposition, 'ready')
+  assert.equal(numericZero.facts.event_fields.tax_treatment, 'zero_tax')
+  assert.equal(numericZero.facts.event_fields.tax_minor, '0')
   const positiveTax = normalizeDodoWebhook(delivery('payment.succeeded', { ...defaultData, tax: 123 }), capture)
   assert.equal(positiveTax.status, 'mapped')
   assert.equal(positiveTax.facts.disposition, 'ready')
