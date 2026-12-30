@@ -629,6 +629,15 @@ const controls = [
     assertion: 'an identical full-loss redelivery replays the same observation',
   },
   {
+    name: '7.8.1 final remediation: unbound loss occupies the ready identity',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps an unbound loss observation',
+    edits: [[
+      "            IF observed_loss_id IS NOT NULL THEN",
+      "            IF observed_loss_id IS NOT NULL AND FALSE THEN",
+    ]],
+    assertion: 'fresh reconciliation of the same version can record one bound loss',
+  },
+  {
     // 7.8.1 remediation (P1-2): rejecting the committed resolved state would deny
     // an in-flight verified fetch after late ingress settled the purchase.
     name: '7.8.1 remediation: resolved checkout reconciliation rejected',

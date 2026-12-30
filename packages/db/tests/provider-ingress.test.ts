@@ -738,6 +738,101 @@ test('0017 binds a full-loss proof to the canonical stored payment before author
     { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
 })
 
+test('0017 keeps an unbound loss observation separate from fresh actionable reconciliation', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodloss')
+  const monitor = world.admin.db
+  const other = await world.openVerifier()
+  const buyer = await world.newBuyer('reconciliationloss')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const transactionRef = `pay_${randomUUID()}`
+  const caseRef = `case_${randomUUID()}`
+  const version = world.atMinute(1)
+  const evidence = (outcome: 'lost' | 'won', total = '1000', currency = 'CAD') => ({
+    source: 'reconciliation', provider_type: `dispute.${outcome}`, event_type: `dispute.${outcome}`,
+    disposition: 'ready', verified_version: version, occurred_at: version, case_ref: caseRef,
+    observed_state: outcome, api_credential_ref: 'key.1', business_ref: world.businessRef,
+    binding_generation: '1', transaction_ref: transactionRef,
+    lookup_kind: 'reconcile_checkout', lookup_ref: world.dispatchRef(checkout),
+    payload_digest: world.digestHex(`${transactionRef}/${outcome}/${total}/${currency}`),
+    event_fields: { case_ref: caseRef, provider_updated_at: version },
+    dispute_proof: {
+      case_ref: caseRef, outcome, stage: 'dispute', total_minor: total, currency,
+      disputed_amount_minor: total, disputed_currency: currency,
+    },
+  })
+  const loss = evidence('lost')
+  const observed = await record(verifier, scope, loss)
+  assert.ok(observed.observation_id)
+  assert.deepEqual(observed, { ...denied('evidence_only'), observation_id: observed.observation_id })
+  const observationRow = () => one<{ provider_event_id: string }>(monitor, sql`
+    select * from commerce_access.provider_ingress_observations where id = ${observed.observation_id}`)
+  const original = await observationRow()
+  assert.deepEqual(await record(other, scope, loss), observed, 'pre-capture reconciliation redelivery is idempotent')
+  assert.deepEqual(await world.claim(), [])
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'pending', payments: 0, grants: 0, ledger: 0 })
+  assert.deepEqual((await monitor.execute(sql`select event_id from commerce_access.provider_dispute_versions`)).rows, [])
+
+  assert.equal((await world.ingressCapture(`capture-${checkout}`, checkout, 0, {}, undefined, transactionRef)).status, 'recorded')
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  const passBefore = await world.store.effectivePass(world.actor(buyer), world.actor(buyer))
+  assert.equal(passBefore.status, 'effective')
+  const settled = await world.paymentRow(checkout)
+  assert.ok(settled)
+  for (const mismatch of [evidence('lost', '999'), evidence('lost', '1000', 'USD')]) {
+    const rejected = await record(other, scope, mismatch)
+    assert.ok(rejected.observation_id)
+    assert.deepEqual(rejected, { ...denied('evidence_only'), observation_id: rejected.observation_id })
+  }
+  assert.deepEqual(await world.claim(), [])
+  assert.deepEqual(await world.paymentRow(checkout), settled)
+  assert.deepEqual(await world.store.effectivePass(world.actor(buyer), world.actor(buyer)), passBefore)
+
+  const waiter = await pid(other)
+  const holder = await holdBillingTransaction(verifier, (tx) => record(tx, scope, loss))
+  let contrary: Promise<Receipt> | undefined
+  try {
+    assert.equal(holder.result.outcome, 'recorded', 'fresh reconciliation of the same version can record one bound loss')
+    contrary = record(other, scope, evidence('won'))
+    void contrary.catch(() => {})
+    await blockedBy(monitor, waiter, holder.pid)
+  } finally {
+    await holder.release()
+    await contrary
+  }
+  const receiptId = holder.result.event_id
+  assert.ok(receiptId)
+  const rejected = await contrary
+  assert.equal(rejected?.outcome, 'evidence_only')
+  assert.ok(rejected.observation_id)
+  assert.deepEqual(await one(monitor, sql`
+    select reason, canonical_dispute_event_id from commerce_access.provider_ingress_observations
+    where id = ${rejected.observation_id}`),
+  { reason: 'dispute_version_conflict', canonical_dispute_event_id: receiptId })
+  const receipt = await one<{ provider_event_id: string }>(monitor, sql`
+    select provider_event_id from public.webhook_events where id = ${receiptId}`)
+  assert.notEqual(receipt.provider_event_id, original.provider_event_id)
+  assert.deepEqual(await observationRow(), original)
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'processed')
+  assert.deepEqual(await world.paymentRow(checkout), { ...settled, status: 'refunded', refund_minor: '1000' })
+
+  const passAfter = await world.store.effectivePass(world.actor(buyer), world.actor(buyer))
+  // Topic 13.1 owns the entitlement transition. This checkpoint applies one
+  // financial reversal and does not write a revocation or restoration event.
+  assert.deepEqual(passAfter, passBefore)
+  const countsAfter = { state: 'resolved', payments: 1, grants: 1, ledger: 1 }
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id), countsAfter)
+  assert.deepEqual(await record(other, scope, loss), { ...denied('duplicate'), event_id: receiptId })
+  assert.deepEqual(await record(other, scope, evidence('won')), rejected)
+  assert.deepEqual(await world.claim(), [])
+  assert.deepEqual(await world.store.effectivePass(world.actor(buyer), world.actor(buyer)), passAfter)
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id), countsAfter)
+  assert.deepEqual(await observationRow(), original)
+  assert.deepEqual((await monitor.execute(sql`select event_id from commerce_access.provider_dispute_versions`)).rows,
+    [{ event_id: receiptId }])
+})
+
 test('0017 keeps the initial checkout lookup pending-only and lets an in-flight fetch record after commit', async (t) => {
   const { world, verifier, scope } = await installProviderWorld(t, 'dods')
   const { db } = world.admin

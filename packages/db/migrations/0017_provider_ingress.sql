@@ -651,6 +651,8 @@ DECLARE
   verified_at timestamptz;
   occurred timestamptz;
   evidence_id text;
+  observed_loss_id text;
+  source_lock integer;
   identity_parts text[];
   proof_digest bytea;
   digest bytea;
@@ -766,6 +768,12 @@ BEGIN
       IF NOT commerce_access.dodo_observed_facts(provider_kind, 'dispute_outcome_unverified', lost_facts) THEN
         RETURN QUERY SELECT 'invalid_request'::text, NULL::uuid, NULL::uuid, NULL::uuid; RETURN;
       END IF;
+      IF source = 'reconciliation' THEN
+        observed_loss_id := 'dodo:r:' || encode(sha256(convert_to(array_to_json(ARRAY[
+          'observed',provider_kind,$1::text,incoming_transaction_ref,case_id,
+          'dispute_outcome_unverified',version_text,evidence->>'payload_digest'
+        ])::text,'UTF8')), 'hex');
+      END IF;
     END IF;
   ELSE
     facts := evidence->'observed_facts';
@@ -821,7 +829,15 @@ BEGIN
     RETURN QUERY SELECT 'binding_changed'::text, NULL::uuid, NULL::uuid, NULL::uuid; RETURN;
   END IF;
 
-  PERFORM pg_advisory_xact_lock(7817, hashtext($1::text || ':' || evidence_id));
+  -- Lock both possible source identities before the case/version lock. Sorting
+  -- the actual keys also gives a consistent order if unrelated hashes collide.
+  FOR source_lock IN
+    SELECT DISTINCT hashtext($1::text || ':' || identity.id)
+    FROM (VALUES (evidence_id), (observed_loss_id)) identity(id)
+    WHERE identity.id IS NOT NULL ORDER BY 1
+  LOOP
+    PERFORM pg_advisory_xact_lock(7817, source_lock);
+  END LOOP;
   SELECT e.id INTO first_receipt FROM public.webhook_events e WHERE e.merchant_account_id = $1 AND e.provider_event_id = evidence_id;
   SELECT o.* INTO original_observation FROM commerce_access.provider_ingress_observations o
     WHERE o.merchant_account_id = $1 AND o.provider_event_id = evidence_id
@@ -894,6 +910,27 @@ BEGIN
             OR evidence->'dispute_proof'->>'currency' IS DISTINCT FROM original_currency::text THEN
             why := 'dispute_outcome_unverified';
             facts := lost_facts;
+            IF observed_loss_id IS NOT NULL THEN
+              -- A fresh reconciliation may become applicable after capture. Keep
+              -- the original observation under its own immutable identity.
+              evidence_id := observed_loss_id;
+              SELECT o.* INTO original_observation FROM commerce_access.provider_ingress_observations o
+                WHERE o.merchant_account_id = $1 AND o.provider_event_id = evidence_id
+                  AND o.original_event_id IS NULL AND o.original_observation_id IS NULL;
+              IF original_observation.id IS NOT NULL THEN
+                IF (original_observation.provider_type, original_observation.transaction_ref,
+                    original_observation.occurred_at, original_observation.payload_digest,
+                    original_observation.reason, original_observation.observed_facts)
+                  IS NOT DISTINCT FROM (provider_kind, incoming_transaction_ref, occurred, digest, why, facts) THEN
+                  observation_id := original_observation.id;
+                ELSE
+                  linked_observation := original_observation.id;
+                  facts := jsonb_build_object('variant_disposition','observed','variant_reason',why,
+                    'variant_event_type',NULL,'reported',facts);
+                  why := 'identity_conflict';
+                END IF;
+              END IF;
+            END IF;
           END IF;
         END IF;
       END IF;
@@ -909,7 +946,7 @@ BEGIN
           INSERT INTO commerce_access.provider_dispute_versions VALUES
             (scope.environment,$1,incoming_transaction_ref,case_id,verified_at,kind,fields,proof_digest,event_id);
         END IF;
-      ELSE
+      ELSIF observation_id IS NULL THEN
         INSERT INTO commerce_access.provider_ingress_observations AS o
           (environment,merchant_account_id,provider_event_id,source,provider_type,transaction_ref,occurred_at,provider_version,
            payload_digest,reason,observed_facts,original_event_id,original_observation_id,canonical_dispute_event_id,received_at)
@@ -924,6 +961,8 @@ BEGIN
             ($1,evidence_id,provider_kind,incoming_transaction_ref,occurred,verified_at,digest,why,facts,
               linked_receipt,linked_observation,canonical_dispute);
         END IF;
+      END IF;
+      IF why IS NOT NULL THEN
         outcome := 'evidence_only';
       END IF;
     END IF;
