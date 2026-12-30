@@ -1,3 +1,5 @@
+import type { CommerceStore } from './commerce.ts'
+import type { IdentityContext } from './identity.ts'
 import { canonicalDodoTime, dodoText, dodoWireMinor, jsonObject, parseStrictJson } from './dodo-webhook.ts'
 import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
@@ -228,7 +230,7 @@ export function createDodoPrivateClient(options: PrivateSocketBinding & { remain
     } catch { /* A lost response conveys no authority. */ }
   }
 
-  async function invoke(operation: PrivateOperation, localId: string, extra: {
+  async function invoke(operation: Exclude<PrivateOperation, 'checkout_create'>, localId: string, extra: {
     invocationId?: string
     planDigest?: string
   } = {}): Promise<PrivateResponse> {
@@ -250,40 +252,49 @@ export function createDodoPrivateClient(options: PrivateSocketBinding & { remain
     return response
   }
 
-  // The checkout protocol: the caller asks for a plan, then commits its
-  // own dispatch_started_uncertain transition, and only then sends the
-  // continuation on the same connection with the exact plan digest. The
-  // start hook runs between the exchanges; a failed hook leaves the
-  // not_dispatched expiry path intact, and a lost response after the start
-  // keeps the dispatch uncertain with no session released.
-  async function checkoutSession(checkoutId: string, onStart: () => Promise<void>): Promise<PrivateResponse> {
-    const answer = (status: string, invocationId: string, operation: PrivateOperation): PrivateResponse =>
-      ({ version: 1, operation, invocationId, localId: checkoutId, status })
-    if (!(await verifySocketPath())) return answer(refused, '', 'checkout_prepare')
+  async function checkoutSession(admission: {
+    checkoutId: string; checkoutRequestId: string; merchantAccountId: string
+  }, store: Pick<CommerceStore, 'recordDispatchTransition'>, context: IdentityContext,
+  canExpose: (context: IdentityContext) => Promise<boolean>): Promise<PrivateResponse> {
+    const { checkoutId, checkoutRequestId, merchantAccountId } = admission
     const invocationId = randomUUID()
-    const budget = options.remainingBudgetMs?.() ?? privateHardCeilingMs
-    const deadlineMs = Math.min(Date.now() + budget, Date.now() + privateHardCeilingMs)
+    const deadlineMs = Math.min(context.deadline, Date.now() + Math.min(privateHardCeilingMs,
+      options.remainingBudgetMs?.() ?? privateHardCeilingMs))
+    const base = { version: 1 as const, invocationId, localId: checkoutId }
+    const unavailable = { ...base, operation: 'checkout_prepare' as const, status: 'checkout_unavailable' }
+    const uncertain = { ...base, operation: 'checkout_create' as const, status: 'dispatch_uncertain' }
+    if (context.signal.aborted || !await verifySocketPath()) return unavailable
     const socket = await openSocket(deadlineMs)
-    if (!socket) return answer(refused, '', 'checkout_prepare')
+    if (!socket) return unavailable
+    const abort = () => socket.destroy()
+    context.signal.addEventListener('abort', abort, { once: true })
+    const budget = { deadline: deadlineMs, signal: context.signal }
+    const live = () => !context.signal.aborted && Date.now() < deadlineMs
     try {
-    const plan = await exchange(socket, { version: 1, operation: 'checkout_prepare',
-      invocationId, localId: checkoutId, deadlineMs })
-    if (plan === undefined) return answer(refused, invocationId, 'checkout_prepare')
-    if (plan.status !== 'prepared' || typeof plan.planDigest !== 'string') return plan
-    let started = false
-    try {
-      await onStart()
-      started = true
-    } catch {
+      const plan = await exchange(socket, { ...base, operation: 'checkout_prepare', deadlineMs })
+      if (!plan || plan.status !== 'prepared' || plan.checkoutRequestId !== checkoutRequestId ||
+          plan.merchantAccountId !== merchantAccountId || !plan.planDigest || !live() ||
+          Date.now() >= Date.parse(plan.sendByUtc!)) return unavailable
+      const start = await store.recordDispatchTransition(budget, {
+        checkoutId, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null,
+      })
+      if (start.status !== 'recorded' || start.dispatchState !== 'dispatch_started_uncertain' ||
+          !live() || Date.now() >= Date.parse(plan.sendByUtc!)) return uncertain
+      const result = await exchange(socket, { ...base, operation: 'checkout_create', deadlineMs, planDigest: plan.planDigest })
+      if (!result || result.status !== 'verified_session' || result.checkoutRequestId !== checkoutRequestId ||
+          result.merchantAccountId !== merchantAccountId || result.planDigest !== plan.planDigest ||
+          !result.providerCheckoutRef || !live()) return uncertain
+      const saved = await store.recordDispatchTransition(budget, {
+        checkoutId, targetState: 'dispatched', providerCheckoutRef: result.providerCheckoutRef,
+      })
+      if (saved.status !== 'recorded' || saved.dispatchState !== 'dispatched' || !live() ||
+          !await canExpose(budget) || !live() || Date.now() >= Date.parse(result.sessionExpiresAtUtc!)) return uncertain
+      return result
+    } catch { return uncertain }
+    finally {
+      context.signal.removeEventListener('abort', abort)
       socket.destroy()
-      return answer('checkout_unavailable', invocationId, 'checkout_prepare')
     }
-    if (!started) return answer('checkout_unavailable', invocationId, 'checkout_prepare')
-    const result = await exchange(socket, { version: 1, operation: 'checkout_create',
-      invocationId, localId: checkoutId, deadlineMs, planDigest: plan.planDigest })
-    if (result === undefined) return answer('dispatch_uncertain', invocationId, 'checkout_create')
-    return result
-    } finally { socket.destroy() }
   }
 
   return { invoke, checkoutSession, socketPath }

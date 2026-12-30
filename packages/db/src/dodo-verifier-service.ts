@@ -1,6 +1,5 @@
 import type { VerifierCredentials } from '@resume-studio/config/commerce-deployment'
 import { createHash } from 'node:crypto'
-import type { DatabaseDeployment } from '@resume-studio/config/deployment'
 import { canonicalDodoTime } from './dodo-webhook.ts'
 import {
   createDodoPrivateServer, type PrivateSocketBinding, type PrivateOperation, type PrivateRequest, type PrivateResponse,
@@ -41,6 +40,12 @@ export type DodoVerifierServiceOptions = PrivateSocketBinding & {
   // caller URLs are never accepted.
   providerOrigin: string
   returnUrlBase: string
+  // Affirmative, server-held fixture proof. Absence disables creation.
+  products?: readonly {
+    businessRef: string; merchantAccountId: string; routeVersionId: string; catalogPriceId: string
+    providerProductRef: string; currency: string; amountMinor: string
+    fixedOneTimeCharge: true; discounts: false; adaptivePricing: false; addOns: false; addedTax: false
+  }[]
 }
 
 const minimumTtlMinutes = 15
@@ -77,6 +82,7 @@ function checkoutRequestBody(plan: PreparedPlan, options: { returnUrlBase: strin
   return JSON.stringify({
     product_id: plan.providerProductRef,
     quantity: 1,
+    confirm: false,
     ttl_minutes: plan.ttlMinutes,
     success_url: `${options.returnUrlBase}/checkout/${plan.checkoutId}/success`,
     cancel_url: `${options.returnUrlBase}/checkout/${plan.checkoutId}/cancel`,
@@ -102,6 +108,7 @@ export function computeCheckoutPlan(input: {
     bindingGeneration: string
   }
   now: number
+  creationBudgetMs: number
   providerOrigin: string
   returnUrlBase: string
 }): { plan: PreparedPlan } | { refusal: 'checkout_unavailable' } {
@@ -111,10 +118,10 @@ export function computeCheckoutPlan(input: {
   // Fresh remaining quote time less the qualified creation budget and enough
   // start-transaction margin, floored to minutes and capped at 1,440.
   const remainingMs = quoteExpiryMs - input.now
-  const ttlMinutes = Math.max(0, Math.floor(remainingMs / 60_000) - 1)
+  const ttlMinutes = Math.min(maximumTtlMinutes, Math.floor((remainingMs - input.creationBudgetMs - 10_000) / 60_000))
   if (ttlMinutes < minimumTtlMinutes || ttlMinutes > maximumTtlMinutes) return { refusal: 'checkout_unavailable' }
-  const sendByUtc = new Date(quoteExpiryMs - (minimumTtlMinutes + 1) * 60_000).toISOString().replace('Z', '000Z')
-  const idempotencyKey = `checkout:${input.target.checkoutRequestId}`
+  const sendByUtc = new Date(quoteExpiryMs - ttlMinutes * 60_000 - input.creationBudgetMs).toISOString().replace('Z', '000Z')
+  const idempotencyKey = `checkout:${input.checkoutId}`
   const encodedBody = checkoutRequestBody({
     invocationId: input.invocationId,
     checkoutId: input.checkoutId,
@@ -171,6 +178,16 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     return commands.run({ deadlineMs: Date.now() + 8_000 }, readVerifierScope)
   }
 
+  function qualified(target: NonNullable<Awaited<ReturnType<typeof readVerifierInvocationTarget>>>, business: string) {
+    return options.providerOrigin === 'https://api.dodopayments.test' &&
+      options.returnUrlBase === 'https://checkout.resume-studio.test' &&
+      options.products?.some(product => product.businessRef === business &&
+        product.merchantAccountId === target.merchantAccountId && product.routeVersionId === target.routeVersionId &&
+        product.catalogPriceId === target.catalogPriceId && product.providerProductRef === target.providerProductRef &&
+        product.amountMinor === target.amountMinor && product.currency === target.currency && product.fixedOneTimeCharge === true &&
+        product.discounts === false && product.adaptivePricing === false && product.addOns === false && product.addedTax === false)
+  }
+
   async function prepareCheckout(request: PrivateRequest): Promise<PrivateResponse> {
     // Preflight before start: no dispatch is persisted and no creation
     // request is sent. The deterministic refusal leaves not_dispatched
@@ -193,11 +210,11 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     }
     if (!target) return refuse(request, 'checkout_unavailable')
     if (target.publicationId !== scope.publicationId ||
-        target.bindingGeneration !== scope.candidates[0]?.bindingGeneration) {
+        target.bindingGeneration !== scope.candidates.find(c => c.merchantAccountId === target.merchantAccountId)?.bindingGeneration) {
       return refuse(request, 'binding_conflict')
     }
     const candidate = scope.candidates.find((entry) => entry.merchantAccountId === target.merchantAccountId)
-    if (!candidate || !credentials.resolve(candidate)) {
+    if (!candidate || !credentials.resolve(candidate)?.checkout || !qualified(target, candidate.providerMerchantRef)) {
       return refuse(request, 'provider_unavailable')
     }
     const planned = computeCheckoutPlan({
@@ -218,6 +235,7 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
         bindingGeneration: target.bindingGeneration ?? '',
       },
       now: Date.now(),
+      creationBudgetMs: scope.providerOperations.providerAttemptMs,
       providerOrigin: options.providerOrigin,
       returnUrlBase: options.returnUrlBase,
     })
@@ -260,44 +278,54 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     const startedAt = Date.parse(`${target.dispatchUpdatedAtUtc?.slice(0, 23) ?? ''}Z`)
     const preflightAt = Date.parse(`${plan.preflightDispatchUpdatedAtUtc.slice(0, 23)}Z`)
     if (target.publicationId !== scope.publicationId ||
-        target.bindingGeneration !== scope.candidates[0]?.bindingGeneration ||
+        target.bindingGeneration !== scope.candidates.find(c => c.merchantAccountId === target.merchantAccountId)?.bindingGeneration ||
+        target.bindingGeneration !== plan.bindingGeneration || request.localId !== plan.checkoutId ||
+        target.quoteExpiresAtUtc !== plan.quoteExpiresAtUtc ||
         target.merchantAccountId !== plan.merchantAccountId ||
         target.checkoutRequestId !== plan.checkoutRequestId ||
         target.routeVersionId !== plan.routeVersionId || target.catalogPriceId !== plan.catalogPriceId ||
         target.amountMinor !== plan.amountMinor || target.currency !== plan.currency ||
         target.providerProductRef !== plan.providerProductRef ||
         target.providerCheckoutRef !== null || target.providerTransactionRef !== null ||
-        !Number.isFinite(startedAt) || !Number.isFinite(preflightAt) || startedAt <= preflightAt ||
+        !Number.isFinite(startedAt) || !Number.isFinite(preflightAt) || target.dispatchUpdatedAtUtc! <= plan.preflightDispatchUpdatedAtUtc ||
         Date.now() > Date.parse(`${plan.sendByUtc.slice(0, 23)}Z`)) {
       return refuse(request, 'binding_conflict')
     }
     const candidate = scope.candidates.find((entry) => entry.merchantAccountId === target.merchantAccountId)
     const resolved = candidate ? credentials.resolve(candidate) : undefined
-    if (!resolved) return refuse(request, 'dispatch_uncertain')
+    if (!candidate || !resolved?.checkout || !qualified(target, candidate.providerMerchantRef) ||
+        request.signal?.aborted || Date.now() + scope.providerOperations.providerAttemptMs + plan.ttlMinutes * 60_000 >
+        Date.parse(plan.quoteExpiresAtUtc)) return refuse(request, 'dispatch_uncertain')
 
     // Provider I/O holds no database connection, lease or lock. The retry
     // contract uses the exact same origin, method, path and encoded body
     // with the plan's idempotency key.
     const body = checkoutRequestBody(plan, { returnUrlBase: options.returnUrlBase })
+    const key = `checkout:${plan.checkoutId}`
+    if (sha256(canonicalArray([options.providerOrigin, 'POST', '/checkouts', body, key])) !== plan.providerRequestDigest) {
+      return refuse(request, 'dispatch_uncertain')
+    }
     let result: DodoProviderTransportResult
     try {
       result = await transport({
         origin: options.providerOrigin, method: 'POST', path: '/checkouts',
-        idempotencyKey: `checkout:${plan.checkoutRequestId}`, body,
+        idempotencyKey: `checkout:${plan.checkoutId}`, body,
         deadlineMs: request.deadlineMs,
       })
     } catch {
       return refuse(request, 'dispatch_uncertain')
     }
     if (!result.ok) return refuse(request, 'dispatch_uncertain')
-    const session = result.body as { id?: unknown; expires_at?: unknown; url?: unknown }
+    const session = result.body as { business_id?: unknown; id?: unknown; expires_at?: unknown; url?: unknown }
     const providerCheckoutRef = typeof session.id === 'string' ? session.id : undefined
     const sessionExpiresAtUtc = typeof session.expires_at === 'string' ? canonicalDodoTime(session.expires_at) : undefined
     const checkoutUrl = typeof session.url === 'string' ? session.url : undefined
-    if (result.status < 200 || result.status >= 300 || !providerCheckoutRef ||
+    if (!session || session.business_id !== candidate.providerMerchantRef || result.status < 200 || result.status >= 300 || !providerCheckoutRef ||
         Buffer.byteLength(providerCheckoutRef) < 1 || Buffer.byteLength(providerCheckoutRef) > maxSessionRefBytes ||
-        !sessionExpiresAtUtc || !checkoutUrl || Buffer.byteLength(checkoutUrl) > maxCheckoutUrlBytes ||
-        !checkoutUrl.startsWith(`${options.providerOrigin}/`) || !URL.parse(checkoutUrl)?.protocol.startsWith('https')) {
+        !sessionExpiresAtUtc || Date.parse(sessionExpiresAtUtc) <= Date.now() ||
+        sessionExpiresAtUtc > plan.quoteExpiresAtUtc || Date.parse(sessionExpiresAtUtc) > Date.now() + plan.ttlMinutes * 60_000 ||
+        !checkoutUrl || Buffer.byteLength(checkoutUrl) > maxCheckoutUrlBytes ||
+        !checkoutUrl.startsWith(`${options.providerOrigin}/`) || URL.parse(checkoutUrl)?.href !== checkoutUrl || !checkoutUrl.startsWith('https://')) {
       return refuse(request, 'dispatch_uncertain')
     }
     // Only the private result carries the reference; the caller must commit
@@ -334,7 +362,7 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     // inside record_dodo_evidence at write time.
     if (target.publicationId !== null && target.bindingGeneration !== null &&
         (target.publicationId !== scope.publicationId ||
-        target.bindingGeneration !== scope.candidates[0]?.bindingGeneration)) {
+        target.bindingGeneration !== scope.candidates.find(c => c.merchantAccountId === target.merchantAccountId)?.bindingGeneration)) {
       return refuse(request, 'binding_conflict')
     }
     const candidate = scope.candidates.find((entry) => entry.merchantAccountId === target.merchantAccountId)
