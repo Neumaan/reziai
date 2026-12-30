@@ -837,7 +837,11 @@ test('0017 asserts the successor route registry in canonical merchant order acro
   const merchantB = randomUUID()
   const routeB = randomUUID()
   const approvalB = randomUUID()
-  const routeKeyB = 'fixture-route-b'
+  // The policy schema orders routes by route key, so the route key of the second
+  // merchant is chosen to oppose the canonical merchant UUID order: the
+  // registry assertion's canonical order is then observable independently of the
+  // random UUID draw (and deterministically detectable when it is removed).
+  const routeKeyB = world.merchantId < merchantB ? 'aaa-fixture-route-b' : 'zzz-fixture-route-b'
   const businessB = `fixture-business-b`
   const qualificationB = `dodk-route-b.${world.suffix}`
   const releaseDigest = await db.transaction(async (tx) => {
