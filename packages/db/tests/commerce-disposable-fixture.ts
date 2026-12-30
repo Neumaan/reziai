@@ -9,7 +9,7 @@ import { settings } from './settings.ts'
 const groups = ['bootstrap', 'governance', 'authority', 'identity', 'privacy', 'eligibility', 'policy', 'commerce'] as const
 type Group = typeof groups[number]
 
-export function commerceDisposableFixture(t: TestContext, prefix: string) {
+export function commerceDisposableFixture(t: TestContext, prefix: string, isolatePasswords = false) {
   const suffix = randomUUID().replaceAll('-', '').slice(0, 12)
   const database = `resume_${prefix}_${suffix}`
   const migrationOwner = `${prefix}_owner_${suffix}`
@@ -56,15 +56,18 @@ export function commerceDisposableFixture(t: TestContext, prefix: string) {
     if (failures.length) throw new AggregateError(failures, 'Commerce fixture teardown failed')
   })
 
+  const passwords = new Map<string, string>()
   function roleUrl(login: string) {
     const url = new URL(fixtureUrl)
     url.username = login
-    url.password = 'fixture-runtime'
+    url.password = passwords.get(login) ?? 'fixture-runtime'
     return url.href
   }
 
   async function createLogin(login: string, role: string) {
-    await cluster.db.execute(sql`create role ${sql.identifier(login)} login password 'fixture-runtime'
+    const password = isolatePasswords ? randomUUID() : 'fixture-runtime'
+    passwords.set(login, password)
+    await cluster.db.execute(sql`create role ${sql.identifier(login)} login password ${sql.raw("'" + password + "'")}
       in role ${sql.identifier(role)}`)
     roles.push(login)
   }

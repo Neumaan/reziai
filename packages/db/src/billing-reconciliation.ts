@@ -10,6 +10,34 @@ type VerifiedEvent = Parameters<CommerceStore['recordVerifiedEvent']>[1]
 type ProviderUnavailable = { status: 'provider_unavailable' }
 const merchantIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
+// Topic 7.8 §3.4: the ordinary-commerce store dependency supplies only the
+// authorized reads and the settlement re-drive. The 7.8 composition drops
+// recordVerifiedEvent — the verifier alone records evidence — so this type
+// names exactly the members the driver needs.
+export type BillingReconciliationStore = Pick<CommerceStore,
+  'environment' | 'readBillingObligations' | 'readLedgerComparison' | 'settleVerifiedEvent'>
+
+// The private §3.5 client: the verifier resolves the scoped target, performs
+// the authenticated provider fetch and records evidence under its own
+// authority. It returns only the committed disposition — never a verified
+// facts DTO — and nothing in that result authorizes a new settlement or
+// re-drive.
+export type BillingReconciliationDisposition = {
+  status: string
+  eventId?: string
+  conflictId?: string
+  observationId?: string
+}
+
+export type BillingReconciliationPrivateClient = {
+  fetchAndRecord(operation: 'reconcile_checkout' | 'reconcile_receipt' | 'reconcile_observation',
+    localId: string, context: IdentityContext): Promise<BillingReconciliationDisposition>
+}
+
+export type BillingReconciliationOutcome = {
+  obligation: { kind: string; recordId: string; reason: string }
+} & BillingReconciliationDisposition
+
 // Only the trusted, provider-verifying composition root may supply this dependency.
 // Topic 6.6 ships no implementation of provider verification.
 export type BillingReconciliationProvider = {
@@ -20,10 +48,17 @@ export type BillingReconciliationProvider = {
 }
 
 export function createBillingReconciliation(
-  store: Pick<CommerceStore,
-    'environment' | 'readBillingObligations' | 'readLedgerComparison' | 'recordVerifiedEvent' | 'settleVerifiedEvent'>,
+  store: BillingReconciliationStore,
   provider?: BillingReconciliationProvider,
+  privateClient?: BillingReconciliationPrivateClient,
 ) {
+  // The 6.6 fetchAndRecord seam stays available to a store that still carries
+  // the owner-only recorder; a §3.4 composition without it cannot record.
+  const recordingStore = store as BillingReconciliationStore &
+    Partial<Pick<CommerceStore, 'recordVerifiedEvent'>>
+  const verifierEnabled = () =>
+    Boolean(privateClient) && (store.environment === 'test' || store.environment === 'development')
+
   return {
     readObligations: store.readBillingObligations,
     readLedgerComparison: store.readLedgerComparison,
@@ -39,11 +74,68 @@ export function createBillingReconciliation(
       })
     },
 
+    // Topic 7.8 §3.4: the checkout obligation pass. A committed dispatched
+    // checkout is resolved from its local obligation identifier with no
+    // webhook receipt required. Each pass reads the obligations in its own
+    // completed transaction — no pool connection or lease is held across the
+    // private call — and the verifier re-resolves the target binding before
+    // any fetch or record.
+    async reconcileObligations(context: IdentityContext, rowLimit: number): Promise<
+      | { status: 'provider_unavailable'; handled: [] }
+      | { status: 'ok'; handled: BillingReconciliationOutcome[] }
+    > {
+      if (!verifierEnabled()) return { status: 'provider_unavailable', handled: [] }
+      const obligations = await store.readBillingObligations(context, rowLimit)
+      const handled: BillingReconciliationOutcome[] = []
+      for (const obligation of obligations) {
+        if (obligation.kind !== 'checkout') continue
+        const disposition = await privateClient!.fetchAndRecord('reconcile_checkout', obligation.recordId, context)
+        handled.push({
+          obligation: { kind: obligation.kind, recordId: obligation.recordId, reason: obligation.reason },
+          status: disposition.status, eventId: disposition.eventId, conflictId: disposition.conflictId,
+          observationId: disposition.observationId,
+        })
+      }
+      return { status: 'ok', handled }
+    },
+
+    // Topic 7.8 §3.4: the ledger comparison pass. Actionable receipts and
+    // evidence-only observations are kept separate: an observation is a lookup
+    // hint only and never settlement evidence. Normal processing still reads
+    // the committed receipt later under the existing 6.6 entry points.
+    async reconcileComparison(context: IdentityContext, since: Date): Promise<
+      | { status: 'provider_unavailable'; handled: [] }
+      | { status: 'ok'; handled: BillingReconciliationOutcome[] }
+    > {
+      if (!verifierEnabled()) return { status: 'provider_unavailable', handled: [] }
+      const rows = await store.readLedgerComparison(context, since)
+      const handled: BillingReconciliationOutcome[] = []
+      for (const row of rows) {
+        if (row.eventType === 'provider.observation') {
+          const disposition = await privateClient!.fetchAndRecord('reconcile_observation', row.eventId, context)
+          handled.push({
+            obligation: { kind: 'observation', recordId: row.eventId, reason: row.disposition },
+            status: disposition.status, eventId: disposition.eventId, conflictId: disposition.conflictId,
+            observationId: disposition.observationId,
+          })
+        } else if (row.disposition !== 'processed') {
+          const disposition = await privateClient!.fetchAndRecord('reconcile_receipt', row.eventId, context)
+          handled.push({
+            obligation: { kind: 'receipt', recordId: row.eventId, reason: row.disposition },
+            status: disposition.status, eventId: disposition.eventId, conflictId: disposition.conflictId,
+            observationId: disposition.observationId,
+          })
+        }
+      }
+      return { status: 'ok', handled }
+    },
+
     async fetchAndRecord(
       context: IdentityContext,
       target: BillingReconciliationTarget,
     ): Promise<ProviderUnavailable | VerifiedBillingEventReceipt> {
-      if (!provider || (store.environment !== 'test' && store.environment !== 'development')) {
+      if (!provider || (store.environment !== 'test' && store.environment !== 'development') ||
+          typeof recordingStore.recordVerifiedEvent !== 'function') {
         return { status: 'provider_unavailable' }
       }
       const merchantAccountId = typeof target?.merchantAccountId === 'string' ? target.merchantAccountId.toLowerCase() : ''
@@ -86,7 +178,7 @@ export function createBillingReconciliation(
             event.providerTransactionRef !== scopedTarget.providerTransactionRef)) {
         throw new CommerceError('binding_conflict')
       }
-      return store.recordVerifiedEvent(context, event)
+      return recordingStore.recordVerifiedEvent(context, event)
     },
   }
 }

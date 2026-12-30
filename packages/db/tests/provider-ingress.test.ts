@@ -121,6 +121,9 @@ test('0017 isolates login/deployment authority and appends non-financial evidenc
     () => verifier.execute(sql`select * from commerce_access.read_billing_obligations('test', 1)`),
     () => verifier.execute(sql`select * from commerce_access.record_verified_event('test',null,null,null,null,null,null,null)`),
     () => verifier.execute(sql`select * from commerce_access.dodo_scope()`),
+    () => verifier.execute(sql`select * from commerce_access.record_dodo_evidence_0017(null,null,null)`),
+    () => verifier.execute(sql`select * from commerce_access.read_dodo_invocation_target_0017(null,null)`),
+    () => verifier.execute(sql`select * from commerce_access.dodo_comparison_session(null,null,null)`),
   ]) await assert.rejects(deniedWrite, (error) => code(error) === '42501')
   assert.deepEqual(await record(verifier, scope, { ...proof, guessed_authority: true }), denied('invalid_request'))
   assert.deepEqual(await record(verifier, scope, { ...proof, business_ref: 'foreign' }), denied('access_denied'))
@@ -300,7 +303,7 @@ test('0017 serializes dispute versions across authenticated sources in both comm
       return {
         source, ...details, business_ref: world.businessRef, transaction_ref: ref, binding_generation: '1',
         occurred_at: version, payload_digest: world.digestHex(`${ref}/${outcome}`), lookup_kind: 'reconcile_observation',
-        lookup_ref: ref, case_ref: caseRef, observed_state: outcome, api_credential_ref: 'key.1',
+        lookup_ref: ref, comparison_checkout_ref: world.dispatchRef(checkout), case_ref: caseRef, observed_state: outcome, api_credential_ref: 'key.1',
       }
     }
     const conflictingSource = firstSource === 'webhook' ? 'reconciliation' : 'webhook'
@@ -588,7 +591,7 @@ test('0017 persists only closed observation combinations before any evidence is 
     observed_facts: { status: 'succeeded', reported_amount_minor: '1000', currency: 'CAD' },
     business_ref: world.businessRef, transaction_ref: observedTransaction, binding_generation: '1',
     occurred_at: utc(), payload_digest: world.digestHex(`observed-reconciliation-${observedTransaction}`),
-    lookup_kind: 'reconcile_observation', lookup_ref: observedTransaction,
+    lookup_kind: 'reconcile_observation', lookup_ref: observedTransaction, comparison_checkout_ref: 'fixture-session',
     api_credential_ref: 'key.1', observed_state: 'succeeded', provider_fact_time: utc(), ...changes,
   })
   const reconciled = await record(verifier, scope, observedReconciliation())

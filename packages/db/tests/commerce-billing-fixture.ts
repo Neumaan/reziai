@@ -15,6 +15,7 @@ import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-
 import { readCommerceCredentials } from '@resume-studio/config/commerce-deployment'
 import {
   commercePolicySchema, commerceRouteApprovalDigest, commerceRouteSchema, commerceTransitionDigest,
+  sameCommercePolicyContent,
 } from '@resume-studio/config/commerce-route'
 import { bindGovernanceLogins } from './governance-command-fixture.ts'
 import { connectDatabase } from '../src/client.ts'
@@ -56,6 +57,8 @@ export type BillingWorld = {
   connect(group: 'governance' | 'bootstrap' | 'policy' | 'eligibility' | 'commerce' | 'authority' | 'identity' | 'privacy', poolMax?: number): Database
   connectOwner(poolMax?: number): Database
   openVerifier(environment?: 'test' | 'development', deploymentId?: string, extraRole?: string): Promise<Database>
+  isolatedServices(): Promise<{ verifierUrl: string; commerceUrl: string; context: Pick<Parameters<typeof createCommerceStore>[1], 'issuer' | 'runtimeContext'> }>
+  verifierUrl(environment?: 'test' | 'development', deploymentId?: string, extraRole?: string): Promise<string>
   businessRef: string
   upgradeProviderIngress(): Promise<void>
   createOwnerStore(): { store: CommerceStore; db: Database }
@@ -91,7 +94,7 @@ export type BillingWorld = {
   actor(person?: BillingPerson): { deadline: number; signal: AbortSignal; accountId: string; identity: BillingPerson['identity'] }
   resolve(person: BillingPerson): Promise<{ status: string; priceId: string; merchantAccountId: string; amountMinor: number; currency: string }>
   currentPublication(): Promise<{ id: string; version: number }>
-  publishCommercePrice(amountMinor: number): Promise<unknown>
+  publishCommercePrice(amountMinor: number, providerOperations?: Record<string, number>): Promise<unknown>
   publishCommerceWithRoutes(amountMinor: number, routes: readonly unknown[]): Promise<unknown>
   publishPresentationChange(highlight?: string): Promise<unknown>
   rollbackPublication(target: { id: string; version: number }): Promise<unknown>
@@ -102,7 +105,7 @@ export type BillingWorld = {
 
 export async function installBillingWorld(t: TestContext, prefix: string, options: { providerPolicy?: boolean; beforeProviderIngress?: boolean; withoutCredentials?: boolean } = {}): Promise<BillingWorld> {
   const { suffix, logins, deploymentId, closers, roleUrl, createLogin, setup, migrationOwner, cluster } =
-    commerceDisposableFixture(t, prefix)
+    commerceDisposableFixture(t, prefix, options.withoutCredentials)
   const migrationOwnerLogin = migrationOwner
   const admin = await setup(options.beforeProviderIngress ? migrateThrough0016 : undefined)
   const connect = (group: keyof typeof logins, poolMax?: number) => {
@@ -578,7 +581,7 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
   const govActor = () => ({ ...context(30_000), identity: ownerIdentity, accountId: ownerAccount.id,
     identityPolicyVersion: verificationRuntimeFixture('test').policies.identity!.policy.version, sessionExpiresAt: Date.now() + 30_000 })
 
-  async function publishCommercePrice(amountMinor: number) {
+  async function publishCommercePrice(amountMinor: number, providerOperations?: Record<string, number>) {
     const active = await currentPublication()
     const { rows: [stored] } = await admin.db.execute<{ commerce: unknown }>(sql`
       select s.settings->'commerce' as commerce from public.config_publications p
@@ -586,15 +589,16 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
       where p.environment = 'test' and p.id = ${active.id}
     `)
     const previous = commercePolicySchema.parse(stored.commerce)
-    const next = {
+    const next = commercePolicySchema.parse({
       ...previous,
+      ...(providerOperations ? { providerOperations } : {}),
       version: `commerce.${prefix}.${amountMinor}`,
       offers: {
         ...previous.offers!,
         version: `offers.${prefix}.${amountMinor}`,
         offers: previous.offers!.offers.map((listed) => ({ ...listed, amountMinor })),
       },
-    }
+    })
     const priceApproval = await governance.approveCommerce(govActor(), {
       requestId: randomUUID(), expectedPublicationId: active.id, expectedDesignation: 1,
       purpose: 'commerce-transition', targetEvidenceDigest: commerceTransitionDigest(previous, next, {}),
@@ -659,10 +663,34 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
 
   async function rollbackPublication(target: { id: string; version: number }) {
     const active = await currentPublication()
+    // A rollback that changes commerce content needs its approved commerce
+    // transition (the same discipline as a commerce publication).
+    const { rows: [activeCommerce] } = await admin.db.execute<{ commerce: unknown }>(sql`
+      select s.settings->'commerce' as commerce from public.config_publications p
+      join public.settings_versions s on s.environment = p.environment and s.id = p.settings_id
+      where p.environment = 'test' and p.id = ${active.id}
+    `)
+    const { rows: [targetCommerce] } = await admin.db.execute<{ commerce: unknown }>(sql`
+      select s.settings->'commerce' as commerce from public.config_publications p
+      join public.settings_versions s on s.environment = p.environment and s.id = p.settings_id
+      where p.environment = 'test' and p.id = ${target.id}
+    `)
+    const previous = activeCommerce?.commerce ? commercePolicySchema.parse(activeCommerce.commerce) : undefined
+    const next = targetCommerce?.commerce ? commercePolicySchema.parse(targetCommerce.commerce) : undefined
+    let commerceTransition: { approvalId: string; reconciliations: Record<string, string> } | undefined
+    if (!sameCommercePolicyContent(previous, next)) {
+      const approval = await governance.approveCommerce(govActor(), {
+        requestId: randomUUID(), expectedPublicationId: active.id, expectedDesignation: 1,
+        purpose: 'commerce-transition', targetEvidenceDigest: commerceTransitionDigest(previous, next, {}),
+        reason: `Approve ${prefix} rollback transition`,
+      })
+      commerceTransition = { approvalId: approval.targetId, reconciliations: {} }
+    }
     return governance.rollbackSettings(govActor(), {
       requestId: randomUUID(), reason: `Roll back ${prefix} publication`,
       expectedActivePublication: { kind: 'published' as const, publication: { id: active.id, version: active.version } },
       target: { kind: 'published' as const, publication: target },
+      ...(commerceTransition ? { commerceTransition } : {}),
     })
   }
 
@@ -686,8 +714,8 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
     })
   }
 
-  async function openVerifier(environment: 'test' | 'development' = 'test', deployment = deploymentId,
-    extraRole?: string) {
+  async function provisionVerifierLogin(environment: 'test' | 'development' = 'test',
+    deployment = deploymentId, extraRole?: string) {
     const login = `verifier_${randomUUID().replaceAll('-', '').slice(0, 12)}`
     await createLogin(login, 'resume_provider_verifier')
     if (extraRole) {
@@ -697,9 +725,18 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
     await admin.db.execute(sql`insert into commerce_access.provider_verifier_logins
       (login_name,environment,deployment_id,evidence_class,enabled)
       values (${login},${environment},${deployment},'fixture',true)`)
-    const pool = connectDatabase({ ...settings, poolMax: 1, connectionUrl: roleUrl(login) })
+    return roleUrl(login)
+  }
+  async function openVerifier(environment: 'test' | 'development' = 'test', deployment = deploymentId,
+    extraRole?: string) {
+    const url = await provisionVerifierLogin(environment, deployment, extraRole)
+    const pool = connectDatabase({ ...settings, poolMax: 1, connectionUrl: url })
     closers.push(pool.close)
     return pool.db
+  }
+  async function verifierUrl(environment: 'test' | 'development' = 'test', deployment = deploymentId,
+    extraRole?: string) {
+    return provisionVerifierLogin(environment, deployment, extraRole)
   }
 
   async function upgradeProviderIngress() {
@@ -707,7 +744,12 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
   }
 
   return {
-    suffix, deploymentId, logins, openVerifier, upgradeProviderIngress, businessRef: merchant.providerMerchantRef,
+    async isolatedServices() {
+      if (!options.withoutCredentials) throw new Error('Isolated fixture required')
+      return { verifierUrl: await verifierUrl(), commerceUrl: roleUrl(logins.commerce),
+        context: { issuer: storeBinding.issuer, runtimeContext: storeBinding.runtimeContext } }
+    },
+    suffix, deploymentId, logins, openVerifier, verifierUrl, upgradeProviderIngress, businessRef: merchant.providerMerchantRef,
     admin: { db: admin.db, close: admin.close },
     store, ownerStore, workerStore, governanceStore, worker,
     merchantId: merchant.id,

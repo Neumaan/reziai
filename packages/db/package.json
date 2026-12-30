@@ -5,6 +5,7 @@
   "exports": {
     "./billing-reconciliation": "./src/billing-reconciliation.ts",
     "./dodo-verifier-readiness": "./src/dodo-verifier-readiness.ts",
+    "./dodo-verifier": "./src/dodo-verifier.ts",
     "./billing-worker": "./src/billing-worker.ts",
     "./commerce": "./src/commerce.ts",
     ".": "./src/client.ts",
@@ -15,12 +16,17 @@
     "./refresh": "./src/refresh.ts",
     "./privacy": "./src/privacy.ts",
     "./eligibility": "./src/eligibility.ts",
-    "./policy": "./src/policy.ts"
+    "./policy": "./src/policy.ts",
+    "./dodo-ingress": "./src/dodo-ingress.ts",
+    "./dodo-ingress-limiter": "./src/dodo-ingress-limiter.ts",
+    "./dodo-private-invocation": "./src/dodo-private-invocation.ts",
+    "./dodo-verifier-service": "./src/dodo-verifier-service.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --disable-warning=ExperimentalWarning --test tests/drizzle-drift.test.ts",
     "generate": "drizzle-kit generate",
+    "test:process": "node --test tests/dodo-process-isolation.ts",
     "test:postgres": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 tests/*.test.ts"
   },
   "dependencies": {

@@ -12,6 +12,7 @@ const migration = 'packages/db/migrations/0012_catalog_prices_access_grants.sql'
 const migration14 = 'packages/db/migrations/0014_billing_event_integrity.sql'
 const migration16 = 'packages/db/migrations/0016_fence_deferred_billing_claims.sql'
 const migration17 = 'packages/db/migrations/0017_provider_ingress.sql'
+const migration18 = 'packages/db/migrations/0018_dodo_comparison_session.sql'
 const controls = [
   {
     name: 'Denial payload validation', file: commerce,
@@ -452,10 +453,10 @@ const controls = [
   },
   {
     name: '7.8.1 ordinary login may record verifier evidence', pattern: '0017 isolates login/deployment authority',
-    file: migration17, tests: ['tests/provider-ingress.test.ts'],
+    file: migration18, tests: ['tests/provider-ingress.test.ts'],
     edits: [[
-      'commerce_access.read_dodo_invocation_target(text,uuid)\n  TO resume_provider_verifier;',
-      'commerce_access.read_dodo_invocation_target(text,uuid)\n  TO resume_provider_verifier;\n' +
+      'commerce_access.record_dodo_evidence(uuid, uuid, jsonb) TO resume_provider_verifier;',
+      'commerce_access.record_dodo_evidence(uuid, uuid, jsonb) TO resume_provider_verifier;\n' +
         'GRANT EXECUTE ON FUNCTION commerce_access.record_dodo_evidence(uuid,uuid,jsonb) TO resume_commerce_runtime;',
     ]],
     assertion: 'ordinary login cannot invoke the verifier writer',
@@ -891,6 +892,193 @@ const controls = [
     ]],
     assertion: 'retained signed variant replay preserves observation identity after capture',
   },
+  {
+    // 7.8.2 (Topic 7.8 §3.2/A-7): widening the symmetric timestamp skew ceiling by
+    // one second lets a stale signed attempt pass as fresh.
+    name: '7.8.2 ingress skew ceiling widened',
+    file: 'packages/db/src/dodo-webhook.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'signed-envelope boundaries',
+    edits: [['const skewMs = 300_000', 'const skewMs = 301_000']],
+    assertion: 'a stale signed attempt is rejected',
+  },
+  {
+    // 7.8.2 (Topic 7.8 §3.4): dropping the session-reference comparison would let
+    // an unrelated provider session witness a transaction on this checkout.
+    name: '7.8.2 cross-checkout substitution check removed',
+    file: 'packages/db/src/dodo-verifier-service.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'substitution and foreign evidence',
+    edits: [[
+      'sessionRef !== knownSession',
+      'false && sessionRef !== knownSession',
+    ]],
+    assertion: 'a mismatched session ref never records',
+  },
+  {
+    // 7.8.2 (Topic 7.8 §3.3): accepting a provider session URL outside the
+    // approved origin would expose a redirect destination the policy never
+    // reviewed.
+    name: '7.8.2 provider URL outside the approved origin accepted',
+    file: 'packages/db/src/dodo-verifier-service.ts',
+    tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'mismatched provider response',
+    edits: [[
+      '!checkoutUrl.startsWith(`${options.providerOrigin}/`) || ',
+      '',
+    ]],
+    assertion: 'a provider URL outside the approved origin never becomes a verified session',
+  },
+  {
+    // 7.8.2 (Topic 7.8 §3.5): dropping the socket mode check lets the caller
+    // connect to a socket the verifier did not provision with 0660.
+    name: '7.8.2 socket mode verification removed',
+    file: 'packages/db/src/dodo-private-invocation.ts',
+    tests: ['tests/dodo-private-invocation.test.ts'], pattern: 'verifies the socket path',
+    edits: [[
+      'if (!socket.isSocket() || (socket.mode & 0o777) !== 0o660) return false',
+      'if (!socket.isSocket()) return false',
+    ]],
+    assertion: 'a socket without the caller-group write bit is refused',
+  },
+  {
+    // 7.8.2 (Topic 7.8 §3.5): accepting a directory the caller group can write
+    // would let commerce substitute the verifier socket path.
+    name: '7.8.2 caller-writable directory accepted',
+    file: 'packages/db/src/dodo-private-invocation.ts',
+    tests: ['tests/dodo-private-invocation.test.ts'], pattern: 'verifies the socket path',
+    edits: [[
+      'if ((entry.mode & 0o022) !== 0) return false',
+      'if ((entry.mode & 0o022) === 0o022) return false',
+    ]],
+    assertion: 'a caller-writable directory is refused',
+  },
+  {
+    // 7.8.2 (Topic 7.8 §3.3): a malformed provider-operations policy must fail
+    // the whole verifier candidate set closed, not serve stale authority. The
+    // SQL projection is the discriminating layer — the TypeScript revalidation
+    // behind it is defense in depth over the same fail-closed predicate.
+    name: '7.8.2 verifier policy fail-closed removed',
+    file: migration17, tests: ['tests/dodo-verifier-policy.test.ts'], pattern: 'fails closed',
+    edits: [[
+      "  IF jsonb_typeof(policy) IS DISTINCT FROM 'object' OR octet_length(policy::text) > 1024 THEN RETURN false; END IF;",
+      "  IF octet_length(policy::text) > 1024 THEN RETURN false; END IF;",
+    ]],
+    assertion: 'a malformed provider policy fails the whole candidate set closed',
+  },
+  {
+    // 7.8.2 (Topic 7.8 §2): the verifier map must resolve only tagged dodo_test_
+    // material; accepting the live tag would carry production credentials.
+    name: '7.8.2 live credential tag accepted',
+    file: 'packages/config/src/commerce-deployment.ts',
+    tests: ['../config/tests/verifier-deployment.test.ts'], pattern: 'tagged Dodo test material',
+    edits: [[
+      "if (!value.startsWith('dodo_test_')) return false",
+      "if (!value.startsWith('dodo_test_') && !value.startsWith('dodo_live_')) return false",
+    ]],
+    assertion: 'credential dodo_live_aaaaaaaaaa is rejected',
+  },
+  {
+    // 7.8.2 (Topic 7.8 §3.4): the reconciliation targets carry no publication or
+    // binding pins by design — the writer revalidates them — so demanding them
+    // up front would deny every verified reconciliation.
+    name: '7.8.2 reconcile pins demanded on unpinned targets',
+    file: 'packages/db/src/dodo-verifier-service.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'zero webhook receipts',
+    edits: [[
+      'target.publicationId !== null && target.bindingGeneration !== null &&',
+      'true &&',
+    ]],
+    assertion: 'the authenticated fetch recorded a fresh receipt',
+  },
+  {
+    name: '7.8.2 remediation shared uid', file: 'packages/db/src/dodo-service-identity.ts',
+    tests: ['tests/dodo-private-invocation.test.ts'], pattern: 'launcher rejects',
+    edits: [["commerceUid === expectedVerifierUid || ", ""]],
+    assertion: 'shared service uid denied before credential transfer',
+  },
+  {
+    name: '7.8.2 remediation slot selection', file: 'packages/db/src/dodo-verifier.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'rotated or revoked slot',
+    edits: [["resolved?.slot(candidate.currentSlotRef)", "resolved?.slot(candidate.previousSlotRef ? candidate.currentSlotRef : 'fixture.current')"]],
+    assertion: 'revoked previous material cannot sign as current',
+  },
+  {
+    name: '7.8.2 remediation live ingress', file: 'packages/db/src/dodo-ingress.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'live source budget',
+    edits: [["release.apply(scope.providerOperations)", "void release"]],
+    assertion: 'published source limit applies to signed ingress',
+  },
+  {
+    name: '7.8.2 remediation lease release', file: 'packages/db/src/dodo-ingress-limiter.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'equal expiration',
+    edits: [["bucket.active.delete(entry)", "bucket.active.clear()"]],
+    assertion: 'equal expirations retain the other lease',
+  },
+  {
+    name: '7.8.2 remediation database timeout', file: 'packages/db/src/dodo-verifier.ts',
+    tests: ['tests/dodo-verifier-policy.test.ts'], pattern: 'earlier database budget',
+    edits: [["Math.min(budget.deadlineMs, Date.now() + database.timeoutMs)", "budget.deadlineMs"]],
+    assertion: 'database command is bounded after acquisition',
+  },
+  {
+    name: '7.8.2 remediation response correlation', file: 'packages/db/src/dodo-private-invocation.ts',
+    tests: ['tests/dodo-private-invocation.test.ts'], pattern: 'private replies',
+    edits: [["value.invocationId !== request.invocationId || ", ""]],
+    assertion: 'only the exact response for this phase is accepted',
+  },
+  {
+    name: '7.8.2 remediation exclusive prepare', file: 'packages/db/src/dodo-private-invocation.ts',
+    tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'concurrent callers',
+    edits: [["if (preparations.has(request.localId)) return", ""]],
+    assertion: 'only one live preparation per checkout',
+  },
+  {
+    name: '7.8.2 remediation duplicate start', file: 'packages/db/src/dodo-private-invocation.ts',
+    tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'only qualified charges',
+    edits: [["start.status !== 'recorded' || ", ""]],
+    assertion: 'duplicate start cannot authorize creation',
+  },
+  {
+    name: '7.8.2 remediation observation economics', file: 'packages/db/src/dodo-payment-proof.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'same-version changed economics',
+    edits: [["total: wire(data.total_amount)", "total: null"]],
+    assertion: 'reported economics participate in observation identity',
+  },
+  {
+    name: '7.8.2 remediation tax qualification', file: 'packages/db/src/dodo-payment-proof.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'independent payment lookup',
+    edits: [["!trusted?.taxInclusiveCharge || ", ""]],
+    assertion: 'numeric zero without tax proof remains observational',
+  },
+  {
+    name: '7.8.2 remediation payment identity', file: 'packages/db/src/dodo-verifier-service.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'independent payment lookup',
+    edits: [["payment.payment_id !== paymentId ||", "payment.payment_id && payment.payment_id !== paymentId ||"]],
+    assertion: 'missing payment identity never borrows a local pin',
+  },
+  {
+    name: '7.8.2 remediation cumulative refund', file: 'packages/db/src/dodo-payment-proof.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'authenticated cumulative',
+    edits: [["cumulativeMinor: cumulative", "cumulativeMinor: amount!"]],
+    assertion: 'cumulative authority excludes individual amount',
+  },
+  {
+    name: '7.8.2 remediation outbound starts', file: 'packages/db/src/dodo-outbound.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'current outbound limits',
+    edits: [["quota.starts.length >= limits.providerStartsPerMinute ||", ""]],
+    assertion: 'stricter merchant budget retains earlier starts',
+  },
+  {
+    name: '7.8.2 financial evidence signed tax qualification removed', file: 'packages/db/src/dodo-vocabulary.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'signed numeric zero without',
+    edits: [[' || !taxQualified', '']],
+    assertion: 'signed numeric zero with ambiguous tax semantics stays observational',
+  },
+  {
+    name: '7.8.2 financial evidence canonical session recheck removed',
+    file: migration18,
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'comparison rechecks a session',
+    edits: [['AND commerce_access.dodo_comparison_session_matches(scope, $1, evidence) IS NOT TRUE', 'AND false']],
+    assertion: 'commit-time comparison rejects a newly pinned conflicting session',
+  },
 ]
 
 assert.ok(process.env.TEST_DATABASE_URL, 'Provide TEST_DATABASE_URL for a disposable PostgreSQL test cluster')
@@ -900,11 +1088,11 @@ const temporary = mkdtempSync(join(tmpdir(), 'rezi-commerce-mutations-'))
 const checkout = join(temporary, 'worktree')
 let added = false
 
-function test(files = ['tests/commerce-store-entrypoints.test.ts'], pattern) {
+function test(files = ['tests/commerce-store-entrypoints.test.ts'], pattern, timeout = 150_000) {
   const { status, stdout, stderr, error } = spawnSync(process.execPath,
     ['--disable-warning=ExperimentalWarning', '--test', '--test-concurrency=1',
       ...(pattern ? ['--test-name-pattern', pattern] : []), ...files],
-    { cwd: join(checkout, 'packages/db'), encoding: 'utf8', timeout: 150_000 })
+    { cwd: join(checkout, 'packages/db'), encoding: 'utf8', timeout })
   if (error) throw error
   return { status, output: stdout + stderr }
 }
@@ -918,7 +1106,7 @@ try {
   added = true
   execFileSync('pnpm', ['install', '--offline', '--frozen-lockfile', '--ignore-scripts'],
     { cwd: checkout, env: { ...process.env, CI: 'true' }, stdio: 'inherit', timeout: 120_000 })
-  const baseline = test(baselineFiles)
+  const baseline = test(baselineFiles, undefined, 900_000)
   assert.equal(baseline.status, 0, baseline.output)
   console.log(`Baseline ${ref}: pass`)
 
