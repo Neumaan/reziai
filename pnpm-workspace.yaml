@@ -15,3 +15,5 @@ overrides:
   svgo>css-select: ^7.0.0
   svgo>css-what: ^8.1.0
   '@esbuild-kit/core-utils>esbuild': 0.28.2
+  '@cloudflare/vite-plugin>ws': ^8.23.2
+  'miniflare>ws': ^8.23.2

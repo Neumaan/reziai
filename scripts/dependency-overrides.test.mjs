@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync, realpathSync } from 'node:fs'
+import { readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { test } from 'node:test'
 
 function parseOverrides(text, sectionPattern = /^overrides:\n((?:  [^\n]*\n?)*)/m) {
@@ -44,6 +44,8 @@ test('dependency overrides use one canonical source and resolve scoped transitiv
     'svgo>css-select': '^7.0.0',
     'svgo>css-what': '^8.1.0',
     '@esbuild-kit/core-utils>esbuild': '0.28.2',
+    '@cloudflare/vite-plugin>ws': '^8.23.2',
+    'miniflare>ws': '^8.23.2',
   }
   assert.deepEqual(workspace, expectedOverrides)
   for (const key of Object.keys(workspace)) {
@@ -105,5 +107,19 @@ test('installed dependency graph matches scoped overrides without stale resoluti
   assert.match(
     resolved('drizzle-kit@0.31.11/node_modules/esbuild'),
     /\/esbuild@0\.25\.12\/node_modules\/esbuild$/,
+  )
+  const vitePlugin = readdirSync('node_modules/.pnpm')
+    .find(entry => /^@cloudflare\+vite-plugin@/.test(entry))
+  assert.ok(vitePlugin, 'resolved @cloudflare/vite-plugin store entry')
+  assert.match(
+    resolved(`${vitePlugin}/node_modules/ws`),
+    /\/ws@8\.23\.[2-9]\d*\/node_modules\/ws$/,
+  )
+  const miniflare = readdirSync('node_modules/.pnpm')
+    .find(entry => /^miniflare@/.test(entry))
+  assert.ok(miniflare, 'resolved miniflare store entry')
+  assert.match(
+    resolved(`${miniflare}/node_modules/ws`),
+    /\/ws@8\.23\.[2-9]\d*\/node_modules\/ws$/,
   )
 })
