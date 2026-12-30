@@ -12,6 +12,7 @@ const migration = 'packages/db/migrations/0012_catalog_prices_access_grants.sql'
 const migration14 = 'packages/db/migrations/0014_billing_event_integrity.sql'
 const migration16 = 'packages/db/migrations/0016_fence_deferred_billing_claims.sql'
 const migration17 = 'packages/db/migrations/0017_provider_ingress.sql'
+const migration18 = 'packages/db/migrations/0018_dodo_comparison_session.sql'
 const controls = [
   {
     name: 'Denial payload validation', file: commerce,
@@ -452,10 +453,10 @@ const controls = [
   },
   {
     name: '7.8.1 ordinary login may record verifier evidence', pattern: '0017 isolates login/deployment authority',
-    file: migration17, tests: ['tests/provider-ingress.test.ts'],
+    file: migration18, tests: ['tests/provider-ingress.test.ts'],
     edits: [[
-      'commerce_access.read_dodo_invocation_target(text,uuid)\n  TO resume_provider_verifier;',
-      'commerce_access.read_dodo_invocation_target(text,uuid)\n  TO resume_provider_verifier;\n' +
+      'commerce_access.record_dodo_evidence(uuid, uuid, jsonb) TO resume_provider_verifier;',
+      'commerce_access.record_dodo_evidence(uuid, uuid, jsonb) TO resume_provider_verifier;\n' +
         'GRANT EXECUTE ON FUNCTION commerce_access.record_dodo_evidence(uuid,uuid,jsonb) TO resume_commerce_runtime;',
     ]],
     assertion: 'ordinary login cannot invoke the verifier writer',
@@ -1073,7 +1074,7 @@ const controls = [
   },
   {
     name: '7.8.2 financial evidence canonical session recheck removed',
-    file: 'packages/db/migrations/0018_dodo_comparison_session.sql',
+    file: migration18,
     tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'comparison rechecks a session',
     edits: [['AND commerce_access.dodo_comparison_session_matches(scope, $1, evidence) IS NOT TRUE', 'AND false']],
     assertion: 'commit-time comparison rejects a newly pinned conflicting session',

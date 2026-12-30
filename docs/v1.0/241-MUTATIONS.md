@@ -134,3 +134,13 @@ Baseline f4366c0a4ecc81c4b84fda0e66a3b7dd9eed8e0acec00e4d8831e9d7f8fd446e: pass
 7.8.2 remediation cumulative refund: cumulative authority excludes individual amount
 7.8.2 remediation outbound starts: stricter merchant budget retains earlier starts
 ```
+
+## Financial evidence closure controls (2)
+
+Run with `node scripts/mutation-controls.mjs HEAD '7.8.2 financial evidence'` in a disposable PostgreSQL 16 cluster. These two controls extend the prior 109 distinct assertions to 111. The session mutant exercises a payment pinned during the authenticated provider read, so the initial lookup cannot hide a missing check in the writer.
+
+```text
+Baseline 08fcf2c87b069877a65e4bb5c0d9d1d809f366693fcabd570879ca5e7bf42748: pass
+7.8.2 financial evidence signed tax qualification removed: signed numeric zero with ambiguous tax semantics stays observational
+7.8.2 financial evidence canonical session recheck removed: commit-time comparison rejects a newly pinned conflicting session
+```
