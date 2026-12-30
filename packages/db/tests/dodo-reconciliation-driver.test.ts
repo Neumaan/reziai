@@ -411,7 +411,10 @@ test('same-version changed economics retain distinct immutable observations', as
   }
   const original = await observe(999)
   assert.notEqual(await observe(1000), original, 'reported economics participate in observation identity')
-  assert.equal(await observe(999), original)
+  const identities = await world.admin.db.execute(sql`select count(distinct provider_event_id)::int as n
+    from commerce_access.provider_ingress_observations where transaction_ref = ${transaction}`)
+  assert.equal(identities.rows[0].n, 2, 'reported economics participate in observation identity')
+  assert.equal(await observe(999), original, 'the original observation remains exactly replayable')
   assert.equal(await counts.observations(), 2)
   assert.equal(await counts.webhookEvents(), 0)
 })
