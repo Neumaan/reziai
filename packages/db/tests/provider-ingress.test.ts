@@ -795,3 +795,151 @@ test('0017 retires a webhook slot for life and keeps the retirement isolated per
     'a different merchant may still run the same slot reference')
   void scope
 })
+
+test('0017 denies a revoked provider binding on every successor that retains commerce', async (t) => {
+  const { world } = await installProviderWorld(t, 'dodi')
+  const { db } = world.admin
+  const commercePublication = await world.currentPublication()
+  // A first presentation successor commits while the binding is intact, so the
+  // revoked-binding denials below run against a distinct rollback target.
+  await world.publishPresentationChange()
+  const revoke = () => db.execute(sql`update commerce_access.provider_merchant_bindings
+    set revoked_at = clock_timestamp() where deployment_id = ${world.deploymentId} and merchant_account_id = ${world.merchantId}`)
+  await revoke()
+  await assert.rejects(world.publishPresentationChange('#EFF7F6'), /unavailable/,
+    'a presentation-only successor denies the revoked provider binding')
+  await assert.rejects(world.rollbackPublication({ id: commercePublication.id, version: commercePublication.version }),
+    /unavailable/, 'a rollback successor denies the revoked provider binding')
+  await db.execute(sql`update commerce_access.provider_merchant_bindings set generation = 2, revoked_at = null
+    where deployment_id = ${world.deploymentId} and merchant_account_id = ${world.merchantId}`)
+  await world.publishPresentationChange('#FDF2E9')
+  const presentation = await world.currentPublication()
+  assert.equal(presentation.version, commercePublication.version + 2)
+  await world.rollbackPublication({ id: commercePublication.id, version: commercePublication.version })
+  const rolled = await world.currentPublication()
+  assert.equal(rolled.version, commercePublication.version + 3)
+})
+
+test('0017 asserts the successor route registry in canonical merchant order across independent sessions', async (t) => {
+  const { world } = await installProviderWorld(t, 'dodk')
+  const { db } = world.admin
+  const owner = world.connectOwner(1)
+  const monitor = world.admin.db
+  // A second merchant with its own approved route joins the published set.
+  const merchantB = randomUUID()
+  const routeB = randomUUID()
+  const approvalB = randomUUID()
+  const routeKeyB = 'fixture-route-b'
+  const businessB = `fixture-business-b`
+  const qualificationB = `dodk-route-b.${world.suffix}`
+  const releaseDigest = await db.transaction(async (tx) => {
+    await tx.execute(sql`
+      insert into public.payment_merchant_accounts
+          (id,environment,seller_id,provider,provider_merchant_ref,api_credential_ref,webhook_secret_ref,state)
+        select ${merchantB},environment,seller_id,provider,${businessB},api_credential_ref,webhook_secret_ref,'active'
+        from public.payment_merchant_accounts where id = ${world.merchantId}
+    `)
+    const { rows: [release] } = await tx.execute<{ digest: string }>(sql`
+      insert into public.release_approvals
+          (id,environment,deployment_id,signer_account_id,designation_version,publication_id,catalog_id,purpose,target_evidence_digest)
+        select ${approvalB},a.environment,a.deployment_id,a.signer_account_id,a.designation_version,
+          a.publication_id,a.catalog_id,a.purpose,
+          encode(sha256(convert_to(array_to_json(array['commerce-route.1',v.environment::text,
+            a.deployment_id,${routeB},${routeKeyB},v.version::text,s.id::text,s.founder_account_id::text,
+            s.support_contact_ref,${merchantB},m.provider,${businessB},m.api_credential_ref,m.webhook_secret_ref,
+            v.seller_disclosure_ref,v.seller_disclosure_label,
+            (select string_agg(code,',' order by position) from
+              jsonb_array_elements_text(v.supported_markets) with ordinality as market(code,position)),
+            'USD',v.remittance_currency,v.bank_credit_currency,v.settlement_account_ref,v.evidence_ref
+          ])::text,'UTF8')),'hex')
+        from public.settlement_route_versions v
+        join public.release_approvals a on a.environment=v.environment and a.id=v.release_approval_id
+        join public.seller_profiles s on s.environment=v.environment and s.id=v.seller_id
+        join public.payment_merchant_accounts m on m.environment=v.environment and m.id=v.merchant_account_id
+        where v.id=${world.routeVersionId} returning target_evidence_digest AS digest
+    `)
+    await tx.execute(sql`insert into public.settlement_route_versions
+        (id,environment,seller_id,merchant_account_id,route_key,version,supported_markets,charge_currency,
+          remittance_currency,bank_credit_currency,seller_disclosure_ref,seller_disclosure_label,settlement_account_ref,
+          evidence_ref,release_approval_id,digest_sha256)
+      select ${routeB},environment,seller_id,${merchantB},${routeKeyB},version,supported_markets,'USD',
+          remittance_currency,bank_credit_currency,seller_disclosure_ref,seller_disclosure_label,settlement_account_ref,
+          evidence_ref,${approvalB},${release.digest}
+      from public.settlement_route_versions where id=${world.routeVersionId}`)
+    return release.digest
+  })
+  await provisionDodoBinding(db, world.deploymentId, merchantB)
+  // The second route mirrors the original registry row under the new key.
+  const { rows: [registryRow] } = await db.execute<{
+    seller_profile_id: string; supported_markets: string[]; charge_currency: string; remittance_currency: string
+    bank_credit_currency: string; seller_disclosure_ref: string; seller_disclosure_label: string
+  }>(sql`
+    select seller_id::text as seller_profile_id, supported_markets, charge_currency, remittance_currency,
+      bank_credit_currency, seller_disclosure_ref, seller_disclosure_label
+    from public.settlement_route_versions where id = ${routeB}`)
+  const { qualification: _dropped, ...secondRouteFields } = {
+    routeKey: routeKeyB, sellerProfileId: registryRow.seller_profile_id, merchantAccountId: merchantB,
+    routeVersionId: routeB, provider: 'dodo',
+    sellerOfRecord: { reference: registryRow.seller_disclosure_ref, label: registryRow.seller_disclosure_label },
+    supportedMarkets: registryRow.supported_markets, chargeCurrency: registryRow.charge_currency,
+    remittanceCurrency: registryRow.remittance_currency, bankCreditCurrency: registryRow.bank_credit_currency,
+    qualification: qualificationB,
+  }
+  await db.execute(sql`insert into public.identity_qualifications (environment, deployment_id, id, evidence)
+    values ('test', ${world.deploymentId}, ${qualificationB}, ${JSON.stringify({
+      ...secondRouteFields, id: qualificationB, environment: 'test', kind: 'commerce-seller-route',
+      source: 'local-publication', status: 'current', releaseOwnerApprovalDigest: releaseDigest,
+    })}::jsonb)`)
+  const secondRoute = { ...secondRouteFields, qualification: qualificationB }
+  const { rows: [policy] } = await db.execute<{ commerce: unknown }>(sql`
+    select s.settings->'commerce' as commerce from public.config_publications p
+    join public.settings_versions s on s.environment = p.environment and s.id = p.settings_id
+    join public.active_config_publications a on a.environment = p.environment and a.publication_id = p.id
+    where p.environment = 'test'
+  `)
+  const published = policy.commerce as { routes: { qualification: string; routeKey: string; sellerProfileId: string;
+    merchantAccountId: string; routeVersionId: string; provider: string; sellerOfRecord: { reference: string; label: string };
+    supportedMarkets: string[]; chargeCurrency: string; remittanceCurrency: string; bankCreditCurrency: string }[] }
+  const originalRoute = published.routes.find((route) => route.routeVersionId === world.routeVersionId)
+  assert.ok(originalRoute)
+  const order = [originalRoute.merchantAccountId, merchantB].sort()
+  const reversedSettingsOrder = order[0] === originalRoute.merchantAccountId
+    ? [secondRoute, originalRoute] : [originalRoute, secondRoute]
+  assert.notEqual(reversedSettingsOrder[0].merchantAccountId, order[0],
+    'the settings order must oppose the canonical merchant order')
+  // Holder takes the canonically first merchant; the publication must reach that
+  // merchant first regardless of the settings order.
+  const holder = await holdBillingTransaction(owner, (tx) => tx.execute(sql`
+    select id from public.payment_merchant_accounts where id = ${order[0]}::uuid for update`))
+  const publication = world.publishCommerceWithRoutes(1300, reversedSettingsOrder)
+  const waitOn = async (blocker: number) => {
+    const limit = Date.now() + 8000
+    do {
+      const result = await monitor.execute<{ pid: number }>(sql`select pid from pg_stat_activity
+        where datname = current_database() and ${blocker}::int = any(pg_blocking_pids(pid))`)
+      if (result.rows.length) return result.rows[0].pid
+      await delay(10)
+    } while (Date.now() < limit)
+    return assert.fail('No operation waited on the holder')
+  }
+  const before = await world.currentPublication()
+  try {
+    const publisherPid = await waitOn(holder.pid)
+    void publisherPid
+    // While the publication waits on the canonically first merchant, the canonically
+    // last merchant must still be lockable: the publication has not reached it yet.
+    const probe = await monitor.transaction(async (tx) => {
+      await tx.execute(sql`select id from public.payment_merchant_accounts
+        where id = ${order[1]}::uuid for update nowait`)
+      throw new Error('probe rollback')
+    }).then(() => 'committed', (error: unknown) => error instanceof Error && error.message === 'probe rollback'
+      ? 'rolled-back' : 'unexpected')
+    assert.equal(probe, 'rolled-back',
+      'the publication must not hold the canonically last merchant while waiting on the first')
+  } finally {
+    await holder.release()
+  }
+  await publication
+  const committed = await world.currentPublication()
+  assert.equal(committed.version, before.version + 1)
+})

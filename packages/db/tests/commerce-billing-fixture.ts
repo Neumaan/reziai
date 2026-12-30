@@ -89,7 +89,8 @@ export type BillingWorld = {
   resolve(person: BillingPerson): Promise<{ status: string; priceId: string; merchantAccountId: string; amountMinor: number; currency: string }>
   currentPublication(): Promise<{ id: string; version: number }>
   publishCommercePrice(amountMinor: number): Promise<unknown>
-  publishPresentationChange(): Promise<unknown>
+  publishCommerceWithRoutes(amountMinor: number, routes: readonly unknown[]): Promise<unknown>
+  publishPresentationChange(highlight?: string): Promise<unknown>
   rollbackPublication(target: { id: string; version: number }): Promise<unknown>
   atMinute(minutes: number): string
   digestHex(value: string): string
@@ -607,6 +608,48 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
     })
   }
 
+  // P1-5: republish the commerce policy with an explicit route order, so the
+  // canonical merchant lock order is observable independently of settings order.
+  async function publishCommerceWithRoutes(amountMinor: number, routes: readonly unknown[]) {
+    const active = await currentPublication()
+    const { rows: [stored] } = await admin.db.execute<{ commerce: unknown }>(sql`
+      select s.settings->'commerce' as commerce from public.config_publications p
+      join public.settings_versions s on s.environment = p.environment and s.id = p.settings_id
+      where p.environment = 'test' and p.id = ${active.id}
+    `)
+    const previous = commercePolicySchema.parse(stored.commerce)
+    // The stored candidate normalizes the route order by route key, so the approval
+    // digest must be computed on the same normalized successor policy.
+    const next = commercePolicySchema.parse({
+      ...previous,
+      version: `commerce.${prefix}.${amountMinor}`,
+      routes: routes as typeof previous.routes,
+      offers: {
+        ...previous.offers!,
+        version: `offers.${prefix}.${amountMinor}`,
+        offers: previous.offers!.offers.map((listed) => ({ ...listed, amountMinor })),
+      },
+    })
+    const priceApproval = await governance.approveCommerce(govActor(), {
+      requestId: randomUUID(), expectedPublicationId: active.id, expectedDesignation: 1,
+      purpose: 'commerce-transition', targetEvidenceDigest: commerceTransitionDigest(previous, next, {}),
+      reason: `Approve ${prefix} route-order change`,
+    })
+    return governance.publishSettings(govActor(), {
+      requestId: randomUUID(),
+      proposal: {
+        schemaVersion: 1, reason: `Publish ${prefix} route order`,
+        expectedActivePublication: { kind: 'published' as const, publication: { id: active.id, version: active.version } },
+        changes: [{ section: 'commerce', values: {
+          activeSellerProfileId: next.activeSellerProfileId, routes: next.routes,
+          ...(next.providerOperations ? { providerOperations: next.providerOperations } : {}),
+          offers: { schemaVersion: 1, offers: next.offers!.offers },
+        } }],
+      },
+      commerceTransition: { approvalId: priceApproval.targetId, reconciliations: {} },
+    })
+  }
+
   async function rollbackPublication(target: { id: string; version: number }) {
     const active = await currentPublication()
     return governance.rollbackSettings(govActor(), {
@@ -616,7 +659,7 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
     })
   }
 
-  async function publishPresentationChange() {
+  async function publishPresentationChange(highlight = '#FFDF94') {
     const active = await currentPublication()
     return governance.publishSettings(govActor(), {
       requestId: randomUUID(),
@@ -624,7 +667,7 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
         schemaVersion: 1, reason: `Publish ${prefix} presentation change`,
         expectedActivePublication: { kind: 'published' as const, publication: { id: active.id, version: active.version } },
         changes: [{ section: 'presentation', values: {
-          ...baseRuntime.policies.presentation!.brand, '--rs-brand-highlight': '#FFDF94',
+          ...baseRuntime.policies.presentation!.brand, '--rs-brand-highlight': highlight,
         } }],
       },
     })
@@ -666,7 +709,7 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
     newMerchant, newBuyer, attest, accept, admit, dispatch, dispatchRef,
     ingressCapture, ingressKind, claim, lookup, queueRow, receiptRow, paymentRow, storedCounts,
     withQueueGuard, expireLease, makeAvailable, setQueueAttempts, setPause, setAccountControl,
-    actor, resolve, currentPublication, publishCommercePrice, publishPresentationChange, rollbackPublication,
+    actor, resolve, currentPublication, publishCommercePrice, publishCommerceWithRoutes, publishPresentationChange, rollbackPublication,
     atMinute, digestHex, recordedEventId,
   }
 }
