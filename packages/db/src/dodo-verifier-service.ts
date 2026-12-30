@@ -1,3 +1,4 @@
+import type { VerifierCredentials } from '@resume-studio/config/commerce-deployment'
 import { createHash } from 'node:crypto'
 import type { DatabaseDeployment } from '@resume-studio/config/deployment'
 import { canonicalDodoTime } from './dodo-webhook.ts'
@@ -5,7 +6,7 @@ import {
   createDodoPrivateServer, type PrivateOperation, type PrivateRequest, type PrivateResponse,
 } from './dodo-private-invocation.ts'
 import {
-  openVerifierConnection, readVerifierInvocationTarget, readVerifierScope, recordVerifierEvidence,
+  type VerifierCommands, readVerifierInvocationTarget, readVerifierScope, recordVerifierEvidence,
   verifierSigningCandidates, type VerifierScope,
 } from './dodo-verifier.ts'
 
@@ -31,9 +32,9 @@ export type DodoProviderTransportResult =
 export type DodoProviderTransport = (request: DodoProviderTransportRequest) => Promise<DodoProviderTransportResult>
 
 export type DodoVerifierServiceOptions = {
-  database: DatabaseDeployment
+  commands: VerifierCommands
   deployment: { environment: 'test' | 'development'; deploymentId: string }
-  credentials: { resolve(apiRef: string, webhookRef: string): { readonly apiKey: string; readonly webhookSecret: string } | undefined }
+  credentials: VerifierCredentials
   socketDirectory: string
   transport: DodoProviderTransport
   // The reviewed server policy for the checkout composition: the provider
@@ -160,7 +161,7 @@ export function computeCheckoutPlan(input: {
 }
 
 export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
-  const { database, deployment, credentials, transport } = options
+  const { commands, deployment, credentials, transport } = options
 
   function refuse(request: PrivateRequest, status: string): PrivateResponse {
     return { version: 1, operation: request.operation, invocationId: request.invocationId,
@@ -168,12 +169,7 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
   }
 
   async function readScope(): Promise<VerifierScope> {
-    const connection = await openVerifierConnection(database, { deadlineMs: Date.now() + 8_000 })
-    try {
-      return await readVerifierScope(connection.db)
-    } finally {
-      await connection.close()
-    }
+    return commands.run({ deadlineMs: Date.now() + 8_000 }, readVerifierScope)
   }
 
   async function prepareCheckout(request: PrivateRequest): Promise<PrivateResponse> {
@@ -183,12 +179,15 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     let target: Awaited<ReturnType<typeof readVerifierInvocationTarget>>
     let scope: VerifierScope
     try {
-      const connection = await openVerifierConnection(database, { deadlineMs: request.deadlineMs })
-      try {
-        target = await readVerifierInvocationTarget(connection.db, 'checkout_prepare', request.localId)
-        scope = await readVerifierScope(connection.db)
-      } finally {
-        await connection.close()
+      const result = await commands.run(request, async db => ({
+        target: await readVerifierInvocationTarget(db, 'checkout_prepare', request.localId),
+        scope: await readVerifierScope(db),
+      }))
+      target = result.target
+      scope = result.scope
+      verifierSigningCandidates(scope, credentials)
+      if (scope.candidates.some(c => c.environment !== deployment.environment || c.deploymentId !== deployment.deploymentId)) {
+        return refuse(request, 'provider_unavailable')
       }
     } catch {
       return refuse(request, 'provider_unavailable')
@@ -199,7 +198,7 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
       return refuse(request, 'binding_conflict')
     }
     const candidate = scope.candidates.find((entry) => entry.merchantAccountId === target.merchantAccountId)
-    if (!candidate || !credentials.resolve(candidate.apiCredentialRef, candidate.webhookSecretRef)) {
+    if (!candidate || !credentials.resolve(candidate)) {
       return refuse(request, 'provider_unavailable')
     }
     const planned = computeCheckoutPlan({
@@ -243,12 +242,15 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     let target: Awaited<ReturnType<typeof readVerifierInvocationTarget>>
     let scope: VerifierScope
     try {
-      const connection = await openVerifierConnection(database, { deadlineMs: request.deadlineMs })
-      try {
-        target = await readVerifierInvocationTarget(connection.db, 'checkout_create', request.localId)
-        scope = await readVerifierScope(connection.db)
-      } finally {
-        await connection.close()
+      const result = await commands.run(request, async db => ({
+        target: await readVerifierInvocationTarget(db, 'checkout_create', request.localId),
+        scope: await readVerifierScope(db),
+      }))
+      target = result.target
+      scope = result.scope
+      verifierSigningCandidates(scope, credentials)
+      if (scope.candidates.some(c => c.environment !== deployment.environment || c.deploymentId !== deployment.deploymentId)) {
+        return refuse(request, 'provider_unavailable')
       }
     } catch {
       // A post-start read failure retains uncertainty: the send may have
@@ -271,7 +273,7 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
       return refuse(request, 'binding_conflict')
     }
     const candidate = scope.candidates.find((entry) => entry.merchantAccountId === target.merchantAccountId)
-    const resolved = candidate ? credentials.resolve(candidate.apiCredentialRef, candidate.webhookSecretRef) : undefined
+    const resolved = candidate ? credentials.resolve(candidate) : undefined
     if (!resolved) return refuse(request, 'dispatch_uncertain')
 
     // Provider I/O holds no database connection, lease or lock. The retry
@@ -313,12 +315,15 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     let target: Awaited<ReturnType<typeof readVerifierInvocationTarget>>
     let scope: VerifierScope
     try {
-      const connection = await openVerifierConnection(database, { deadlineMs: request.deadlineMs })
-      try {
-        target = await readVerifierInvocationTarget(connection.db, request.operation, request.localId)
-        scope = await readVerifierScope(connection.db)
-      } finally {
-        await connection.close()
+      const result = await commands.run(request, async db => ({
+        target: await readVerifierInvocationTarget(db, request.operation, request.localId),
+        scope: await readVerifierScope(db),
+      }))
+      target = result.target
+      scope = result.scope
+      verifierSigningCandidates(scope, credentials)
+      if (scope.candidates.some(c => c.environment !== deployment.environment || c.deploymentId !== deployment.deploymentId)) {
+        return refuse(request, 'provider_unavailable')
       }
     } catch {
       return refuse(request, 'provider_unavailable')
@@ -335,7 +340,7 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     }
     const candidate = scope.candidates.find((entry) => entry.merchantAccountId === target.merchantAccountId)
     if (!candidate) return refuse(request, 'access_denied')
-    const resolved = credentials.resolve(candidate.apiCredentialRef, candidate.webhookSecretRef)
+    const resolved = credentials.resolve(candidate)
     if (!resolved) return refuse(request, 'provider_unavailable')
 
     // The authenticated provider fetch: a known session uses the documented
@@ -424,12 +429,8 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     }
     let receipt: Awaited<ReturnType<typeof recordVerifierEvidence>>
     try {
-      const connection = await openVerifierConnection(database, { deadlineMs: request.deadlineMs })
-      try {
-        receipt = await recordVerifierEvidence(connection.db, target.merchantAccountId, scope.publicationId, evidence)
-      } finally {
-        await connection.close()
-      }
+      receipt = await commands.run(request, db =>
+        recordVerifierEvidence(db, target.merchantAccountId, scope.publicationId, evidence))
     } catch {
       return refuse(request, 'provider_unavailable')
     }

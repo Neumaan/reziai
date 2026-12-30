@@ -1,98 +1,57 @@
-import { randomUUID } from 'node:crypto'
+import { providerOperationCeilings, type ProviderOperations } from '@resume-studio/config/provider-operations'
 
-// Topic 7.8 §2.1 (pre-auth ingress): an isolated provider bucket on the
-// established trusted-ingress throttle pattern. Admission is derived from the
-// trusted source address and the bound deployment; untrusted forwarding claims
-// are stripped by the transport before this point. The immutable ceilings cap
-// the limiter itself, and the published (stricter, or equal) policy is applied
-// after the scoped policy read.
-export const ingressImmutableCeilings = {
-  ingressSourcePerMinute: 60,
-  ingressDeploymentPerMinute: 120,
-  ingressConcurrent: 4,
-} as const
-
-export type DodoIngressLimits = {
-  ingressSourcePerMinute: number
-  ingressDeploymentPerMinute: number
-  ingressConcurrent: number
-}
-
+type Limits = Pick<ProviderOperations, 'ingressSourcePerMinute' | 'ingressDeploymentPerMinute' | 'ingressConcurrent'>
+type Lease = (() => Promise<void>) & { apply(limits: Limits): void }
 export type DodoIngressLimiter = {
-  reserve(source: string, deploymentId: string, limits: DodoIngressLimits,
-    durationMs: number, signal: AbortSignal): Promise<() => Promise<void>>
-}
-
-type Window = { requests: number[]; concurrent: number[] }
-
-// The in-process isolated provider bucket. A single verifier process is the
-// sole admitted caller for its deployment's private ingress, so the
-// fixed-window composition inside one process enforces the per-source and
-// per-deployment ceilings without an external limiter. Every admission is
-// bounded by the request deadline; missing authority fails closed.
-export function createLocalDodoIngressLimiter(now: () => number = Date.now): DodoIngressLimiter {
-  const windows = new Map<string, Window>()
-  const sweep = (window: Window, at: number) => {
-    window.requests = window.requests.filter((stamp) => at - stamp < 60_000)
-    window.concurrent = window.concurrent.filter((lease) => lease > at)
-  }
-  const bucket = (key: string) => {
-    let window = windows.get(key)
-    if (!window) {
-      window = { requests: [], concurrent: [] }
-      windows.set(key, window)
-    }
-    return window
-  }
-  return {
-    async reserve(source, deploymentId, limits, durationMs, signal) {
-      signal.throwIfAborted()
-      if (!Number.isInteger(limits.ingressSourcePerMinute) || !Number.isInteger(limits.ingressDeploymentPerMinute) ||
-          !Number.isInteger(limits.ingressConcurrent) ||
-          limits.ingressSourcePerMinute < 1 || limits.ingressDeploymentPerMinute < 1 || limits.ingressConcurrent < 1 ||
-          limits.ingressSourcePerMinute > ingressImmutableCeilings.ingressSourcePerMinute ||
-          limits.ingressDeploymentPerMinute > ingressImmutableCeilings.ingressDeploymentPerMinute ||
-          limits.ingressConcurrent > ingressImmutableCeilings.ingressConcurrent) {
-        throw new Error('Provider ingress limiter unavailable')
-      }
-      const at = now()
-      const sourceWindow = bucket(`source:{${source}}`)
-      const deploymentWindow = bucket(`deployment:{${deploymentId}}`)
-      sweep(sourceWindow, at)
-      sweep(deploymentWindow, at)
-      const sourceNext = sourceWindow.requests[0] !== undefined ? at - sourceWindow.requests[0] : 60_000
-      const deploymentNext = deploymentWindow.requests[0] !== undefined ? at - deploymentWindow.requests[0] : 60_000
-      const sourceFull = sourceWindow.requests.length >= limits.ingressSourcePerMinute
-      const deploymentFull = deploymentWindow.requests.length >= limits.ingressDeploymentPerMinute
-      // The concurrency ceiling is per deployment (§2.1: at most four admitted
-      // requests concurrently per deployment).
-      const concurrentFull = deploymentWindow.concurrent.length >= limits.ingressConcurrent
-      if (sourceFull || deploymentFull || concurrentFull) {
-        const waitMs = sourceFull || deploymentFull
-          ? Math.max(1, 60_000 - Math.max(sourceNext, deploymentNext))
-          : 1
-        throw new DodoIngressLimited(Math.ceil(waitMs / 1000))
-      }
-      const admission = randomUUID()
-      const leaseUntil = at + durationMs
-      sourceWindow.requests.push(at)
-      deploymentWindow.requests.push(at)
-      deploymentWindow.concurrent.push(leaseUntil)
-      let released = false
-      return async () => {
-        if (released) return
-        released = true
-        deploymentWindow.concurrent = deploymentWindow.concurrent.filter((lease) => lease !== leaseUntil)
-      }
-    },
-  }
+  reserve(source: string, deploymentId: string, limits: Limits, durationMs: number, signal: AbortSignal): Promise<Lease>
 }
 
 export class DodoIngressLimited extends Error {
   readonly retryAfterSeconds: number
-
-  constructor(retryAfterSeconds: number) {
+  constructor(seconds: number) {
     super('Provider ingress limit reached')
-    this.retryAfterSeconds = retryAfterSeconds
+    this.retryAfterSeconds = seconds
+  }
+}
+
+type Admission = { at: number; source: string }
+type Bucket = { starts: Admission[]; active: Set<Admission> }
+
+// The same admission is counted once across both gates. A timed-out request
+// continues occupying its slot until teardown. Source cardinality is bounded
+// by the deployment window, including on rejected requests.
+export function createLocalDodoIngressLimiter(now: () => number = () => performance.now()): DodoIngressLimiter {
+  const deployments = new Map<string, Bucket>()
+  return {
+    async reserve(source, deploymentId, limits, durationMs, signal) {
+      signal.throwIfAborted()
+      if (durationMs <= 0) throw new Error('Expired ingress')
+      const bucket: Bucket = deployments.get(deploymentId) ?? { starts: [], active: new Set() }
+      deployments.set(deploymentId, bucket)
+      const at = now()
+      bucket.starts = bucket.starts.filter(start => at - start.at < 60_000)
+      const entry = { at, source }
+      // Earlier admissions keep their rank when a concurrent read finishes later.
+      const previous = bucket.starts.slice()
+      const active = [...bucket.active]
+      function apply(policy: Limits) {
+        for (const name of ['ingressSourcePerMinute', 'ingressDeploymentPerMinute', 'ingressConcurrent'] as const) {
+          if (!Number.isInteger(policy[name]) || policy[name] < 1 || policy[name] > providerOperationCeilings[name]) {
+            throw new Error('Invalid admission limits')
+          }
+        }
+        const times = previous.filter(start => start.source === source)
+        const oldest = Math.max(previous[previous.length - policy.ingressDeploymentPerMinute]?.at ?? -Infinity,
+          times[times.length - policy.ingressSourcePerMinute]?.at ?? -Infinity)
+        if (Number.isFinite(oldest)) throw new DodoIngressLimited(Math.ceil((60_000 - (at - oldest)) / 1000))
+        if (active.filter(other => bucket.active.has(other)).length >= policy.ingressConcurrent) {
+          throw new DodoIngressLimited(1)
+        }
+      }
+      apply(limits)
+      bucket.starts.push(entry)
+      bucket.active.add(entry)
+      return Object.assign(async () => { bucket.active.delete(entry) }, { apply })
+    },
   }
 }

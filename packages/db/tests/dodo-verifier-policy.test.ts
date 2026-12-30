@@ -5,7 +5,7 @@ import { sql } from 'drizzle-orm'
 import { commercePolicySchema, commerceTransitionDigest } from '@resume-studio/config/commerce-route'
 import { providerOperationCeilings } from '@resume-studio/config/provider-operations'
 import { installBillingWorld, type BillingWorld } from './commerce-billing-fixture.ts'
-import { openVerifierConnection, readVerifierScope, verifierSigningCandidates, type VerifierScope } from '../src/dodo-verifier.ts'
+import { createVerifierCommands, readVerifierScope, verifierSigningCandidates, type VerifierScope } from '../src/dodo-verifier.ts'
 import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-deployment'
 import { checkDodoVerifierReadiness } from '../src/dodo-verifier-readiness.ts'
 
@@ -23,12 +23,14 @@ async function installVerifierWorld(t: Parameters<typeof installBillingWorld>[0]
 }
 
 async function readScope(url: string, deployment: { environment: 'test' | 'development'; deploymentId: string }) {
-  const connection = await openVerifierConnection(settingsFor(url), { deadlineMs: Date.now() + 8_000 })
+  const commands = createVerifierCommands(settingsFor(url))
   try {
-    await checkDodoVerifierReadiness(connection.db, deployment)
-    return await readVerifierScope(connection.db)
+    return await commands.run({ deadlineMs: Date.now() + 8_000 }, async db => {
+      await checkDodoVerifierReadiness(db, deployment)
+      return readVerifierScope(db)
+    })
   } finally {
-    await connection.close()
+    await commands.close()
   }
 }
 
@@ -51,8 +53,9 @@ test('the verifier consumes the typed provider policy from the authoritative pub
   const credentials = readVerifierCommerceCredentials({
     APP_ENVIRONMENT: 'test',
     COMMERCE_VERIFIER_CREDENTIALS_JSON: JSON.stringify({
-      api: { 'key.1': { provider: 'dodo', value: `dodo_test_${'a'.repeat(40)}` } },
-      webhooks: { 'hook.1': { provider: 'dodo', value: `whsec_${'a'.repeat(40)}` } },
+      'key.1': { provider: 'dodo', merchantAccountId: world.merchantId, bindingGeneration: '1',
+        webhookRef: 'hook.1', read: `dodo_test_${'a'.repeat(40)}`, checkout: 'dodo_test_fixture.checkout',
+        slots: { 'fixture.current': `whsec_${'a'.repeat(40)}`, 'fixture.new': 'whsec_' + Buffer.alloc(32, 42).toString('base64') } },
     }),
   })
   assert.deepEqual(verifierSigningCandidates(first, credentials), [{
@@ -63,11 +66,12 @@ test('the verifier consumes the typed provider policy from the authoritative pub
   const missingCredentials = readVerifierCommerceCredentials({
     APP_ENVIRONMENT: 'test',
     COMMERCE_VERIFIER_CREDENTIALS_JSON: JSON.stringify({
-      api: { 'other.1': { provider: 'dodo', value: `dodo_test_${'a'.repeat(40)}` } },
-      webhooks: { 'hook.1': { provider: 'dodo', value: `whsec_${'a'.repeat(40)}` } },
+      'other.1': { provider: 'dodo', merchantAccountId: world.merchantId, bindingGeneration: '1',
+        webhookRef: 'hook.1', read: `dodo_test_${'a'.repeat(40)}`, checkout: 'dodo_test_fixture.checkout',
+        slots: { 'fixture.current': `whsec_${'a'.repeat(40)}`, 'fixture.new': 'whsec_' + Buffer.alloc(32, 42).toString('base64') } },
     }),
   })
-  assert.deepEqual(verifierSigningCandidates(first, missingCredentials), [],
+  assert.throws(() => verifierSigningCandidates(first, missingCredentials), /Incomplete verifier credentials/,
     'a candidate whose API ref is not in the verifier map resolves no signing material')
 
   // Policy replacement: a stricter published projection is what the next
@@ -102,9 +106,13 @@ test('the verifier consumes the typed provider policy from the authoritative pub
   `)
   await assert.rejects(readScope(url, deployment), /Provider verifier scope( or policy)? unavailable/,
     'a malformed provider policy fails the whole candidate set closed')
-  // Removing the projection entirely also fails closed.
+  // Restore valid policy before exercising an independently missing projection.
+  await world.admin.db.execute(sql`update public.settings_versions set settings =
+    jsonb_set(settings, '{commerce,providerOperations}', ${JSON.stringify(providerOperationCeilings)}::jsonb)
+    where settings->'commerce'->'providerOperations' = '"malformed"'::jsonb`)
+  await readScope(url, deployment)
   await world.admin.db.execute(sql`
-    update public.settings_versions s set settings = settings - 'providerOperations'
+    update public.settings_versions s set settings = settings #- '{commerce,providerOperations}'
     where s.environment = 'test' and s.settings ? 'commerce'
       and s.id = (
         select p.settings_id from public.config_publications p
@@ -128,4 +136,14 @@ test('the verifier consumes the typed provider policy from the authoritative pub
   // readiness without any verifier, and no Dodo material exists in its config.
   await world.store.checkReadiness()
   void (null as unknown as VerifierScope)
+})
+
+test('verifier SQL obeys the earlier database budget', async t => {
+  const { url } = await installVerifierWorld(t, 'dodsq')
+  const commands = createVerifierCommands({ connectionUrl: url, timeoutMs: 250 })
+  t.after(commands.close)
+  await assert.rejects(commands.run({ deadlineMs: Date.now() + 2_000 },
+    db => db.execute(sql`select pg_sleep(0.8)`)), /statement timeout|Failed query|expired|aborted/i,
+    'database command is bounded after acquisition')
+  assert.ok(await commands.run({ deadlineMs: Date.now() + 1_000 }, readVerifierScope))
 })

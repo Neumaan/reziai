@@ -248,7 +248,7 @@ const socketDirectoryPath = z.string().min(1).max(512).refine((value) => {
 const verifierBindings = z.strictObject({
   APP_ENVIRONMENT: z.enum(['development', 'test']),
   DEPLOYMENT_ID: z.string().regex(/^[a-z0-9][a-z0-9.-]{1,63}$/),
-  COMMERCE_DATABASE_URL: z.url(),
+  COMMERCE_DATABASE_ENDPOINT: z.url(),
   COMMERCE_VERIFIER_DATABASE_URL: z.url(),
   COMMERCE_VERIFIER_SOCKET_DIR: socketDirectoryPath,
   DATABASE_TIMEOUT_MS: z.coerce.number().int().min(250).max(30_000).default(5000),
@@ -260,8 +260,8 @@ const verifierBindings = z.strictObject({
 // connection per command (§2 fixture composition).
 export function readVerifierDeployment(bindings: unknown) {
   const inputs = validate(verifierBindings, bindings)
-  const commerce = validateDatabaseUrl(inputs.COMMERCE_DATABASE_URL, inputs.APP_ENVIRONMENT,
-    inputs.DATABASE_TIMEOUT_MS, undefined, 'COMMERCE_DATABASE_URL')
+  const commerce = validateDatabaseUrl(inputs.COMMERCE_DATABASE_ENDPOINT, inputs.APP_ENVIRONMENT,
+    inputs.DATABASE_TIMEOUT_MS, undefined, 'COMMERCE_DATABASE_ENDPOINT')
   const database = validateDatabaseUrl(inputs.COMMERCE_VERIFIER_DATABASE_URL, inputs.APP_ENVIRONMENT,
     inputs.DATABASE_TIMEOUT_MS, undefined, 'COMMERCE_VERIFIER_DATABASE_URL')
   const commerceUrl = new URL(commerce.connectionUrl)
@@ -269,8 +269,8 @@ export function readVerifierDeployment(bindings: unknown) {
   const sameLocalDatabase = commerceUrl.protocol === verifierUrl.protocol &&
     commerceUrl.hostname === verifierUrl.hostname && commerceUrl.port === verifierUrl.port &&
     decodeURIComponent(commerceUrl.pathname) === decodeURIComponent(verifierUrl.pathname)
-  if (!sameLocalDatabase || !verifierUrl.username ||
-    verifierUrl.username === commerceUrl.username) {
+  if (commerceUrl.password || !commerceUrl.username || !sameLocalDatabase || !verifierUrl.username ||
+    decodeURIComponent(verifierUrl.username) === decodeURIComponent(commerceUrl.username)) {
     throw new DeploymentConfigError(['COMMERCE_VERIFIER_DATABASE_URL'])
   }
   return Object.freeze({

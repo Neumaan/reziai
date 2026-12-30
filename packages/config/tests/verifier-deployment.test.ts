@@ -15,7 +15,7 @@ const verifierUrl = 'postgresql://verifier_login:pw@localhost:5432/resume_test'
 const base = {
   APP_ENVIRONMENT: 'test' as const,
   DEPLOYMENT_ID: 'srv-checkpoint.241',
-  COMMERCE_DATABASE_URL: commerceUrl,
+  COMMERCE_DATABASE_ENDPOINT: commerceUrl.replace(':pw@', '@'),
   COMMERCE_VERIFIER_DATABASE_URL: verifierUrl,
   COMMERCE_VERIFIER_SOCKET_DIR: '/run/resume-studio/srv-checkpoint.241/verifier',
   DATABASE_TIMEOUT_MS: '5000',
@@ -37,10 +37,10 @@ test('readVerifierDeployment binds a distinct verifier login on the same local d
     ...base, COMMERCE_VERIFIER_DATABASE_URL: 'postgresql://verifier_login:pw@localhost:5432/resume_other',
   }), (error: unknown) => error instanceof DeploymentConfigError, 'a foreign database is rejected')
   assert.throws(() => readVerifierDeployment({
-    ...base, COMMERCE_DATABASE_URL: 'postgresql://commerce_role:pw@localhost:5433/resume_test',
+    ...base, COMMERCE_DATABASE_ENDPOINT: 'postgresql://commerce_role@localhost:5433/resume_test',
   }), (error: unknown) => error instanceof DeploymentConfigError, 'a different port is rejected')
   assert.throws(() => readVerifierDeployment({
-    ...base, COMMERCE_DATABASE_URL: 'postgresql://commerce_role:pw@example.internal:5432/resume_test',
+    ...base, COMMERCE_DATABASE_ENDPOINT: 'postgresql://commerce_role@example.internal:5432/resume_test',
   }), (error: unknown) => error instanceof DeploymentConfigError, 'a non-local commerce pool is rejected')
 
   // F-04: no verifier composition exists for staging or production.
@@ -75,28 +75,25 @@ test('readVerifierDeployment binds a distinct verifier login on the same local d
 })
 
 test('the verifier credential map accepts only tagged Dodo test material and the ordinary map cannot carry it', () => {
-  const credentials = readVerifierCommerceCredentials({
+  const merchantAccountId = '12345678-1234-4123-8123-123456789abc'
+  const candidate = { merchantAccountId, bindingGeneration: '1', apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1' }
+  const token = 'dodo_test_sk_identifier.secret'
+  const secret = 'whsec_' + 'a'.repeat(40)
+  const read = (credential = token, material = secret) => readVerifierCommerceCredentials({
     APP_ENVIRONMENT: 'test',
     COMMERCE_VERIFIER_CREDENTIALS_JSON: JSON.stringify({
-      api: { 'key.1': { provider: 'dodo', value: `dodo_test_${'a'.repeat(40)}` } },
-      webhooks: { 'hook.1': { provider: 'dodo', value: `whsec_${'a'.repeat(40)}` } },
+      'key.1': { provider: 'dodo', merchantAccountId, bindingGeneration: '1', webhookRef: 'hook.1',
+        read: credential, slots: { 'fixture.current': material } },
     }),
   })
-  assert.deepEqual(credentials.resolve('key.1', 'hook.1'), {
-    apiKey: `dodo_test_${'a'.repeat(40)}`, webhookSecret: `whsec_${'a'.repeat(40)}`,
-  })
-  assert.equal(credentials.resolve('key.2', 'hook.1'), undefined, 'an unprovisioned API ref resolves nothing')
-  assert.equal(credentials.resolve('key.1', 'hook.2'), undefined, 'an unprovisioned webhook ref resolves nothing')
-
-  // Dotted identifier/secret form with no empty segment around a dot.
-  assert.doesNotThrow(() => readVerifierCommerceCredentials({
-    APP_ENVIRONMENT: 'test',
-    COMMERCE_VERIFIER_CREDENTIALS_JSON: JSON.stringify({
-      api: { 'key.1': { provider: 'dodo', value: 'dodo_test_sk_identifier.secret' } },
-      webhooks: { 'hook.1': { provider: 'dodo', value: `whsec_${'a'.repeat(40)}` } },
-    }),
-  }))
-
+  const credentials = read()
+  assert.equal(credentials.resolve(candidate)?.slot('fixture.current'), secret)
+  assert.equal(credentials.resolve(candidate)?.slot('other'), undefined)
+  assert.equal(credentials.resolve({ ...candidate, merchantAccountId: 'other' }), undefined)
+  assert.equal(credentials.resolve({ ...candidate, bindingGeneration: '2' }), undefined)
+  assert.equal(credentials.resolve({ ...candidate, webhookSecretRef: 'other' }), undefined)
+  assert.equal(credentials.resolve({ ...candidate, apiCredentialRef: 'other' }), undefined)
+  assert.throws(() => readVerifierDeployment({ ...base, COMMERCE_DATABASE_ENDPOINT: commerceUrl }), DeploymentConfigError)
   // Live, untagged, foreign-provider, whitespace, short and empty-segment
   // credentials never reach the verifier map.
   for (const value of [
@@ -110,22 +107,10 @@ test('the verifier credential map accepts only tagged Dodo test material and the
     'dodo_test_abc.',                         // empty trailing segment
     `paddle_${'a'.repeat(40)}`,              // foreign provider
   ]) {
-    assert.throws(() => readVerifierCommerceCredentials({
-      APP_ENVIRONMENT: 'test',
-      COMMERCE_VERIFIER_CREDENTIALS_JSON: JSON.stringify({
-        api: { 'key.1': { provider: 'dodo', value } },
-        webhooks: { 'hook.1': { provider: 'dodo', value: `whsec_${'a'.repeat(40)}` } },
-      }),
-    }), (error: unknown) => error instanceof DeploymentConfigError, `credential ${value.slice(0, 20)} is rejected`)
+    assert.throws(() => read(value), DeploymentConfigError, `credential ${value.slice(0, 20)} is rejected`)
   }
-  for (const value of ['', 'whsec_short', `whsec_${'!'.repeat(40)}`]) {
-    assert.throws(() => readVerifierCommerceCredentials({
-      APP_ENVIRONMENT: 'test',
-      COMMERCE_VERIFIER_CREDENTIALS_JSON: JSON.stringify({
-        api: { 'key.1': { provider: 'dodo', value: `dodo_test_${'a'.repeat(40)}` } },
-        webhooks: { 'hook.1': { provider: 'dodo', value } },
-      }),
-    }), (error: unknown) => error instanceof DeploymentConfigError, `webhook secret is rejected: ${value}`)
+  for (const value of ['', 'whsec_short', 'whsec_' + '!'.repeat(40), 'whsec_' + 'a'.repeat(23) + '=']) {
+    assert.throws(() => read(token, value), DeploymentConfigError)
   }
   assert.throws(() => readVerifierCommerceCredentials({ APP_ENVIRONMENT: 'test' }),
     (error: unknown) => error instanceof DeploymentConfigError, 'a missing map is rejected')

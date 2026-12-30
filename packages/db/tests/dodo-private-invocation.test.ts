@@ -12,7 +12,7 @@ import {
   createDodoPrivateClient, createDodoPrivateServer, encodePrivateFrame, parsePrivateRequest,
   privateConnectionCeiling, privateFrameMaxBytes, type PrivateRequest, type PrivateResponse,
 } from '../src/dodo-private-invocation.ts'
-import { openVerifierConnection, readVerifierScope } from '../src/dodo-verifier.ts'
+import { createVerifierCommands, readVerifierScope } from '../src/dodo-verifier.ts'
 
 const uuid = () => randomUUID()
 const okayRequest = (): PrivateRequest => ({
@@ -366,11 +366,10 @@ test('the verifier runs as an isolated process with its own restricted login and
   assert.equal(observed.rows[0].count, 0, 'no idle verifier session survives the command')
 
   // The restricted login proves the same scope the #240 authority allows.
-  const connection = await openVerifierConnection({ connectionUrl: verifierUrl, timeoutMs: 5_000 },
-    { deadlineMs: Date.now() + 8_000 })
-  const scope = await readVerifierScope(connection.db)
+  const commands = createVerifierCommands({ connectionUrl: verifierUrl, timeoutMs: 5_000 })
+  t.after(commands.close)
+  const scope = await commands.run({ deadlineMs: Date.now() + 5_000 }, readVerifierScope)
   assert.equal(scope.candidates[0].merchantAccountId, world.merchantId)
-  await connection.close()
 
   // Termination: the child exits cleanly and unlinks its socket.
   const exited = new Promise<number>((resolve) => child.on('exit', (code) => resolve(code ?? -1)))

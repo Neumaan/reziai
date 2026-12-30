@@ -1,5 +1,6 @@
-import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres'
-import { Client } from 'pg'
+import type { VerifierCredentials } from '@resume-studio/config/commerce-deployment'
+import type { NodePgDatabase } from 'drizzle-orm/node-postgres'
+import { createGovernanceAuthorityConnection } from './governance-connection.ts'
 import { sql } from 'drizzle-orm'
 import { providerOperationsSchema, type ProviderOperations } from '@resume-studio/config/provider-operations'
 import type { DatabaseDeployment } from '@resume-studio/config/deployment'
@@ -11,50 +12,37 @@ import * as schema from './schema.ts'
 // statement snapshots, and the connection is closed before any provider I/O.
 export type VerifierConnection = NodePgDatabase<typeof schema>
 
-export async function openVerifierConnection(settings: DatabaseDeployment, budget: {
-  deadlineMs: number
-  signal?: AbortSignal
-}): Promise<{ db: VerifierConnection; close: () => Promise<void> }> {
-  const client = new Client({ connectionString: settings.connectionUrl })
-  const remaining = Math.max(0, budget.deadlineMs - Date.now())
-  const signal = budget.signal ? AbortSignal.any([budget.signal, AbortSignal.timeout(remaining)]) : AbortSignal.timeout(remaining)
-  const opened = client.connect()
-  try {
-    await Promise.race([opened, new Promise((_, reject) =>
-      signal.addEventListener('abort', () => reject(signal.reason), { once: true }))])
-  } catch (error) {
-    void client.end().catch(() => {})
-    throw error
+// One short-lived backend and one waiter, shared by HTTP, private calls and
+// readiness. Reuse the authority connection's remote-FIN and shutdown fences.
+export function createVerifierCommands(database: DatabaseDeployment) {
+  const authority = createGovernanceAuthorityConnection(database)
+  async function run<T>(budget: { deadlineMs: number; signal?: AbortSignal },
+    command: (db: VerifierConnection) => Promise<T>) {
+    const deadline = Math.min(budget.deadlineMs, Date.now() + database.timeoutMs)
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw new Error('Verifier deadline expired')
+    const timeout = AbortSignal.timeout(remaining)
+    const signal = budget.signal ? AbortSignal.any([budget.signal, timeout]) : timeout
+    const value = await authority.run({ deadline, signal }, async tx => {
+      // Leave time for rollback and confirmed transport close. An interrupted
+      // backend with no remote FIN takes the authority out of service.
+      const available = deadline - Date.now()
+      if (available <= 1) throw new Error('Verifier deadline expired')
+      const duration = String(Math.max(1, available - Math.min(50, Math.ceil(available / 5))))
+      await tx.execute(sql`select set_config('statement_timeout', ${duration}, true),
+        set_config('lock_timeout', ${duration}, true)`)
+      const result = await command(tx as unknown as VerifierConnection)
+      signal.throwIfAborted()
+      return result
+    })
+    signal.throwIfAborted()
+    if (Date.now() >= deadline) throw new Error('Verifier deadline expired')
+    return value
   }
-  let closed = false
-  return {
-    db: drizzle(client, { schema }),
-    close: async () => {
-      if (closed) return
-      closed = true
-      try {
-        await client.end()
-      } catch {
-        // Teardown is best effort; a failed end() still destroys the socket on
-        // error inside pg, so no idle session survives a failed teardown.
-      }
-    },
-  }
+  return { run, close: authority.close }
 }
 
-export async function verifierTransaction<T>(db: VerifierConnection, budget: {
-  deadlineMs: number
-  signal?: AbortSignal
-}, run: (tx: VerifierConnection) => Promise<T>): Promise<T> {
-  const remaining = Math.max(0, budget.deadlineMs - Date.now())
-  return db.transaction(async (tx) => {
-    await tx.execute(sql`select set_config('statement_timeout', ${String(remaining)}, true),
-      set_config('lock_timeout', ${String(remaining)}, true)`)
-    const result = await run(tx as unknown as VerifierConnection)
-    budget.signal?.throwIfAborted()
-    return result
-  }, { isolationLevel: 'read committed' })
-}
+export type VerifierCommands = ReturnType<typeof createVerifierCommands>
 
 // Topic 7.8 §2.2: the only verifier policy reader is
 // read_dodo_verifier_candidates(). The snapshot resolves the provisioned
@@ -160,23 +148,25 @@ export async function readVerifierScope(db: VerifierConnection): Promise<Verifie
 // The candidate set the signed ingress needs: exactly the provisioned
 // deployment's candidates with their resolved signing material. Credentials
 // are resolved in memory only and never leave the verifier process.
-export function verifierSigningCandidates(scope: VerifierScope, credentials: {
-  resolve(apiRef: string, webhookRef: string): { readonly apiKey: string; readonly webhookSecret: string } | undefined
-}) {
-  return scope.candidates.flatMap((candidate) => {
-    const resolved = credentials.resolve(candidate.apiCredentialRef, candidate.webhookSecretRef)
-    if (!resolved) return []
-    return [{
+export function verifierSigningCandidates(scope: VerifierScope, credentials: VerifierCredentials) {
+  return scope.candidates.map(candidate => {
+    const resolved = credentials.resolve(candidate)
+    const current = resolved?.slot(candidate.currentSlotRef)
+    const previous = candidate.previousSlotRef ? resolved?.slot(candidate.previousSlotRef) : undefined
+    if (!current || (candidate.previousSlotRef && (!previous || !candidate.previousValidUntil)) ||
+        (previous && Buffer.from(previous.slice(6), 'base64').equals(Buffer.from(current.slice(6), 'base64')))) {
+      throw new Error('Incomplete verifier credentials')
+    }
+    return {
       merchantAccountId: candidate.merchantAccountId,
       businessRef: candidate.providerMerchantRef,
       bindingGeneration: candidate.bindingGeneration,
       keyGeneration: candidate.keyGeneration,
-      current: { ref: candidate.currentSlotRef, secret: resolved.webhookSecret },
-      ...(candidate.previousSlotRef !== null && candidate.previousValidUntil !== null
-        ? { previous: { ref: candidate.previousSlotRef, secret: resolved.webhookSecret,
-            validUntil: candidate.previousValidUntil } }
+      current: { ref: candidate.currentSlotRef, secret: current },
+      ...(candidate.previousSlotRef && candidate.previousValidUntil && previous
+        ? { previous: { ref: candidate.previousSlotRef, secret: previous, validUntil: candidate.previousValidUntil } }
         : {}),
-    }]
+    }
   })
 }
 

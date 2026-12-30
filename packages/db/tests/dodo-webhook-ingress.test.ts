@@ -1,3 +1,4 @@
+import { createVerifierCommands } from '../src/dodo-verifier.ts'
 import assert from 'node:assert/strict'
 import { createServer, type Server } from 'node:http'
 import { createHmac, randomUUID } from 'node:crypto'
@@ -21,16 +22,19 @@ async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0],
     values ('test',${world.merchantId},1,'fixture.current')
   `)
   const verifierUrl = await world.verifierUrl()
+  const commands = createVerifierCommands({ connectionUrl: verifierUrl, timeoutMs: 5_000 })
+  t.after(commands.close)
   const credentials = readVerifierCommerceCredentials({
     APP_ENVIRONMENT: 'test',
     COMMERCE_VERIFIER_CREDENTIALS_JSON: JSON.stringify({
-      api: { 'key.1': { provider: 'dodo', value: `dodo_test_${'a'.repeat(40)}` } },
-      webhooks: { 'hook.1': { provider: 'dodo', value: `whsec_${key().toString('base64')}` } },
+      'key.1': { provider: 'dodo', merchantAccountId: world.merchantId, bindingGeneration: '1',
+        webhookRef: 'hook.1', read: `dodo_test_${'a'.repeat(40)}`, checkout: 'dodo_test_fixture.checkout',
+        slots: { 'fixture.current': `whsec_${key().toString('base64')}`, 'fixture.new': 'whsec_' + Buffer.alloc(32, 42).toString('base64') } },
     }),
   })
   const events: { event: string; detail: string }[] = []
   const ingress = createDodoWebhookIngress({
-    database: { connectionUrl: verifierUrl, timeoutMs: 5_000 },
+    commands,
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials,
     limiter: createLocalDodoIngressLimiter(),
@@ -194,8 +198,7 @@ test('a rotated or revoked slot fails closed without persisting evidence, and th
     from public.webhook_events where event_type = 'payment.captured'`)).rows[0]
   assert.ok(captured.count >= 1)
 
-  // Rotate the live row: the same secret serves the new current and the
-  // in-window previous slot, so the delivery still verifies and records.
+  // Advance to distinct material, then revoke just the previous slot.
   await world.admin.db.execute(sql`
     update commerce_access.provider_webhook_keysets
     set generation = 2, current_slot_ref = 'fixture.new', previous_slot_ref = 'fixture.current',
@@ -203,11 +206,17 @@ test('a rotated or revoked slot fails closed without persisting evidence, and th
   const rotated = await handle(sign(raw))
   assert.equal(rotated.status, 200, 'a previous slot inside its rotation window still serves')
 
+  const newKey = Buffer.alloc(32, 42)
+  assert.equal((await handle(sign(raw, undefined, newKey))).status, 200, 'new key resolves its own slot')
+  await world.admin.db.execute(sql`update commerce_access.provider_webhook_keysets
+    set generation = 3, previous_revoked_at = clock_timestamp() where merchant_account_id = ${world.merchantId}`)
+  assert.equal((await handle(sign(raw))).status, 400, 'revoked previous material cannot sign as current')
+  assert.equal((await handle(sign(raw, undefined, newKey))).status, 200)
   // Revoking the current slot denies the delivery a live slot: the evidence
   // authority changed, so the delivery is retriable and nothing is staged.
   await world.admin.db.execute(sql`
     update commerce_access.provider_webhook_keysets
-    set generation = 3, current_revoked_at = clock_timestamp() - interval '30 minutes'
+    set generation = 4, current_revoked_at = clock_timestamp() - interval '30 minutes'
     where merchant_account_id = ${world.merchantId}`)
   const revoked = await handle(sign(raw))
   assert.equal(revoked.status, 503, 'a delivery with no live slot is sanitized and retriable')
@@ -230,14 +239,15 @@ test('the pre-auth limiter caps admission per deployment and the ingress maps ex
     handle(delivery), handle(sign(raw)), handle(sign(raw)), handle(sign(raw)), handle(sign(raw)),
   ])
   const statuses = inFlight.map((outcome) => outcome.status === 'fulfilled' ? outcome.value.status : 'rejected')
-  assert.equal(statuses.filter((status) => status === 200).length, 4, 'exactly four admissions run')
+  assert.equal(statuses.filter(status => status === 200).length, 2, 'one command and one waiter make progress')
+  assert.equal(statuses.filter(status => status === 503).length, 2, 'excess database waiters fail closed')
   assert.equal(statuses.filter((status) => status === 429).length, 1, 'the fifth admission is limited')
   const limited = inFlight.find((outcome) => outcome.status === 'fulfilled' && outcome.value.status === 429)
   assert.ok(limited && limited.status === 'fulfilled' && limited.value.retryAfterSeconds && limited.value.retryAfterSeconds >= 1)
 
   // A denied limiter authority fails closed with 503.
   const failing = createDodoWebhookIngress({
-    database: { connectionUrl: 'postgresql://nobody@127.0.0.1:1/none', timeoutMs: 250 },
+    commands: createVerifierCommands({ connectionUrl: 'postgresql://nobody@127.0.0.1:1/none', timeoutMs: 250 }),
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials: { resolve: () => undefined },
     limiter: {
@@ -317,4 +327,29 @@ test('concurrent deliveries with one identity serialize into one original receip
     select reason from commerce_access.provider_ingress_observations`)).rows
   assert.equal(observations.length, 2, 'the original observation and its identity conflict are both retained')
   assert.equal(observations.filter((row) => row.reason === 'identity_conflict').length, 1)
+})
+
+test('a live source budget follows publication and rollback without resetting spent starts', async t => {
+  const { world, handle, sign, evidence } = await installIngressWorld(t, 'dodbgt')
+  const { providerOperationCeilings } = await import('@resume-studio/config/provider-operations')
+  const before = await world.currentPublication()
+  const delivery = sign(evidence('fixture-session').raw)
+  assert.equal((await handle(delivery)).status, 200)
+  await world.publishCommercePrice(Number(world.price.amount_minor), { ...providerOperationCeilings, ingressSourcePerMinute: 1 })
+  assert.equal((await handle(delivery)).status, 429, 'published source limit applies to signed ingress')
+  await world.rollbackPublication(before)
+  assert.equal((await handle(delivery)).status, 200)
+})
+
+test('equal expiration times retain independent admission leases', async () => {
+  const limiter = createLocalDodoIngressLimiter(() => 100)
+  const reserve = () => limiter.reserve('fixture', 'fixture', {
+    ingressSourcePerMinute: 60, ingressDeploymentPerMinute: 120, ingressConcurrent: 2,
+  }, 500, new AbortController().signal)
+  const first = await reserve()
+  const second = await reserve()
+  await first()
+  const third = await reserve()
+  await assert.rejects(reserve(), DodoIngressLimited, 'equal expirations retain the other lease')
+  await Promise.all([second(), third()])
 })

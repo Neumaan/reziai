@@ -7,7 +7,7 @@
 // process-identity facts are reported from the runtime. This file is a test
 // helper entry point, not a test module.
 import { createDodoPrivateServer, type PrivateResponse } from '../src/dodo-private-invocation.ts'
-import { openVerifierConnection, readVerifierScope, verifierSigningCandidates } from '../src/dodo-verifier.ts'
+import { createVerifierCommands, readVerifierScope, verifierSigningCandidates } from '../src/dodo-verifier.ts'
 
 type ChildConfiguration = {
   environment: 'test' | 'development'
@@ -33,7 +33,7 @@ process.on('message', function start(message) {
   const { configuration } = parsed
   const credentials = {
     resolve() {
-      return { apiKey: 'fixture-only', webhookSecret: configuration.webhookSecret }
+      return { read: 'fixture-only', checkout: undefined, slot: () => configuration.webhookSecret }
     },
   }
 
@@ -50,10 +50,9 @@ process.on('message', function start(message) {
         // The real restricted-authority read: a short-lived connection per
         // command, closed before any provider I/O (§2). The process identity
         // and the credential boundary never cross the socket.
-        const connection = await openVerifierConnection({ connectionUrl: configuration.databaseUrl, timeoutMs: 5_000 },
-          { deadlineMs: request.deadlineMs })
+        const commands = createVerifierCommands({ connectionUrl: configuration.databaseUrl, timeoutMs: 5_000 })
         try {
-          const scope = await readVerifierScope(connection.db)
+          const scope = await commands.run(request, readVerifierScope)
           const signing = verifierSigningCandidates(scope, credentials)
           const response: PrivateResponse = {
             version: 1, operation: request.operation, invocationId: request.invocationId,
@@ -63,7 +62,7 @@ process.on('message', function start(message) {
           }
           return response
         } finally {
-          await connection.close()
+          await commands.close()
         }
       },
     },

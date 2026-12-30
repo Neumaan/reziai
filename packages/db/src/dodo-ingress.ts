@@ -1,9 +1,10 @@
+import type { VerifierCredentials } from '@resume-studio/config/commerce-deployment'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { DatabaseDeployment } from '@resume-studio/config/deployment'
+import { providerOperationCeilings } from '@resume-studio/config/provider-operations'
 import { canonicalDodoTime, verifyDodoWebhook } from './dodo-webhook.ts'
 import { dodoWebhookEvidence } from './dodo-vocabulary.ts'
 import {
-  openVerifierConnection, readVerifierScope, recordVerifierEvidence, verifierSigningCandidates,
+  type VerifierCommands, readVerifierScope, recordVerifierEvidence, verifierSigningCandidates,
 } from './dodo-verifier.ts'
 import { DodoIngressLimited, type DodoIngressLimiter } from './dodo-ingress-limiter.ts'
 
@@ -16,7 +17,7 @@ import { DodoIngressLimited, type DodoIngressLimiter } from './dodo-ingress-limi
 export type DodoWebhookDelivery = {
   method: string
   headers: readonly (readonly [string, string])[]
-  body: Uint8Array
+  body: Uint8Array | ((signal: AbortSignal) => Promise<Uint8Array>)
   source: string
   now: number
   deadlineMs: number
@@ -37,9 +38,9 @@ const utc = (time: number) => new Date(time).toISOString().replace('Z', '000Z')
 export type DodoWebhookIngress = ReturnType<typeof createDodoWebhookIngress>
 
 export function createDodoWebhookIngress(options: {
-  database: DatabaseDeployment
+  commands: VerifierCommands
   deployment: { environment: 'test' | 'development'; deploymentId: string }
-  credentials: { resolve(apiRef: string, webhookRef: string): { readonly apiKey: string; readonly webhookSecret: string } | undefined }
+  credentials: VerifierCredentials
   limiter: DodoIngressLimiter
   // D9: the bounded zero-tax verification is fixture-only. A real test
   // composition keeps 'unqualified' until the market tax and frozen-quote
@@ -48,7 +49,7 @@ export function createDodoWebhookIngress(options: {
   chargeTaxSemantics?: 'qualified' | 'unqualified'
   report?: (finding: { event: string; detail: string }) => void
 }) {
-  const { database, deployment, credentials, limiter } = options
+  const { commands, deployment, credentials, limiter } = options
   const chargeTaxSemantics = options.chargeTaxSemantics ?? 'unqualified'
   const report = options.report ?? (() => {})
   const unavailable = (): DodoIngressResult => ({ status: 503, disposition: 'unavailable' })
@@ -57,7 +58,7 @@ export function createDodoWebhookIngress(options: {
     const startedAt = delivery.now
     // §3.1: validate method and transport budgets before parsing.
     if (delivery.method !== 'POST') return { status: 400, disposition: 'rejected' }
-    if (delivery.body.length < 1 || delivery.body.length > maxBodyBytes) {
+    if (typeof delivery.body !== 'function' && (delivery.body.length < 1 || delivery.body.length > maxBodyBytes)) {
       return { status: 400, disposition: 'rejected' }
     }
     if (delivery.headers.length > maxHeaderFields) return { status: 400, disposition: 'rejected' }
@@ -68,51 +69,26 @@ export function createDodoWebhookIngress(options: {
     if (headerBytes > maxHeaderBytes) return { status: 400, disposition: 'rejected' }
 
     // §2.1: the immutable ingress ceilings are applied before raw body work.
-    const remaining = () => Math.max(0, delivery.deadlineMs - Date.now())
-    let release: (() => Promise<void>) | undefined
+    let deadlineMs = Math.min(delivery.deadlineMs, startedAt + providerOperationCeilings.ingressDeadlineMs)
+    const remaining = () => Math.max(0, deadlineMs - Date.now())
+    const signal = AbortSignal.any([...(delivery.signal ? [delivery.signal] : []), AbortSignal.timeout(remaining())])
+    let release: Awaited<ReturnType<DodoIngressLimiter['reserve']>> | undefined
     try {
-      release = await limiter.reserve(delivery.source, deployment.deploymentId, {
-        ingressSourcePerMinute: 60,
-        ingressDeploymentPerMinute: 120,
-        ingressConcurrent: 4,
-      }, remaining(), delivery.signal ?? AbortSignal.timeout(remaining()))
-    } catch (error) {
-      if (error instanceof DodoIngressLimited) {
-        return { status: 429, retryAfterSeconds: error.retryAfterSeconds, disposition: 'limited' }
-      }
-      report({ event: 'provider.ingress.limiter_unavailable', detail: deployment.deploymentId })
-      return unavailable()
-    }
-
-    try {
-      // §3.1: fetch the bounded candidate set before parsing the body, then
-      // close the database connection before any HMAC work.
-      let scope: Awaited<ReturnType<typeof readVerifierScope>>
-      try {
-        const connection = await openVerifierConnection(database, {
-          deadlineMs: Math.min(delivery.deadlineMs, startedAt + Math.floor(remaining() / 2)),
-          signal: delivery.signal,
-        })
-        try {
-          scope = await readVerifierScope(connection.db)
-        } finally {
-          await connection.close()
-        }
-      } catch (error) {
-        report({ event: 'provider.ingress.scope_unavailable', detail: (error as Error).message })
+      release = await limiter.reserve(delivery.source, deployment.deploymentId, providerOperationCeilings, remaining(), signal)
+      const scope = await commands.run({ deadlineMs, signal }, readVerifierScope)
+      if (scope.candidates.some(c => c.environment !== deployment.environment || c.deploymentId !== deployment.deploymentId)) {
         return unavailable()
       }
-
+      release.apply(scope.providerOperations)
+      deadlineMs = Math.min(deadlineMs, startedAt + scope.providerOperations.ingressDeadlineMs)
+      if (!remaining()) return unavailable()
+      const active = AbortSignal.any([signal, AbortSignal.timeout(remaining())])
       const signing = verifierSigningCandidates(scope, credentials)
-      if (!signing.length) {
-        // The provisioned scope exists but the verifier map holds no material
-        // for its refs: the verifier is misconfigured, never a signature verdict.
-        report({ event: 'provider.inggress.credentials_unavailable', detail: deployment.deploymentId })
-        return unavailable()
-      }
-
+      const body = typeof delivery.body === 'function' ? await delivery.body(active) : delivery.body
+      active.throwIfAborted()
+      if (!remaining()) return unavailable()
       // Verify the exact raw body. No parsed field selects a key.
-      const verified = verifyDodoWebhook(delivery.headers, delivery.body, signing, delivery.now)
+      const verified = verifyDodoWebhook(delivery.headers, body, signing, Math.max(delivery.now, Date.now()))
       if (verified.status !== 'verified') {
         if (verified.status === 'invalid_request') return { status: 400, disposition: 'rejected' }
         if (verified.status === 'access_denied') return { status: 403, disposition: 'denied' }
@@ -142,21 +118,8 @@ export function createDodoWebhookIngress(options: {
 
       // §3.2: record on the verifier's own short-lived connection and
       // acknowledge only after the confirmed commit.
-      let receipt: Awaited<ReturnType<typeof recordVerifierEvidence>>
-      try {
-        const connection = await openVerifierConnection(database, {
-          deadlineMs: delivery.deadlineMs, signal: delivery.signal,
-        })
-        try {
-          receipt = await recordVerifierEvidence(connection.db, matched.merchantAccountId,
-            scope.publicationId, mapped.evidence)
-        } finally {
-          await connection.close()
-        }
-      } catch (error) {
-        report({ event: 'provider.ingress.commit_unavailable', detail: (error as Error).message })
-        return unavailable()
-      }
+      const receipt = await commands.run({ deadlineMs, signal: active }, db =>
+        recordVerifierEvidence(db, matched.merchantAccountId, scope.publicationId, mapped.evidence))
       if (receipt.outcome === 'access_denied') return { status: 403, disposition: 'denied' }
       if (receipt.outcome === 'invalid_request') return { status: 400, disposition: 'rejected' }
       if (receipt.outcome === 'binding_changed') {
@@ -165,79 +128,82 @@ export function createDodoWebhookIngress(options: {
         return unavailable()
       }
       return { status: 200, disposition: 'accepted' }
+    } catch (error) {
+      if (error instanceof DodoIngressLimited) return { status: 429, retryAfterSeconds: error.retryAfterSeconds, disposition: 'limited' }
+      if (error instanceof InvalidStream) return { status: 400, disposition: 'rejected' }
+      report({ event: 'provider.ingress.unavailable', detail: 'dependency_unavailable' })
+      return unavailable()
     } finally {
-      await release().catch(() => undefined)
+      await release?.()
     }
   }
 
   return { handle, deployment }
 }
 
-// The node:http adapter for the trusted same-origin ingress: identity content
-// encoding, strict UTF-8, bounded header fields and a streamed raw body that
-// stops on overflow. The handler never logs bodies, signatures or secrets.
+class InvalidStream extends Error {}
+
+function readBody(request: IncomingMessage, signal: AbortSignal): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    function finish(error?: Error) {
+      request.pause()
+      request.off('data', data)
+      request.off('end', end)
+      request.off('error', fail)
+      request.off('aborted', fail)
+      signal.removeEventListener('abort', abort)
+      if (error) reject(error)
+      else resolve(Buffer.concat(chunks))
+    }
+    const fail = () => finish(new InvalidStream())
+    const abort = () => finish(new Error('Body deadline'))
+    const end = () => request.complete && !request.rawTrailers.length ? finish() : fail()
+    function data(chunk: Buffer) {
+      size += chunk.length
+      if (size > maxBodyBytes) return fail()
+      chunks.push(chunk)
+    }
+    if (signal.aborted) return abort()
+    if (request.destroyed || request.aborted) return fail()
+    signal.addEventListener('abort', abort, { once: true })
+    request.once('error', fail)
+    request.once('aborted', fail)
+    request.once('end', end)
+    request.on('data', data)
+    request.resume()
+  })
+}
+
 export function createDodoWebhookHttpHandler(ingress: DodoWebhookIngress) {
   return (request: IncomingMessage, response: ServerResponse) => {
-    void (async () => {
-      const reply = (result: DodoIngressResult) => {
-        if (response.headersSent) {
-          response.destroy()
-          return
-        }
-        const headers: Record<string, string> = { 'content-type': 'application/json' }
-        if (result.retryAfterSeconds !== undefined) headers['retry-after'] = String(result.retryAfterSeconds)
-        response.writeHead(result.status, headers)
-        response.end(JSON.stringify({ status: result.status }))
-      }
-      if (request.method !== 'POST' || !/identity/i.test(String(request.headers['content-encoding'] ?? 'identity')) ||
-          request.headers.expect !== undefined || request.headers.trailer !== undefined) {
-        reply({ status: 400, disposition: 'rejected' })
-        return
-      }
-      // The exact raw header pairs (duplicates preserved verbatim for the
-      // verifier) under the §2.1 field and byte ceilings.
-      const headerList = pairsFromRawHeaders(request.rawHeaders)
-      if (headerList.length > maxHeaderFields) {
-        reply({ status: 400, disposition: 'rejected' })
-        return
-      }
-      const body = await new Promise<Uint8Array | 'overflow'>((resolve) => {
-        const chunks: Buffer[] = []
-        let size = 0
-        request.on('data', (chunk: Buffer) => {
-          size += chunk.length
-          if (size > maxBodyBytes) {
-            request.destroy()
-            resolve('overflow')
-            return
-          }
-          chunks.push(chunk)
-        })
-        request.on('end', () => resolve(Buffer.concat(chunks)))
-        request.on('error', () => resolve(Buffer.concat(chunks)))
-      })
-      if (body === 'overflow') {
-        reply({ status: 400, disposition: 'rejected' })
-        return
-      }
-      const deadlineMs = Date.now() + 5_000
-      const result = await ingress.handle({
-        method: request.method ?? 'GET',
-        headers: headerList,
-        body,
-        source: request.socket.remoteAddress ?? 'unknown',
-        now: Date.now(),
-        deadlineMs,
-      })
-      reply(result)
-    })().catch(() => {
-      if (!response.headersSent) {
-        response.writeHead(503, { 'content-type': 'application/json' })
-        response.end(JSON.stringify({ status: 503 }))
-      } else {
-        response.destroy()
-      }
-    })
+    const now = Date.now()
+    const cancel = new AbortController()
+    const abort = () => cancel.abort()
+    request.once('error', abort)
+    request.once('aborted', abort)
+    response.once('close', abort)
+    function reply(status: number, retry?: number) {
+      if (response.destroyed || response.headersSent) return
+      if (!request.readableEnded) response.setHeader('connection', 'close')
+      if (retry) response.setHeader('retry-after', retry)
+      response.writeHead(status, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ status }))
+    }
+    if (request.url !== '/api/webhooks/dodo' || request.method !== 'POST' ||
+        String(request.headers['content-encoding'] ?? 'identity').toLowerCase() !== 'identity' ||
+        request.headers.expect !== undefined || request.headers.trailer !== undefined ||
+        Number(request.headers['content-length']) > maxBodyBytes || !request.socket.remoteAddress) {
+      reply(400)
+      return
+    }
+    request.pause()
+    void ingress.handle({
+      method: request.method, headers: pairsFromRawHeaders(request.rawHeaders),
+      body: signal => readBody(request, signal), source: request.socket.remoteAddress, now,
+      deadlineMs: now + providerOperationCeilings.ingressDeadlineMs, signal: cancel.signal,
+    }).then(result => reply(result.status, result.retryAfterSeconds), () => reply(503))
   }
 }
 

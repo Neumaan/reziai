@@ -1,3 +1,4 @@
+import { createVerifierCommands } from '../src/dodo-verifier.ts'
 import assert from 'node:assert/strict'
 import { createHmac, randomUUID } from 'node:crypto'
 import { chmod, mkdir, rm } from 'node:fs/promises'
@@ -38,11 +39,14 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
     values ('test',${world.merchantId},1,'fixture.current')
   `)
   const verifierUrl = await world.verifierUrl()
+  const commands = createVerifierCommands({ connectionUrl: verifierUrl, timeoutMs: 5_000 })
+  t.after(commands.close)
   const credentials = readVerifierCommerceCredentials({
     APP_ENVIRONMENT: 'test',
     COMMERCE_VERIFIER_CREDENTIALS_JSON: JSON.stringify({
-      api: { 'key.1': { provider: 'dodo', value: `dodo_test_${'a'.repeat(40)}` } },
-      webhooks: { 'hook.1': { provider: 'dodo', value: `whsec_${signingKey().toString('base64')}` } },
+      'key.1': { provider: 'dodo', merchantAccountId: world.merchantId, bindingGeneration: '1',
+        webhookRef: 'hook.1', read: `dodo_test_${'a'.repeat(40)}`, checkout: 'dodo_test_fixture.checkout',
+        slots: { 'fixture.current': `whsec_${signingKey().toString('base64')}`, 'fixture.new': 'whsec_' + Buffer.alloc(32, 42).toString('base64') } },
     }),
   })
   const root = `/tmp/rs-dodo-reconcile-${randomUUID().replaceAll('-', '').slice(0, 12)}`
@@ -52,7 +56,7 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
   t.after(() => rm(root, { recursive: true, force: true }))
   const provider: ProviderState = { sessions: new Map(), nextFetchFails: false }
   const service = createDodoVerifierService({
-    database: { connectionUrl: verifierUrl, timeoutMs: 5_000 },
+    commands,
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials,
     socketDirectory,
@@ -90,7 +94,7 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
   }
 
   const ingress = createDodoWebhookIngress({
-    database: { connectionUrl: verifierUrl, timeoutMs: 5_000 },
+    commands,
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials,
     limiter: createLocalDodoIngressLimiter(),
