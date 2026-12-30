@@ -300,6 +300,26 @@ export function createDodoPrivateClient(options: {
   return { invoke, checkoutSession, socketPath }
 }
 
+// Topic 7.8 §3.4: the reconciliation driver's private fetchAndRecord client.
+// The verifier resolves the scoped target, performs the authenticated fetch
+// and records the evidence under its own authority; only the committed
+// disposition crosses back over the socket boundary.
+export function createBillingReconciliationPrivateClient(client: {
+  invoke(operation: 'reconcile_checkout' | 'reconcile_receipt' | 'reconcile_observation', localId: string): Promise<PrivateResponse>
+}): {
+  fetchAndRecord(operation: 'reconcile_checkout' | 'reconcile_receipt' | 'reconcile_observation', localId: string): Promise<{
+    status: string; eventId?: string; conflictId?: string; observationId?: string
+  }>
+} {
+  return {
+    async fetchAndRecord(operation, localId) {
+      const response = await client.invoke(operation, localId)
+      return { status: response.status, eventId: response.eventId, conflictId: response.conflictId,
+        observationId: response.observationId }
+    },
+  }
+}
+
 export type PrivateOperationHandlers = {
   handleOperation(request: PrivateRequest, heldPlan?: unknown): Promise<PrivateResponse | 'close'>
 }

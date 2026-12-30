@@ -1,0 +1,373 @@
+import assert from 'node:assert/strict'
+import { createHmac, randomUUID } from 'node:crypto'
+import { chmod, mkdir, rm } from 'node:fs/promises'
+import { test } from 'node:test'
+import { sql } from 'drizzle-orm'
+import { installBillingWorld } from './commerce-billing-fixture.ts'
+import { createBillingReconciliation, type BillingReconciliationStore } from '../src/billing-reconciliation.ts'
+import { createBillingReconciliationPrivateClient, createDodoPrivateClient } from '../src/dodo-private-invocation.ts'
+import { createDodoVerifierService, type DodoProviderTransportRequest } from '../src/dodo-verifier-service.ts'
+import { createDodoWebhookIngress } from '../src/dodo-ingress.ts'
+import { createLocalDodoIngressLimiter } from '../src/dodo-ingress-limiter.ts'
+import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-deployment'
+
+const utc = (time = Date.now()) => new Date(time).toISOString().replace('Z', '000Z')
+const signingKey = () => Buffer.from('checkpoint 241 disposable webhook signing key')
+
+type ProviderState = { sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
+type Delivery = { id: string; timestamp: number; body: Uint8Array; headers: [string, string][] }
+
+function mockTransport(state: ProviderState) {
+  return async (request: DodoProviderTransportRequest) => {
+    if (state.nextFetchFails) {
+      state.nextFetchFails = false
+      return { ok: false as const, reason: 'timeout' as const }
+    }
+    const identifier = decodeURIComponent(request.path.split('/').pop() ?? '')
+    const session = state.sessions.get(identifier)
+    if (!session) return { ok: true as const, status: 404, body: { message: 'not found' } }
+    return { ok: true as const, status: 200, body: session }
+  }
+}
+
+async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], prefix: string) {
+  const world = await installBillingWorld(t, prefix, { providerPolicy: true })
+  await world.store.checkReadiness()
+  await world.admin.db.execute(sql`
+    insert into commerce_access.provider_webhook_keysets (environment,merchant_account_id,generation,current_slot_ref)
+    values ('test',${world.merchantId},1,'fixture.current')
+  `)
+  const verifierUrl = await world.verifierUrl()
+  const credentials = readVerifierCommerceCredentials({
+    APP_ENVIRONMENT: 'test',
+    COMMERCE_VERIFIER_CREDENTIALS_JSON: JSON.stringify({
+      api: { 'key.1': { provider: 'dodo', value: `dodo_test_${'a'.repeat(40)}` } },
+      webhooks: { 'hook.1': { provider: 'dodo', value: `whsec_${signingKey().toString('base64')}` } },
+    }),
+  })
+  const root = `/tmp/rs-dodo-reconcile-${randomUUID().replaceAll('-', '').slice(0, 12)}`
+  const socketDirectory = `${root}/${world.deploymentId}/verifier`
+  await mkdir(socketDirectory, { recursive: true })
+  await chmod(socketDirectory, 0o750)
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const provider: ProviderState = { sessions: new Map(), nextFetchFails: false }
+  const service = createDodoVerifierService({
+    database: { connectionUrl: verifierUrl, timeoutMs: 5_000 },
+    deployment: { environment: 'test', deploymentId: world.deploymentId },
+    credentials,
+    socketDirectory,
+    transport: mockTransport(provider),
+    providerOrigin: 'https://api.dodopayments.test',
+    returnUrlBase: 'https://checkout.resume-studio.test',
+  })
+  await service.listen()
+  t.after(() => service.close())
+  const client = createDodoPrivateClient({
+    socketDirectory, deployment: { environment: 'test', deploymentId: world.deploymentId },
+  })
+
+  // §3.4: the composition supplies exactly the authorized reads and the
+  // settlement re-drive — the owner-only recorder is deliberately absent from
+  // this store dependency, so this object literal cannot typecheck against a
+  // contract that still requires recordVerifiedEvent.
+  const { environment, readBillingObligations, readLedgerComparison, settleVerifiedEvent } = world.workerStore
+  const driverStore: BillingReconciliationStore = { environment, readBillingObligations, readLedgerComparison, settleVerifiedEvent }
+  const driver = createBillingReconciliation(driverStore, undefined, createBillingReconciliationPrivateClient(client))
+
+  // A succeeded provider session, exactly as the authenticated known-ID
+  // lookups return it: served under both the checkout session reference and
+  // the payment reference.
+  const succeededSession = (checkoutId: string, transactionRef: string, changes: Record<string, unknown> = {}) => {
+    const ref = world.dispatchRef(checkoutId)
+    const body = {
+      business_id: world.businessRef, checkout_session_id: ref, payment_id: transactionRef,
+      status: 'succeeded', total_amount: 1000, tax: 0, currency: 'CAD',
+      updated_at: utc(), created_at: utc(), ...changes,
+    }
+    provider.sessions.set(ref, body)
+    provider.sessions.set(transactionRef, body)
+    return transactionRef
+  }
+
+  const ingress = createDodoWebhookIngress({
+    database: { connectionUrl: verifierUrl, timeoutMs: 5_000 },
+    deployment: { environment: 'test', deploymentId: world.deploymentId },
+    credentials,
+    limiter: createLocalDodoIngressLimiter(),
+    chargeTaxSemantics: 'qualified',
+  })
+  const sign = (raw: Uint8Array, timestamp = Math.floor(Date.now() / 1000), secret = signingKey(), id = `evt_${randomUUID()}`): Delivery => {
+    const signature = createHmac('sha256', secret).update(`${id}.${timestamp}.`).update(raw).digest('base64')
+    return { id, timestamp, body: raw,
+      headers: [['webhook-id', id], ['webhook-timestamp', String(timestamp)], ['webhook-signature', `v1,${signature}`]] }
+  }
+  const webhookPayment = (checkoutId: string, transactionRef: string) => {
+    const version = utc()
+    return Buffer.from(JSON.stringify({
+      type: 'payment.succeeded', business_id: world.businessRef, timestamp: version,
+      data: { payload_type: 'Payment', payment_id: transactionRef, status: 'succeeded', total_amount: 1000, tax: 0,
+        currency: 'CAD', checkout_session_id: world.dispatchRef(checkoutId), created_at: version, updated_at: version },
+    }))
+  }
+  const deliver = async (delivery: Delivery) => ingress.handle({
+    method: 'POST', headers: delivery.headers, body: delivery.body, source: '127.0.0.1',
+    now: Date.now(), deadlineMs: Date.now() + 8_000,
+  })
+
+  const counts = {
+    webhookEvents: async () => (await world.admin.db.execute(sql`select count(*)::int as count from public.webhook_events`)).rows[0].count,
+    observations: async () => (await world.admin.db.execute(sql`select count(*)::int as count
+      from commerce_access.provider_ingress_observations`)).rows[0].count,
+  }
+  const expireQuote = (checkoutId: string) => world.admin.db.execute(sql`
+    update public.checkouts set expires_at = clock_timestamp() - interval '1 minute' where id = ${checkoutId}`)
+
+  return { world, driver, driverStore, provider, succeededSession, ingress, sign, webhookPayment, deliver, counts, expireQuote }
+}
+
+test('a committed dispatched checkout recovers from its obligation with zero webhook receipts', async (t) => {
+  const { world, driver, succeededSession, counts } = await installDriverWorld(t, 'dodrc')
+  const buyer = await world.newBuyer('recoverbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const transactionRef = succeededSession(checkout, `pay_${randomUUID()}`)
+  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
+    where id = ${checkout}`)
+  assert.equal(await counts.webhookEvents(), 0, 'zero webhook receipts exist')
+
+  // The obligation pass: a dispatched expired checkout is resolved from its
+  // local checkout UUID through the isolated verifier.
+  const pass = await driver.reconcileObligations(world.actor(), 20)
+  assert.equal(pass.status, 'ok')
+  assert.equal(pass.handled.length, 1)
+  assert.equal(pass.handled[0].obligation.kind, 'checkout')
+  assert.equal(pass.handled[0].obligation.recordId, checkout)
+  assert.equal(pass.handled[0].status, 'recorded', 'the authenticated fetch recorded a fresh receipt')
+  assert.ok(pass.handled[0].eventId)
+
+  // Repeated reconciliation before settlement is an exact replay: the same
+  // provider state returns the committed disposition, never a second receipt.
+  const repeated = await driver.reconcileObligations(world.actor(), 20)
+  assert.equal(repeated.status, 'ok')
+  assert.deepEqual(repeated.handled.map((entry) => entry.status), ['duplicate'],
+    'the same provider state replays as a duplicate')
+  assert.equal(repeated.handled[0].eventId, pass.handled[0].eventId)
+
+  // The comparison pass maps the still-unprocessed receipt row through
+  // reconcile_receipt and converges on the same reconciliation identity.
+  const comparison = await driver.reconcileComparison(world.actor(), new Date(Date.now() - 60_000))
+  assert.equal(comparison.status, 'ok')
+  assert.equal(comparison.handled.length, 1)
+  assert.equal(comparison.handled[0].obligation.kind, 'receipt')
+  assert.equal(comparison.handled[0].obligation.recordId, pass.handled[0].eventId)
+  assert.equal(comparison.handled[0].status, 'duplicate', 'a receipt target replays the same evidence identity')
+
+  // The unchanged 6.6 worker settles the recovered receipt exactly once.
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+  assert.deepEqual(await world.claim(), [])
+  // A resolved checkout surfaces no further checkout obligation.
+  const settled = await driver.reconcileObligations(world.actor(), 20)
+  assert.equal(settled.status, 'ok')
+  assert.deepEqual(settled.handled, [])
+})
+
+test('an uncommitted uncertain target is denied, a lost fetch retains the obligation, and the retry recovers', async (t) => {
+  const { world, driver, provider, succeededSession, counts } = await installDriverWorld(t, 'dodru')
+  // The uncertain checkout never persisted a provider session reference, so
+  // the restricted read denies it: it cannot be resolved by a known-ID lookup.
+  const uncertainBuyer = await world.newBuyer('uncertainbuyer')
+  const uncertain = await world.admit(uncertainBuyer)
+  await world.ownerStore.recordDispatchTransition(world.actor(), {
+    checkoutId: uncertain, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null,
+  })
+  // The dispatched checkout lost its provider response: the obligation stays
+  // and nothing is recorded.
+  const buyer = await world.newBuyer('lostfetchbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  succeededSession(checkout, `pay_${randomUUID()}`)
+  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
+    where id = ${checkout}`)
+  provider.nextFetchFails = true
+
+  const failed = await driver.reconcileObligations(world.actor(), 20)
+  assert.equal(failed.status, 'ok')
+  const denied = failed.handled.find((entry) => entry.obligation.recordId === uncertain)
+  const lost = failed.handled.find((entry) => entry.obligation.recordId === checkout)
+  assert.equal(denied?.status, 'access_denied', 'an uncertain target is denied without protected fields')
+  assert.equal(lost?.status, 'provider_unavailable', 'a lost provider response records nothing')
+  assert.equal(await counts.webhookEvents(), 0)
+  assert.equal(await counts.observations(), 0)
+  // Both obligations remain available for a later correct reconciliation.
+  const obligations = await driver.readObligations(world.actor(), 20)
+  assert.ok(obligations.some((obligation) => obligation.kind === 'checkout' && obligation.recordId === uncertain))
+  assert.ok(obligations.some((obligation) => obligation.kind === 'checkout' && obligation.recordId === checkout))
+
+  // The retry from the same stored hint recovers the verified state.
+  const recovered = await driver.reconcileObligations(world.actor(), 20)
+  const retry = recovered.handled.find((entry) => entry.obligation.recordId === checkout)
+  assert.equal(retry?.status, 'recorded')
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+})
+
+test('cross-checkout substitution and foreign evidence are denied without recording', async (t) => {
+  const { world, driver, provider, counts } = await installDriverWorld(t, 'dodrx')
+  const buyer = await world.newBuyer('substitutionbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
+    where id = ${checkout}`)
+
+  // The provider answers under the stored session reference for a different
+  // session: the mismatched ref never records.
+  provider.sessions.set(world.dispatchRef(checkout), {
+    business_id: world.businessRef, checkout_session_id: `session_${randomUUID()}`,
+    payment_id: `pay_${randomUUID()}`, status: 'succeeded', total_amount: 1000, tax: 0, currency: 'CAD',
+    updated_at: utc(), created_at: utc(),
+  })
+  const substituted = await driver.reconcileObligations(world.actor(), 20)
+  assert.equal(substituted.handled[0].status, 'binding_conflict', 'a mismatched session ref never records')
+
+  // A foreign business answer is denied the same way.
+  provider.sessions.set(world.dispatchRef(checkout), {
+    business_id: 'foreign-business', checkout_session_id: world.dispatchRef(checkout),
+    payment_id: `pay_${randomUUID()}`, status: 'succeeded', total_amount: 1000, tax: 0, currency: 'CAD',
+    updated_at: utc(), created_at: utc(),
+  })
+  const foreign = await driver.reconcileObligations(world.actor(), 20)
+  assert.equal(foreign.handled[0].status, 'binding_conflict')
+  assert.equal(await counts.webhookEvents(), 0, 'no receipt exists for a denied reconciliation')
+  assert.equal(await counts.observations(), 0)
+  // The obligation stays available for a later correct reconciliation.
+  const obligations = await driver.readObligations(world.actor(), 20)
+  assert.ok(obligations.some((obligation) => obligation.kind === 'checkout' && obligation.recordId === checkout))
+})
+
+test('incomplete provider facts keep an evidence-only observation and never settle', async (t) => {
+  const { world, driver, succeededSession, counts } = await installDriverWorld(t, 'dodri')
+  const buyer = await world.newBuyer('incompletebuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
+    where id = ${checkout}`)
+  // The provider state omits the tax fact: the bounded observation records,
+  // and no settlement authority is created.
+  const transactionRef = succeededSession(checkout, `pay_${randomUUID()}`, { tax: undefined })
+
+  const pass = await driver.reconcileObligations(world.actor(), 20)
+  assert.equal(pass.handled[0].status, 'evidence_only')
+  const observationId = pass.handled[0].observationId
+  assert.ok(observationId)
+  assert.equal(await counts.webhookEvents(), 0)
+  assert.deepEqual(await world.claim(), [], 'an observation never enqueues work')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'pending', payments: 0, grants: 0, ledger: 0 })
+
+  // The comparison pass re-resolves the stored observation through its own
+  // reconciliation identity without promoting it to a receipt: the identical
+  // incomplete state replays the same observation.
+  const compared = await driver.reconcileComparison(world.actor(), new Date(Date.now() - 60_000))
+  assert.equal(compared.status, 'ok')
+  assert.equal(compared.handled.length, 1)
+  assert.equal(compared.handled[0].obligation.kind, 'observation')
+  assert.equal(compared.handled[0].obligation.recordId, observationId)
+  assert.equal(compared.handled[0].status, 'evidence_only', 'the identical incomplete state replays exactly')
+  assert.equal(compared.handled[0].observationId, observationId)
+  assert.equal(await counts.observations(), 1)
+
+  // A later complete provider state records its own fresh ready receipt:
+  // distinct identity, one payment, one grant.
+  succeededSession(checkout, transactionRef)
+  const recovered = await driver.reconcileObligations(world.actor(), 20)
+  assert.equal(recovered.handled[0].status, 'recorded')
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+  assert.equal(await counts.observations(), 1, 'the immutable observation is retained alongside the receipt')
+})
+
+test('webhook and reconciliation receipts converge in both commit orders with one settlement', async (t) => {
+  const { world, driver, succeededSession, sign, webhookPayment, deliver } = await installDriverWorld(t, 'dodrd')
+
+  // Order A: the signed webhook receipt commits first, then the obligation
+  // pass records its own reconciliation receipt before any settlement.
+  const firstBuyer = await world.newBuyer('webhookfirst')
+  const first = await world.admit(firstBuyer)
+  await world.dispatch(first)
+  const firstRef = succeededSession(first, `pay_${randomUUID()}`)
+  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
+    where id = ${first}`)
+  const early = await deliver(sign(webhookPayment(first, firstRef)))
+  assert.equal(early.status, 200)
+  const lateDriver = await driver.reconcileObligations(world.actor(), 20)
+  assert.equal(lateDriver.handled.find((entry) => entry.obligation.recordId === first)?.status, 'recorded')
+  await verifyConvergence(first, firstRef)
+
+  // Order B: the reconciliation receipt commits first, then the signed
+  // webhook delivery records under its own source identity.
+  const secondBuyer = await world.newBuyer('driverfirst')
+  const second = await world.admit(secondBuyer)
+  await world.dispatch(second)
+  const secondRef = succeededSession(second, `pay_${randomUUID()}`)
+  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
+    where id = ${second}`)
+  const earlyDriver = await driver.reconcileObligations(world.actor(), 20)
+  assert.equal(earlyDriver.handled.find((entry) => entry.obligation.recordId === second)?.status, 'recorded')
+  const lateWebhook = await deliver(sign(webhookPayment(second, secondRef)))
+  assert.equal(lateWebhook.status, 200)
+  await verifyConvergence(second, secondRef)
+
+  // Both orders leave exactly two receipts with distinct source identities,
+  // and the unchanged worker binds one canonical payment and grant.
+  async function verifyConvergence(checkout: string, ref: string) {
+    const receipts = (await world.admin.db.execute<{ provider_event_id: string; processing_state: string }>(sql`
+      select provider_event_id, processing_state from public.webhook_events where provider_transaction_ref = ${ref}`)).rows
+    assert.equal(receipts.length, 2, 'one webhook and one reconciliation receipt exist')
+    assert.deepEqual(receipts.map((row) => row.provider_event_id.slice(0, 7)).sort(), ['dodo:r:', 'dodo:w:'],
+      'the receipts keep their independent source identities')
+    const batch = await world.worker.processBatch()
+    assert.deepEqual(batch.results.map((result) => result.reason).sort(), ['ignored', 'settled'],
+      'exactly one actionable settlement and one idempotent replay in both orders')
+    const accountId = (await world.admin.db.execute<{ account_id: string }>(sql`
+      select account_id from public.checkouts where id = ${checkout}`)).rows[0].account_id
+    assert.deepEqual(await world.storedCounts(checkout, accountId),
+      { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+    assert.deepEqual(await world.claim(), [])
+    assert.deepEqual((await world.admin.db.execute(sql`select processing_state from public.webhook_events
+      where provider_transaction_ref = ${ref}`)).rows.map((row) => (row as { processing_state: string }).processing_state).sort(),
+      ['ignored', 'processed'])
+  }
+})
+
+test('an unconfigured verifier keeps the ordinary reads and fails closed', async (t) => {
+  const { world, driverStore } = await installDriverWorld(t, 'dodro')
+  const buyer = await world.newBuyer('unconfiguredbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
+    where id = ${checkout}`)
+
+  // Without a private client, both passes fail closed and record nothing.
+  const unconfigured = createBillingReconciliation(driverStore)
+  assert.equal((await unconfigured.reconcileObligations(world.actor(), 20)).status, 'provider_unavailable')
+  assert.equal((await unconfigured.reconcileComparison(world.actor(), new Date(Date.now() - 60_000))).status, 'provider_unavailable')
+  // The 6.6 fetchAndRecord seam is unavailable to a store that dropped the
+  // owner-only recorder: the §3.4 composition cannot record evidence itself,
+  // and the provider is never consulted.
+  const offeredRecording = createBillingReconciliation(driverStore, {
+    fetchVerifiedEvent: async () => {
+      throw new Error('a composition without the owner-only recorder must never fetch')
+    },
+  })
+  assert.deepEqual(await offeredRecording.fetchAndRecord(world.actor(), {
+    merchantAccountId: world.merchantId, providerCheckoutRef: world.dispatchRef(checkout),
+  }), { status: 'provider_unavailable' })
+  // The ordinary reads and the authorized re-drive stay available.
+  const obligations = await unconfigured.readObligations(world.actor(), 20)
+  assert.ok(obligations.some((obligation) => obligation.kind === 'checkout' && obligation.recordId === checkout))
+  assert.equal(await (await world.admin.db.execute(sql`select count(*)::int as count from public.webhook_events`)).rows[0].count, 0)
+})

@@ -324,8 +324,13 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
       return refuse(request, 'provider_unavailable')
     }
     if (!target) return refuse(request, 'access_denied')
-    if (target.publicationId !== scope.publicationId ||
-        target.bindingGeneration !== scope.candidates[0]?.bindingGeneration) {
+    // Only prepared checkout targets pin the publication and binding
+    // generation; the reconciliation targets intentionally carry none, so the
+    // authoritative binding, publication and credential revalidation happens
+    // inside record_dodo_evidence at write time.
+    if (target.publicationId !== null && target.bindingGeneration !== null &&
+        (target.publicationId !== scope.publicationId ||
+        target.bindingGeneration !== scope.candidates[0]?.bindingGeneration)) {
       return refuse(request, 'binding_conflict')
     }
     const candidate = scope.candidates.find((entry) => entry.merchantAccountId === target.merchantAccountId)
