@@ -653,7 +653,7 @@ const controls = [
     file: commerce, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 keeps readiness exact',
     edits: [[
       "              or exists (select from aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) grant_row\n                where grant_row.grantee <> c.relowner)))",
-      "              )))",
+      "              ))",
     ]],
     assertion: 'an unauthorized named grant on a provider table denies readiness',
   },
