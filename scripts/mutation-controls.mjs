@@ -492,7 +492,7 @@ const controls = [
         '(scope.environment,$1,incoming_transaction_ref,case_id,verified_at,kind,fields,proof_digest,event_id) ON CONFLICT DO NOTHING;',
       ],
     ],
-    assertion: 'only the canonical dispute version can enqueue work',
+    assertion: 'a conflicting dispute version stays evidence-only',
   },
   {
     name: '7.8.1 provider target sees staged evidence', pattern: '0017 does not project a staged observation',
