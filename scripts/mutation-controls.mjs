@@ -603,7 +603,7 @@ const controls = [
     // 7.8.1 remediation (P1-3): omitting the lifetime history check lets a retired
     // slot reference serve again after further generations.
     name: '7.8.1 remediation: retired slot lifetime check omitted',
-    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 retires a webhook slot',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 retires a',
     edits: [[
       "    IF EXISTS (\n      SELECT FROM commerce_access.provider_webhook_slot_history h",
       "    IF FALSE AND EXISTS (\n      SELECT FROM commerce_access.provider_webhook_slot_history h",
@@ -614,12 +614,25 @@ const controls = [
     // 7.8.1 remediation (P1-3): without recording leaving slots, the lifetime
     // history is empty and reuse becomes undetectable.
     name: '7.8.1 remediation: leaving slots not recorded',
-    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 retires a webhook slot',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 retires a',
     edits: [[
-      "    WHERE leaving.slot_ref IS NOT NULL\n      AND leaving.slot_ref <> ALL (ARRAY[NEW.current_slot_ref, NEW.previous_slot_ref])",
+      "    WHERE leaving.slot_ref IS NOT NULL\n      AND leaving.slot_ref IS DISTINCT FROM NEW.current_slot_ref\n      AND leaving.slot_ref IS DISTINCT FROM NEW.previous_slot_ref",
       "    WHERE leaving.slot_ref IS NOT NULL\n      AND leaving.slot_ref IS DISTINCT FROM leaving.slot_ref",
     ]],
     assertion: 'a slot that leaves the live row is retired into the lifetime history',
+  },
+  {
+    // 7.8.1 second remediation (P1-3): the pre-fix "<> ALL" exclusion against
+    // ARRAY[NEW.current_slot_ref, NEW.previous_slot_ref] evaluates to NULL when
+    // the replacement keeps previous_slot_ref NULL, silently dropping the
+    // departing slot from the lifetime history.
+    name: '7.8.1 second remediation: departing slot dropped without a previous slot',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 retires a departing slot',
+    edits: [[
+      "    WHERE leaving.slot_ref IS NOT NULL\n      AND leaving.slot_ref IS DISTINCT FROM NEW.current_slot_ref\n      AND leaving.slot_ref IS DISTINCT FROM NEW.previous_slot_ref",
+      "    WHERE leaving.slot_ref IS NOT NULL\n      AND leaving.slot_ref <> ALL (ARRAY[NEW.current_slot_ref, NEW.previous_slot_ref])",
+    ]],
+    assertion: 'a slot that leaves the live row without a previous position is retired for life',
   },
   {
     // 7.8.1 remediation (P1-5): dropping the successor's retained commerce route

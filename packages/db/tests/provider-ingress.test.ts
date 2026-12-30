@@ -930,6 +930,125 @@ test('0017 retires a webhook slot for life and keeps the retirement isolated per
   void scope
 })
 
+test('0017 retires a departing slot immediately when no previous slot exists and keeps the retirement authoritative', async (t) => {
+  const { world, verifier } = await installProviderWorld(t, 'dodw')
+  const { db } = world.admin
+  const owner = world.connectOwner(1)
+  const monitor = world.admin.db
+  const history = async (merchant = world.merchantId) => (await db.execute<{ slot_ref: string; generation: string }>(sql`
+    select slot_ref, generation::text as generation from commerce_access.provider_webhook_slot_history
+    where merchant_account_id = ${merchant} order by retired_at, slot_ref`)).rows
+  const rotateTo = async (executor: Executor, slot: string, rotation = utc(Date.now() - 1000)) => {
+    await executor.execute(sql`select id from public.payment_merchant_accounts where id = ${world.merchantId} for update`)
+    await executor.execute(sql`update commerce_access.provider_webhook_keysets
+      set generation = generation + 1, current_slot_ref = ${slot}, previous_slot_ref = current_slot_ref,
+        rotated_at = ${rotation}::timestamptz, current_revoked_at = null where merchant_account_id = ${world.merchantId}`)
+  }
+  const candidates = async () => one<{ current: string; previous: string | null }>(verifier, sql`
+    select current_slot_ref as current, previous_slot_ref as previous
+    from commerce_access.read_dodo_verifier_candidates() where merchant_account_id = ${world.merchantId}`)
+  // Immediate revocation: the only slot is revoked in place (no previous slot
+  // exists yet), and the verifier candidate set fails closed at once.
+  await db.execute(sql`update commerce_access.provider_webhook_keysets
+    set generation = generation + 1, current_revoked_at = clock_timestamp()
+    where merchant_account_id = ${world.merchantId}`)
+  assert.deepEqual(await history(), [], 'an in-place revocation retires nothing while the slot stays current')
+  assert.deepEqual((await verifier.execute(sql`
+    select current_slot_ref from commerce_access.read_dodo_verifier_candidates()
+    where merchant_account_id = ${world.merchantId}`)).rows, [],
+    'an immediately revoked current slot fails the verifier candidate set closed')
+  // Departure when the previous slot is absent: the revoked slot is replaced by
+  // a fresh slot without maintaining a previous position, so the replacement
+  // keeps previous_slot_ref NULL. The departing slot must still retire for
+  // life: a NULL in the exclusion must not silently drop the departure.
+  await db.execute(sql`update commerce_access.provider_webhook_keysets
+    set generation = generation + 1, current_slot_ref = 'fixture.revoked', current_revoked_at = null
+    where merchant_account_id = ${world.merchantId}`)
+  assert.deepEqual(await history(), [{ slot_ref: 'fixture.current', generation: '3' }],
+    'a slot that leaves the live row without a previous position is retired for life')
+  assert.deepEqual(await candidates(), { current: 'fixture.revoked', previous: null },
+    'the replacement slot serves while the departed slot is gone')
+  // Revival attempts: the retired slot must never serve as current or previous.
+  await assert.rejects(rotateTo(db, 'fixture.current'), (error) => code(error) === '23514',
+    'a departed slot must never become current again')
+  await assert.rejects(db.execute(sql`update commerce_access.provider_webhook_keysets
+    set generation = generation + 1, current_slot_ref = 'fixture.other', previous_slot_ref = 'fixture.current',
+      rotated_at = clock_timestamp() where merchant_account_id = ${world.merchantId}`),
+    (error) => code(error) === '23514', 'a departed slot must never become previous again')
+  assert.deepEqual(await history(), [{ slot_ref: 'fixture.current', generation: '3' }],
+    'a rejected revival cannot alter the retirement ledger')
+  // Multiple rotations record their own departures and keep the generation
+  // monotonic; the long-retired slot stays retired through them all. The first
+  // rotation from the never-rotated row may carry a past rotation instant, so
+  // the actual rotation-time expiry of the live previous slot is observable.
+  await rotateTo(db, 'fixture.second', utc(Date.now() - 26 * 60 * 60 * 1000))
+  assert.deepEqual(await history(), [{ slot_ref: 'fixture.current', generation: '3' }])
+  assert.deepEqual(await candidates(), { current: 'fixture.second', previous: null },
+    'a previous slot rotated more than 24 hours ago is expired')
+  await rotateTo(db, 'fixture.third', utc(Date.now() - 2000))
+  assert.deepEqual(await history(), [{ slot_ref: 'fixture.current', generation: '3' },
+    { slot_ref: 'fixture.revoked', generation: '5' }],
+    'each slot that leaves the live row retires for life, in departure order')
+  assert.deepEqual(await candidates(), { current: 'fixture.third', previous: 'fixture.second' },
+    'a previous slot rotated inside the 24 hour window still projects')
+  await assert.rejects(rotateTo(db, 'fixture.current'), (error) => code(error) === '23514',
+    'a slot retired before several further rotations never revives')
+  await assert.rejects(db.execute(sql`update commerce_access.provider_webhook_keysets
+    set current_slot_ref = 'fixture.nogen' where merchant_account_id = ${world.merchantId}`),
+    (error) => code(error) === '23514', 'a keyset change still requires a new generation')
+  assert.deepEqual(await history(), [{ slot_ref: 'fixture.current', generation: '3' },
+    { slot_ref: 'fixture.revoked', generation: '5' }])
+  // Concurrent rotation: a second independent owner session waits on the
+  // actual merchant lock while the first rotation is still in flight, then
+  // records its own departure exactly once.
+  const first = await holdBillingTransaction(owner, (tx) => rotateTo(tx, 'fixture.concurrent.a', utc(Date.now() - 1500)))
+  const secondOwner = world.connectOwner(1)
+  const waiter = await pid(secondOwner)
+  const second = rotateTo(secondOwner, 'fixture.concurrent.b', utc(Date.now() - 1000))
+  try {
+    await blockedBy(monitor, waiter, first.pid)
+  } finally {
+    await first.release()
+  }
+  await second
+  assert.deepEqual(await history(), [{ slot_ref: 'fixture.current', generation: '3' },
+    { slot_ref: 'fixture.revoked', generation: '5' }, { slot_ref: 'fixture.second', generation: '6' },
+    { slot_ref: 'fixture.third', generation: '7' }],
+    'each concurrent rotation retires its own departing slot exactly once')
+  const keyset = await one(monitor, sql`select generation::text as generation, current_slot_ref, previous_slot_ref
+    from commerce_access.provider_webhook_keysets where merchant_account_id = ${world.merchantId}`)
+  assert.deepEqual({ generation: keyset.generation, current: keyset.current_slot_ref, previous: keyset.previous_slot_ref },
+    { generation: '7', current: 'fixture.concurrent.b', previous: 'fixture.concurrent.a' },
+    'the concurrent rotations keep a monotonic generation')
+  assert.deepEqual(await candidates(), { current: 'fixture.concurrent.b', previous: 'fixture.concurrent.a' })
+  // A revocation instant inside the rotation window still expires the previous
+  // slot; the monotonic guard keeps that revocation irreversible.
+  await db.execute(sql`update commerce_access.provider_webhook_keysets
+    set generation = generation + 1, previous_revoked_at = clock_timestamp() - interval '25 hours'
+    where merchant_account_id = ${world.merchantId}`)
+  assert.deepEqual(await candidates(), { current: 'fixture.concurrent.b', previous: null },
+    'a previous-slot revocation expires the previous slot at its instant')
+  await assert.rejects(db.execute(sql`update commerce_access.provider_webhook_keysets
+    set generation = generation + 1, previous_revoked_at = null
+    where merchant_account_id = ${world.merchantId}`),
+    (error) => code(error) === '23514', 'a previous-slot revocation is irreversible')
+  assert.deepEqual(await history(), [{ slot_ref: 'fixture.current', generation: '3' },
+    { slot_ref: 'fixture.revoked', generation: '5' }, { slot_ref: 'fixture.second', generation: '6' },
+    { slot_ref: 'fixture.third', generation: '7' }], 'revocation-only changes retire nothing')
+  // Merchant isolation: the same slot reference still provisions another merchant.
+  const otherMerchant = await world.newMerchant('drain_only')
+  await db.execute(sql`insert into commerce_access.provider_webhook_keysets
+    (environment,merchant_account_id,generation,current_slot_ref) values ('test',${otherMerchant},1,'fixture.current')`)
+  await db.execute(sql`update commerce_access.provider_webhook_keysets
+    set generation = 2, current_slot_ref = 'fixture.other', previous_slot_ref = 'fixture.current',
+      rotated_at = clock_timestamp() - interval '26 hours' where merchant_account_id = ${otherMerchant}`)
+  await db.execute(sql`update commerce_access.provider_webhook_keysets
+    set generation = 3, current_slot_ref = 'fixture.fresh', previous_slot_ref = current_slot_ref,
+      rotated_at = clock_timestamp() where merchant_account_id = ${otherMerchant}`)
+  assert.deepEqual(await history(otherMerchant), [{ slot_ref: 'fixture.current', generation: '3' }],
+    'a different merchant runs its own retirement history for the same slot reference')
+})
+
 test('0017 denies a revoked provider binding on every successor that retains commerce', async (t) => {
   const { world } = await installProviderWorld(t, 'dodi')
   const { db } = world.admin

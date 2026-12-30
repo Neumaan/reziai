@@ -212,7 +212,8 @@ BEGIN
     SELECT OLD.environment, OLD.merchant_account_id, leaving.slot_ref, NEW.generation, clock_timestamp()
     FROM (VALUES (OLD.current_slot_ref), (OLD.previous_slot_ref)) AS leaving(slot_ref)
     WHERE leaving.slot_ref IS NOT NULL
-      AND leaving.slot_ref <> ALL (ARRAY[NEW.current_slot_ref, NEW.previous_slot_ref])
+      AND leaving.slot_ref IS DISTINCT FROM NEW.current_slot_ref
+      AND leaving.slot_ref IS DISTINCT FROM NEW.previous_slot_ref
     ON CONFLICT ON CONSTRAINT provider_webhook_slot_history_pkey DO NOTHING;
     IF (OLD.environment, OLD.merchant_account_id) IS DISTINCT FROM (NEW.environment, NEW.merchant_account_id)
       OR NEW.generation <= OLD.generation
