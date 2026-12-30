@@ -1079,6 +1079,33 @@ const controls = [
     edits: [['AND commerce_access.dodo_comparison_session_matches(scope, $1, evidence) IS NOT TRUE', 'AND false']],
     assertion: 'commit-time comparison rejects a newly pinned conflicting session',
   },
+  {
+    // #245: the settlement must record its own transaction ID in
+    // payments.application_txid. Corrupting the recorded value while relaxing
+    // the two storage-side same-transaction guards (so the corrupted value
+    // actually reaches storage instead of being rejected earlier) must fail
+    // exactly the independent in-flight capture assertion — proving the
+    // fixture detects incorrect settlement transaction provenance instead
+    // of trusting the persisted value.
+    name: '#245 settlement records a wrong transaction ID',
+    file: migration14, tests: ['tests/provider-ingress.test.ts'],
+    pattern: 'races an independently verified fetch against webhook settlement',
+    edits: [
+      [
+        "        VALUES (payment_key, receipt.id, txid_current());\n      PERFORM commerce_access.billing_finish_receipt(receipt.id, $5, 'processed', NULL, payment_key);\n    ELSE\n",
+        "        VALUES (payment_key, receipt.id, txid_current() + 1);\n      PERFORM commerce_access.billing_finish_receipt(receipt.id, $5, 'processed', NULL, payment_key);\n    ELSE\n",
+      ],
+      [
+        "  IF NEW.application_txid <> txid_current()\n    OR NOT EXISTS (\n      SELECT 1 FROM public.billing_payment_creations created\n      WHERE created.payment_id = NEW.payment_id AND created.created_txid = NEW.application_txid\n    )\n  THEN RAISE EXCEPTION 'Settlement provenance must bind a payment created in this transaction' USING ERRCODE = '23514'; END IF;",
+        "  IF NEW.application_txid <> NEW.application_txid\n  THEN RAISE EXCEPTION 'Settlement provenance must bind a payment created in this transaction' USING ERRCODE = '23514'; END IF;",
+      ],
+      [
+        "        AND provenance.application_txid = txid_current()\n",
+        "        AND provenance.application_txid IS NOT NULL\n",
+      ],
+    ],
+    assertion: 'the captured in-flight settlement transaction equals the committed application_txid',
+  },
 ]
 
 assert.ok(process.env.TEST_DATABASE_URL, 'Provide TEST_DATABASE_URL for a disposable PostgreSQL test cluster')

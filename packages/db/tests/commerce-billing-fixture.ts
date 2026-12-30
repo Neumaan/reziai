@@ -47,6 +47,7 @@ export type BillingWorld = {
   deploymentId: string
   logins: Record<string, string>
   admin: { db: Database; close: () => Promise<unknown> }
+  observer: Database
   store: CommerceStore
   ownerStore: CommerceStore
   workerStore: CommerceStore
@@ -751,6 +752,13 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
     },
     suffix, deploymentId, logins, openVerifier, verifierUrl, upgradeProviderIngress, businessRef: merchant.providerMerchantRef,
     admin: { db: admin.db, close: admin.close },
+    // #245: the read-only system-view observer. The disposable cluster's own
+    // superuser pool (already used for fixture role provisioning) is the only
+    // role PostgreSQL unmasks for pg_stat_activity's backend_xid of a backend
+    // executing inside SECURITY DEFINER functions — restricted logins see that
+    // row masked. It reads system views only; no fixture data or runtime
+    // authority flows through it.
+    observer: cluster.db,
     store, ownerStore, workerStore, governanceStore, worker,
     merchantId: merchant.id,
     routeVersionId,
