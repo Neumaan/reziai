@@ -951,13 +951,14 @@ const controls = [
   },
   {
     // 7.8.2 (Topic 7.8 §3.3): a malformed provider-operations policy must fail
-    // the whole verifier candidate set closed, not serve stale authority.
+    // the whole verifier candidate set closed, not serve stale authority. The
+    // SQL projection is the discriminating layer — the TypeScript revalidation
+    // behind it is defense in depth over the same fail-closed predicate.
     name: '7.8.2 verifier policy fail-closed removed',
-    file: 'packages/db/src/dodo-verifier.ts',
-    tests: ['tests/dodo-verifier-policy.test.ts'], pattern: 'malformed provider policy',
+    file: migration17, tests: ['tests/dodo-verifier-policy.test.ts'], pattern: 'fails closed',
     edits: [[
-      "if (!operations.success || row.environment !== rows[0].environment",
-      "if (false || row.environment !== rows[0].environment",
+      "  IF jsonb_typeof(policy) IS DISTINCT FROM 'object' OR octet_length(policy::text) > 1024 THEN RETURN false; END IF;",
+      "  IF octet_length(policy::text) > 1024 THEN RETURN false; END IF;",
     ]],
     assertion: 'a malformed provider policy fails the whole candidate set closed',
   },
