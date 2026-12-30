@@ -512,6 +512,19 @@ const controls = [
     assertion: 'a quoted tax stays a non-authoritative observation',
   },
   {
+    // 7.8.1 second remediation (P1-4): accepting a normalized decimal string as
+    // the charge total wire value lets "total_amount": "1000" with numeric zero
+    // tax reach the ready zero-tax capture command.
+    name: '7.8.1 second remediation: quoted charge total accepted',
+    file: 'packages/db/src/dodo-vocabulary.ts',
+    tests: ['tests/dodo-webhook.test.ts'], pattern: 'charge totals require',
+    edits: [[
+      'const total = dodoWireMinor(data.total_amount)',
+      'const total = dodoMinor(data.total_amount)',
+    ]],
+    assertion: 'a quoted total_amount wire value is never an actionable charge amount',
+  },
+  {
     // 7.8.1 remediation (P2-2): a refund observation status outside the closed
     // combination would persist contradictory evidence.
     name: '7.8.1 remediation: refund status closure removed',

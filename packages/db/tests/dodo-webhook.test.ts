@@ -127,3 +127,37 @@ test('unsupported tax, individual refunds and unqualified dispute outcomes never
   assert.equal(normalizeDodoDispute({ ...verifiedDispute, disputedMinor: '999' })?.disposition, 'observed')
   assert.equal(normalizeDodoDispute({ ...verifiedDispute, disputedCurrency: 'USD' })?.disposition, 'observed')
 })
+
+test('charge totals require a genuine numeric JSON wire token before any capture command', () => {
+  // Numeric wire tokens still map to the ready capture command with normalized
+  // decimal-string fields downstream, including the lossless bigint boundary.
+  const mapped = normalizeDodoWebhook(delivery('payment.succeeded', { ...defaultData, total_amount: 1000 }), capture)
+  assert.equal(mapped.status, 'mapped')
+  assert.equal(mapped.facts.disposition, 'ready')
+  assert.equal(mapped.facts.event_fields.total_minor, '1000')
+  assert.equal(mapped.facts.event_fields.tax_minor, '0')
+  assert.equal(mapped.facts.event_fields.tax_treatment, 'zero_tax')
+  const exact = Buffer.from(body().toString().replace('"total_amount":1000', '"total_amount":9223372036854775807'))
+  const boundary = verifyDodoWebhook(headers(exact), exact, [candidate], now)
+  assert.equal(boundary.status, 'verified')
+  const boundaryMapped = normalizeDodoWebhook(boundary.delivery, capture)
+  assert.equal(boundaryMapped.status, 'mapped')
+  assert.equal(boundaryMapped.facts.disposition, 'ready')
+  assert.equal(boundaryMapped.facts.event_fields.total_minor, '9223372036854775807')
+  // P1-4 second remediation: a quoted charge total with a numeric zero tax is
+  // ambiguous wire evidence, exactly like a quoted tax, and never becomes an
+  // actionable capture command.
+  for (const quoted of ['1000', '0', '000', '9223372036854775807', '1000.5', '1e3', '']) {
+    const stringTotal = normalizeDodoWebhook(delivery('payment.succeeded', { ...defaultData, total_amount: quoted }),
+      capture)
+    assert.deepEqual(stringTotal, { status: 'invalid_request' },
+      'a quoted total_amount wire value is never an actionable charge amount')
+  }
+  // Missing, null, fractional, negative and overflowing totals stay invalid.
+  for (const invalid of [undefined, null, 1000.5, -5, 9223372036854775808]) {
+    const malformed = normalizeDodoWebhook(delivery('payment.succeeded', { ...defaultData, total_amount: invalid }),
+      capture)
+    assert.deepEqual(malformed, { status: 'invalid_request' },
+      'a missing or malformed total_amount wire value is never an actionable charge amount')
+  }
+})

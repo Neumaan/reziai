@@ -76,7 +76,10 @@ export function normalizeDodoWebhook(delivery: VerifiedDodoDelivery, capture?: C
       observed_facts: { case_ref: data.dispute_id, status: data.dispute_status, stage: data.dispute_stage,
         ...observedAmount(amount, code) } })
   }
-  const total = dodoMinor(data.total_amount)
+  // Only unquoted numeric JSON tokens can authorize an actionable charge: a
+  // normalized decimal string ("total_amount": "1000" or "tax": "0") is ambiguous
+  // wire evidence and never reaches a capture command (P1-4 wire-type discipline).
+  const total = dodoWireMinor(data.total_amount)
   const code = currency(data.currency)
   if (data.payload_type !== 'Payment' || data.status !== 'succeeded' || total === undefined || code === undefined ||
       (data.checkout_session_id != null && !dodoText(data.checkout_session_id))) return { status: 'invalid_request' }
