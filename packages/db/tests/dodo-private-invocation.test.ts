@@ -162,6 +162,27 @@ test('the private socket enforces deployment-specific permissions, framing and o
   assert.equal(phaseOutcome, 'closed', 'a non-continuation after a prepared plan is closed')
   phaseProbe.destroy()
 
+  const extended = connectSocket(server.socketPath)
+  const planRequest = { ...okayRequest(), operation: 'checkout_prepare' }
+  extended.write(encodePrivateFrame(planRequest))
+  await readOne(extended)
+  const before = served.length
+  const noReply = (socket: typeof extended) => new Promise<void>((resolve, reject) => {
+    socket.once('close', () => resolve())
+    socket.once('data', () => reject(new Error('unexpected reply')))
+    socket.once('error', reject)
+  })
+  const ended = noReply(extended)
+  extended.write(encodePrivateFrame({ ...planRequest, operation: 'checkout_create', planDigest: 'a'.repeat(64),
+    deadlineMs: planRequest.deadlineMs + 1 }))
+  await ended
+  const double = connectSocket(server.socketPath)
+  const closedTwice = noReply(double)
+  const message = encodePrivateFrame(okayRequest())
+  double.write(Buffer.concat([message, message]))
+  await closedTwice
+  assert.equal(served.length, before, 'deadline extension and duplicate frames reach no operation')
+
   // Malformed framing: an oversized frame is closed immediately.
   const oversized = connectSocket(server.socketPath)
   await new Promise<void>((done) => oversized.once('connect', done))

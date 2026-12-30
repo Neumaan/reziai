@@ -147,3 +147,14 @@ test('verifier SQL obeys the earlier database budget', async t => {
     'database command is bounded after acquisition')
   assert.ok(await commands.run({ deadlineMs: Date.now() + 1_000 }, readVerifierScope))
 })
+
+test('a blocked restricted command times out and its single backend is reusable after confirmed close', async t => {
+  const { world, url } = await installVerifierWorld(t, 'dodlock')
+  const commands = createVerifierCommands({ connectionUrl: url, timeoutMs: 600 })
+  t.after(commands.close)
+  await world.admin.db.transaction(async tx => {
+    await tx.execute(sql`lock table commerce_access.provider_webhook_keysets in access exclusive mode`)
+    await assert.rejects(commands.run({ deadlineMs: Date.now() + 2_000 }, readVerifierScope))
+  })
+  assert.ok((await commands.run({ deadlineMs: Date.now() + 2_000 }, readVerifierScope)).candidates.length)
+})

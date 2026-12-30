@@ -365,3 +365,43 @@ test('signed dispute without case identity remains observational at stable fact 
   assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from commerce_access.provider_ingress_observations`)).rows[0].n, 1)
   assert.deepEqual(await world.claim(), [])
 })
+
+test('stalled HTTP body expires under live policy and a mid-delivery binding change cannot commit', async t => {
+  const { request } = await import('node:http')
+  const { providerOperationCeilings } = await import('@resume-studio/config/provider-operations')
+  const { world, ingress, sign, evidence } = await installIngressWorld(t, 'dodstream')
+  const prior = await world.currentPublication()
+  await world.publishCommercePrice(1000, { ...providerOperationCeilings, ingressDeadlineMs: 400, ingressConcurrent: 1 })
+  const server = createServer(createDodoWebhookHttpHandler(ingress))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections() }))
+  const port = (server.address() as { port: number }).port
+  const url = 'http://127.0.0.1:' + port + '/api/webhooks/dodo'
+  const delivery = sign(evidence('stream').raw)
+  const headers = Object.fromEntries(delivery.headers)
+  const wrong = await fetch(url + '/forward', { method: 'POST', body: Buffer.from(delivery.body), headers })
+  assert.equal(wrong.status, 400)
+  await wrong.text()
+  const status = await new Promise<number | undefined>((resolve, reject) => {
+    const outgoing = request(url, { method: 'POST', headers, signal: AbortSignal.timeout(2_000) }, response => {
+      response.resume()
+      outgoing.destroy()
+      resolve(response.statusCode)
+    })
+    outgoing.on('error', reject)
+    outgoing.write('{')
+  })
+  assert.equal(status, 503)
+  await world.rollbackPublication(prior)
+  let revoked = false
+  const result = await ingress.handle({ method: 'POST', headers: delivery.headers, source: '127.0.0.1',
+    now: Date.now(), deadlineMs: Date.now() + 4000, async body() {
+      await world.admin.db.execute(sql`update commerce_access.provider_merchant_bindings
+        set revoked_at = clock_timestamp() where merchant_account_id = ${world.merchantId}`)
+      revoked = true
+      return delivery.body
+    } })
+  assert.equal(revoked, true)
+  assert.equal(result.status, 503)
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.webhook_events`)).rows[0].n, 0)
+})

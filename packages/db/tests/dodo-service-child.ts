@@ -39,7 +39,7 @@ async function main() {
         if (capability.permission !== kind || capability.apiKey !== credentials[kind] ||
             capability.businessRef !== product.businessRef || capability.merchantAccountId !== product.merchantAccountId) throw new Error()
         const body = kind === 'checkout' ? {
-          business_id: product.businessRef, id: reference, expires_at: new Date(Date.now() + 3600000).toISOString(),
+          business_id: product.businessRef, id: reference, expires_at: new Date(Date.now() + JSON.parse(request.body!).ttl_minutes * 60_000).toISOString(),
           url: 'https://api.dodopayments.test/checkout/' + reference,
         } : request.path === '/checkouts/' + reference ? {
           checkout_session_id: reference, business_id: product.businessRef, payment_id: payment.payment_id,

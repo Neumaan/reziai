@@ -190,6 +190,10 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
       }))
       target = result.target
       scope = result.scope
+      request.limitDuration?.(scope.providerOperations.providerDeadlineMs)
+      request.deadlineMs = Math.min(request.deadlineMs,
+        (request.receivedMs ?? Date.now()) + scope.providerOperations.providerDeadlineMs)
+      if (Date.now() >= request.deadlineMs) throw new Error('Operation expired')
       verifierSigningCandidates(scope, credentials)
       if (scope.candidates.some(c => c.environment !== deployment.environment || c.deploymentId !== deployment.deploymentId)) {
         return refuse(request, 'provider_unavailable')
@@ -254,6 +258,10 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
       }))
       target = result.target
       scope = result.scope
+      request.limitDuration?.(scope.providerOperations.providerDeadlineMs)
+      request.deadlineMs = Math.min(request.deadlineMs,
+        (request.receivedMs ?? Date.now()) + scope.providerOperations.providerDeadlineMs)
+      if (Date.now() >= request.deadlineMs) throw new Error('Operation expired')
       verifierSigningCandidates(scope, credentials)
       if (scope.candidates.some(c => c.environment !== deployment.environment || c.deploymentId !== deployment.deploymentId)) {
         return refuse(request, 'provider_unavailable')
@@ -294,6 +302,7 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     if (sha256(canonicalArray([options.providerOrigin, 'POST', '/checkouts', body, key])) !== plan.providerRequestDigest) {
       return refuse(request, 'dispatch_uncertain')
     }
+    const earliestExpiry = Date.now() + plan.ttlMinutes * 60_000
     const session = await outbound(request, candidate)({ method: 'POST', path: '/checkouts',
       idempotencyKey: key, body }, Date.parse(plan.sendByUtc)).catch(() => undefined)
     if (!session) return refuse(request, 'dispatch_uncertain')
@@ -302,7 +311,7 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     const checkoutUrl = typeof session.url === 'string' ? session.url : undefined
     if (session.business_id !== candidate.providerMerchantRef || !dodoText(providerCheckoutRef) ||
         Buffer.byteLength(providerCheckoutRef) < 1 || Buffer.byteLength(providerCheckoutRef) > maxSessionRefBytes ||
-        !sessionExpiresAtUtc || Date.parse(sessionExpiresAtUtc) <= Date.now() ||
+        !sessionExpiresAtUtc || Date.parse(sessionExpiresAtUtc) < earliestExpiry ||
         sessionExpiresAtUtc > plan.quoteExpiresAtUtc || Date.parse(sessionExpiresAtUtc) > Date.now() + plan.ttlMinutes * 60_000 ||
         !checkoutUrl || Buffer.byteLength(checkoutUrl) > maxCheckoutUrlBytes ||
         !checkoutUrl.startsWith(`${options.providerOrigin}/`) || URL.parse(checkoutUrl)?.href !== checkoutUrl || !checkoutUrl.startsWith('https://')) {
@@ -328,6 +337,10 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
       }))
       target = result.target
       scope = result.scope
+      request.limitDuration?.(scope.providerOperations.providerDeadlineMs)
+      request.deadlineMs = Math.min(request.deadlineMs,
+        (request.receivedMs ?? Date.now()) + scope.providerOperations.providerDeadlineMs)
+      if (Date.now() >= request.deadlineMs) throw new Error('Operation expired')
       verifierSigningCandidates(scope, credentials)
       if (scope.candidates.some(c => c.environment !== deployment.environment || c.deploymentId !== deployment.deploymentId)) {
         return refuse(request, 'provider_unavailable')

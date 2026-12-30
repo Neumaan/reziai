@@ -40,6 +40,7 @@ export type PrivateRequest = {
   planDigest?: string
   signal?: AbortSignal
   receivedMs?: number
+  limitDuration?: (duration: number) => void
 }
 
 export type PrivateResponse = {
@@ -345,12 +346,22 @@ export function createDodoPrivateServer(options: PrivateSocketBinding & { handle
 
   async function serve(socket: Socket) {
     const started = performance.now()
-    const deadline = Date.now() + privateHardCeilingMs
+    const receivedMs = Date.now()
+    let deadline = receivedMs + privateHardCeilingMs
+    let elapsedLimit = privateHardCeilingMs
     const signal = guard(socket, privateHardCeilingMs)
     let first: PrivateRequest | undefined
     let held: unknown
     let reserved: string | undefined
     let timer: NodeJS.Timeout | undefined
+    function limitDuration(duration: number) {
+      deadline = Math.min(deadline, receivedMs + duration)
+      elapsedLimit = Math.min(elapsedLimit, duration)
+      clearTimeout(timer)
+      const left = Math.min(deadline - Date.now(), elapsedLimit - (performance.now() - started))
+      if (left <= 0) socket.destroy()
+      else timer = setTimeout(() => socket.destroy(), left)
+    }
     try {
       for (let phase = 0; phase < 2; phase++) {
         const frame = await readFrame(socket)
@@ -360,13 +371,11 @@ export function createDodoPrivateServer(options: PrivateSocketBinding & { handle
         if (!first) {
           if (request.operation === 'checkout_create') return
           first = request
-          const duration = Math.min(deadline, request.deadlineMs) - Date.now()
-          if (duration <= 0) return
-          timer = setTimeout(() => socket.destroy(), duration)
+          limitDuration(request.deadlineMs - receivedMs)
         } else if (request.operation !== 'checkout_create' || request.localId !== first.localId ||
           request.invocationId !== first.invocationId || request.deadlineMs !== first.deadlineMs) return
         const deadlineMs = Math.min(request.deadlineMs, deadline)
-        if (deadlineMs <= Date.now() || performance.now() - started >= privateHardCeilingMs) return
+        if (socket.destroyed || deadlineMs <= Date.now() || performance.now() - started >= elapsedLimit) return
         const preparing = request.operation === 'checkout_prepare'
         if (preparing) {
           if (preparations.has(request.localId)) return
@@ -379,10 +388,10 @@ export function createDodoPrivateServer(options: PrivateSocketBinding & { handle
         const unexpected = () => socket.destroy()
         socket.once('data', unexpected)
         socket.resume()
-        const response = await options.handlers.handleOperation({ ...request, deadlineMs, signal, receivedMs: deadline - privateHardCeilingMs }, plan)
+        const response = await options.handlers.handleOperation({ ...request, deadlineMs, signal, receivedMs, limitDuration }, plan)
         socket.pause()
         socket.off('data', unexpected)
-        if (signal.aborted || closing || socket.destroyed || Date.now() >= deadlineMs || response === 'close') return
+        if (signal.aborted || closing || socket.destroyed || Date.now() >= deadline || performance.now() - started >= elapsedLimit || response === 'close') return
         const { held: next, ...wire } = response
         const encoded = encodePrivateFrame(wire)
         if (!parsePrivateResponse(encoded.subarray(4), request)) return

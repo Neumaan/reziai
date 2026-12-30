@@ -61,7 +61,7 @@ async function installCheckoutWorld(t: Parameters<typeof installBillingWorld>[0]
       const checkoutId = JSON.parse(request.body ?? '{}').metadata?.checkout_id as string
       return {
         business_id: world.businessRef, id: `session_${checkoutId}`,
-        expires_at: utc(Date.now() + 60 * 60_000),
+        expires_at: utc(Date.now() + JSON.parse(request.body!).ttl_minutes * 60_000),
         url: `https://api.dodopayments.test/checkout/session_${checkoutId}`,
       }
     },
@@ -204,7 +204,7 @@ test('a mismatched provider response, a stale plan digest and cross-checkout sub
   // uncertain, with the reference never exposed.
   provider.sessionFor = (request) => {
     const checkoutId = JSON.parse(request.body ?? '{}').metadata?.checkout_id as string
-    return { business_id: world.businessRef, id: `session_${checkoutId}`, expires_at: utc(Date.now() + 60 * 60_000),
+    return { business_id: world.businessRef, id: `session_${checkoutId}`, expires_at: utc(Date.now() + JSON.parse(request.body!).ttl_minutes * 60_000),
       url: `https://evil.example/checkout/${checkoutId}` }
   }
   const hostile = await dispatch(checkout)
@@ -292,4 +292,27 @@ test('only qualified charges, fresh start receipts and confirmed persistence all
     await dispatch(id)
   }
   assert.equal(provider.requests.length, 2, 'no repeated creation after lost persistence or stale exposure')
+})
+
+test('wrong business, unqualified expiry and changed binding leave one uncertain start each', async t => {
+  const { world, dispatch, provider } = await installCheckoutWorld(t, 'dodpins')
+  const respond = provider.sessionFor
+  for (const change of ['business','expiry','generation']) {
+    const checkout = await world.admit(await world.newBuyer(change))
+    await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() + interval '2 hours'
+      where id = ${checkout}`)
+    provider.sessionFor = request => ({ ...respond(request),
+      ...(change === 'business' ? { business_id: 'another' } : {}),
+      ...(change === 'expiry' ? { expires_at: utc(Date.now() + 30000) } : {}) })
+    const result = await dispatch(checkout, async () => {
+      if (change === 'generation') {
+        await world.admin.db.execute(sql`update commerce_access.provider_merchant_bindings
+          set generation = 2 where merchant_account_id = ${world.merchantId}`)
+      }
+    })
+    assert.equal(result.status, 'dispatch_uncertain')
+    assert.equal(result.checkoutUrl, undefined)
+    assert.equal((await dispatchState(world, checkout)).dispatch, 'dispatch_started_uncertain')
+  }
+  assert.equal(provider.requests.length, 2, 'new binding generation cannot use the earlier plan')
 })
