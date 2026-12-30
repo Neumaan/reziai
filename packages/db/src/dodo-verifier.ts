@@ -233,9 +233,11 @@ export async function readVerifierInvocationTarget(db: VerifierConnection,
       dispatch_updated_at_utc as "dispatchUpdatedAtUtc", binding_generation::text as "bindingGeneration",
       publication_id as "publicationId"
     from commerce_access.read_dodo_invocation_target(${targetKind}, ${localId}::uuid)`)
+  // A scoped-out target produces no row at all: the caller decides the
+  // typed denial. Only a malformed row is a verifier failure.
+  if (rows.length === 0) return undefined
   const target = rows[0]
-  if (!target || target.kind !== targetKind || typeof target.merchantAccountId !== 'string' ||
-      typeof target.amountMinor !== 'string' && target.amountMinor !== null) {
+  if (target.kind !== targetKind || typeof target.merchantAccountId !== 'string') {
     throw new Error('Provider verifier target unavailable')
   }
   return target

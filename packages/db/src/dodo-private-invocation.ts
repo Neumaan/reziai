@@ -42,6 +42,8 @@ export type PrivateResponse = {
   invocationId: string
   localId: string
   status: string
+  /** Internal: a prepared plan the server holds for this connection's continuation. Never framed to the caller. */
+  held?: unknown
   checkoutRequestId?: string
   merchantAccountId?: string
   planDigest?: string
@@ -261,34 +263,45 @@ export function createDodoPrivateClient(options: {
     return response
   }
 
-  // A checkout plan and its continuation share one connection and one
-  // invocation identifier; the continuation carries the exact plan digest.
-  // A lost response after the plan phase keeps the dispatch uncertain: the
-  // caller observes dispatch_uncertain and no session is released.
-  async function invokeCheckoutPlan(checkoutId: string): Promise<PrivateResponse> {
-    const notAvailable = (status: string, invocationId: string, operation: PrivateOperation): PrivateResponse =>
+  // The checkout protocol: the caller asks for a plan, then commits its
+  // own dispatch_started_uncertain transition, and only then sends the
+  // continuation on the same connection with the exact plan digest. The
+  // start hook runs between the exchanges; a failed hook leaves the
+  // not_dispatched expiry path intact, and a lost response after the start
+  // keeps the dispatch uncertain with no session released.
+  async function checkoutSession(checkoutId: string, onStart: () => Promise<void>): Promise<PrivateResponse> {
+    const answer = (status: string, invocationId: string, operation: PrivateOperation): PrivateResponse =>
       ({ version: 1, operation, invocationId, localId: checkoutId, status })
-    if (!(await verifySocketPath())) return notAvailable(refused, '', 'checkout_prepare')
+    if (!(await verifySocketPath())) return answer(refused, '', 'checkout_prepare')
     const invocationId = randomUUID()
     const budget = options.remainingBudgetMs?.() ?? privateHardCeilingMs
     const deadlineMs = Math.min(Date.now() + budget, Date.now() + privateHardCeilingMs)
     const socket = await openSocket()
-    if (!socket) return notAvailable(refused, '', 'checkout_prepare')
+    if (!socket) return answer(refused, '', 'checkout_prepare')
     const plan = await exchange(socket, { version: 1, operation: 'checkout_prepare',
       invocationId, localId: checkoutId, deadlineMs })
-    if (plan === undefined) return notAvailable(refused, invocationId, 'checkout_prepare')
+    if (plan === undefined) return answer(refused, invocationId, 'checkout_prepare')
     if (plan.status !== 'prepared' || typeof plan.planDigest !== 'string') return plan
+    let started = false
+    try {
+      await onStart()
+      started = true
+    } catch {
+      socket.destroy()
+      return answer('checkout_unavailable', invocationId, 'checkout_prepare')
+    }
+    if (!started) return answer('checkout_unavailable', invocationId, 'checkout_prepare')
     const result = await exchange(socket, { version: 1, operation: 'checkout_create',
       invocationId, localId: checkoutId, deadlineMs, planDigest: plan.planDigest })
-    if (result === undefined) return notAvailable('dispatch_uncertain', invocationId, 'checkout_create')
+    if (result === undefined) return answer('dispatch_uncertain', invocationId, 'checkout_create')
     return result
   }
 
-  return { invoke, invokeCheckoutPlan, socketPath }
+  return { invoke, checkoutSession, socketPath }
 }
 
 export type PrivateOperationHandlers = {
-  handleOperation(request: PrivateRequest): Promise<PrivateResponse | 'close'>
+  handleOperation(request: PrivateRequest, heldPlan?: unknown): Promise<PrivateResponse | 'close'>
 }
 
 // The verifier-side listener. The socket is created with mode 0660 inside
@@ -314,6 +327,7 @@ export function createDodoPrivateServer(options: {
     phase: 'expect-request' | 'expect-continuation' | 'closed'
     invocationId?: string
     localId?: string
+    heldPlan?: unknown
   }) {
     socket.setTimeout(privateHardCeilingMs)
     while (state.phase !== 'closed') {
@@ -334,7 +348,8 @@ export function createDodoPrivateServer(options: {
       // extended, even if the wall clock changes.
       const effectiveDeadline = Math.min(request.deadlineMs, now() + privateHardCeilingMs)
       if (effectiveDeadline <= now()) return
-      const operation = options.handlers.handleOperation({ ...request, deadlineMs: effectiveDeadline })
+      const operation = options.handlers.handleOperation(
+        { ...request, deadlineMs: effectiveDeadline }, state.heldPlan)
       const tracked = operation.finally(() => {
         inFlight.delete(tracked)
       })
@@ -345,10 +360,14 @@ export function createDodoPrivateServer(options: {
         state.phase = response.status === 'prepared' ? 'expect-continuation' : 'closed'
         state.invocationId = request.invocationId
         state.localId = request.localId
+        state.heldPlan = response.held
       } else {
         state.phase = 'closed'
+        state.heldPlan = undefined
       }
-      await new Promise<void>((resolve) => socket.write(encodePrivateFrame(response), () => resolve()))
+      const { held: _held, ...framed } = response
+      void _held
+      await new Promise<void>((resolve) => socket.write(encodePrivateFrame(framed), () => resolve()))
       if (state.phase === 'closed') {
         socket.end()
         return
