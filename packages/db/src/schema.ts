@@ -1028,6 +1028,24 @@ export const providerWebhookKeysets = commerceAccess.table('provider_webhook_key
     AND (${table.previousRevokedAt} IS NULL OR isfinite(${table.previousRevokedAt}))`),
 ])
 
+// P1-3: every slot that leaves the live keyset row is retired here for the
+// merchant's lifetime; a retired slot reference never serves again.
+export const providerWebhookSlotHistory = commerceAccess.table('provider_webhook_slot_history', {
+  environment: providerEnvironment(),
+  merchantAccountId: providerMerchantId(),
+  slotRef: text('slot_ref').notNull(),
+  generation: providerGeneration(),
+  retiredAt: providerTime('retired_at').notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.environment, table.merchantAccountId, table.slotRef],
+    name: 'provider_webhook_slot_history_pkey' }),
+  foreignKey({ name: 'provider_webhook_slot_history_merchant_fk', columns: [table.environment, table.merchantAccountId],
+    foreignColumns: [paymentMerchantAccounts.environment, paymentMerchantAccounts.id] }).onDelete('restrict'),
+  check('provider_webhook_slot_history_shape', sql`${table.environment} IN ('test', 'development')
+    AND ${table.slotRef} ~ '^[a-z][a-z0-9.-]{0,63}$'
+    AND ${table.generation} > 0 AND isfinite(${table.retiredAt})`),
+])
+
 export const providerIngressObservations = commerceAccess.table('provider_ingress_observations', {
   id: uuid('id').primaryKey().defaultRandom(),
   environment: providerEnvironment(),

@@ -746,3 +746,52 @@ test('0017 keeps the initial checkout lookup pending-only and lets an in-flight 
   assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
     { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
 })
+
+test('0017 retires a webhook slot for life and keeps the retirement isolated per merchant', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodh')
+  const { db } = world.admin
+  const rotateTo = async (slot: string, rotation = utc(Date.now() - 1000)) => {
+    await db.execute(sql`select id from public.payment_merchant_accounts where id = ${world.merchantId} for update`)
+    await db.execute(sql`update commerce_access.provider_webhook_keysets
+      set generation = generation + 1, current_slot_ref = ${slot}, previous_slot_ref = current_slot_ref,
+        rotated_at = ${rotation}::timestamptz where merchant_account_id = ${world.merchantId}`)
+  }
+  const history = async () => (await db.execute<{ slot_ref: string; generation: string }>(sql`
+    select slot_ref, generation::text as generation from commerce_access.provider_webhook_slot_history
+      where merchant_account_id = ${world.merchantId} order by slot_ref`)).rows
+  // A slot that rotates into the previous position is not yet retired.
+  await rotateTo('fixture.new')
+  assert.deepEqual(await history(), [])
+  // The next rotation retires the slot that leaves the live row, for life.
+  await rotateTo('fixture.next')
+  assert.deepEqual(await history(), [{ slot_ref: 'fixture.current', generation: '3' }])
+  // Neither the current nor the previous position may take a retired slot back.
+  await assert.rejects(rotateTo('fixture.current'), (error) => code(error) === '23514',
+    'a retired slot must never become current again')
+  await assert.rejects(db.execute(sql`update commerce_access.provider_webhook_keysets
+    set generation = 4, current_slot_ref = 'fixture.other', previous_slot_ref = 'fixture.current',
+      rotated_at = clock_timestamp() where merchant_account_id = ${world.merchantId}`),
+    (error) => code(error) === '23514', 'a retired slot must never become previous again')
+  assert.deepEqual(await history(), [{ slot_ref: 'fixture.current', generation: '3' }],
+    'a rejected rotation cannot alter the retirement ledger')
+  await assert.rejects(db.execute(sql`delete from commerce_access.provider_webhook_slot_history`),
+    (error) => code(error) === '23514', 'the retirement ledger is immutable')
+  // The rotation-time expiry of the live previous slot is preserved, and the
+  // retired slot never reaches a fresh verified candidate set.
+  const candidates = await one<{ current: string; previous: string | null }>(verifier, sql`
+    select current_slot_ref as current, previous_slot_ref as previous
+    from commerce_access.read_dodo_verifier_candidates() where merchant_account_id = ${world.merchantId}`)
+  assert.deepEqual(candidates, { current: 'fixture.next', previous: 'fixture.new' })
+  // The retirement is isolated per merchant: the same slot reference still
+  // provisions a different merchant.
+  const otherMerchant = await world.newMerchant('drain_only')
+  await db.execute(sql`insert into commerce_access.provider_webhook_keysets
+    (environment,merchant_account_id,generation,current_slot_ref) values ('test',${otherMerchant},1,'fixture.current')`)
+  await db.execute(sql`update commerce_access.provider_webhook_keysets
+    set generation = 2, current_slot_ref = 'fixture.other', previous_slot_ref = 'fixture.current',
+      rotated_at = clock_timestamp() where merchant_account_id = ${otherMerchant}`)
+  assert.equal((await one<{ count: number }>(db, sql`select count(*)::int AS count
+    from commerce_access.provider_webhook_slot_history where merchant_account_id = ${otherMerchant}`)).count, 0,
+    'a different merchant may still run the same slot reference')
+  void scope
+})

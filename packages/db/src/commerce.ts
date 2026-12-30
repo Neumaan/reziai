@@ -804,7 +804,7 @@ export function createCommerceStore(db: Database, deployment: {
         and (select count(*) from pg_class c
           where c.relnamespace = 'commerce_access'::regnamespace and c.relkind in ('r','p','v','m','f')
             and c.relname in ('provider_verifier_logins','provider_merchant_bindings','provider_webhook_keysets',
-              'provider_ingress_observations','provider_dispute_versions')) = 5
+              'provider_webhook_slot_history','provider_ingress_observations','provider_dispute_versions')) = 6
         and not exists (select from pg_class c
           where c.relnamespace = 'commerce_access'::regnamespace and c.relkind in ('r','p','v','m','f')
             and (has_table_privilege(current_user, c.oid, 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')

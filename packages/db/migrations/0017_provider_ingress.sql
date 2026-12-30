@@ -107,6 +107,19 @@ CREATE TABLE "commerce_access"."provider_webhook_keysets" (
     AND ("commerce_access"."provider_webhook_keysets"."previous_revoked_at" IS NULL OR isfinite("commerce_access"."provider_webhook_keysets"."previous_revoked_at")))
 );
 --> statement-breakpoint
+CREATE TABLE "commerce_access"."provider_webhook_slot_history" (
+        "environment" "governance_environment" NOT NULL,
+        "merchant_account_id" uuid NOT NULL,
+        "slot_ref" text NOT NULL,
+        "generation" bigint NOT NULL,
+        "retired_at" timestamp with time zone NOT NULL,
+        CONSTRAINT "provider_webhook_slot_history_pkey" PRIMARY KEY("environment","merchant_account_id","slot_ref"),
+        CONSTRAINT "provider_webhook_slot_history_shape" CHECK ("commerce_access"."provider_webhook_slot_history"."environment" IN ('test', 'development')
+    AND "commerce_access"."provider_webhook_slot_history"."slot_ref" ~ '^[a-z][a-z0-9.-]{0,63}$'
+    AND "commerce_access"."provider_webhook_slot_history"."generation" > 0 AND isfinite("commerce_access"."provider_webhook_slot_history"."retired_at"))
+);
+--> statement-breakpoint
+ALTER TABLE "commerce_access"."provider_webhook_slot_history" ADD CONSTRAINT "provider_webhook_slot_history_merchant_fk" FOREIGN KEY ("environment","merchant_account_id") REFERENCES "public"."payment_merchant_accounts"("environment","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "commerce_access"."provider_dispute_versions" ADD CONSTRAINT "provider_dispute_merchant_fk" FOREIGN KEY ("environment","merchant_account_id") REFERENCES "public"."payment_merchant_accounts"("environment","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "commerce_access"."provider_dispute_versions" ADD CONSTRAINT "provider_dispute_original_fk" FOREIGN KEY ("merchant_account_id","event_id") REFERENCES "public"."webhook_events"("merchant_account_id","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "commerce_access"."provider_ingress_observations" ADD CONSTRAINT "provider_observation_merchant_fk" FOREIGN KEY ("environment","merchant_account_id") REFERENCES "public"."payment_merchant_accounts"("environment","id") ON DELETE restrict ON UPDATE no action;--> statement-breakpoint
@@ -129,10 +142,18 @@ $$;
 GRANT USAGE ON SCHEMA commerce_access TO resume_provider_verifier;
 --> statement-breakpoint
 REVOKE ALL ON commerce_access.provider_verifier_logins, commerce_access.provider_webhook_keysets,
+  commerce_access.provider_webhook_slot_history,
   commerce_access.provider_merchant_bindings, commerce_access.provider_ingress_observations,
   commerce_access.provider_dispute_versions FROM PUBLIC, resume_provider_verifier, resume_commerce_runtime,
   resume_governance_runtime, resume_governance_bootstrap, resume_governance_publish, resume_governance_authority,
   resume_identity_runtime, resume_privacy_runtime, resume_eligibility_runtime, resume_policy_runtime;
+--> statement-breakpoint
+CREATE TRIGGER provider_slot_history_immutable
+  BEFORE UPDATE OR DELETE ON commerce_access.provider_webhook_slot_history
+  FOR EACH ROW EXECUTE FUNCTION commerce_access.billing_reject_mutation();
+--> statement-breakpoint
+CREATE TRIGGER provider_slot_history_no_truncate BEFORE TRUNCATE ON commerce_access.provider_webhook_slot_history
+  FOR EACH STATEMENT EXECUTE FUNCTION commerce_access.billing_reject_mutation();
 --> statement-breakpoint
 CREATE TRIGGER provider_observations_immutable
   BEFORE UPDATE OR DELETE ON commerce_access.provider_ingress_observations
@@ -176,6 +197,23 @@ BEGIN
       RAISE EXCEPTION 'Provider binding change requires a new generation' USING ERRCODE = '23514';
     END IF;
   ELSE
+    -- A retired slot reference never serves again for this merchant (P1-3): the
+    -- lifetime history is consulted on every change, not only against the
+    -- immediately previous generation, and it stays isolated per merchant.
+    IF EXISTS (
+      SELECT FROM commerce_access.provider_webhook_slot_history h
+      WHERE h.environment = NEW.environment AND h.merchant_account_id = NEW.merchant_account_id
+        AND h.slot_ref IN (NEW.current_slot_ref, NEW.previous_slot_ref)
+    ) THEN
+      RAISE EXCEPTION 'Provider keyset slot is retired for life' USING ERRCODE = '23514';
+    END IF;
+    INSERT INTO commerce_access.provider_webhook_slot_history
+      (environment, merchant_account_id, slot_ref, generation, retired_at)
+    SELECT OLD.environment, OLD.merchant_account_id, leaving.slot_ref, NEW.generation, clock_timestamp()
+    FROM (VALUES (OLD.current_slot_ref), (OLD.previous_slot_ref)) AS leaving(slot_ref)
+    WHERE leaving.slot_ref IS NOT NULL
+      AND leaving.slot_ref <> ALL (ARRAY[NEW.current_slot_ref, NEW.previous_slot_ref])
+    ON CONFLICT ON CONSTRAINT provider_webhook_slot_history_pkey DO NOTHING;
     IF (OLD.environment, OLD.merchant_account_id) IS DISTINCT FROM (NEW.environment, NEW.merchant_account_id)
       OR NEW.generation <= OLD.generation
       OR (NEW.current_slot_ref = OLD.current_slot_ref AND NOT (
