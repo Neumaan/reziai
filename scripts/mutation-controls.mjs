@@ -836,8 +836,8 @@ const controls = [
     name: '7.8.1 closure: wrong capture becomes canonical',
     file: 'packages/db/tests/provider-ingress.test.ts', tests: ['tests/provider-ingress.test.ts'],
     pattern: '0017 races an independently verified fetch',
-    edits: [["        await fetch.release()\n        assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')",
-      "        await incoming.release()\n        assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')"]],
+    edits: [["        await fetch.release()\n        settlement = await captureSettlementTransaction(world, () => world.worker.processBatch())",
+      "        await incoming.release()\n        settlement = await captureSettlementTransaction(world, () => world.worker.processBatch())"]],
     assertion: 'the first committed reconciliation receipt is the canonical settlement provenance',
   },
   {
