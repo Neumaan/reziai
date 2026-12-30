@@ -873,6 +873,24 @@ const controls = [
     ]],
     assertion: 'publication must deny an earlier committed binding revocation',
   },
+  {
+    name: '7.8.1 final replay: retained ready-receipt variant not recognized',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 replays retained signed variants',
+    edits: [[
+      '      AND (o.original_event_id IS NOT NULL OR o.original_observation_id IS NOT NULL)\n',
+      '      AND o.original_observation_id IS NOT NULL\n',
+    ]],
+    assertion: 'a source-locked replay after settlement returns the original observation',
+  },
+  {
+    name: '7.8.1 final replay: retained observed-original variant not recognized',
+    file: migration17, tests: ['tests/provider-ingress.test.ts'], pattern: '0017 replays retained signed variants',
+    edits: [[
+      '      AND (o.original_event_id IS NOT NULL OR o.original_observation_id IS NOT NULL)\n',
+      '      AND o.original_event_id IS NOT NULL\n',
+    ]],
+    assertion: 'retained signed variant replay preserves observation identity after capture',
+  },
 ]
 
 assert.ok(process.env.TEST_DATABASE_URL, 'Provide TEST_DATABASE_URL for a disposable PostgreSQL test cluster')

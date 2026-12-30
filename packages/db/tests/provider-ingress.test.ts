@@ -811,6 +811,236 @@ test('0017 binds a full-loss proof to the canonical stored payment before author
     { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
 })
 
+test('0017 replays retained signed variants by immutable identity across capture and settlement', async (t) => {
+  const { world, verifier, scope } = await installProviderWorld(t, 'dodoreplay')
+  const monitor = world.admin.db
+  const otherVerifier = await world.openVerifier()
+  const totals = () => one<{ observations: number; conflicts: number; receipts: number; queue: number }>(monitor, sql`
+    select
+      (select count(*)::int from commerce_access.provider_ingress_observations) as observations,
+      (select count(*)::int from public.billing_event_conflicts) as conflicts,
+      (select count(*)::int from public.webhook_events) as receipts,
+      (select count(*)::int from public.billing_outbox_events) as queue`)
+  const signedCapture = (checkoutId: string, transactionRef: string) => {
+    const checkoutRef = world.dispatchRef(checkoutId)
+    const version = utc()
+    const raw = Buffer.from(JSON.stringify({
+      type: 'payment.succeeded', business_id: world.businessRef, timestamp: version,
+      data: { payload_type: 'Payment', payment_id: transactionRef, status: 'succeeded', total_amount: 1000, tax: 0,
+        currency: 'CAD', checkout_session_id: checkoutRef, created_at: version, updated_at: version },
+    }))
+    const key = Buffer.from('checkpoint 240 replay identity signing key')
+    const timestamp = String(Math.floor(Date.now() / 1000))
+    const id = `evt_${randomUUID()}`
+    const signature = createHmac('sha256', key).update(`${id}.${timestamp}.`).update(raw).digest('base64')
+    const verified = verifyDodoWebhook([
+      ['webhook-id', id], ['webhook-timestamp', timestamp], ['webhook-signature', `v1,${signature}`],
+    ], raw, [{
+      merchantAccountId: world.merchantId, businessRef: world.businessRef, bindingGeneration: '1',
+      keyGeneration: '1', current: { ref: 'fixture.current', secret: `whsec_${key.toString('base64')}` },
+    }], Date.now())
+    assert.equal(verified.status, 'verified')
+    const normalized = dodoWebhookEvidence(verified.delivery, {
+      transactionRef, checkoutRef, businessRef: world.businessRef,
+      comparableVersion: version, chargeTaxSemantics: 'qualified',
+    })
+    assert.equal(normalized.status, 'ready_to_record')
+    return normalized.evidence
+  }
+  const signedBase = (transactionRef: string) => {
+    const { reason: _reason, observed_facts: _facts, ...base } = webhook(world, { transaction_ref: transactionRef })
+    return base
+  }
+  const dispute = (base: ReturnType<typeof signedBase>, webhookId: string, caseRef: string, version: string,
+    outcome: 'lost' | 'won', label: string) => ({
+    ...base, webhook_id: webhookId, provider_type: `dispute.${outcome}`, event_type: `dispute.${outcome}`,
+    disposition: 'ready', verified_version: version, payload_digest: world.digestHex(label),
+    event_fields: { case_ref: caseRef, provider_updated_at: version },
+    dispute_proof: {
+      case_ref: caseRef, outcome, stage: 'dispute', total_minor: '1000', currency: 'CAD',
+      disputed_amount_minor: '1000', disputed_currency: 'CAD',
+    },
+  })
+
+  // Sequence A: a ready receipt exists, then an unqualified signed variant is
+  // retained as an evidence-only observation before canonical settlement.
+  const buyerA = await world.newBuyer('replayready')
+  const checkoutA = await world.admit(buyerA)
+  await world.dispatch(checkoutA)
+  const transactionA = `pay_${randomUUID()}`
+  const caseA = `case_${randomUUID()}`
+  const versionA = utc(Date.now() + 3000)
+  const captureA = signedCapture(checkoutA, transactionA)
+  const capturedA = await record(verifier, scope, captureA)
+  assert.equal(capturedA.outcome, 'recorded')
+  assert.ok(capturedA.event_id)
+  const variantA = dispute(signedBase(transactionA), captureA.webhook_id, caseA, versionA, 'lost', 'retained-variant-a')
+  const retainedA = await record(verifier, scope, variantA)
+  assert.equal(retainedA.outcome, 'evidence_only', 'a pre-settlement full-loss variant stays observational')
+  assert.ok(retainedA.observation_id)
+  assert.notEqual(retainedA.observation_id, capturedA.event_id)
+  assert.deepEqual(await record(verifier, scope, variantA), retainedA,
+    'retained signed variant replay is idempotent before settlement')
+  assert.deepEqual(await one(monitor, sql`
+    select reason, original_event_id, original_observation_id
+    from commerce_access.provider_ingress_observations where id = ${retainedA.observation_id}`),
+  { reason: 'identity_conflict', original_event_id: capturedA.event_id, original_observation_id: null })
+  const beforeSettlement = await totals()
+  assert.equal(beforeSettlement.conflicts, 0)
+  assert.equal(beforeSettlement.receipts, 1)
+  assert.equal(beforeSettlement.observations, 1)
+
+  // Replay and settlement race under the established source lock. The first
+  // replay holds that lock while a second replay waits and capture settlement
+  // commits; both transactions must preserve the retained observation.
+  const holder = await holdBillingTransaction(verifier, (tx) => record(tx, scope, variantA))
+  let waiterPid = 0
+  const started = latch()
+  let lateReplay: Promise<Receipt> | undefined
+  try {
+    assert.deepEqual(holder.result, retainedA)
+    lateReplay = otherVerifier.transaction(async (tx) => {
+      waiterPid = await pid(tx)
+      started.release()
+      return record(tx, scope, variantA)
+    })
+    void lateReplay.catch(() => {})
+    await Promise.race([started.read, lateReplay])
+    await blockedBy(monitor, waiterPid, holder.pid)
+    assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled',
+      'settlement commits while retained-variant replay holds its source transaction')
+    assert.deepEqual(await world.storedCounts(checkoutA, buyerA.account.id),
+      { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+  } finally {
+    await Promise.all([holder.release(), lateReplay])
+  }
+  assert.deepEqual(await lateReplay, retainedA,
+    'a source-locked replay after settlement returns the original observation')
+  const settledA = await totals()
+  assert.deepEqual({
+    observations: settledA.observations, conflicts: settledA.conflicts,
+    receipts: settledA.receipts, queue: settledA.queue,
+  }, beforeSettlement, 'settlement does not change evidence or conflict counts')
+  assert.deepEqual(await record(verifier, scope, variantA), retainedA,
+    'retained signed variant replay preserves observation identity after settlement')
+  assert.deepEqual(await totals(), settledA, 'exact replay leaves observation, receipt and conflict counts unchanged')
+  const passA = await world.store.effectivePass(world.actor(buyerA), world.actor(buyerA))
+  assert.equal(passA.status, 'effective')
+  assert.deepEqual(await world.storedCounts(checkoutA, buyerA.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+  assert.deepEqual(await world.claim(), [], 'exact retained variant replay creates no billing work')
+  assert.deepEqual(await one(monitor, sql`
+    select reason, original_event_id, original_observation_id
+    from commerce_access.provider_ingress_observations where id = ${retainedA.observation_id}`),
+  { reason: 'identity_conflict', original_event_id: capturedA.event_id, original_observation_id: null })
+
+  // Genuine newly qualified conflicting evidence against the same ready receipt
+  // still takes the established billing conflict path.
+  const freshConflictA = dispute(signedBase(transactionA), captureA.webhook_id, caseA, versionA, 'lost',
+    'fresh-conflict-variant-a')
+  const conflictA = await record(verifier, scope, freshConflictA)
+  assert.equal(conflictA.outcome, 'conflict')
+  assert.equal(conflictA.event_id, capturedA.event_id)
+  assert.ok(conflictA.conflict_id)
+  assert.notEqual(conflictA.observation_id, retainedA.observation_id)
+  assert.deepEqual(await record(verifier, scope, freshConflictA), conflictA,
+    'a fresh qualified conflict replays with its established conflict id')
+  assert.equal((await totals()).conflicts, 1)
+  assert.deepEqual(await world.claim(), [])
+
+  // Sequence B: an observed original exists and a signed variant is retained
+  // as evidence-only before capture.
+  const buyerB = await world.newBuyer('replayobserved')
+  const checkoutB = await world.admit(buyerB)
+  await world.dispatch(checkoutB)
+  const transactionB = `pay_${randomUUID()}`
+  const caseB = `case_${randomUUID()}`
+  const versionB = utc(Date.now() + 6000)
+  const baseB = signedBase(transactionB)
+  const originalBProof = dispute(baseB, baseB.webhook_id, caseB, versionB, 'lost', 'observed-original-b')
+  const variantBProof = dispute(baseB, baseB.webhook_id, caseB, versionB, 'lost', 'retained-variant-b')
+  const originalB = await record(verifier, scope, originalBProof)
+  assert.equal(originalB.outcome, 'evidence_only')
+  assert.ok(originalB.observation_id)
+  assert.deepEqual(await one(monitor, sql`
+    select reason, original_event_id, original_observation_id
+    from commerce_access.provider_ingress_observations where id = ${originalB.observation_id}`),
+  { reason: 'dispute_outcome_unverified', original_event_id: null, original_observation_id: null })
+  const retainedB = await record(verifier, scope, variantBProof)
+  assert.equal(retainedB.outcome, 'evidence_only', 'a pre-capture variant of an observation stays observational')
+  assert.ok(retainedB.observation_id)
+  assert.notEqual(retainedB.observation_id, originalB.observation_id)
+  assert.deepEqual(await record(verifier, scope, variantBProof), retainedB,
+    'retained observation variant replay is idempotent before capture')
+  assert.deepEqual(await one(monitor, sql`
+    select reason, original_event_id, original_observation_id
+    from commerce_access.provider_ingress_observations where id = ${retainedB.observation_id}`),
+  { reason: 'identity_conflict', original_event_id: null, original_observation_id: originalB.observation_id })
+  const beforeCaptureB = await totals()
+  assert.equal(beforeCaptureB.conflicts, 1, 'only the sequence A conflict exists in the billing ledger')
+
+  const captureB = signedCapture(checkoutB, transactionB)
+  const capturedB = await record(verifier, scope, captureB)
+  assert.equal(capturedB.outcome, 'recorded')
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  assert.deepEqual(await world.storedCounts(checkoutB, buyerB.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+  const passB = await world.store.effectivePass(world.actor(buyerB), world.actor(buyerB))
+  assert.equal(passB.status, 'effective')
+  const settledB = await totals()
+  assert.equal(settledB.conflicts, beforeCaptureB.conflicts)
+  assert.equal(settledB.observations, beforeCaptureB.observations,
+    'capture and settlement add no observations')
+  assert.deepEqual(await record(verifier, scope, originalBProof), originalB,
+    'original downgraded observation replay preserves observation identity after capture')
+  assert.deepEqual(await record(verifier, scope, variantBProof), retainedB,
+    'retained signed variant replay preserves observation identity after capture')
+  assert.deepEqual(await totals(), settledB,
+    'retained observation variant replay leaves observation, receipt and conflict counts unchanged')
+  assert.deepEqual(await world.storedCounts(checkoutB, buyerB.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+  assert.deepEqual(await world.store.effectivePass(world.actor(buyerB), world.actor(buyerB)), passB)
+  assert.deepEqual(await world.claim(), [], 'exact observation variant replay creates no billing work')
+  assert.deepEqual(await one(monitor, sql`
+    select reason, original_event_id, original_observation_id
+    from commerce_access.provider_ingress_observations where id = ${retainedB.observation_id}`),
+  { reason: 'identity_conflict', original_event_id: null, original_observation_id: originalB.observation_id })
+
+  // A genuinely new signed payload under the observed source identity remains
+  // a linked observation and cannot promote the original or create work.
+  const freshSameSourceB = dispute(baseB, baseB.webhook_id, caseB, versionB, 'lost', 'fresh-same-source-b')
+  const freshObservationB = await record(verifier, scope, freshSameSourceB)
+  assert.equal(freshObservationB.outcome, 'evidence_only')
+  assert.ok(freshObservationB.observation_id)
+  assert.notEqual(freshObservationB.observation_id, retainedB.observation_id)
+  assert.notEqual(freshObservationB.observation_id, originalB.observation_id)
+  assert.deepEqual(await record(verifier, scope, freshSameSourceB), freshObservationB)
+  assert.equal((await totals()).conflicts, beforeCaptureB.conflicts)
+  assert.deepEqual(await world.claim(), [])
+
+  // Genuinely fresh qualified evidence under a new source identity records one
+  // actionable dispute version, and a contradictory outcome at that version
+  // remains observational without additional work.
+  const freshLossBProof = dispute(baseB, `evt_${randomUUID()}`, caseB, versionB, 'lost', 'fresh-source-loss-b')
+  const freshLossB = await record(verifier, scope, freshLossBProof)
+  assert.equal(freshLossB.outcome, 'recorded')
+  assert.ok(freshLossB.event_id)
+  const contradictoryBProof = dispute(baseB, `evt_${randomUUID()}`, caseB, versionB, 'won', 'contradictory-source-won-b')
+  const contradictoryB = await record(verifier, scope, contradictoryBProof)
+  assert.equal(contradictoryB.outcome, 'evidence_only')
+  assert.ok(contradictoryB.observation_id)
+  assert.deepEqual(await one(monitor, sql`
+    select reason, canonical_dispute_event_id
+    from commerce_access.provider_ingress_observations where id = ${contradictoryB.observation_id}`),
+  { reason: 'dispute_version_conflict', canonical_dispute_event_id: freshLossB.event_id })
+  assert.deepEqual(await record(verifier, scope, contradictoryBProof), contradictoryB)
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'processed')
+  assert.equal((await world.paymentRow(checkoutB))?.status, 'refunded')
+  assert.deepEqual(await world.storedCounts(checkoutB, buyerB.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+  assert.deepEqual(await world.claim(), [])
+})
+
 test('0017 keeps an unbound loss observation separate from fresh actionable reconciliation', async (t) => {
   const { world, verifier, scope } = await installProviderWorld(t, 'dodloss')
   const monitor = world.admin.db

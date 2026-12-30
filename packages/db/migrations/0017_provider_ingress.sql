@@ -648,6 +648,7 @@ DECLARE
   binding commerce_access.provider_merchant_bindings;
   merchant public.payment_merchant_accounts;
   original_observation commerce_access.provider_ingress_observations;
+  retained_variant commerce_access.provider_ingress_observations;
   reservation commerce_access.provider_dispute_versions;
   first_receipt uuid;
   linked_receipt uuid;
@@ -873,6 +874,20 @@ BEGIN
       evidence_id := coalesce(unqualified_id, evidence_id);
     END IF;
   END IF;
+  -- An exact retained signed variant keeps its immutable source identity and
+  -- disposition across later economic qualification changes. Resolve it under
+  -- the source lock before a changed qualification can append another
+  -- observation or billing conflict.
+  SELECT o.* INTO retained_variant FROM commerce_access.provider_ingress_observations o
+    WHERE o.environment = scope.environment AND o.merchant_account_id = $1
+      AND o.provider_event_id = evidence_id
+      AND o.reason = 'identity_conflict'
+      AND (o.original_event_id IS NOT NULL OR o.original_observation_id IS NOT NULL)
+      AND o.source = evidence->>'source' AND o.provider_type = provider_kind
+      AND o.transaction_ref = incoming_transaction_ref AND o.occurred_at = occurred
+      AND o.provider_version IS NOT DISTINCT FROM verified_at AND o.payload_digest = digest
+    ORDER BY o.received_at, o.id
+    LIMIT 1;
   SELECT e.id INTO first_receipt FROM public.webhook_events e WHERE e.merchant_account_id = $1 AND e.provider_event_id = evidence_id;
   SELECT o.* INTO original_observation FROM commerce_access.provider_ingress_observations o
     WHERE o.merchant_account_id = $1 AND o.provider_event_id = evidence_id
@@ -881,7 +896,10 @@ BEGIN
   -- Only this subtransaction handles the known late authorization denial.
   -- Any infrastructure error escapes and rolls back the caller's whole transaction.
   BEGIN
-    IF first_receipt IS NOT NULL AND disposition = 'ready' THEN
+    IF retained_variant.id IS NOT NULL THEN
+      outcome := 'evidence_only';
+      observation_id := retained_variant.id;
+    ELSIF first_receipt IS NOT NULL AND disposition = 'ready' THEN
       SELECT * INTO STRICT response FROM commerce_access.record_verified_event(
         scope.environment, $1, evidence_id, kind, incoming_transaction_ref, occurred, digest, fields);
       outcome := response.outcome;
