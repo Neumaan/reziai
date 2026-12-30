@@ -5,6 +5,7 @@
   "exports": {
     "./billing-reconciliation": "./src/billing-reconciliation.ts",
     "./dodo-verifier-readiness": "./src/dodo-verifier-readiness.ts",
+    "./dodo-verifier": "./src/dodo-verifier.ts",
     "./billing-worker": "./src/billing-worker.ts",
     "./commerce": "./src/commerce.ts",
     ".": "./src/client.ts",

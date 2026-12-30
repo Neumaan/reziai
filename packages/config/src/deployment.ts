@@ -234,6 +234,62 @@ export function readServerDatabaseDeployments(bindings: unknown) {
 
 export type ServerDatabaseDeployments = ReturnType<typeof readServerDatabaseDeployments>
 
+// Topic 7.8 §3.5: the private commerce-to-verifier socket lives in a
+// deployment-specific directory provisioned by the trusted service launcher.
+// Only the syntactic contract is checked here; ownership, modes and the
+// no-symlink rule are verified against the live filesystem at use time.
+const socketDirectoryPath = z.string().min(1).max(512).refine((value) => {
+  if (!value.startsWith('/')) return false
+  const segments = value.slice(1).split('/')
+  return segments.length > 0 && segments.every((segment) =>
+    segment.length > 0 && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(segment)) && !value.endsWith('/')
+})
+
+const verifierBindings = z.strictObject({
+  APP_ENVIRONMENT: z.enum(['development', 'test']),
+  DEPLOYMENT_ID: z.string().regex(/^[a-z0-9][a-z0-9.-]{1,63}$/),
+  COMMERCE_DATABASE_URL: z.url(),
+  COMMERCE_VERIFIER_DATABASE_URL: z.url(),
+  COMMERCE_VERIFIER_SOCKET_DIR: socketDirectoryPath,
+  DATABASE_TIMEOUT_MS: z.coerce.number().int().min(250).max(30_000).default(5000),
+})
+
+// Topic 7.8 §§1.1–2: the verifier database login is a distinct authenticated
+// user on the same local database and deployment as the ordinary commerce pool.
+// It never receives pool settings: the composition holds one short-lived
+// connection per command (§2 fixture composition).
+export function readVerifierDeployment(bindings: unknown) {
+  const inputs = validate(verifierBindings, bindings)
+  const commerce = validateDatabaseUrl(inputs.COMMERCE_DATABASE_URL, inputs.APP_ENVIRONMENT,
+    inputs.DATABASE_TIMEOUT_MS, undefined, 'COMMERCE_DATABASE_URL')
+  const database = validateDatabaseUrl(inputs.COMMERCE_VERIFIER_DATABASE_URL, inputs.APP_ENVIRONMENT,
+    inputs.DATABASE_TIMEOUT_MS, undefined, 'COMMERCE_VERIFIER_DATABASE_URL')
+  const commerceUrl = new URL(commerce.connectionUrl)
+  const verifierUrl = new URL(database.connectionUrl)
+  const sameLocalDatabase = commerceUrl.protocol === verifierUrl.protocol &&
+    commerceUrl.hostname === verifierUrl.hostname && commerceUrl.port === verifierUrl.port &&
+    decodeURIComponent(commerceUrl.pathname) === decodeURIComponent(verifierUrl.pathname)
+  if (!sameLocalDatabase || !verifierUrl.username ||
+    verifierUrl.username === commerceUrl.username) {
+    throw new DeploymentConfigError(['COMMERCE_VERIFIER_DATABASE_URL'])
+  }
+  return Object.freeze({
+    environment: inputs.APP_ENVIRONMENT,
+    deploymentId: inputs.DEPLOYMENT_ID,
+    database,
+    socketDirectory: inputs.COMMERCE_VERIFIER_SOCKET_DIR,
+  })
+}
+
+export type VerifierDeployment = ReturnType<typeof readVerifierDeployment>
+
+export function readVerifierSocketDirectory(bindings: unknown): string | undefined {
+  const inputs = validate(z.strictObject({
+    COMMERCE_VERIFIER_SOCKET_DIR: socketDirectoryPath.optional(),
+  }), bindings)
+  return inputs.COMMERCE_VERIFIER_SOCKET_DIR
+}
+
 export function readPresentationSourceDeployment(bindings: unknown) {
   const site = readSiteDeployment(bindings)
   const inputs = validate(presentationSourceBindings, bindings)
