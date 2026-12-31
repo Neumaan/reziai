@@ -5,6 +5,7 @@ import { createHmac, randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { sql } from 'drizzle-orm'
 import { installBillingWorld, type BillingWorld } from './commerce-billing-fixture.ts'
+import { provisionDodoBinding } from './provider-fixture.ts'
 import { createDodoWebhookHttpHandler, createDodoWebhookIngress, type DodoWebhookIngress } from '../src/dodo-ingress.ts'
 import { DodoIngressLimited, createLocalDodoIngressLimiter } from '../src/dodo-ingress-limiter.ts'
 import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-deployment'
@@ -14,13 +15,64 @@ const key = () => Buffer.from('checkpoint 241 disposable webhook signing key')
 
 type Delivery = { id: string; timestamp: number; body: Uint8Array; headers: [string, string][] }
 
-async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0], prefix: string, taxInclusiveCharge = true) {
+async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0], prefix: string, taxInclusiveCharge = true, options: { secondMerchant?: boolean } = {}) {
   const world = await installBillingWorld(t, prefix, { providerPolicy: true })
   await world.store.checkReadiness()
   await world.admin.db.execute(sql`
     insert into commerce_access.provider_webhook_keysets (environment,merchant_account_id,generation,current_slot_ref)
     values ('test',${world.merchantId},1,'fixture.current')
   `)
+  // #242 (§4.5 row 1): an optional second merchant with its own route,
+  // release approval, keyset and provisioned binding, so the verifier
+  // serves two signing candidates and the same opaque webhook id can be
+  // delivered for both merchants.
+  let second: { id: string; businessRef: string; secret: ReturnType<typeof key> } | undefined
+  if (options.secondMerchant) {
+    const id = randomUUID()
+    const routeId = randomUUID()
+    const approvalId = randomUUID()
+    const businessRef = `fixture-business-${world.suffix}`
+    const secret = Buffer.from(`checkpoint 242 disposable second merchant key ${world.suffix}`)
+    await world.admin.db.transaction(async (tx) => {
+      await tx.execute(sql`
+        insert into public.payment_merchant_accounts
+          (id,environment,seller_id,provider,provider_merchant_ref,api_credential_ref,webhook_secret_ref,state)
+        select ${id},environment,seller_id,provider,${businessRef},'key.2','hook.2','active'
+        from public.payment_merchant_accounts where id = ${world.merchantId}
+      `)
+      await tx.execute(sql`
+        insert into public.release_approvals
+          (id,environment,deployment_id,signer_account_id,designation_version,publication_id,catalog_id,purpose,target_evidence_digest)
+        select ${approvalId},a.environment,a.deployment_id,a.signer_account_id,a.designation_version,
+          a.publication_id,a.catalog_id,a.purpose,
+          encode(sha256(convert_to(array_to_json(array['commerce-route.1',v.environment::text,
+            a.deployment_id,${routeId},${`route.${world.suffix}.2`},v.version::text,s.id::text,s.founder_account_id::text,
+            s.support_contact_ref,${id},m.provider,${businessRef},m.api_credential_ref,m.webhook_secret_ref,
+            v.seller_disclosure_ref,v.seller_disclosure_label,
+            (select string_agg(code,',' order by position) from
+              jsonb_array_elements_text(v.supported_markets) with ordinality as market(code,position)),
+            v.charge_currency,v.remittance_currency,v.bank_credit_currency,v.settlement_account_ref,v.evidence_ref
+          ])::text,'UTF8')),'hex')
+        from public.settlement_route_versions v
+        join public.release_approvals a on a.environment=v.environment and a.id=v.release_approval_id
+        join public.seller_profiles s on s.environment=v.environment and s.id=v.seller_id
+        join public.payment_merchant_accounts m on m.environment=v.environment and m.id=v.merchant_account_id
+        where v.id=${world.routeVersionId} returning target_evidence_digest AS digest
+      `)
+      await tx.execute(sql`insert into public.settlement_route_versions
+        (id,environment,seller_id,merchant_account_id,route_key,version,supported_markets,charge_currency,
+          remittance_currency,bank_credit_currency,seller_disclosure_ref,seller_disclosure_label,settlement_account_ref,
+          evidence_ref,release_approval_id,digest_sha256)
+        select ${routeId},environment,seller_id,${id},${`route.${world.suffix}.2`},version,supported_markets,charge_currency,
+          remittance_currency,bank_credit_currency,seller_disclosure_ref,seller_disclosure_label,settlement_account_ref,
+          evidence_ref,${approvalId},(select target_evidence_digest from public.release_approvals where id = ${approvalId})
+        from public.settlement_route_versions where id=${world.routeVersionId}`)
+      await tx.execute(sql`insert into commerce_access.provider_webhook_keysets
+        (environment,merchant_account_id,generation,current_slot_ref) values ('test',${id},1,'fixture.current')`)
+    })
+    await provisionDodoBinding(world.admin.db, world.deploymentId, id)
+    second = { id, businessRef, secret }
+  }
   const verifierUrl = await world.verifierUrl()
   const commands = createVerifierCommands({ connectionUrl: verifierUrl, timeoutMs: 5_000 })
   t.after(commands.close)
@@ -30,6 +82,9 @@ async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0],
       'key.1': { provider: 'dodo', merchantAccountId: world.merchantId, bindingGeneration: '1',
         webhookRef: 'hook.1', read: `dodo_test_${'a'.repeat(40)}`, checkout: 'dodo_test_fixture.checkout',
         slots: { 'fixture.current': `whsec_${key().toString('base64')}`, 'fixture.new': 'whsec_' + Buffer.alloc(32, 42).toString('base64') } },
+      ...(second ? { 'key.2': { provider: 'dodo', merchantAccountId: second.id, bindingGeneration: '1',
+        webhookRef: 'hook.2', read: `dodo_test_${'b'.repeat(40)}`, checkout: 'dodo_test_fixture.checkout.2',
+        slots: { 'fixture.current': `whsec_${second.secret.toString('base64')}` } } } : {}),
     }),
   })
   const events: { event: string; detail: string }[] = []
@@ -38,7 +93,8 @@ async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0],
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials,
     limiter: createLocalDodoIngressLimiter(),
-    qualifications: [{ businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge }],
+    qualifications: [{ businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge },
+      ...(second ? [{ businessRef: second.businessRef, comparablePaymentVersion: true, taxInclusiveCharge }] : [])],
     report: (finding) => events.push(finding),
   })
   const sign = (raw: Uint8Array, timestamp = Math.floor(Date.now() / 1000), secret = key(), id = `evt_${randomUUID()}`): Delivery => {
@@ -64,7 +120,7 @@ async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0],
       now: changes.now ?? Date.now(),
       deadlineMs: Date.now() + 8_000,
     })
-  return { world, ingress, sign, evidence, handle, events }
+  return { world, ingress, sign, evidence, handle, events, second }
 }
 
 test('the signed ingress commits receipts into unchanged 6.6 processing and acknowledges only after commit', async (t) => {
@@ -104,6 +160,71 @@ test('the signed ingress commits receipts into unchanged 6.6 processing and ackn
   assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
     { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
   assert.deepEqual((await world.claim()), [], 'a duplicate receipt enqueues no second work item')
+})
+
+test('the same opaque webhook id from two merchants records isolated receipts', async (t) => {
+  const { world, second, sign, evidence, handle } = await installIngressWorld(t, 'dodmi', true, { secondMerchant: true })
+  assert.ok(second, 'the second merchant candidate is provisioned')
+  const buyer = await world.newBuyer('isolationbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const checkoutRef = world.dispatchRef(checkout)
+  const { raw } = evidence(checkoutRef)
+  // The same opaque webhook id, delivered once per merchant, each body
+  // carrying its own merchant's business identity and each delivery signed
+  // with that merchant's own current slot secret.
+  const opaqueId = `evt_${randomUUID()}`
+  const bodyOf = (businessRef: string) => Buffer.from(JSON.stringify({
+    type: 'payment.succeeded', business_id: businessRef, timestamp: utc(),
+    data: { payload_type: 'Payment', payment_id: `pay_${randomUUID()}`, status: 'succeeded', total_amount: 1000,
+      tax: 0, currency: 'CAD', checkout_session_id: checkoutRef, created_at: utc(), updated_at: utc() },
+  }))
+  const rawA = raw
+  const rawB = bodyOf(second.businessRef)
+  const deliverA = sign(rawA, Math.floor(Date.now() / 1000), key(), opaqueId)
+  const deliverB = sign(rawB, Math.floor(Date.now() / 1000), second.secret, opaqueId)
+  assert.equal((await handle(deliverA)).status, 200, 'the first merchant records its own receipt')
+  assert.equal((await handle(deliverB)).status, 200,
+    'the same opaque id records a second, independent receipt for the other merchant')
+  // The two receipts are isolated: same normalized provider event id,
+  // different merchant accounts, and each replays as its own duplicate
+  // without the other merchant's receipt interfering.
+  const receipts = (await world.admin.db.execute<{ merchant_account_id: string; provider_event_id: string; processing_state: string }>(sql`
+    select merchant_account_id, provider_event_id, processing_state from public.webhook_events
+    where provider_event_id = ${'dodo:w:' + world.digestHex(opaqueId)}`)).rows
+  assert.equal(receipts.length, 2, 'both merchants hold exactly one receipt for the shared opaque id')
+  assert.deepEqual([...receipts.map((row) => row.merchant_account_id)].sort(), [world.merchantId, second.id].sort())
+  assert.equal((await handle(deliverA)).status, 200, 'the first merchant redelivery is its own duplicate')
+  assert.equal((await handle(deliverB)).status, 200, 'the second merchant redelivery is its own duplicate')
+  const replayed = (await world.admin.db.execute<{ merchant_account_id: string }>(sql`
+    select merchant_account_id from public.webhook_events
+    where provider_event_id = ${'dodo:w:' + world.digestHex(opaqueId)}`)).rows
+  assert.equal(replayed.length, 2, 'exact redelivery creates no second receipt on either merchant')
+  // A conflicting redelivery under the same opaque id on the first merchant
+  // attaches a conflict variant to that merchant's original only: the other
+  // merchant's receipt is untouched, and neither enqueues extra work.
+  const conflicting = Buffer.from(JSON.stringify({
+    type: 'payment.succeeded', business_id: world.businessRef, timestamp: utc(),
+    data: { payload_type: 'Payment', payment_id: `pay_${randomUUID()}`, status: 'succeeded', total_amount: 2000,
+      tax: 0, currency: 'CAD', checkout_session_id: checkoutRef, created_at: utc(), updated_at: utc() },
+  }))
+  const conflictDelivery = sign(conflicting, Math.floor(Date.now() / 1000), key(), opaqueId)
+  assert.equal((await handle(conflictDelivery)).status, 200, 'the conflicting redelivery is retained as a variant')
+  const after = (await world.admin.db.execute<{ merchant: string; kind: string }>(sql`
+    select e.merchant_account_id::text as merchant, 'receipt' as kind from public.webhook_events e
+      where e.provider_event_id = ${'dodo:w:' + world.digestHex(opaqueId)}
+    union all
+    select e.merchant_account_id::text, 'conflict' from public.billing_event_conflicts f
+      join public.webhook_events e on e.id = f.original_event_id
+      where e.provider_event_id = ${'dodo:w:' + world.digestHex(opaqueId)}`)).rows
+  assert.deepEqual(after.filter((row) => row.kind === 'receipt').length, 2, 'both original receipts remain')
+  assert.deepEqual(after.filter((row) => row.kind === 'conflict').map((row) => row.merchant).sort(),
+    [world.merchantId].sort(), 'the conflict variant attaches to the first merchant only')
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.billing_outbox_events`)).rows[0].n, 2,
+    'exactly one work item exists per recorded receipt')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'pending', payments: 0, grants: 0, ledger: 0 },
+    'no financial effect exists before any worker runs')
 })
 
 test('the ingress enforces the signed-envelope boundaries before any evidence is written', async (t) => {

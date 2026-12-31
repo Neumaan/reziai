@@ -3,6 +3,7 @@ import { createVerifierCommands } from '../src/dodo-verifier.ts'
 import assert from 'node:assert/strict'
 import { createHmac, randomUUID } from 'node:crypto'
 import { chmod, mkdir, rm } from 'node:fs/promises'
+import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { sql } from 'drizzle-orm'
 import { installBillingWorld } from './commerce-billing-fixture.ts'
@@ -603,4 +604,72 @@ test('comparison rechecks a session pinned by settlement during provider I/O', a
   assert.equal(accepted.status, 'evidence_only')
   assert.ok(accepted.observationId)
   assert.equal((await client.invoke('reconcile_observation', accepted.observationId)).observationId, accepted.observationId)
+})
+
+test('observation saturation beyond the obligation limit leaves the unresolved-checkout and payment window identical', async (t) => {
+  const { world, driver, succeededSession, counts, expireQuote } = await installDriverWorld(t, 'dodsat')
+  // A first unresolved checkout obligation establishes the baseline window.
+  const buyer = await world.newBuyer('saturationbuyer')
+  const first = await world.admit(buyer)
+  await world.dispatch(first)
+  await expireQuote(first)
+  const limit = 5
+  const before = await driver.readObligations(world.actor(), limit)
+  assert.ok(before.some((obligation) => obligation.kind === 'checkout' && obligation.recordId === first),
+    'the unresolved checkout enters the obligation window')
+
+  // Seed strictly more evidence-only observations than the obligation read
+  // limit: each pass reconciles the same dispatched checkout while the
+  // authenticated fetch returns a distinct incomplete-facts payment identity.
+  // One such pass performs two authenticated provider reads, and the published
+  // ceilings cap provider starts at 10 per second (60 per minute) — a ceiling
+  // published policy cannot raise. The seeding is therefore paced so the
+  // provider budget is never the reason anything changes: the invariant under
+  // test is the obligation window, not the outbound rate limiter.
+  const seeded = limit * 2
+  for (let index = 0; index < seeded; index++) {
+    succeededSession(first, `pay_saturation_${index}`, { tax: undefined })
+    const pass = await driver.reconcileObligations(world.actor(), 100)
+    assert.equal(pass.status, 'ok')
+    assert.equal(pass.handled.filter((entry) => entry.obligation.recordId === first
+      && entry.status === 'evidence_only').length, 1, `observation ${index} records`)
+    if (index + 1 < seeded) await delay(600)
+  }
+  assert.equal(await counts.observations(), seeded,
+    `exactly ${seeded} observations exist, more than the ${limit}-row obligation limit`)
+  assert.equal(await counts.webhookEvents(), 0, 'no observation becomes a receipt')
+
+  // The unresolved window is byte-for-byte identical after saturation: the
+  // seeded observations consume no row of it.
+  assert.deepEqual(await driver.readObligations(world.actor(), limit), before,
+    'seeding more observations than the limit leaves the unresolved-obligation window identical')
+
+  // New actionable obligations still enter the window after saturation: a
+  // fresh unresolved checkout created after every observation, and a fresh
+  // requires-resolution payment (the deferred-activation path), both remain
+  // reachable within the limited read.
+  const lateBuyer = await world.newBuyer('saturationlate')
+  const late = await world.admit(lateBuyer)
+  await world.dispatch(late)
+  await expireQuote(late)
+  const receipt = await world.ingressCapture(`saturation-capture-${late}`, late)
+  assert.equal(receipt.status, 'recorded')
+  await world.setPause('paused')
+  try {
+    const batch = await world.worker.processBatch()
+    assert.equal(batch.results[0]?.reason, 'requires_resolution', 'the deferred settlement leaves a payment obligation')
+  } finally {
+    await world.setPause('running')
+  }
+  const payment = await world.paymentRow(late)
+  assert.ok(payment && payment.status === 'requires_resolution')
+  const after = await driver.readObligations(world.actor(), limit)
+  assert.ok(after.some((obligation) => obligation.kind === 'checkout' && obligation.recordId === late),
+    'the unresolved-checkout window still admits new checkouts after observation saturation')
+  assert.ok(after.some((obligation) => obligation.kind === 'payment' && obligation.recordId === payment.id),
+    'the unresolved-payment window still admits new payments after observation saturation')
+  assert.ok(!after.some((obligation) => (obligation.kind as string) === 'observation'),
+    'no observation ever occupies an obligation row')
+  assert.deepEqual(after.slice(0, before.length), before,
+    'the pre-existing window is an identical prefix after saturation and new obligations')
 })
