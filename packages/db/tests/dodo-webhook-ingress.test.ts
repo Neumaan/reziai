@@ -5,22 +5,107 @@ import { createHmac, randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { sql } from 'drizzle-orm'
 import { installBillingWorld, type BillingWorld } from './commerce-billing-fixture.ts'
+import { fixtureLatch, provisionDodoBinding } from './provider-fixture.ts'
 import { createDodoWebhookHttpHandler, createDodoWebhookIngress, type DodoWebhookIngress } from '../src/dodo-ingress.ts'
 import { DodoIngressLimited, createLocalDodoIngressLimiter } from '../src/dodo-ingress-limiter.ts'
 import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-deployment'
+import { commerceRouteApprovalDigest, commerceRouteSchema } from '@resume-studio/config/commerce-route'
 
 const utc = (time = Date.now()) => new Date(time).toISOString().replace('Z', '000Z')
 const key = () => Buffer.from('checkpoint 241 disposable webhook signing key')
 
 type Delivery = { id: string; timestamp: number; body: Uint8Array; headers: [string, string][] }
 
-async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0], prefix: string, taxInclusiveCharge = true) {
+async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0], prefix: string, taxInclusiveCharge = true, options: { secondMerchant?: boolean } = {}) {
   const world = await installBillingWorld(t, prefix, { providerPolicy: true })
   await world.store.checkReadiness()
   await world.admin.db.execute(sql`
     insert into commerce_access.provider_webhook_keysets (environment,merchant_account_id,generation,current_slot_ref)
     values ('test',${world.merchantId},1,'fixture.current')
   `)
+  // #242 (§4.5 row 1): an optional second merchant with its own route,
+  // release approval, keyset and provisioned binding, so the verifier
+  // serves two signing candidates and the same opaque webhook id can be
+  // delivered for both merchants. The route and registry are built with the
+  // same typed schema and the canonical commerceRouteApprovalDigest helper
+  // the fixture's primary route uses — over merchant B's own stored seller
+  // tuple and its own credential references — never a hand-written
+  // reproduction of the canonical hashing.
+  let second: {
+    id: string; businessRef: string; secret: ReturnType<typeof key>
+    route: ReturnType<typeof commerceRouteSchema.parse>
+    registry: Parameters<typeof commerceRouteApprovalDigest>[1]
+  } | undefined
+  if (options.secondMerchant) {
+    const id = randomUUID()
+    const routeId = randomUUID()
+    const approvalId = randomUUID()
+    const businessRef = `fixture-business-${world.suffix}`
+    const secret = Buffer.from(`checkpoint 242 disposable second merchant key ${world.suffix}`)
+    const { rows: [primary] } = await world.admin.db.execute<{
+      seller_id: string; founder_account_id: string; support_contact_ref: string
+      supported_markets: string[]; charge_currency: string; remittance_currency: string; bank_credit_currency: string
+      seller_disclosure_ref: string; seller_disclosure_label: string
+      settlement_account_ref: string; evidence_ref: string; version: number
+    }>(sql`select v.seller_id, s.founder_account_id, s.support_contact_ref, v.version,
+        v.supported_markets, v.charge_currency, v.remittance_currency, v.bank_credit_currency,
+        v.seller_disclosure_ref, v.seller_disclosure_label, v.settlement_account_ref, v.evidence_ref
+      from public.settlement_route_versions v
+      join public.seller_profiles s on s.environment = v.environment and s.id = v.seller_id
+      where v.id = ${world.routeVersionId}`)
+    const route = commerceRouteSchema.parse({
+      routeKey: `route.${world.suffix}.2`, sellerProfileId: primary.seller_id, merchantAccountId: id,
+      routeVersionId: routeId, provider: 'dodo',
+      sellerOfRecord: { reference: primary.seller_disclosure_ref, label: primary.seller_disclosure_label },
+      supportedMarkets: primary.supported_markets, chargeCurrency: primary.charge_currency,
+      remittanceCurrency: primary.remittance_currency, bankCreditCurrency: primary.bank_credit_currency,
+      qualification: `route.${world.suffix}.2`,
+    })
+    const registry = {
+      environment: 'test' as const, deploymentId: world.deploymentId, version: primary.version,
+      founderAccountId: primary.founder_account_id, supportContactRef: primary.support_contact_ref,
+      providerMerchantRef: businessRef, apiCredentialRef: 'key.2', webhookSecretRef: 'hook.2',
+      settlementAccountRef: primary.settlement_account_ref, evidenceRef: primary.evidence_ref,
+    }
+    const digest = commerceRouteApprovalDigest(route, registry)
+    await world.admin.db.transaction(async (tx) => {
+      await tx.execute(sql`
+        insert into public.payment_merchant_accounts
+          (id,environment,seller_id,provider,provider_merchant_ref,api_credential_ref,webhook_secret_ref,state)
+        select ${id},environment,seller_id,provider,${businessRef},${registry.apiCredentialRef},
+          ${registry.webhookSecretRef},'active'
+        from public.payment_merchant_accounts where id = ${world.merchantId}
+      `)
+      await tx.execute(sql`
+        insert into public.release_approvals
+          (id,environment,deployment_id,signer_account_id,designation_version,publication_id,catalog_id,purpose,target_evidence_digest)
+        select ${approvalId},a.environment,a.deployment_id,a.signer_account_id,a.designation_version,
+          a.publication_id,a.catalog_id,a.purpose,${digest}
+        from public.settlement_route_versions v
+        join public.release_approvals a on a.environment=v.environment and a.id=v.release_approval_id
+        where v.id=${world.routeVersionId}
+      `)
+      await tx.execute(sql`insert into public.settlement_route_versions
+        (id,environment,seller_id,merchant_account_id,route_key,version,supported_markets,charge_currency,
+          remittance_currency,bank_credit_currency,seller_disclosure_ref,seller_disclosure_label,settlement_account_ref,
+          evidence_ref,release_approval_id,digest_sha256)
+        select ${routeId},environment,seller_id,${id},${route.routeKey},${registry.version},supported_markets,
+          ${route.chargeCurrency},${route.remittanceCurrency},${route.bankCreditCurrency},
+          ${route.sellerOfRecord.reference},${route.sellerOfRecord.label},${registry.settlementAccountRef},
+          ${registry.evidenceRef},${approvalId},${digest}
+        from public.settlement_route_versions where id=${world.routeVersionId}`)
+      const { qualification, ...qualified } = route
+      await tx.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
+        values ('test', ${world.deploymentId}, ${qualification}, ${JSON.stringify({
+          ...qualified, id: qualification, environment: 'test', kind: 'commerce-seller-route',
+          source: 'local-publication', status: 'current', releaseOwnerApprovalDigest: digest,
+        })}::jsonb)`)
+      await tx.execute(sql`insert into commerce_access.provider_webhook_keysets
+        (environment,merchant_account_id,generation,current_slot_ref) values ('test',${id},1,'fixture.current')`)
+    })
+    await provisionDodoBinding(world.admin.db, world.deploymentId, id)
+    second = { id, businessRef, secret, route, registry }
+  }
   const verifierUrl = await world.verifierUrl()
   const commands = createVerifierCommands({ connectionUrl: verifierUrl, timeoutMs: 5_000 })
   t.after(commands.close)
@@ -30,6 +115,9 @@ async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0],
       'key.1': { provider: 'dodo', merchantAccountId: world.merchantId, bindingGeneration: '1',
         webhookRef: 'hook.1', read: `dodo_test_${'a'.repeat(40)}`, checkout: 'dodo_test_fixture.checkout',
         slots: { 'fixture.current': `whsec_${key().toString('base64')}`, 'fixture.new': 'whsec_' + Buffer.alloc(32, 42).toString('base64') } },
+      ...(second ? { 'key.2': { provider: 'dodo', merchantAccountId: second.id, bindingGeneration: '1',
+        webhookRef: 'hook.2', read: `dodo_test_${'b'.repeat(40)}`, checkout: 'dodo_test_fixture.checkout.2',
+        slots: { 'fixture.current': `whsec_${second.secret.toString('base64')}` } } } : {}),
     }),
   })
   const events: { event: string; detail: string }[] = []
@@ -38,7 +126,8 @@ async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0],
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials,
     limiter: createLocalDodoIngressLimiter(),
-    qualifications: [{ businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge }],
+    qualifications: [{ businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge },
+      ...(second ? [{ businessRef: second.businessRef, comparablePaymentVersion: true, taxInclusiveCharge }] : [])],
     report: (finding) => events.push(finding),
   })
   const sign = (raw: Uint8Array, timestamp = Math.floor(Date.now() / 1000), secret = key(), id = `evt_${randomUUID()}`): Delivery => {
@@ -64,7 +153,7 @@ async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0],
       now: changes.now ?? Date.now(),
       deadlineMs: Date.now() + 8_000,
     })
-  return { world, ingress, sign, evidence, handle, events }
+  return { world, ingress, sign, evidence, handle, events, second }
 }
 
 test('the signed ingress commits receipts into unchanged 6.6 processing and acknowledges only after commit', async (t) => {
@@ -106,6 +195,165 @@ test('the signed ingress commits receipts into unchanged 6.6 processing and ackn
   assert.deepEqual((await world.claim()), [], 'a duplicate receipt enqueues no second work item')
 })
 
+test('the same opaque webhook id from two merchants records isolated receipts', async (t) => {
+  const { world, second, sign, evidence, handle } = await installIngressWorld(t, 'dodmi', true, { secondMerchant: true })
+  assert.ok(second, 'the second merchant candidate is provisioned')
+  // #242 R2 — the second merchant's approval binding is canonically valid.
+  // The digest is recomputed from the STORED route tuple through the shared
+  // typed helper (never the raw hashing), the release approval and the route
+  // version carry exactly that digest, the two merchants' credential
+  // references are distinct, and the canonical SQL approval check — the same
+  // one publication runs — accepts merchant B's route while detecting an
+  // incorrectly bound digest.
+  const stored = (await world.admin.db.execute<{
+    digest: string; approval_digest: string; route_key: string; api_credential_ref: string
+    webhook_secret_ref: string; provider_merchant_ref: string
+  }>(sql`select v.digest_sha256 as digest, a.target_evidence_digest as approval_digest, v.route_key,
+      m.api_credential_ref, m.webhook_secret_ref, m.provider_merchant_ref
+    from public.settlement_route_versions v
+    join public.release_approvals a on a.environment = v.environment and a.id = v.release_approval_id
+    join public.payment_merchant_accounts m on m.environment = v.environment and m.id = v.merchant_account_id
+    where v.merchant_account_id = ${second.id}`)).rows[0]
+  assert.equal(stored.route_key, second.route.routeKey, "merchant B's stored route key matches its typed route")
+  assert.equal(stored.api_credential_ref, second.registry.apiCredentialRef, "merchant B's stored API credential reference")
+  assert.equal(stored.webhook_secret_ref, second.registry.webhookSecretRef, "merchant B's stored webhook credential reference")
+  assert.equal(stored.provider_merchant_ref, second.businessRef, "merchant B's stored provider merchant reference")
+  assert.equal(stored.digest, commerceRouteApprovalDigest(second.route, second.registry),
+    'the stored route digest equals the canonical digest recomputed over the stored tuple')
+  assert.equal(stored.approval_digest, stored.digest, 'the release approval binds exactly the route digest')
+  assert.notEqual(stored.api_credential_ref, 'key.1', 'the merchants hold distinct API credential references')
+  assert.notEqual(stored.webhook_secret_ref, 'hook.1', 'the merchants hold distinct webhook credential references')
+  assert.notEqual(commerceRouteApprovalDigest(second.route, { ...second.registry, apiCredentialRef: 'key.1' }), stored.digest,
+    "merchant A's API credential reference is not part of merchant B's digest")
+  assert.notEqual(commerceRouteApprovalDigest(second.route, { ...second.registry, webhookSecretRef: 'hook.1' }), stored.digest,
+    "merchant A's webhook credential reference is not part of merchant B's digest")
+  const evidenceRow = (await world.admin.db.execute<{ evidence: string }>(sql`
+    select evidence::text as evidence from public.identity_qualifications
+    where environment = 'test' and deployment_id = ${world.deploymentId} and id = ${second.route.qualification}`)).rows[0]
+  const registryRoute = async (route: object, evidence: string, db: Pick<typeof world.admin.db, 'execute'> = world.admin.db) =>
+    (await db.execute<{ approved: boolean }>(sql`
+      select commerce_access.assert_registry_route('test'::public.governance_environment, ${world.deploymentId},
+        ${JSON.stringify(route)}::jsonb, ${evidence}::jsonb) as approved`)).rows[0].approved
+  assert.equal(await registryRoute(second.route, evidenceRow.evidence), true,
+    'the canonical SQL approval check accepts merchant B through its provisioned binding')
+  const buyer = await world.newBuyer('isolationbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const checkoutRef = world.dispatchRef(checkout)
+  const { raw } = evidence(checkoutRef)
+  // The same opaque webhook id, delivered once per merchant, each body
+  // carrying its own merchant's business identity and each delivery signed
+  // with that merchant's own current slot secret.
+  const opaqueId = `evt_${randomUUID()}`
+  const bodyOf = (businessRef: string) => Buffer.from(JSON.stringify({
+    type: 'payment.succeeded', business_id: businessRef, timestamp: utc(),
+    data: { payload_type: 'Payment', payment_id: `pay_${randomUUID()}`, status: 'succeeded', total_amount: 1000,
+      tax: 0, currency: 'CAD', checkout_session_id: checkoutRef, created_at: utc(), updated_at: utc() },
+  }))
+  const rawA = raw
+  const rawB = bodyOf(second.businessRef)
+  const deliverA = sign(rawA, Math.floor(Date.now() / 1000), key(), opaqueId)
+  const deliverB = sign(rawB, Math.floor(Date.now() / 1000), second.secret, opaqueId)
+  assert.equal((await handle(deliverA)).status, 200, 'the first merchant records its own receipt')
+  assert.equal((await handle(deliverB)).status, 200,
+    'the same opaque id records a second, independent receipt for the other merchant')
+  // The two receipts are isolated: same normalized provider event id,
+  // different merchant accounts, and each replays as its own duplicate
+  // without the other merchant's receipt interfering.
+  const receipts = (await world.admin.db.execute<{ merchant_account_id: string; provider_event_id: string; processing_state: string }>(sql`
+    select merchant_account_id, provider_event_id, processing_state from public.webhook_events
+    where provider_event_id = ${'dodo:w:' + world.digestHex(opaqueId)}`)).rows
+  assert.equal(receipts.length, 2, 'both merchants hold exactly one receipt for the shared opaque id')
+  assert.deepEqual([...receipts.map((row) => row.merchant_account_id)].sort(), [world.merchantId, second.id].sort())
+  assert.equal((await handle(deliverA)).status, 200, 'the first merchant redelivery is its own duplicate')
+  assert.equal((await handle(deliverB)).status, 200, 'the second merchant redelivery is its own duplicate')
+  const replayed = (await world.admin.db.execute<{ merchant_account_id: string }>(sql`
+    select merchant_account_id from public.webhook_events
+    where provider_event_id = ${'dodo:w:' + world.digestHex(opaqueId)}`)).rows
+  assert.equal(replayed.length, 2, 'exact redelivery creates no second receipt on either merchant')
+  // A conflicting redelivery under the same opaque id on the first merchant
+  // attaches a conflict variant to that merchant's original only: the other
+  // merchant's receipt is untouched, and neither enqueues extra work.
+  const conflicting = Buffer.from(JSON.stringify({
+    type: 'payment.succeeded', business_id: world.businessRef, timestamp: utc(),
+    data: { payload_type: 'Payment', payment_id: `pay_${randomUUID()}`, status: 'succeeded', total_amount: 2000,
+      tax: 0, currency: 'CAD', checkout_session_id: checkoutRef, created_at: utc(), updated_at: utc() },
+  }))
+  const conflictDelivery = sign(conflicting, Math.floor(Date.now() / 1000), key(), opaqueId)
+  assert.equal((await handle(conflictDelivery)).status, 200, 'the conflicting redelivery is retained as a variant')
+  const after = (await world.admin.db.execute<{ merchant: string; kind: string }>(sql`
+    select e.merchant_account_id::text as merchant, 'receipt' as kind from public.webhook_events e
+      where e.provider_event_id = ${'dodo:w:' + world.digestHex(opaqueId)}
+    union all
+    select e.merchant_account_id::text, 'conflict' from public.billing_event_conflicts f
+      join public.webhook_events e on e.id = f.original_event_id
+      where e.provider_event_id = ${'dodo:w:' + world.digestHex(opaqueId)}`)).rows
+  assert.deepEqual(after.filter((row) => row.kind === 'receipt').length, 2, 'both original receipts remain')
+  assert.deepEqual(after.filter((row) => row.kind === 'conflict').map((row) => row.merchant).sort(),
+    [world.merchantId].sort(), 'the conflict variant attaches to the first merchant only')
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.billing_outbox_events`)).rows[0].n, 2,
+    'exactly one work item exists per recorded receipt')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'pending', payments: 0, grants: 0, ledger: 0 },
+    'no financial effect exists before any worker runs')
+  // Use the same fully provisioned tuple twice. Roll back the first trial so
+  // immutable route and approval rows can be inserted again with only the
+  // credential references fed into their digest changed.
+  const merchantId = randomUUID()
+  const routeId = randomUUID()
+  const approvalId = randomUUID()
+  const route = { ...second.route, routeKey: `route.${world.suffix}.3`, routeVersionId: routeId,
+    merchantAccountId: merchantId, qualification: `route.${world.suffix}.3` }
+  const registry = { ...second.registry, providerMerchantRef: `fixture-third-${world.suffix}`,
+    apiCredentialRef: 'key.3', webhookSecretRef: 'hook.3' }
+  const { qualification, ...qualified } = route
+  const rollback = new Error('discard trial route')
+  async function approve(digest: string) {
+    let approved: boolean | undefined
+    try {
+      await world.admin.db.transaction(async (tx) => {
+        await tx.execute(sql`
+          insert into public.payment_merchant_accounts
+            (id,environment,seller_id,provider,provider_merchant_ref,api_credential_ref,webhook_secret_ref,state)
+          select ${merchantId},environment,seller_id,provider,${registry.providerMerchantRef},${registry.apiCredentialRef},${registry.webhookSecretRef},'active'
+          from public.payment_merchant_accounts where id = ${world.merchantId}`)
+        await tx.execute(sql`
+          insert into public.release_approvals
+            (id,environment,deployment_id,signer_account_id,designation_version,publication_id,catalog_id,purpose,target_evidence_digest)
+          select ${approvalId},a.environment,a.deployment_id,a.signer_account_id,a.designation_version,
+            a.publication_id,a.catalog_id,a.purpose,${digest}
+          from public.settlement_route_versions v
+          join public.release_approvals a on a.environment=v.environment and a.id=v.release_approval_id
+          where v.id=${world.routeVersionId}`)
+        await tx.execute(sql`insert into public.settlement_route_versions
+          (id,environment,seller_id,merchant_account_id,route_key,version,supported_markets,charge_currency,
+            remittance_currency,bank_credit_currency,seller_disclosure_ref,seller_disclosure_label,settlement_account_ref,
+            evidence_ref,release_approval_id,digest_sha256)
+          select ${routeId},environment,seller_id,${merchantId},${route.routeKey},${registry.version},
+            supported_markets,${route.chargeCurrency},${route.remittanceCurrency},${route.bankCreditCurrency},
+            ${route.sellerOfRecord.reference},${route.sellerOfRecord.label},${registry.settlementAccountRef},
+            ${registry.evidenceRef},${approvalId},${digest}
+          from public.settlement_route_versions where id=${world.routeVersionId}`)
+        await provisionDodoBinding(tx, world.deploymentId, merchantId)
+        const evidence = JSON.stringify({ ...qualified, id: qualification, environment: 'test',
+          kind: 'commerce-seller-route', source: 'local-publication', status: 'current', releaseOwnerApprovalDigest: digest })
+        await tx.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
+          values ('test', ${world.deploymentId}, ${qualification}, ${evidence}::jsonb)`)
+        approved = await registryRoute(route, evidence, tx)
+        throw rollback
+      })
+    } catch (error) {
+      if (error !== rollback) throw error
+    }
+    return approved
+  }
+  assert.equal(await approve(commerceRouteApprovalDigest(route, registry)), true,
+    'the fully provisioned trial route qualifies with the correct digest')
+  assert.equal(await approve(commerceRouteApprovalDigest(route,
+    { ...registry, apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1' })), false,
+    'an incorrectly bound approval digest fails the canonical route check')
+})
+
 test('the ingress enforces the signed-envelope boundaries before any evidence is written', async (t) => {
   const { world, sign, evidence, handle } = await installIngressWorld(t, 'dodwj')
   const buyer = await world.newBuyer('boundarybuyer')
@@ -116,11 +364,31 @@ test('the ingress enforces the signed-envelope boundaries before any evidence is
   // Duplicate headers never verify.
   const duplicate = await handle(sign(raw), { headers: [...sign(raw).headers, ['Webhook-Id', 'evt_other']] })
   assert.equal(duplicate.status, 400)
-  // Timestamp boundaries: the absolute skew ceiling is exactly 300 seconds.
-  const boundary = await handle(sign(raw, Math.floor(Date.now() / 1000) + 300))
-  assert.equal(boundary.status, 200, 'exactly 300 seconds of skew is accepted')
-  const beyond = await handle(sign(raw, Math.floor(Date.now() / 1000) + 301))
-  assert.equal(beyond.status, 400, 'a stale signed attempt is rejected')
+  // Timestamp boundaries: the symmetric skew ceiling is exactly 300 seconds,
+  // enforced at two independent layers — the envelope check in
+  // verifyDodoWebhook (against the freshest clock the ingress can observe:
+  // max of the caller's now and the wall clock) and the authority check in
+  // dodo_webhook_live (against the database clock at commit time). The
+  // pre-#242 form signed with floor(signTime/1000) + 301 and let the ingress
+  // sample its own clock, so the intended 301 s staleness was really only
+  // 301 s − sub-second-offset − elapsed-time: one second of runner delay
+  // between signing and verification moved the delivery inside the window
+  // and the assertion observed 200 instead of 400 (preserved CI evidence,
+  // PR #250 attempt 1). The corrected construction exercises each edge at
+  // the layer where it is deterministic: the future-accept edge under the
+  // real clock (elapsed time only moves a future stamp closer to both
+  // clocks, so acceptance cannot flake), and the past-accept, past-reject
+  // and future-reject edges under a controlled clock placed 60 s in the
+  // future and aligned to an integer second, so the integer-second signed
+  // timestamps land exactly on the tolerance edges with the authority
+  // window still comfortably satisfied (240 s at the database).
+  assert.equal((await handle(sign(raw, Math.floor(Date.now() / 1000) + 300))).status, 200,
+    'exactly 300 seconds of future skew is accepted')
+  const clock = Math.floor(Date.now() / 1000) * 1000 + 60_000
+  const at = (offset: number) => handle(sign(raw, clock / 1000 + offset), { now: clock })
+  assert.equal((await at(-300)).status, 200, 'exactly 300 seconds of past skew is accepted (symmetric window)')
+  assert.equal((await at(-301)).status, 400, 'a stale signed attempt is rejected')
+  assert.equal((await at(301)).status, 400, 'a future signed attempt beyond the window is rejected')
   // A wrong method never parses.
   assert.equal((await handle(sign(raw), { method: 'GET' })).status, 400)
   // A foreign business is positively scoped out with 403 and no write.
@@ -138,9 +406,24 @@ test('the ingress enforces the signed-envelope boundaries before any evidence is
     data: { payload_type: 'Payment', payment_id: `pay_${randomUUID()}`, status: 'failed', total_amount: 1000,
       tax: 0, currency: 'CAD', created_at: utc(), updated_at: utc() },
   }))
+  const decode = TextDecoder.prototype.decode
+  let payloadDecodes = 0
+  const decoder = t.mock.method(TextDecoder.prototype, 'decode', function (this: TextDecoder, ...args: Parameters<TextDecoder['decode']>) {
+    if (args[0] === stray) payloadDecodes++
+    return decode.apply(this, args)
+  })
   const ignored = await handle(sign(stray))
   assert.equal(ignored.status, 200)
   assert.equal(ignored.disposition, 'ignored')
+  assert.equal(payloadDecodes, 1, 'the decoder probe sees the authenticated body enter the parser')
+  // Observe parsing independently of the disposition for the same bytes.
+  payloadDecodes = 0
+  const unsignedStray = sign(stray, undefined, Buffer.from('checkpoint 242 wrong signing key'))
+  const rejectedFirst = await handle(unsignedStray)
+  decoder.mock.restore()
+  assert.equal(rejectedFirst.status, 400, 'an unsigned out-of-scope delivery is rejected, never acknowledged as ignored')
+  assert.equal(rejectedFirst.disposition, 'rejected')
+  assert.equal(payloadDecodes, 0, 'the raw body never enters the parser before signature verification')
   // A correctly signed structurally malformed supported event is a bounded 400.
   const malformedEvent = Buffer.from(JSON.stringify({
     type: 'payment.succeeded', business_id: world.businessRef, timestamp: utc(),
@@ -161,6 +444,23 @@ test('the ingress enforces the signed-envelope boundaries before any evidence is
   assert.equal((await world.admin.db.execute(sql`select count(*)::int as count from public.webhook_events
     where provider_transaction_ref = ${ambiguousTransaction}`)).rows[0].count, 0,
     'no rejected or non-authoritative delivery persists any receipt')
+  // #242: rejected and non-authoritative deliveries leave no unauthorized
+  // evidence anywhere. Exactly the two on-the-boundary deliveries recorded
+  // receipts (both accepted by the symmetric tolerance); every rejected,
+  // denied, ignored and non-authoritative delivery recorded none; the
+  // ambiguous delivery staged exactly one evidence-only observation; and no
+  // payment, grant, ledger effect or further queue work exists.
+  const persisted = async (query: ReturnType<typeof sql>) =>
+    (await world.admin.db.execute<{ n: number }>(query)).rows[0].n
+  assert.equal(await persisted(sql`select count(*)::int as n from public.webhook_events`), 2,
+    'only the two exactly-on-the-boundary deliveries recorded receipts')
+  assert.equal(await persisted(sql`select count(*)::int as n from public.billing_outbox_events`), 2,
+    'no rejected or non-authoritative delivery enqueues work')
+  assert.equal(await persisted(sql`select count(*)::int as n from commerce_access.provider_ingress_observations`), 1,
+    'the ambiguous delivery staged exactly one evidence-only observation')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'pending', payments: 0, grants: 0, ledger: 0 },
+    'no rejected or non-authoritative delivery reaches any financial effect')
 })
 
 test('a rotated or revoked slot fails closed without persisting evidence, and the HTTP adapter enforces the transport ceilings', async (t) => {
@@ -441,4 +741,220 @@ test('complete signed positive tax remains a receipt quarantined by the billing 
   assert.equal((await world.worker.processBatch()).results[0]?.reason, 'unsupported_tax')
   assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
     { state: 'pending', payments: 0, grants: 0, ledger: 0 })
+})
+
+test('a deterministic pre-commit failure rolls back the receipt writes and the exact redelivery recovers', async (t) => {
+  const { world, ingress, sign, evidence } = await installIngressWorld(t, 'dodrb')
+  const buyer = await world.newBuyer('rollbackbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const { transactionRef, raw } = evidence(world.dispatchRef(checkout))
+  const delivery = sign(raw)
+
+  // #242 R3a — a deterministic failure injected after meaningful writes but
+  // before the commit, through the actual restricted writer and ingress
+  // path. The trigger raises only when the receipt row is already visible
+  // inside the recording transaction, so the observed 503 proves the failure
+  // fired after the receipt and facts inserts: a failure before any write
+  // would let the delivery through and be acknowledged as recorded.
+  await world.admin.db.execute(sql`
+    create function commerce_fixture.fail_outbox_after_receipt() returns trigger language plpgsql as $fail$
+    begin
+      if exists (select 1 from public.webhook_events e where e.merchant_account_id = ${sql.raw(`'${world.merchantId}'::uuid`)}) then
+        raise exception 'injected pre-commit rollback' using errcode = 'P0001';
+      end if;
+      return new;
+    end $fail$`)
+  await world.admin.db.execute(sql`
+    create trigger fail_outbox_after_receipt before insert on public.billing_outbox_events
+      for each row execute function commerce_fixture.fail_outbox_after_receipt()`)
+
+  const server: Server = createServer(createDodoWebhookHttpHandler(ingress))
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+  t.after(() => new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections() }))
+  const port = (server.address() as { port: number }).port
+  const url = `http://127.0.0.1:${port}/api/webhooks/dodo`
+  const headers = Object.fromEntries(delivery.headers)
+
+  // The failed transaction returns no successful acknowledgment.
+  const failed = await fetch(url, { method: 'POST', body: Buffer.from(delivery.body), headers })
+  assert.equal(failed.status, 503, 'an uncommitted receipt is never acknowledged')
+  await failed.text()
+  const nothing = async (query: ReturnType<typeof sql>) =>
+    (await world.admin.db.execute<{ n: number }>(query)).rows[0].n
+  assert.equal(await nothing(sql`select count(*)::int as n from public.webhook_events`), 0,
+    'the rollback leaves no receipt')
+  assert.equal(await nothing(sql`select count(*)::int as n from public.billing_event_facts`), 0,
+    'the rollback leaves no evidence facts')
+  assert.equal(await nothing(sql`select count(*)::int as n from public.billing_outbox_events`), 0,
+    'the rollback leaves no outbox entry')
+  assert.equal(await nothing(sql`select count(*)::int as n from billing_event_conflicts`), 0,
+    'the rollback leaves no conflict variant')
+  assert.equal(await nothing(sql`select count(*)::int as n from commerce_access.provider_ingress_observations`), 0,
+    'the rollback leaves no observation')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'pending', payments: 0, grants: 0, ledger: 0 },
+    'the rollback leaves no payment or grant behind')
+
+  // The exact same signed request recovers once the injected fault is gone.
+  await world.admin.db.execute(sql`drop trigger fail_outbox_after_receipt on public.billing_outbox_events`)
+  const recovered = await fetch(url, { method: 'POST', body: Buffer.from(delivery.body), headers })
+  assert.equal(recovered.status, 200, 'the exact redelivery completes successfully')
+  assert.equal(recovered.headers.get('content-type'), 'application/json')
+  const receipts = (await world.admin.db.execute<{ id: string; provider_event_id: string }>(sql`
+    select id, provider_event_id from public.webhook_events where provider_transaction_ref = ${transactionRef}`)).rows
+  assert.equal(receipts.length, 1, 'exactly one canonical receipt exists after recovery')
+  assert.equal(receipts[0].provider_event_id, `dodo:w:${world.digestHex(delivery.id)}`)
+  assert.equal(await nothing(sql`select count(*)::int as n from public.billing_outbox_events`), 1,
+    'the recovered receipt enqueues exactly one work item')
+  assert.equal(await nothing(sql`select count(*)::int as n from billing_event_conflicts`), 0,
+    'the failed attempt left no conflict that could double the work')
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 },
+    'successful recovery creates only the expected canonical records')
+  assert.deepEqual(await world.claim(), [], 'no second work item exists')
+})
+
+test('a lost acknowledgment after the durable commit replays exactly once through the real HTTP path', async (t) => {
+  const { request } = await import('node:http')
+  const { world, ingress, sign, evidence } = await installIngressWorld(t, 'dodla')
+  const buyer = await world.newBuyer('lostackbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const { transactionRef, raw } = evidence(world.dispatchRef(checkout))
+  const delivery = sign(raw)
+
+  const firstResult = fixtureLatch<number>()
+  const releaseFirstReply = fixtureLatch<void>()
+  let first = true
+  const server = createServer(createDodoWebhookHttpHandler({
+    ...ingress,
+    async handle(request) {
+      const hold = first
+      first = false
+      const result = await ingress.handle(request)
+      if (hold) {
+        firstResult.resolve(result.status)
+        await releaseFirstReply.promise
+      }
+      return result
+    },
+  }))
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+  t.after(() => releaseFirstReply.resolve())
+  t.after(() => new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections() }))
+  const port = (server.address() as { port: number }).port
+  const url = `http://127.0.0.1:${port}/api/webhooks/dodo`
+  const headers = Object.fromEntries(delivery.headers)
+  const body = Buffer.from(delivery.body)
+
+  const clientClosed = fixtureLatch<void>()
+  let firstStatus: number | undefined
+  let firstError: string | undefined
+  const outgoing = request(url, { method: 'POST', headers: { ...headers, connection: 'close' } }, response => {
+    firstStatus = response.statusCode
+    response.resume()
+  })
+  outgoing.setTimeout(8_000, () => outgoing.destroy(new Error('timed out waiting for first reply')))
+  outgoing.on('error', (error: NodeJS.ErrnoException) => { firstError = error.code })
+  outgoing.once('close', () => clientClosed.resolve())
+  outgoing.end(body)
+
+  const eventId = `dodo:w:${world.digestHex(delivery.id)}`
+  const snapshot = async () => ({
+    ...(await world.admin.db.execute<{
+      receipts: object[]; facts: object[]; outbox: object[]; observations: number; conflicts: number
+    }>(sql`
+      select (select coalesce(jsonb_agg(to_jsonb(e) order by id), '[]') from public.webhook_events e) as receipts,
+        (select coalesce(jsonb_agg(to_jsonb(f) order by webhook_event_id), '[]') from public.billing_event_facts f) as facts,
+        (select coalesce(jsonb_agg(to_jsonb(q) order by webhook_event_id), '[]') from public.billing_outbox_events q) as outbox,
+        (select count(*)::int from commerce_access.provider_ingress_observations) as observations,
+        (select count(*)::int from public.billing_event_conflicts) as conflicts
+    `)).rows[0],
+    ...(await world.storedCounts(checkout, buyer.account.id)),
+  })
+  assert.equal(await Promise.race([firstResult.promise, clientClosed.promise]), 200,
+    'the ingress confirms commit before the first response is released')
+  const committed = await snapshot()
+  assert.equal(committed.receipts.length, 1)
+  assert.equal((committed.receipts[0] as { provider_event_id: string }).provider_event_id, eventId)
+  assert.equal(committed.facts.length, 1)
+  assert.equal(committed.outbox.length, 1)
+  assert.deepEqual([committed.observations, committed.conflicts, committed.payments, committed.grants, committed.ledger], [0, 0, 0, 0, 0])
+  outgoing.destroy()
+  await clientClosed.promise
+  assert.deepEqual({ status: firstStatus, bytes: outgoing.socket?.bytesRead, error: firstError },
+    { status: undefined, bytes: 0, error: 'ECONNRESET' }, 'the caller received zero acknowledgment bytes after commit')
+  releaseFirstReply.resolve()
+
+  const redeliver = async () => {
+    const response = await fetch(url, { method: 'POST', body, headers, signal: AbortSignal.timeout(8_000) })
+    await response.text()
+    return response.status
+  }
+  // Force exactly one unavailable attempt using a real restricted SQL wait.
+  // Compare the complete canonical state after that attempt and after recovery.
+  await world.admin.db.transaction(async tx => {
+    await tx.execute(sql`lock table public.webhook_events in access exclusive mode`)
+    assert.equal(await redeliver(), 503, 'a blocked exact redelivery fails closed')
+  })
+  assert.deepEqual(await snapshot(), committed, 'the unavailable attempt leaves canonical persisted state untouched')
+  assert.equal(await redeliver(), 200, 'the identical signed redelivery is acknowledged after recovery')
+  assert.deepEqual(await snapshot(), committed, 'recovery preserves the original receipt, facts, work and financial state')
+
+  // One financial effect, exactly once.
+  assert.equal((await world.worker.processBatch()).results.filter((result) => result.reason === 'settled').length, 1)
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 },
+    'financial effects remain singular after the lost acknowledgment and replay')
+  assert.deepEqual(await world.claim(), [])
+  assert.equal((await world.admin.db.execute<{ n: number }>(sql`
+    select count(*)::int as n from public.webhook_events where provider_transaction_ref = ${transactionRef}`)).rows[0].n, 1)
+})
+
+test('a publication change during a delivery never acknowledges the stale evidence', async (t) => {
+  const { world, ingress, sign, evidence, events } = await installIngressWorld(t, 'dodpub')
+  const buyer = await world.newBuyer('publicationbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const { transactionRef, raw } = evidence(world.dispatchRef(checkout))
+  const delivery = sign(raw)
+
+  // #242 R4 — a genuine stale publication binding through the Dodo
+  // authority path: the scope (including the active publication UUID) is
+  // read first, the active publication moves while the delivery body is
+  // still being read, and the evidence write then carries the
+  // caller-captured publication UUID against a fresh database-side policy.
+  // The publication move here is a presentation-section change: any new
+  // active publication replaces the UUID the Dodo policy projects, so the
+  // stale binding is retriable and never acknowledged, and nothing is
+  // recorded.
+  const result = await ingress.handle({ method: 'POST', headers: delivery.headers, source: '127.0.0.1',
+    now: Date.now(), deadlineMs: Date.now() + 8_000,
+    async body() {
+      await world.publishPresentationChange()
+      return delivery.body
+    } })
+  console.log('DODPUB result:', JSON.stringify(result), 'events:', JSON.stringify(events))
+  assert.equal(result.status, 503, 'a stale publication binding is never acknowledged')
+  assert.equal(result.disposition, 'unavailable')
+  const nothing = async (query: ReturnType<typeof sql>) =>
+    (await world.admin.db.execute<{ n: number }>(query)).rows[0].n
+  assert.equal(await nothing(sql`select count(*)::int as n from public.webhook_events where provider_transaction_ref = ${transactionRef}`), 0,
+    'the stale publication records no receipt')
+  assert.equal(await nothing(sql`select count(*)::int as n from public.billing_outbox_events`), 0,
+    'the stale publication enqueues no work')
+  assert.equal(await nothing(sql`select count(*)::int as n from commerce_access.provider_ingress_observations`), 0,
+    'the stale publication stages no observation')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'pending', payments: 0, grants: 0, ledger: 0 },
+    'the stale publication reaches no financial effect')
+
+  // A fresh delivery after the publication settled records normally.
+  const fresh = await ingress.handle({ method: 'POST', headers: delivery.headers, body: delivery.body,
+    source: '127.0.0.1', now: Date.now(), deadlineMs: Date.now() + 8_000 })
+  assert.equal(fresh.status, 200, 'a delivery from fresh verification proceeds after the publication settles')
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.webhook_events
+    where provider_transaction_ref = ${transactionRef}`)).rows[0].n, 1)
 })

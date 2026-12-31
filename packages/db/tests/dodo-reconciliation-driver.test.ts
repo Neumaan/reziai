@@ -3,8 +3,11 @@ import { createVerifierCommands } from '../src/dodo-verifier.ts'
 import assert from 'node:assert/strict'
 import { createHmac, randomUUID } from 'node:crypto'
 import { chmod, mkdir, rm } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { test } from 'node:test'
+import timers from 'node:timers/promises'
 import { sql } from 'drizzle-orm'
+import { fixtureLatch } from './provider-fixture.ts'
 import { installBillingWorld } from './commerce-billing-fixture.ts'
 import { createBillingReconciliation, type BillingReconciliationStore } from '../src/billing-reconciliation.ts'
 import { createBillingReconciliationPrivateClient, createDodoPrivateClient } from '../src/dodo-private-invocation.ts'
@@ -16,7 +19,7 @@ import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-
 const utc = (time = Date.now()) => new Date(time).toISOString().replace('Z', '000Z')
 const signingKey = () => Buffer.from('checkpoint 241 disposable webhook signing key')
 
-type ProviderState = { beforePaymentRead?: () => Promise<void>; mode?: 'stall' | 'oversize' | 'truncated' | 'retry'; merchant: string; requests: string[]; sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
+type ProviderState = { beforePaymentRead?: () => Promise<void>; mode?: 'stall' | 'oversize' | 'truncated' | 'retry' | 'connectedStall' | 'lateOk'; retryAfterMs?: number; merchant: string; requests: string[]; sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
 type Delivery = { id: string; timestamp: number; body: Uint8Array; headers: [string, string][] }
 
 function mockTransport(state: ProviderState) {
@@ -24,6 +27,23 @@ function mockTransport(state: ProviderState) {
     if (state.mode === 'stall') {
       await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
       return { ok: false as const, reason: 'timeout' as const }
+    }
+    // #242 R5 — the injected cancellation probes. 'connectedStall' signals
+    // its connection and then stalls until the attempt deadline aborts it;
+    // its promise settles only after the cancellation cleanup. 'lateOk'
+    // does the same but answers with a complete valid response after the
+    // cancellation, which the outbound layer must discard.
+    if (state.mode === 'connectedStall') {
+      request.connected()
+      await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+      return { ok: false as const, reason: 'timeout' as const }
+    }
+    if (state.mode === 'lateOk') {
+      request.connected()
+      await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+      const identifier = decodeURIComponent(request.path.split('/').pop() ?? '')
+      const late = state.sessions.get(identifier)
+      return { ok: true as const, status: 200, complete: true, body: Buffer.from(JSON.stringify(late ?? {})) }
     }
     request.connected()
     if (auth.permission !== 'read' || auth.merchantAccountId !== state.merchant ||
@@ -36,7 +56,7 @@ function mockTransport(state: ProviderState) {
     }
     if (state.mode === 'retry') {
       state.mode = undefined
-      return { ok: false as const, reason: 'unavailable' as const, retryAfterMs: 1 }
+      return { ok: false as const, reason: 'unavailable' as const, retryAfterMs: state.retryAfterMs ?? 1 }
     }
     if (state.nextFetchFails) {
       state.nextFetchFails = false
@@ -50,23 +70,24 @@ function mockTransport(state: ProviderState) {
   }
 }
 
-async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], prefix: string) {
+async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], prefix: string,
+  options: { restartable?: boolean } = {}) {
   const world = await installBillingWorld(t, prefix, { providerPolicy: true })
   await world.store.checkReadiness()
   await world.admin.db.execute(sql`
     insert into commerce_access.provider_webhook_keysets (environment,merchant_account_id,generation,current_slot_ref)
     values ('test',${world.merchantId},1,'fixture.current')
   `)
+  const credentialJson = JSON.stringify({
+    'key.1': { provider: 'dodo', merchantAccountId: world.merchantId, bindingGeneration: '1',
+      webhookRef: 'hook.1', read: `dodo_test_${'a'.repeat(40)}`, checkout: 'dodo_test_fixture.checkout',
+      slots: { 'fixture.current': `whsec_${signingKey().toString('base64')}`, 'fixture.new': 'whsec_' + Buffer.alloc(32, 42).toString('base64') } },
+  })
   const verifierUrl = await world.verifierUrl()
   const commands = createVerifierCommands({ connectionUrl: verifierUrl, timeoutMs: 5_000 })
-  t.after(commands.close)
   const credentials = readVerifierCommerceCredentials({
     APP_ENVIRONMENT: 'test',
-    COMMERCE_VERIFIER_CREDENTIALS_JSON: JSON.stringify({
-      'key.1': { provider: 'dodo', merchantAccountId: world.merchantId, bindingGeneration: '1',
-        webhookRef: 'hook.1', read: `dodo_test_${'a'.repeat(40)}`, checkout: 'dodo_test_fixture.checkout',
-        slots: { 'fixture.current': `whsec_${signingKey().toString('base64')}`, 'fixture.new': 'whsec_' + Buffer.alloc(32, 42).toString('base64') } },
-    }),
+    COMMERCE_VERIFIER_CREDENTIALS_JSON: credentialJson,
   })
   const root = `/tmp/rs-rc-${randomUUID().replaceAll('-', '').slice(0, 12)}`
   const socketDirectory = `${root}/test/${world.deploymentId}/verifier`
@@ -76,20 +97,45 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
   const provider: ProviderState = { merchant: world.merchantId, requests: [], sessions: new Map(), nextFetchFails: false }
   const proof = { businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge: true,
     completeCumulativeRefund: true, comparableDisputeTransition: true }
-  const service = createDodoVerifierService({ ...localIdentity,
-    commands, financialProof: [proof],
-    deployment: { environment: 'test', deploymentId: world.deploymentId },
-    credentials,
-    socketDirectory,
-    transport: mockTransport(provider),
-    providerOrigin: 'https://api.dodopayments.test',
-    returnUrlBase: 'https://checkout.resume-studio.test',
-  })
+  const buildService = (serviceCommands: ReturnType<typeof createVerifierCommands>) =>
+    createDodoVerifierService({ ...localIdentity,
+      commands: serviceCommands, financialProof: [proof],
+      deployment: { environment: 'test', deploymentId: world.deploymentId },
+      // #242 R3c: every restarted service resolves its own fresh credential
+      // object, so recovery cannot depend on cached verifier state.
+      credentials: readVerifierCommerceCredentials({
+        APP_ENVIRONMENT: 'test', COMMERCE_VERIFIER_CREDENTIALS_JSON: credentialJson,
+      }),
+      socketDirectory,
+      transport: mockTransport(provider),
+      providerOrigin: 'https://api.dodopayments.test',
+      returnUrlBase: 'https://checkout.resume-studio.test',
+    })
+  const service = buildService(commands)
   await service.listen()
-  t.after(() => service.close())
   const client = createDodoPrivateClient({ ...localIdentity,
     socketDirectory, deployment: { environment: 'test', deploymentId: world.deploymentId },
   })
+  // #242 R3c: the optional restart closes the current verifier service and
+  // its database pool, then starts a distinct service under a FRESH restricted
+  // verifier login with fresh in-memory state (a new credential object, a new
+  // outbound quota map, no held plans, no cached signing candidates). The
+  // mock provider object deliberately persists across the restart: the
+  // provider is external state the recovery must work against.
+  let current = { service, commands }
+  t.after(async () => {
+    await current.service.close()
+    await current.commands.close()
+  })
+  const restartVerifier = async () => {
+    await current.service.close()
+    await current.commands.close()
+    const url = await world.verifierUrl()
+    const nextCommands = createVerifierCommands({ connectionUrl: url, timeoutMs: 5_000 })
+    const next = buildService(nextCommands)
+    await next.listen()
+    current = { service: next, commands: nextCommands }
+  }
 
   // §3.4: the composition supplies exactly the authorized reads and the
   // settlement re-drive — the owner-only recorder is deliberately absent from
@@ -147,7 +193,8 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
   const expireQuote = (checkoutId: string) => world.admin.db.execute(sql`
     update public.checkouts set expires_at = clock_timestamp() - interval '1 minute' where id = ${checkoutId}`)
 
-  return { world, proof, client, driver, driverStore, provider, succeededSession, ingress, sign, webhookPayment, deliver, counts, expireQuote }
+  return { world, proof, client, driver, driverStore, provider, succeededSession, ingress, sign, webhookPayment, deliver, counts, expireQuote,
+    ...(options.restartable ? { restartVerifier } : {}) }
 }
 
 test('a committed dispatched checkout recovers from its obligation with zero webhook receipts', async (t) => {
@@ -507,6 +554,94 @@ test('current outbound limits count starts across publication and rollback and b
   const stalled = performance.now()
   assert.equal((await lookup()).status, 'provider_unavailable')
   assert.ok(performance.now() - stalled < 2000, 'live connect deadline cancels a stalled transport')
+
+  // #242 R5 — cancellation after connection: the transport signals its
+  // connection and then stalls; the attempt deadline aborts it, the
+  // quota is retained until the cancellation cleanup settles the
+  // transport promise, and a subsequent lookup still sends (the quota
+  // was released by that cleanup).
+  await world.publishCommercePrice(1002, { ...providerOperationCeilings, providerAttemptMs: 300 })
+  provider.mode = 'connectedStall'
+  const connectedStall = performance.now()
+  assert.equal((await lookup()).status, 'provider_unavailable')
+  assert.ok(performance.now() - connectedStall < 2000, 'the attempt deadline cancels a connected stalled transport')
+  provider.mode = undefined
+  assert.equal((await lookup()).status, 'duplicate', 'the transport quota is released by the cancellation cleanup')
+  provider.mode = 'lateOk'
+  assert.equal((await lookup()).status, 'provider_unavailable', 'a late complete response after cancellation is discarded')
+  provider.mode = undefined
+
+  // #242 R3d — the qualified read retry replays the exact frozen request:
+  // both authenticated attempts carry the identical method and path (reads
+  // carry no body or idempotency key), and the retry lands within the
+  // published provider deadline.
+  provider.mode = 'retry'
+  provider.retryAfterMs = 250
+  const beforeRetry = provider.requests.length
+  assert.equal((await lookup()).status, 'duplicate', 'the already-recorded reconciliation replays its receipt')
+  const pair = provider.requests.slice(beforeRetry)
+  assert.equal(pair.length, 3, 'one retried session read plus the payment read')
+  assert.deepEqual(pair[0], pair[1], 'the retry replays the exact frozen read request')
+  assert.ok(pair[0].startsWith('/checkouts/') && pair[2].startsWith('/payments/'))
+
+  // Retry expiry: when the published provider deadline cannot fit the
+  // retry backoff, exactly one authenticated read is sent and the operation
+  // fails closed without waiting the backoff out.
+  await world.publishCommercePrice(1003, { ...providerOperationCeilings, providerDeadlineMs: 300 })
+  provider.mode = 'retry'
+  provider.retryAfterMs = 5_000
+  const beforeExpiryRequests = provider.requests.length
+  const expiryStart = performance.now()
+  assert.equal((await lookup()).status, 'provider_unavailable', 'a retry past the provider deadline fails closed')
+  assert.ok(performance.now() - expiryStart < 1_500, 'the expired backoff is not waited out')
+  assert.equal(provider.requests.length - beforeExpiryRequests, 1,
+    'exactly one read is sent when the retry backoff exceeds the deadline')
+
+})
+
+test('caller disconnect cancels the entered verifier retry backoff', async t => {
+  const { world, provider, client, succeededSession, counts } = await installDriverWorld(t, 'dodbackoff')
+  const checkout = await world.admit(await world.newBuyer('backoff'))
+  await world.dispatch(checkout)
+  succeededSession(checkout, randomUUID())
+  provider.mode = 'retry'
+  provider.retryAfterMs = 2_000
+
+  const entered = fixtureLatch<void>()
+  const ended = fixtureLatch<'aborted' | 'elapsed' | 'failed'>()
+  const delay = timers.setTimeout
+  // Observe the real timers/promises call made on the verifier side. Losing
+  // the caller's signal lets this timer finish even if the client is gone.
+  const timer = t.mock.method(timers, 'setTimeout', <T>(...args: Parameters<typeof delay<T>>) => {
+    const waiting = delay(...args)
+    if (args[0] === provider.retryAfterMs) {
+      entered.resolve()
+      void waiting.then(() => ended.resolve('elapsed'),
+        (error: Error) => ended.resolve(error.name === 'AbortError' ? 'aborted' : 'failed'))
+    }
+    return waiting
+  })
+  syncBuiltinESMExports()
+  const controller = new AbortController()
+  try {
+    const lookup = client.invoke('reconcile_checkout', checkout, {
+      context: { deadline: Date.now() + 10_000, signal: controller.signal },
+    })
+    assert.equal(await Promise.race([entered.promise.then(() => 'entered'), lookup.then(result => result.status)]),
+      'entered', 'the verifier enters the retry wait before cancellation')
+    assert.deepEqual(provider.requests, ['/checkouts/' + world.dispatchRef(checkout)])
+    controller.abort()
+    assert.equal((await lookup).status, 'provider_unavailable')
+    assert.equal(await ended.promise, 'aborted', 'the verifier aborts its active retry timer on disconnect')
+    assert.equal(provider.requests.length, 1, 'cancellation does not start another provider read')
+    assert.equal(await counts.webhookEvents(), 0)
+    assert.equal((await client.invoke('reconcile_checkout', checkout)).status, 'recorded',
+      'a fresh operation progresses after the cancelled wait is cleaned up')
+  } finally {
+    controller.abort()
+    timer.mock.restore()
+    syncBuiltinESMExports()
+  }
 })
 
 test('payment proof preserves unrounded wire tokens and rejects ambiguous totals and tax', async () => {
@@ -603,4 +738,217 @@ test('comparison rechecks a session pinned by settlement during provider I/O', a
   assert.equal(accepted.status, 'evidence_only')
   assert.ok(accepted.observationId)
   assert.equal((await client.invoke('reconcile_observation', accepted.observationId)).observationId, accepted.observationId)
+})
+
+test('observation saturation beyond the obligation limit leaves the unresolved-checkout and payment window identical', async (t) => {
+  const { world, driver, ingress, sign, counts, expireQuote } = await installDriverWorld(t, 'dodsat')
+  // #242 R1 — the saturation regression seeds BOTH obligation kinds before
+  // the baseline, exercises the reader at its actual 100-row cap, and keeps
+  // every provider start inside the published ceilings: the obligations are
+  // created through the fixture's store-level dispatch and owner-only
+  // capture seams (no provider call at all), and the observations are seeded
+  // through the signed ingress with an ambiguous tax token (an evidence-only
+  // delivery — no receipt, no outbox work, no provider call). Nothing in the
+  // seeding depends on wall-clock pacing.
+  const checkouts: string[] = []
+  for (const name of ['saturationa', 'saturationb', 'saturationc']) {
+    const buyer = await world.newBuyer(name)
+    const checkout = await world.admit(buyer)
+    await world.dispatch(checkout)
+    await expireQuote(checkout)
+    checkouts.push(checkout)
+  }
+  // Three requires_resolution payment obligations (the deferred-activation
+  // path), committed while the outbox holds nothing else, so the paused batch
+  // claims exactly these captures.
+  const payments: string[] = []
+  for (const name of ['saturationpaya', 'saturationpayb', 'saturationpayc']) {
+    const buyer = await world.newBuyer(name)
+    const checkout = await world.admit(buyer)
+    await world.dispatch(checkout)
+    const receipt = await world.ingressCapture(`saturation-pay-${name}`, checkout, 0, {}, undefined, `txn-saturation-${name}`)
+    assert.equal(receipt.status, 'recorded')
+    await world.setPause('paused')
+    try {
+      const batch = await world.worker.processBatch()
+      assert.equal(batch.results.filter((result) => result.reason === 'requires_resolution').length, 1,
+        `the deferred settlement leaves one payment obligation for ${name}`)
+    } finally {
+      await world.setPause('running')
+    }
+    const payment = await world.paymentRow(checkout)
+    assert.ok(payment && payment.status === 'requires_resolution')
+    payments.push(payment.id)
+  }
+  // Enough unprocessed receipt obligations to bring the window close to the
+  // actual 100-row cap. Their queue rows are scheduled a day out (the
+  // established owner-side queue-guard fixture discipline) so later paused
+  // batches never claim them; their obligation visibility is unaffected — a
+  // received receipt is an obligation regardless of queue scheduling.
+  const overflow: string[] = []
+  for (let index = 0; index < 82; index++) {
+    const receipt = await world.ingressCapture(`saturation-row-${index}`,
+      checkouts[index % checkouts.length], 0, {}, undefined, `txn-saturation-row-${index % checkouts.length}`)
+    assert.equal(receipt.status, 'recorded')
+    overflow.push(receipt.eventId!)
+  }
+  await world.withQueueGuard((tx) => tx.execute(sql`update public.billing_outbox_events
+    set available_at = clock_timestamp() + interval '1 day' where state = 'pending'`))
+
+  // The baseline window carries both required obligation kinds and every
+  // receipt row, read through the actual restricted reader at its real cap.
+  const before = await driver.readObligations(world.actor(), 100)
+  assert.equal(before.filter((row) => row.kind === 'checkout').length, checkouts.length,
+    'the baseline window contains every unresolved-checkout obligation')
+  assert.equal(before.filter((row) => row.kind === 'payment').length, payments.length,
+    'the baseline window contains every requires_resolution payment obligation')
+  assert.equal(before.filter((row) => row.kind === 'receipt').length, overflow.length,
+    'the baseline window contains every unprocessed receipt obligation')
+  assert.equal(before.length, checkouts.length + payments.length + overflow.length,
+    'the complete baseline window is returned at the 100-row cap')
+  assert.ok(!before.some((row) => (row.kind as string) === 'observation'), 'no observation occupies an obligation row')
+
+  // Seed strictly more distinct observation-only records than the 100-row
+  // obligation cap: each delivery carries a distinct opaque webhook id and
+  // payment identity with an ambiguous tax token, so it stages exactly one
+  // evidence-only observation and never a receipt. The deliveries spread
+  // deterministically over three client sources so each stays inside the
+  // published per-source admission budget.
+  const seeded = 105
+  for (let index = 0; index < seeded; index++) {
+    const transactionRef = `pay_saturation_${index}`
+    const version = utc()
+    const raw = Buffer.from(JSON.stringify({
+      type: 'payment.succeeded', business_id: world.businessRef, timestamp: version,
+      data: { payload_type: 'Payment', payment_id: transactionRef, status: 'succeeded', total_amount: 1000,
+        tax: '0', currency: 'CAD', checkout_session_id: world.dispatchRef(checkouts[index % checkouts.length]),
+        created_at: version, updated_at: version },
+    }))
+    assert.equal((await ingress.handle({ method: 'POST', headers: sign(raw).headers, body: raw,
+      source: `127.0.0.${(index % 3) + 1}`, now: Date.now(), deadlineMs: Date.now() + 8_000 })).status, 200,
+      `the ambiguous-tax delivery ${index} is accepted as evidence-only`)
+  }
+  const observationRows = (await world.admin.db.execute<{ id: string; reason: string }>(sql`
+    select id, reason from commerce_access.provider_ingress_observations`)).rows
+  assert.equal(observationRows.length, seeded, `exactly ${seeded} observations exist, more than the 100-row obligation cap`)
+  assert.equal(new Set(observationRows.map((row) => row.id)).size, seeded, 'every observation identity is distinct')
+  assert.equal(await counts.webhookEvents(), overflow.length + payments.length,
+    'no observation becomes a receipt or enqueues work')
+
+  // The complete ordered obligation window after saturation is identical:
+  // the seeded observations displace no checkout, payment or receipt row.
+  const afterSaturation = await driver.readObligations(world.actor(), 100)
+  assert.deepEqual(afterSaturation, before,
+    'seeding more observations than the obligation cap leaves the complete window identical')
+  assert.ok(afterSaturation.some((row) => row.kind === 'checkout' && checkouts.includes(row.recordId)),
+    'the unresolved-checkout obligations survive saturation')
+  assert.ok(afterSaturation.some((row) => row.kind === 'payment' && payments.includes(row.recordId)),
+    'the requires_resolution payment obligations survive saturation')
+
+  // New actionable obligations still enter the window after saturation.
+  const lateBuyer = await world.newBuyer('saturationlate')
+  const late = await world.admit(lateBuyer)
+  await world.dispatch(late)
+  await expireQuote(late)
+  const lateReceipt = await world.ingressCapture(`saturation-capture-${late}`, late)
+  assert.equal(lateReceipt.status, 'recorded')
+  await world.setPause('paused')
+  try {
+    const batch = await world.worker.processBatch()
+    assert.equal(batch.results.filter((result) => result.reason === 'requires_resolution').length, 1,
+      'the deferred settlement leaves a fresh payment obligation')
+  } finally {
+    await world.setPause('running')
+  }
+  const latePayment = await world.paymentRow(late)
+  assert.ok(latePayment && latePayment.status === 'requires_resolution')
+  const afterLate = await driver.readObligations(world.actor(), 100)
+  assert.ok(afterLate.some((row) => row.kind === 'checkout' && row.recordId === late),
+    'the unresolved-checkout window still admits new checkouts after observation saturation')
+  assert.ok(afterLate.some((row) => row.kind === 'payment' && row.recordId === latePayment.id),
+    'the unresolved-payment window still admits new payments after observation saturation')
+  assert.deepEqual(afterLate.slice(0, before.length), before,
+    'the pre-existing window is an identical prefix after saturation and new obligations')
+
+  // The actual 100-row cap truncates once the obligation count exceeds it:
+  // fifteen further receipts push the real obligations past one hundred, and
+  // the reader returns exactly the one hundred oldest rows — every checkout
+  // and payment obligation survives inside the window while the five newest
+  // receipts are the only rows displaced, and the one hundred five seeded
+  // observations still occupy no row of it.
+  const capped: string[] = []
+  for (let index = 0; index < 15; index++) {
+    const receipt = await world.ingressCapture(`saturation-cap-${index}`,
+      checkouts[index % checkouts.length], 0, {}, undefined, `txn-saturation-cap-${index % checkouts.length}`)
+    assert.equal(receipt.status, 'recorded')
+    capped.push(receipt.eventId!)
+  }
+  const cappedWindow = await driver.readObligations(world.actor(), 100)
+  assert.equal(cappedWindow.length, 100, 'the reader returns exactly its 100-row cap when obligations exceed it')
+  const excluded = new Set(capped.slice(-5))
+  assert.ok(!cappedWindow.some((row) => excluded.has(row.recordId)),
+    'only the five newest receipt obligations fall outside the truncated window')
+  assert.equal(cappedWindow.filter((row) => row.kind === 'checkout' &&
+    (row.recordId === late || checkouts.includes(row.recordId))).length, checkouts.length + 1,
+    'no checkout obligation is displaced by saturation or truncation')
+  assert.equal(cappedWindow.filter((row) => row.kind === 'payment' &&
+    [...payments, latePayment.id].includes(row.recordId)).length, payments.length + 1,
+    'no payment obligation is displaced by saturation or truncation')
+  assert.ok(!cappedWindow.some((row) => (row.kind as string) === 'observation'),
+    'no observation ever occupies an obligation row, even beyond the cap')
+  assert.equal((await world.admin.db.execute<{ n: number }>(sql`select count(*)::int as n
+    from public.billing_outbox_events`)).rows[0].n, overflow.length + payments.length + 1 + capped.length,
+    'every recorded receipt keeps exactly one work item')
+})
+
+test('a verifier restart between the recording and its replay recovers through persisted state only', async (t) => {
+  const { world, driver, succeededSession, counts, expireQuote, restartVerifier } =
+    await installDriverWorld(t, 'dodrs', { restartable: true })
+  assert.ok(restartVerifier, 'the restartable driver world exposes the verifier restart')
+  const buyer = await world.newBuyer('restartbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const transactionRef = succeededSession(checkout, `pay_restart_${randomUUID()}`)
+  await expireQuote(checkout)
+
+  // #242 R3c — the restart happens at the meaningful recovery boundary: the
+  // FIRST reconciliation records durable evidence through the original
+  // verifier, the durable state is verified before shutdown, and only then
+  // is the original service (with its database pool, credential object and
+  // all in-memory state) terminated and a distinct service started under a
+  // fresh restricted verifier login. The replay must then recover through
+  // the persisted state alone.
+  const first = await driver.reconcileObligations(world.actor(), 20)
+  assert.equal(first.status, 'ok')
+  assert.equal(first.handled[0].obligation.kind, 'checkout')
+  assert.equal(first.handled[0].obligation.recordId, checkout)
+  assert.equal(first.handled[0].status, 'recorded', 'the original verifier records the first reconciliation')
+  const eventId = first.handled[0].eventId
+  assert.ok(eventId, 'the recorded receipt identity is durable')
+  assert.equal(await counts.webhookEvents(), 1, 'durable state exists before the shutdown: the receipt')
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.billing_event_facts
+    where webhook_event_id = ${eventId}`)).rows[0].n, 1, 'durable state exists before the shutdown: the facts')
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.billing_outbox_events
+    where webhook_event_id = ${eventId}`)).rows[0].n, 1, 'durable state exists before the shutdown: the outbox row')
+
+  // Terminate the original verifier and start a distinct one.
+  await restartVerifier()
+
+  // The replay through the restarted verifier is a duplicate resolved from
+  // persisted state — no in-memory request tracking, cached credentials or
+  // original process identity can serve it.
+  const replay = await driver.reconcileObligations(world.actor(), 20)
+  assert.equal(replay.status, 'ok')
+  assert.equal(replay.handled[0].obligation.kind, 'checkout')
+  assert.equal(replay.handled[0].obligation.recordId, checkout)
+  assert.equal(replay.handled[0].status, 'duplicate', 'the restarted verifier replays the persisted receipt identity')
+  assert.equal(replay.handled[0].eventId, eventId, 'the replay retains the original receipt identity')
+  assert.equal(await counts.webhookEvents(), 1, 'the replay creates no second receipt')
+  assert.equal(await counts.observations(), 0, 'the replay stages no observation')
+
+  // The unchanged 6.6 worker settles the recovered receipt exactly once.
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+  assert.deepEqual(await world.claim(), [])
 })

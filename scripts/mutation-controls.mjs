@@ -1081,7 +1081,7 @@ const controls = [
   },
   {
     // #245: the settlement must record its own transaction ID in
-    // payments.application_txid. Corrupting the recorded value while relaxing
+    // billing_settlement_provenance.application_txid. Corrupting the recorded value while relaxing
     // the two storage-side same-transaction guards (so the corrupted value
     // actually reaches storage instead of being rejected earlier) must fail
     // exactly the independent in-flight capture assertion — proving the
@@ -1134,6 +1134,139 @@ const controls = [
     ],
     assertion: 'the captured in-flight settlement transaction equals the committed application_txid',
   },
+  {
+    // 7.8.3 (Topic 7.8 §4.5 row 1): the duplicate resolution in record_verified_event
+    // must stay scoped to the delivering merchant. Dropping the merchant
+    // predicate lets one merchant's redelivery of a shared opaque webhook id
+    // resolve the other merchant's receipt as well: the unscoped INTO STRICT
+    // selects both receipts and the delivery fails closed instead of replaying
+    // as its own duplicate.
+    name: '7.8.3 redelivery identity ignores the merchant account',
+    file: migration14, tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'two merchants records isolated receipts',
+    edits: [[
+      'WHERE event.merchant_account_id = $2 AND event.provider_event_id = $3 FOR UPDATE OF event;',
+      'WHERE event.provider_event_id = $3 FOR UPDATE OF event;',
+    ]],
+    assertion: 'the first merchant redelivery is its own duplicate',
+  },
+  {
+    // 7.8.3 (Topic 7.8 §4.5 row 6): the obligation window must never admit
+    // provider_ingress_observations. A regressed reader that unions the
+    // observation rows into read_billing_obligations — here backdated so they
+    // sort before every real obligation and labeled with a store-accepted
+    // kind, which is the shape the change would take in practice — displaces
+    // the real window, and the saturation regression's complete-window
+    // comparison detects it. The original 0014 definition cannot express this
+    // mutation because it is created before the 0017 observation table
+    // exists, so the control redefines the function at the end of migration
+    // 0017 where the table is available.
+    name: '7.8.3 observations admitted into the obligation window',
+    file: migration17, tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'observation saturation',
+    edits: [[
+      'GRANT EXECUTE ON FUNCTION commerce_access.has_provisioned_merchant_binding(public.governance_environment,text,uuid)\n  TO resume_commerce_runtime;',
+      'GRANT EXECUTE ON FUNCTION commerce_access.has_provisioned_merchant_binding(public.governance_environment,text,uuid)\n  TO resume_commerce_runtime;\n--> statement-breakpoint\nCREATE OR REPLACE FUNCTION commerce_access.read_billing_obligations(bound_environment public.governance_environment, row_limit integer)\nRETURNS TABLE (kind text, record_id uuid, first_observed_at timestamptz, reason text)\nLANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$\n  WITH merchant_ids AS MATERIALIZED (\n    SELECT m.id FROM public.payment_merchant_accounts m WHERE m.environment = $1 AND commerce_access.billing_local($1)\n  ), obligations AS (\n    SELECT \'payment\'::text, p.id, p.created_at, \'requires_resolution\'::text\n      FROM public.payments p WHERE p.merchant_account_id IN (SELECT id FROM merchant_ids) AND p.status = \'requires_resolution\'\n    UNION ALL\n    SELECT \'receipt\', e.id, e.received_at, coalesce(e.last_error_code, \'processing_pending\')\n      FROM public.webhook_events e WHERE e.merchant_account_id IN (SELECT id FROM merchant_ids)\n        AND (e.processing_state = \'quarantined\' OR (e.processing_state = \'received\' AND e.received_at <= clock_timestamp()))\n    UNION ALL\n    SELECT \'conflict\', f.id, f.received_at, \'identity_conflict\'\n      FROM public.billing_event_conflicts f JOIN public.webhook_events e ON e.id = f.original_event_id\n      WHERE e.merchant_account_id IN (SELECT id FROM merchant_ids)\n    UNION ALL\n    SELECT \'delivery\', q.webhook_event_id, q.created_at, \'delivery_failed\'\n      FROM public.billing_outbox_events q JOIN public.webhook_events e ON e.id = q.webhook_event_id\n      WHERE e.merchant_account_id IN (SELECT id FROM merchant_ids) AND q.state = \'dead\'\n    UNION ALL\n    SELECT \'checkout\', c.id, c.created_at,\n      CASE WHEN d.checkout_id IS NULL THEN \'dispatch_evidence_missing\'\n        WHEN d.dispatch_state = \'dispatch_started_uncertain\' THEN \'dispatch_uncertain\' ELSE \'checkout_unresolved\' END\n      FROM public.checkouts c LEFT JOIN public.checkout_dispatch_state d ON d.checkout_id = c.id\n      WHERE c.state = \'pending\' AND c.merchant_account_id IN (SELECT id FROM merchant_ids)\n        AND (d.checkout_id IS NULL OR d.dispatch_state = \'dispatch_started_uncertain\'\n          OR (d.dispatch_state = \'dispatched\' AND c.expires_at <= clock_timestamp()))\n    UNION ALL\n    SELECT \'receipt\'::text, o.id, o.received_at - interval \'1 hour\', \'observation\'\n      FROM commerce_access.provider_ingress_observations o\n      WHERE o.environment = $1\n  )\n  SELECT * FROM obligations ORDER BY 3, 2, 1 LIMIT CASE WHEN $2 BETWEEN 1 AND 100 THEN $2 ELSE 0 END\n$$;',
+    ]],
+    assertion: 'seeding more observations than the obligation cap leaves the complete window identical',
+  },
+  {
+    // 7.8.3 (Topic 7.8 §3.1): the raw body is verified before any JSON parsing
+    // can influence authority. The mutation parses the event type before the
+    // signature verification and acknowledges unsigned out-of-scope
+    // deliveries as ignored — exactly the hazard of parsing first: the
+    // parsed field alone would decide the outcome. A pure reorder with no
+    // semantic change is observationally equivalent (parseStrictJson is
+    // pure and both orders reject malformed input the same way), so the
+    // control models the realistic coupling the order enables. The
+    // regression detects it: an out-of-scope delivery signed by the wrong
+    // key must be rejected by the signature check, never acknowledged as
+    // ignored. The separate pure-reorder control checks execution order
+    // independently of that disposition.
+    name: '7.8.3 ingress parses before signature verification',
+    file: 'packages/db/src/dodo-ingress.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'signed-envelope boundaries',
+    edits: [[
+      "      // Verify the exact raw body. No parsed field selects a key.\n      const verified = verifyDodoWebhook(delivery.headers, body, signing, Math.max(delivery.now, Date.now()))",
+      "      try { if (JSON.parse(new TextDecoder().decode(body)).type === 'payment.failed') return { status: 200, disposition: 'ignored' } } catch {}\n      // Verify the exact raw body. No parsed field selects a key.\n      const verified = verifyDodoWebhook(delivery.headers, body, signing, Math.max(delivery.now, Date.now()))",
+    ]],
+    assertion: 'an unsigned out-of-scope delivery is rejected, never acknowledged as ignored',
+  },
+  {
+    name: '7.8.3 canonical approval ignores credential references',
+    file: migration17, tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'two merchants records isolated receipts',
+    edits: [[
+      "      AND a.target_evidence_digest = encode(sha256(convert_to(array_to_json(ARRAY[\n        'commerce-route.1', v.environment::text, bound_deployment, v.id::text, v.route_key,\n        v.version::text, s.id::text, s.founder_account_id::text, s.support_contact_ref,\n        m.id::text, m.provider, m.provider_merchant_ref, m.api_credential_ref, m.webhook_secret_ref,\n        v.seller_disclosure_ref, v.seller_disclosure_label,\n        (SELECT string_agg(code, ',' ORDER BY position)\n          FROM jsonb_array_elements_text(v.supported_markets) WITH ORDINALITY AS market(code, position)),\n        v.charge_currency, v.remittance_currency, v.bank_credit_currency, v.settlement_account_ref, v.evidence_ref\n      ])::text, 'UTF8')), 'hex')\n",
+      '',
+    ]],
+    assertion: 'an incorrectly bound approval digest fails the canonical route check',
+  },
+  {
+    // Preserve all signature and error dispositions, but parse eagerly.
+    name: '7.8.3 pure parser reorder before signature verification',
+    file: 'packages/db/src/dodo-webhook.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'signed-envelope boundaries',
+    edits: [
+      ['  const keys = new Map<string, string>()',
+        '  let envelope: StrictJson | undefined\n  let parseFailed = false\n  let parseError: unknown\n' +
+        '  try { envelope = parseStrictJson(body) } catch (error) { parseFailed = true; parseError = error }\n' +
+        '  const keys = new Map<string, string>()'],
+      ['    const envelope = parseStrictJson(body)', '    if (parseFailed) throw parseError'],
+    ],
+    assertion: 'the raw body never enters the parser before signature verification',
+  },
+  {
+    name: '7.8.3 complete first acknowledgment reaches the caller',
+    file: 'packages/db/tests/dodo-webhook-ingress.test.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'a lost acknowledgment',
+    // Disable the injected network loss and let Connection: close deliver
+    // the entire reply before the client closes.
+    edits: [['  outgoing.destroy()\n  await clientClosed.promise', '  releaseFirstReply.resolve()\n  await clientClosed.promise']],
+    assertion: 'the caller received zero acknowledgment bytes after commit',
+  },
+  {
+    name: '7.8.3 verifier retry timer ignores disconnect',
+    file: 'packages/db/src/dodo-outbound.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'entered verifier retry',
+    edits: [['await delay(retry, undefined, { signal: request.signal })', 'await delay(retry)']],
+    assertion: 'the verifier aborts its active retry timer on disconnect',
+  },
+  ...[
+    ['eligible checkout replay is suppressed', '      return providerStart(candidate, sentAt)',
+      '      return prior', 'timeout'],
+    ['qualified checkout replay ignores body drift', '      if (!isDeepStrictEqual(candidate, durable.request)) return prior\n',
+      '', 'body_drift'],
+    ['qualified checkout replay ignores quote expiry', '      if (sentAt + ttl > quoteExpiry) return prior\n',
+      '', 'quote_expires'],
+    ['qualified checkout replay extends retention', '      if (sentAt >= firstStart + retention) return prior',
+      '      if (sentAt > firstStart + retention) return prior', 'at_retention'],
+  ].map(([name, before, after, scenario]) => ({
+    name: '7.8.3 fixture ' + name,
+    file: 'packages/db/tests/dodo-checkout-dispatch.test.ts',
+    tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'fixture-qualified checkout',
+    edits: [[before, after]],
+    assertion: `provider POST count for fixture case ${scenario}`,
+  })),
+  {
+    // 7.8.3 (Topic 7.8 §3.2 / §4.5 row 3): evidence writes must bind the
+    // caller-captured active publication UUID. Removing both stale-publication
+    // EXISTS checks in record_dodo_evidence (the pre-write gate and the
+    // post-write recheck) lets a delivery whose publication moved between
+    // the scope read and the evidence write commit anyway. The regression
+    // detects it: a publication change during the delivery body read must
+    // return 503 with nothing recorded, never an acknowledged receipt.
+    name: '7.8.3 stale publication accepted for evidence',
+    file: migration17, tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'publication change during a delivery',
+    edits: [
+      [
+        "    OR binding.generation::text IS DISTINCT FROM evidence->>'binding_generation'\n    OR NOT EXISTS (SELECT FROM commerce_access.dodo_policy(scope.environment) policy WHERE policy.publication_id = $2)\n",
+        "    OR binding.generation::text IS DISTINCT FROM evidence->>'binding_generation'\n",
+      ],
+      [
+        "    IF commerce_access.dodo_scope() IS DISTINCT FROM scope\n      OR NOT EXISTS (SELECT FROM commerce_access.dodo_policy(scope.environment) policy WHERE policy.publication_id = $2)\n",
+        "    IF commerce_access.dodo_scope() IS DISTINCT FROM scope\n",
+      ],
+    ],
+    assertion: 'a stale publication binding is never acknowledged',
+  },
 ]
 
 // --inventory derives the registered control set programmatically from this
@@ -1185,7 +1318,11 @@ try {
     let mutated = original
     for (const [before, after] of control.edits) {
       assert.equal(mutated.split(before).length, 2, `Unique mutation site required for ${control.name}`)
-      mutated = mutated.replace(before, after)
+      // Function-form replacement: the plain string form would interpret the
+      // replacement's `$` patterns (`$$` collapses to a single `$`, corrupting
+      // SQL dollar-quoting and parameter references), while the function form
+      // inserts the replacement verbatim.
+      mutated = mutated.replace(before, () => after)
     }
     try {
       writeFileSync(file, mutated)
