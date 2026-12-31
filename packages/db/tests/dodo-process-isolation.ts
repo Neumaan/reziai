@@ -108,13 +108,22 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   await ordinary('dispatch', 'verified_session')
   const stored = (await world.admin.db.execute(sql`select provider_checkout_ref from public.checkouts where id = ${checkoutId}`)).rows[0]
   assert.equal(stored.provider_checkout_ref, reference)
+  // #242 R3c — the restart occurs at the meaningful recovery boundary: the
+  // first reconciliation runs through the ORIGINAL verifier process, its
+  // durable evidence is verified before the shutdown, and only then is the
+  // original process terminated. The replay and the signed ingress below run
+  // against a genuinely distinct restarted process, so recovery can depend
+  // only on persisted state — never on in-memory tracking, cached
+  // credentials or the original process identity.
+  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute' where id = ${checkoutId}`)
+  await ordinary('reconcile', 'recorded')
+  const recorded = (await world.admin.db.execute<{ n: number }>(sql`select count(*)::int as n from public.webhook_events`)).rows[0]
+  assert.equal(recorded.n, 1, 'durable receipt evidence exists before the original process is terminated')
   await service.stop()
-  assert.equal(await service.receive('drained'), 1)
+  assert.equal(await service.receive('drained'), 3, 'one checkout creation and one authenticated lookup pair')
   const restarted = launch('verifier')
   const port = await restarted.receive('listening')
   await ordinary('dispatch', 'checkout_unavailable')
-  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute' where id = ${checkoutId}`)
-  await ordinary('reconcile', 'recorded')
   await ordinary('reconcile', 'duplicate')
   const body = JSON.stringify({ type: 'payment.succeeded', timestamp: version, business_id: world.businessRef,
     data: { ...payment, payload_type: 'Payment' } })
@@ -127,7 +136,7 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   assert.equal(response.status, 200)
   await response.text()
   await restarted.stop()
-  assert.equal(await restarted.receive('drained'), 4)
+  assert.equal(await restarted.receive('drained'), 2, 'the replayed lookup pair through the restarted process')
   assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.webhook_events`)).rows[0].n, 2)
   await world.worker.processBatch()
   assert.deepEqual(await world.storedCounts(checkoutId, buyer.account.id), { state: 'resolved', payments: 1, grants: 1, ledger: 1 })

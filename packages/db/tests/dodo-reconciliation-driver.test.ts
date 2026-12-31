@@ -50,23 +50,24 @@ function mockTransport(state: ProviderState) {
   }
 }
 
-async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], prefix: string) {
+async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], prefix: string,
+  options: { restartable?: boolean } = {}) {
   const world = await installBillingWorld(t, prefix, { providerPolicy: true })
   await world.store.checkReadiness()
   await world.admin.db.execute(sql`
     insert into commerce_access.provider_webhook_keysets (environment,merchant_account_id,generation,current_slot_ref)
     values ('test',${world.merchantId},1,'fixture.current')
   `)
+  const credentialJson = JSON.stringify({
+    'key.1': { provider: 'dodo', merchantAccountId: world.merchantId, bindingGeneration: '1',
+      webhookRef: 'hook.1', read: `dodo_test_${'a'.repeat(40)}`, checkout: 'dodo_test_fixture.checkout',
+      slots: { 'fixture.current': `whsec_${signingKey().toString('base64')}`, 'fixture.new': 'whsec_' + Buffer.alloc(32, 42).toString('base64') } },
+  })
   const verifierUrl = await world.verifierUrl()
   const commands = createVerifierCommands({ connectionUrl: verifierUrl, timeoutMs: 5_000 })
-  t.after(commands.close)
   const credentials = readVerifierCommerceCredentials({
     APP_ENVIRONMENT: 'test',
-    COMMERCE_VERIFIER_CREDENTIALS_JSON: JSON.stringify({
-      'key.1': { provider: 'dodo', merchantAccountId: world.merchantId, bindingGeneration: '1',
-        webhookRef: 'hook.1', read: `dodo_test_${'a'.repeat(40)}`, checkout: 'dodo_test_fixture.checkout',
-        slots: { 'fixture.current': `whsec_${signingKey().toString('base64')}`, 'fixture.new': 'whsec_' + Buffer.alloc(32, 42).toString('base64') } },
-    }),
+    COMMERCE_VERIFIER_CREDENTIALS_JSON: credentialJson,
   })
   const root = `/tmp/rs-rc-${randomUUID().replaceAll('-', '').slice(0, 12)}`
   const socketDirectory = `${root}/test/${world.deploymentId}/verifier`
@@ -76,20 +77,45 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
   const provider: ProviderState = { merchant: world.merchantId, requests: [], sessions: new Map(), nextFetchFails: false }
   const proof = { businessRef: world.businessRef, comparablePaymentVersion: true, taxInclusiveCharge: true,
     completeCumulativeRefund: true, comparableDisputeTransition: true }
-  const service = createDodoVerifierService({ ...localIdentity,
-    commands, financialProof: [proof],
-    deployment: { environment: 'test', deploymentId: world.deploymentId },
-    credentials,
-    socketDirectory,
-    transport: mockTransport(provider),
-    providerOrigin: 'https://api.dodopayments.test',
-    returnUrlBase: 'https://checkout.resume-studio.test',
-  })
+  const buildService = (serviceCommands: ReturnType<typeof createVerifierCommands>) =>
+    createDodoVerifierService({ ...localIdentity,
+      commands: serviceCommands, financialProof: [proof],
+      deployment: { environment: 'test', deploymentId: world.deploymentId },
+      // #242 R3c: every restarted service resolves its own fresh credential
+      // object, so recovery cannot depend on cached verifier state.
+      credentials: readVerifierCommerceCredentials({
+        APP_ENVIRONMENT: 'test', COMMERCE_VERIFIER_CREDENTIALS_JSON: credentialJson,
+      }),
+      socketDirectory,
+      transport: mockTransport(provider),
+      providerOrigin: 'https://api.dodopayments.test',
+      returnUrlBase: 'https://checkout.resume-studio.test',
+    })
+  const service = buildService(commands)
   await service.listen()
-  t.after(() => service.close())
   const client = createDodoPrivateClient({ ...localIdentity,
     socketDirectory, deployment: { environment: 'test', deploymentId: world.deploymentId },
   })
+  // #242 R3c: the optional restart closes the current verifier service and
+  // its database pool, then starts a distinct service under a FRESH restricted
+  // verifier login with fresh in-memory state (a new credential object, a new
+  // outbound quota map, no held plans, no cached signing candidates). The
+  // mock provider object deliberately persists across the restart: the
+  // provider is external state the recovery must work against.
+  let current = { service, commands }
+  t.after(async () => {
+    await current.service.close()
+    await current.commands.close()
+  })
+  const restartVerifier = async () => {
+    await current.service.close()
+    await current.commands.close()
+    const url = await world.verifierUrl()
+    const nextCommands = createVerifierCommands({ connectionUrl: url, timeoutMs: 5_000 })
+    const next = buildService(nextCommands)
+    await next.listen()
+    current = { service: next, commands: nextCommands }
+  }
 
   // §3.4: the composition supplies exactly the authorized reads and the
   // settlement re-drive — the owner-only recorder is deliberately absent from
@@ -147,7 +173,8 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
   const expireQuote = (checkoutId: string) => world.admin.db.execute(sql`
     update public.checkouts set expires_at = clock_timestamp() - interval '1 minute' where id = ${checkoutId}`)
 
-  return { world, proof, client, driver, driverStore, provider, succeededSession, ingress, sign, webhookPayment, deliver, counts, expireQuote }
+  return { world, proof, client, driver, driverStore, provider, succeededSession, ingress, sign, webhookPayment, deliver, counts, expireQuote,
+    ...(options.restartable ? { restartVerifier } : {}) }
 }
 
 test('a committed dispatched checkout recovers from its obligation with zero webhook receipts', async (t) => {
@@ -764,4 +791,56 @@ test('observation saturation beyond the obligation limit leaves the unresolved-c
   assert.equal((await world.admin.db.execute<{ n: number }>(sql`select count(*)::int as n
     from public.billing_outbox_events`)).rows[0].n, overflow.length + payments.length + 1 + capped.length,
     'every recorded receipt keeps exactly one work item')
+})
+
+test('a verifier restart between the recording and its replay recovers through persisted state only', async (t) => {
+  const { world, driver, succeededSession, counts, expireQuote, restartVerifier } =
+    await installDriverWorld(t, 'dodrs', { restartable: true })
+  assert.ok(restartVerifier, 'the restartable driver world exposes the verifier restart')
+  const buyer = await world.newBuyer('restartbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const transactionRef = succeededSession(checkout, `pay_restart_${randomUUID()}`)
+  await expireQuote(checkout)
+
+  // #242 R3c — the restart happens at the meaningful recovery boundary: the
+  // FIRST reconciliation records durable evidence through the original
+  // verifier, the durable state is verified before shutdown, and only then
+  // is the original service (with its database pool, credential object and
+  // all in-memory state) terminated and a distinct service started under a
+  // fresh restricted verifier login. The replay must then recover through
+  // the persisted state alone.
+  const first = await driver.reconcileObligations(world.actor(), 20)
+  assert.equal(first.status, 'ok')
+  assert.equal(first.handled[0].obligation.kind, 'checkout')
+  assert.equal(first.handled[0].obligation.recordId, checkout)
+  assert.equal(first.handled[0].status, 'recorded', 'the original verifier records the first reconciliation')
+  const eventId = first.handled[0].eventId
+  assert.ok(eventId, 'the recorded receipt identity is durable')
+  assert.equal(await counts.webhookEvents(), 1, 'durable state exists before the shutdown: the receipt')
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.billing_event_facts
+    where webhook_event_id = ${eventId}`)).rows[0].n, 1, 'durable state exists before the shutdown: the facts')
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.billing_outbox_events
+    where webhook_event_id = ${eventId}`)).rows[0].n, 1, 'durable state exists before the shutdown: the outbox row')
+
+  // Terminate the original verifier and start a distinct one.
+  await restartVerifier()
+
+  // The replay through the restarted verifier is a duplicate resolved from
+  // persisted state — no in-memory request tracking, cached credentials or
+  // original process identity can serve it.
+  const replay = await driver.reconcileObligations(world.actor(), 20)
+  assert.equal(replay.status, 'ok')
+  assert.equal(replay.handled[0].obligation.kind, 'checkout')
+  assert.equal(replay.handled[0].obligation.recordId, checkout)
+  assert.equal(replay.handled[0].status, 'duplicate', 'the restarted verifier replays the persisted receipt identity')
+  assert.equal(replay.handled[0].eventId, eventId, 'the replay retains the original receipt identity')
+  assert.equal(await counts.webhookEvents(), 1, 'the replay creates no second receipt')
+  assert.equal(await counts.observations(), 0, 'the replay stages no observation')
+
+  // The unchanged 6.6 worker settles the recovered receipt exactly once.
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+  assert.deepEqual(await world.claim(), [])
 })
