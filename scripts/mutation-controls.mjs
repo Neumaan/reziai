@@ -1081,7 +1081,7 @@ const controls = [
   },
   {
     // #245: the settlement must record its own transaction ID in
-    // payments.application_txid. Corrupting the recorded value while relaxing
+    // billing_settlement_provenance.application_txid. Corrupting the recorded value while relaxing
     // the two storage-side same-transaction guards (so the corrupted value
     // actually reaches storage instead of being rejected earlier) must fail
     // exactly the independent in-flight capture assertion — proving the
