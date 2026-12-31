@@ -871,7 +871,7 @@ test('a lost acknowledgment after the durable commit replays exactly once throug
 })
 
 test('a publication change during a delivery never acknowledges the stale evidence', async (t) => {
-  const { world, ingress, sign, evidence } = await installIngressWorld(t, 'dodpub')
+  const { world, ingress, sign, evidence, events } = await installIngressWorld(t, 'dodpub')
   const buyer = await world.newBuyer('publicationbuyer')
   const checkout = await world.admit(buyer)
   await world.dispatch(checkout)
@@ -879,17 +879,21 @@ test('a publication change during a delivery never acknowledges the stale eviden
   const delivery = sign(raw)
 
   // #242 R4 — a genuine stale publication binding through the Dodo
-  // authority path: the scope (including the active publication) is read
-  // first, the publication moves while the body is still being read, and
-  // the evidence write then carries the caller-captured publication UUID
-  // against a fresh database-side policy. The stale binding is retriable
-  // and never acknowledged; nothing is recorded.
+  // authority path: the scope (including the active publication UUID) is
+  // read first, the active publication moves while the delivery body is
+  // still being read, and the evidence write then carries the
+  // caller-captured publication UUID against a fresh database-side policy.
+  // The publication move here is a presentation-section change: any new
+  // active publication replaces the UUID the Dodo policy projects, so the
+  // stale binding is retriable and never acknowledged, and nothing is
+  // recorded.
   const result = await ingress.handle({ method: 'POST', headers: delivery.headers, source: '127.0.0.1',
     now: Date.now(), deadlineMs: Date.now() + 8_000,
     async body() {
-      await world.publishCommercePrice(Number(world.price.amount_minor))
+      await world.publishPresentationChange()
       return delivery.body
     } })
+  console.log('DODPUB result:', JSON.stringify(result), 'events:', JSON.stringify(events))
   assert.equal(result.status, 503, 'a stale publication binding is never acknowledged')
   assert.equal(result.disposition, 'unavailable')
   const nothing = async (query: ReturnType<typeof sql>) =>
