@@ -9,6 +9,7 @@ import { provisionDodoBinding } from './provider-fixture.ts'
 import { createDodoWebhookHttpHandler, createDodoWebhookIngress, type DodoWebhookIngress } from '../src/dodo-ingress.ts'
 import { DodoIngressLimited, createLocalDodoIngressLimiter } from '../src/dodo-ingress-limiter.ts'
 import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-deployment'
+import { commerceRouteApprovalDigest, commerceRouteSchema } from '@resume-studio/config/commerce-route'
 
 const utc = (time = Date.now()) => new Date(time).toISOString().replace('Z', '000Z')
 const key = () => Buffer.from('checkpoint 241 disposable webhook signing key')
@@ -25,53 +26,85 @@ async function installIngressWorld(t: Parameters<typeof installBillingWorld>[0],
   // #242 (§4.5 row 1): an optional second merchant with its own route,
   // release approval, keyset and provisioned binding, so the verifier
   // serves two signing candidates and the same opaque webhook id can be
-  // delivered for both merchants.
-  let second: { id: string; businessRef: string; secret: ReturnType<typeof key> } | undefined
+  // delivered for both merchants. The route and registry are built with the
+  // same typed schema and the canonical commerceRouteApprovalDigest helper
+  // the fixture's primary route uses — over merchant B's own stored seller
+  // tuple and its own credential references — never a hand-written
+  // reproduction of the canonical hashing.
+  let second: {
+    id: string; businessRef: string; secret: ReturnType<typeof key>
+    route: ReturnType<typeof commerceRouteSchema.parse>
+    registry: Parameters<typeof commerceRouteApprovalDigest>[1]
+  } | undefined
   if (options.secondMerchant) {
     const id = randomUUID()
     const routeId = randomUUID()
     const approvalId = randomUUID()
     const businessRef = `fixture-business-${world.suffix}`
     const secret = Buffer.from(`checkpoint 242 disposable second merchant key ${world.suffix}`)
+    const { rows: [primary] } = await world.admin.db.execute<{
+      seller_id: string; founder_account_id: string; support_contact_ref: string
+      supported_markets: string[]; charge_currency: string; remittance_currency: string; bank_credit_currency: string
+      seller_disclosure_ref: string; seller_disclosure_label: string
+      settlement_account_ref: string; evidence_ref: string; version: number
+    }>(sql`select v.seller_id, s.founder_account_id, s.support_contact_ref, v.version,
+        v.supported_markets, v.charge_currency, v.remittance_currency, v.bank_credit_currency,
+        v.seller_disclosure_ref, v.seller_disclosure_label, v.settlement_account_ref, v.evidence_ref
+      from public.settlement_route_versions v
+      join public.seller_profiles s on s.environment = v.environment and s.id = v.seller_id
+      where v.id = ${world.routeVersionId}`)
+    const route = commerceRouteSchema.parse({
+      routeKey: `route.${world.suffix}.2`, sellerProfileId: primary.seller_id, merchantAccountId: id,
+      routeVersionId: routeId, provider: 'dodo',
+      sellerOfRecord: { reference: primary.seller_disclosure_ref, label: primary.seller_disclosure_label },
+      supportedMarkets: primary.supported_markets, chargeCurrency: primary.charge_currency,
+      remittanceCurrency: primary.remittance_currency, bankCreditCurrency: primary.bank_credit_currency,
+      qualification: `route.${world.suffix}.2`,
+    })
+    const registry = {
+      environment: 'test' as const, deploymentId: world.deploymentId, version: primary.version,
+      founderAccountId: primary.founder_account_id, supportContactRef: primary.support_contact_ref,
+      providerMerchantRef: businessRef, apiCredentialRef: 'key.2', webhookSecretRef: 'hook.2',
+      settlementAccountRef: primary.settlement_account_ref, evidenceRef: primary.evidence_ref,
+    }
+    const digest = commerceRouteApprovalDigest(route, registry)
     await world.admin.db.transaction(async (tx) => {
       await tx.execute(sql`
         insert into public.payment_merchant_accounts
           (id,environment,seller_id,provider,provider_merchant_ref,api_credential_ref,webhook_secret_ref,state)
-        select ${id},environment,seller_id,provider,${businessRef},'key.2','hook.2','active'
+        select ${id},environment,seller_id,provider,${businessRef},${registry.apiCredentialRef},
+          ${registry.webhookSecretRef},'active'
         from public.payment_merchant_accounts where id = ${world.merchantId}
       `)
       await tx.execute(sql`
         insert into public.release_approvals
           (id,environment,deployment_id,signer_account_id,designation_version,publication_id,catalog_id,purpose,target_evidence_digest)
         select ${approvalId},a.environment,a.deployment_id,a.signer_account_id,a.designation_version,
-          a.publication_id,a.catalog_id,a.purpose,
-          encode(sha256(convert_to(array_to_json(array['commerce-route.1',v.environment::text,
-            a.deployment_id,${routeId},${`route.${world.suffix}.2`},v.version::text,s.id::text,s.founder_account_id::text,
-            s.support_contact_ref,${id},m.provider,${businessRef},m.api_credential_ref,m.webhook_secret_ref,
-            v.seller_disclosure_ref,v.seller_disclosure_label,
-            (select string_agg(code,',' order by position) from
-              jsonb_array_elements_text(v.supported_markets) with ordinality as market(code,position)),
-            v.charge_currency,v.remittance_currency,v.bank_credit_currency,v.settlement_account_ref,v.evidence_ref
-          ])::text,'UTF8')),'hex')
+          a.publication_id,a.catalog_id,a.purpose,${digest}
         from public.settlement_route_versions v
         join public.release_approvals a on a.environment=v.environment and a.id=v.release_approval_id
-        join public.seller_profiles s on s.environment=v.environment and s.id=v.seller_id
-        join public.payment_merchant_accounts m on m.environment=v.environment and m.id=v.merchant_account_id
-        where v.id=${world.routeVersionId} returning target_evidence_digest AS digest
+        where v.id=${world.routeVersionId}
       `)
       await tx.execute(sql`insert into public.settlement_route_versions
         (id,environment,seller_id,merchant_account_id,route_key,version,supported_markets,charge_currency,
           remittance_currency,bank_credit_currency,seller_disclosure_ref,seller_disclosure_label,settlement_account_ref,
           evidence_ref,release_approval_id,digest_sha256)
-        select ${routeId},environment,seller_id,${id},${`route.${world.suffix}.2`},version,supported_markets,charge_currency,
-          remittance_currency,bank_credit_currency,seller_disclosure_ref,seller_disclosure_label,settlement_account_ref,
-          evidence_ref,${approvalId},(select target_evidence_digest from public.release_approvals where id = ${approvalId})
+        select ${routeId},environment,seller_id,${id},${route.routeKey},${registry.version},supported_markets,
+          ${route.chargeCurrency},${route.remittanceCurrency},${route.bankCreditCurrency},
+          ${route.sellerOfRecord.reference},${route.sellerOfRecord.label},${registry.settlementAccountRef},
+          ${registry.evidenceRef},${approvalId},${digest}
         from public.settlement_route_versions where id=${world.routeVersionId}`)
+      const { qualification, ...qualified } = route
+      await tx.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
+        values ('test', ${world.deploymentId}, ${qualification}, ${JSON.stringify({
+          ...qualified, id: qualification, environment: 'test', kind: 'commerce-seller-route',
+          source: 'local-publication', status: 'current', releaseOwnerApprovalDigest: digest,
+        })}::jsonb)`)
       await tx.execute(sql`insert into commerce_access.provider_webhook_keysets
         (environment,merchant_account_id,generation,current_slot_ref) values ('test',${id},1,'fixture.current')`)
     })
     await provisionDodoBinding(world.admin.db, world.deploymentId, id)
-    second = { id, businessRef, secret }
+    second = { id, businessRef, secret, route, registry }
   }
   const verifierUrl = await world.verifierUrl()
   const commands = createVerifierCommands({ connectionUrl: verifierUrl, timeoutMs: 5_000 })
@@ -165,6 +198,44 @@ test('the signed ingress commits receipts into unchanged 6.6 processing and ackn
 test('the same opaque webhook id from two merchants records isolated receipts', async (t) => {
   const { world, second, sign, evidence, handle } = await installIngressWorld(t, 'dodmi', true, { secondMerchant: true })
   assert.ok(second, 'the second merchant candidate is provisioned')
+  // #242 R2 — the second merchant's approval binding is canonically valid.
+  // The digest is recomputed from the STORED route tuple through the shared
+  // typed helper (never the raw hashing), the release approval and the route
+  // version carry exactly that digest, the two merchants' credential
+  // references are distinct, and the canonical SQL approval check — the same
+  // one publication runs — accepts merchant B's route while detecting an
+  // incorrectly bound digest.
+  const stored = (await world.admin.db.execute<{
+    digest: string; approval_digest: string; route_key: string; api_credential_ref: string
+    webhook_secret_ref: string; provider_merchant_ref: string
+  }>(sql`select v.digest_sha256 as digest, a.target_evidence_digest as approval_digest, v.route_key,
+      m.api_credential_ref, m.webhook_secret_ref, m.provider_merchant_ref
+    from public.settlement_route_versions v
+    join public.release_approvals a on a.environment = v.environment and a.id = v.release_approval_id
+    join public.payment_merchant_accounts m on m.environment = v.environment and m.id = v.merchant_account_id
+    where v.merchant_account_id = ${second.id}`)).rows[0]
+  assert.equal(stored.route_key, second.route.routeKey, "merchant B's stored route key matches its typed route")
+  assert.equal(stored.api_credential_ref, second.registry.apiCredentialRef, "merchant B's stored API credential reference")
+  assert.equal(stored.webhook_secret_ref, second.registry.webhookSecretRef, "merchant B's stored webhook credential reference")
+  assert.equal(stored.provider_merchant_ref, second.businessRef, "merchant B's stored provider merchant reference")
+  assert.equal(stored.digest, commerceRouteApprovalDigest(second.route, second.registry),
+    'the stored route digest equals the canonical digest recomputed over the stored tuple')
+  assert.equal(stored.approval_digest, stored.digest, 'the release approval binds exactly the route digest')
+  assert.notEqual(stored.api_credential_ref, 'key.1', 'the merchants hold distinct API credential references')
+  assert.notEqual(stored.webhook_secret_ref, 'hook.1', 'the merchants hold distinct webhook credential references')
+  assert.notEqual(commerceRouteApprovalDigest(second.route, { ...second.registry, apiCredentialRef: 'key.1' }), stored.digest,
+    "merchant A's API credential reference is not part of merchant B's digest")
+  assert.notEqual(commerceRouteApprovalDigest(second.route, { ...second.registry, webhookSecretRef: 'hook.1' }), stored.digest,
+    "merchant A's webhook credential reference is not part of merchant B's digest")
+  const evidenceRow = (await world.admin.db.execute<{ evidence: string }>(sql`
+    select evidence::text as evidence from public.identity_qualifications
+    where environment = 'test' and deployment_id = ${world.deploymentId} and id = ${second.route.qualification}`)).rows[0]
+  const registryRoute = async (route: object, evidence: string) =>
+    (await world.admin.db.execute<{ approved: boolean }>(sql`
+      select commerce_access.assert_registry_route('test'::public.governance_environment, ${world.deploymentId},
+        ${JSON.stringify(route)}::jsonb, ${evidence}::jsonb) as approved`)).rows[0].approved
+  assert.equal(await registryRoute(second.route, evidenceRow.evidence), true,
+    'the canonical SQL approval check accepts merchant B through its provisioned binding')
   const buyer = await world.newBuyer('isolationbuyer')
   const checkout = await world.admit(buyer)
   await world.dispatch(checkout)
@@ -225,6 +296,53 @@ test('the same opaque webhook id from two merchants records isolated receipts', 
   assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
     { state: 'pending', payments: 0, grants: 0, ledger: 0 },
     'no financial effect exists before any worker runs')
+  // The negative side: a third merchant provisioned with a well-formed but
+  // wrongly bound digest (computed over merchant A's credential references
+  // instead of its own) is detected by the same canonical check, so an
+  // incorrectly bound approval can never masquerade as a qualified route.
+  const wrongMerchant = randomUUID()
+  const wrongRouteId = randomUUID()
+  const wrongApprovalId = randomUUID()
+  const wrongRoute = { ...second.route,
+    routeKey: `route.${world.suffix}.wrong`, routeVersionId: wrongRouteId, merchantAccountId: wrongMerchant,
+    qualification: `route.${world.suffix}.wrong` }
+  const wrongDigest = commerceRouteApprovalDigest(wrongRoute,
+    { ...second.registry, apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1' })
+  await world.admin.db.transaction(async (tx) => {
+    await tx.execute(sql`
+      insert into public.payment_merchant_accounts
+        (id,environment,seller_id,provider,provider_merchant_ref,api_credential_ref,webhook_secret_ref,state)
+      select ${wrongMerchant},environment,seller_id,provider,${`wrong-business-${world.suffix}`},'key.3','hook.3','active'
+      from public.payment_merchant_accounts where id = ${world.merchantId}`)
+    await tx.execute(sql`
+      insert into public.release_approvals
+        (id,environment,deployment_id,signer_account_id,designation_version,publication_id,catalog_id,purpose,target_evidence_digest)
+      select ${wrongApprovalId},a.environment,a.deployment_id,a.signer_account_id,a.designation_version,
+        a.publication_id,a.catalog_id,a.purpose,${wrongDigest}
+      from public.settlement_route_versions v
+      join public.release_approvals a on a.environment=v.environment and a.id=v.release_approval_id
+      where v.id=${world.routeVersionId}`)
+    await tx.execute(sql`insert into public.settlement_route_versions
+      (id,environment,seller_id,merchant_account_id,route_key,version,supported_markets,charge_currency,
+        remittance_currency,bank_credit_currency,seller_disclosure_ref,seller_disclosure_label,settlement_account_ref,
+        evidence_ref,release_approval_id,digest_sha256)
+      select ${wrongRouteId},environment,seller_id,${wrongMerchant},${wrongRoute.routeKey},${second.registry.version},
+        supported_markets,${wrongRoute.chargeCurrency},${wrongRoute.remittanceCurrency},${wrongRoute.bankCreditCurrency},
+        ${wrongRoute.sellerOfRecord.reference},${wrongRoute.sellerOfRecord.label},${second.registry.settlementAccountRef},
+        ${second.registry.evidenceRef},${wrongApprovalId},${wrongDigest}
+      from public.settlement_route_versions where id=${world.routeVersionId}`)
+    const { qualification, ...qualified } = wrongRoute
+    await tx.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
+      values ('test', ${world.deploymentId}, ${qualification}, ${JSON.stringify({
+        ...qualified, id: qualification, environment: 'test', kind: 'commerce-seller-route',
+        source: 'local-publication', status: 'current', releaseOwnerApprovalDigest: wrongDigest,
+      })}::jsonb)`)
+  })
+  assert.equal(await registryRoute(wrongRoute, JSON.stringify({
+    ...(({ qualification, ...qualified }) => qualified)(wrongRoute), id: wrongRoute.qualification, environment: 'test',
+    kind: 'commerce-seller-route', source: 'local-publication', status: 'current',
+    releaseOwnerApprovalDigest: wrongDigest,
+  })), false, 'an incorrectly bound approval digest fails the canonical route check')
 })
 
 test('the ingress enforces the signed-envelope boundaries before any evidence is written', async (t) => {
