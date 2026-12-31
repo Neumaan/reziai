@@ -492,7 +492,7 @@ test('fixture-qualified checkout POST replay honors the frozen request, quote an
   const minute = 60_000
   const retention = 24 * 60 * minute
   const backoff = 250
-  const cases = ['timeout', 'in_progress', 'body_drift', 'quote_expires', 'inside_retention', 'at_retention'] as const
+  const cases = ['timeout', 'in_progress', 'conflict', 'body_drift', 'quote_expires', 'inside_retention', 'at_retention'] as const
 
   for (const scenario of cases) {
     const checkout = await world.admit(await world.newBuyer(scenario.replaceAll('_', '')))
@@ -503,7 +503,6 @@ test('fixture-qualified checkout POST replay honors the frozen request, quote an
       where id = ${checkout}`)
     const starts: FrozenRequest[] = []
     let providerCreations = 0
-    const firstReply = scenario === 'in_progress' ? 'in_progress' : 'timeout'
     let transportInvocations = 0
 
     provider.qualifiedFixture = async (request, capability) => {
@@ -525,24 +524,32 @@ test('fixture-qualified checkout POST replay honors the frozen request, quote an
       await world.admin.db.execute(sql`insert into commerce_fixture.qualified_checkout_requests
         values (${checkout}, ${JSON.stringify(frozen)}::jsonb, ${committed.updated}::timestamptz)`)
       const responses = new Map<string, { request: FrozenRequest; at: number; body: Uint8Array }>()
-      function providerStart(input: FrozenRequest, at: number) {
+      const conflict = { ok: true as const, status: 409, complete: true, body: Buffer.from('{"code":"idempotency_conflict"}') }
+      function providerStart(input: FrozenRequest, at: number): Awaited<ReturnType<DodoProviderTransport>> {
         starts.push(input)
+        if (scenario === 'conflict') return conflict
         const scope = input.merchant + '/' + input.key
         const cached = responses.get(scope)
         if (cached && at < cached.at + retention) {
           return isDeepStrictEqual(cached.request, input)
             ? { ok: true as const, status: 201, complete: true, body: cached.body }
-            : { ok: true as const, status: 409, complete: true, body: Buffer.from('{"code":"idempotency_conflict"}') }
+            : conflict
         }
         providerCreations++
         const body = Buffer.from(JSON.stringify(provider.sessionFor(request)))
         responses.set(scope, { request: input, at, body })
-        return { ok: true as const, status: 201, complete: true, body }
+        if (starts.length === 1) {
+          return scenario === 'in_progress'
+            ? { ok: true, status: 409, complete: true, body: Buffer.from('{"code":"idempotency_in_progress"}') }
+            : { ok: false, reason: 'timeout' }
+        }
+        return { ok: true, status: 201, complete: true, body }
       }
-      providerStart(frozen, Date.parse(committed.updated))
-      const prior = firstReply === 'timeout'
-        ? { ok: false as const, reason: 'timeout' as const }
-        : { ok: true as const, status: 409, complete: true, body: Buffer.from('{"code":"idempotency_in_progress"}') }
+      const prior = providerStart(frozen, Date.parse(committed.updated))
+      const retryable = prior.ok
+        ? prior.complete && prior.status === 409 && JSON.parse(Buffer.from(prior.body).toString('utf8')).code === 'idempotency_in_progress'
+        : prior.reason === 'timeout'
+      if (!retryable) return prior
       const durable = (await world.admin.db.execute<{ request: FrozenRequest; started_at: string }>(sql`
         select request, started_at::text from commerce_fixture.qualified_checkout_requests where checkout_id = ${checkout}
       `)).rows[0]
@@ -574,7 +581,7 @@ test('fixture-qualified checkout POST replay honors the frozen request, quote an
     const replayed = scenario === 'timeout' || scenario === 'in_progress' || scenario === 'inside_retention'
     assert.equal(starts.length, replayed ? 2 : 1, `provider POST count for fixture case ${scenario}`)
     assert.equal(transportInvocations, 1, 'the actual verifier starts the creation transport once')
-    assert.equal(providerCreations, 1, 'the provider creates one session for one frozen key')
+    assert.equal(providerCreations, scenario === 'conflict' ? 0 : 1, 'the provider creates no session on conflict and at most one per frozen key')
     assert.deepEqual(starts[0], {
       origin: 'https://api.dodopayments.test', merchant: world.merchantId, method: 'POST', path: '/checkouts',
       body: JSON.stringify({ product_id: 'fixture_price_1', quantity: 1, confirm: false, ttl_minutes: 1440,
