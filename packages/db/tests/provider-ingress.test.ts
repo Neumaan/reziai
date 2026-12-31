@@ -1296,20 +1296,28 @@ test('0017 keeps the initial checkout lookup pending-only and lets an in-flight 
     { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
 })
 
-// #245: independently capture the settlement transaction's own PostgreSQL
-// transaction ID. The barrier is the fixture's activation-control row — the
-// last lockable read settle_verified_event performs (inside activate_pass's
-// activation_controls_allow, whose FOR SHARE blocks on a monitor FOR UPDATE)
-// strictly after the payment, provenance and receipt-state writes of that
-// same transaction. While the worker is blocked there, the fixture's
-// read-only superuser observer reads pg_stat_activity.backend_xid — the
-// top-level transaction ID of the settling backend — the only expected value.
-// It is never derived from payments.application_txid,
+// #245: independently capture the settlement transaction's own epoch-qualified
+// PostgreSQL transaction identity. The barrier is the fixture's
+// activation-control row — the last lockable read settle_verified_event
+// performs (inside activate_pass's activation_controls_allow, whose FOR SHARE
+// blocks on a monitor FOR UPDATE) strictly after the payment, provenance and
+// receipt-state writes of that same transaction. While the worker is blocked
+// there, the fixture's read-only superuser observer reads
+// pg_stat_activity.backend_xid of the waiter and reconstructs its full
+// 64-bit transaction ID by aligning that 32-bit value to the monitor's own
+// epoch-qualified txid_current() anchor under the standard half-window rule
+// (the unique full transaction ID with the observed low 32 bits that lies
+// within [anchor - 2^31, anchor + 2^31)). The reconstruction is
+// wraparound-correct by construction, all arithmetic stays inside
+// PostgreSQL bigint arithmetic, and the result travels as exact decimal
+// text — never through a JavaScript number. The expected value is never
+// derived from billing_settlement_provenance.application_txid,
 // billing_payment_creations.created_txid or any other persisted field
-// carrying the value under test. PostgreSQL masks that row for restricted
-// logins while the backend executes a SECURITY DEFINER function, which is
-// why the observer runs on the disposable cluster's own superuser pool (the
-// same pool the fixture already uses for role provisioning).
+// carrying the value under test. PostgreSQL masks the waiter's
+// pg_stat_activity row for restricted logins while the backend executes a
+// SECURITY DEFINER function, which is why the observer runs on the
+// disposable cluster's own superuser pool (the same pool the fixture already
+// uses for role provisioning).
 type SettlementBatch = Awaited<ReturnType<BillingWorld['worker']['processBatch']>>
 
 async function captureSettlementTransaction(
@@ -1317,6 +1325,7 @@ async function captureSettlementTransaction(
   runBatch: () => Promise<SettlementBatch>,
 ): Promise<{ txid: string; monitorTxid: string; claimTxid: string; batch: SettlementBatch }> {
   let batch: Promise<SettlementBatch> | undefined
+  let committed: Promise<unknown> | undefined
   try {
     const holder = await holdBillingTransaction(world.admin.db, async (tx) => {
       // The monitor holds the activation barrier on its own restricted login.
@@ -1329,11 +1338,24 @@ async function captureSettlementTransaction(
       const deadline = Date.now() + 8_000
       let waiter: { pid: number; txid: string } | undefined
       while (!waiter) {
+        // Reconstruct the waiter's full transaction ID from its 32-bit
+        // backend_xid: epoch-qualified against the monitor's own full
+        // transaction ID (the waiter is blocked by this very monitor, so the
+        // two are a few transaction IDs apart and provably share the epoch
+        // context) under the half-window rule. All arithmetic is PostgreSQL
+        // bigint; the result is returned as text.
         const { rows } = await world.observer.execute<{ pid: number; txid: string }>(sql`
-          select a.pid, a.backend_xid::text as txid from pg_stat_activity a
-          where a.datname = ${monitor.database} and a.pid <> ${monitor.monitorPid}
-            and a.wait_event_type = 'Lock' and a.backend_xid is not null
-            and pg_blocking_pids(a.pid) @> array[${monitor.monitorPid}::int]`)
+          with anchor as (select ${monitor.monitorTxid}::bigint as full),
+          waiter as (
+            select a.pid, a.backend_xid::text::bigint as low
+            from pg_stat_activity a
+            where a.datname = ${monitor.database} and a.pid <> ${monitor.monitorPid}
+              and a.wait_event_type = 'Lock' and a.backend_xid is not null
+              and pg_blocking_pids(a.pid) @> array[${monitor.monitorPid}::int]
+          )
+          select w.pid, (a.full + (((w.low - (a.full % 4294967296)
+            + 2147483648 + 4294967296) % 4294967296) - 2147483648))::text as txid
+          from waiter w cross join anchor a`)
         assert.ok(rows.length <= 1, `Expected exactly one settlement waiter, observed ${rows.length}`)
         if (rows.length === 1) waiter = rows[0]
         else if (Date.now() >= deadline) {
@@ -1351,16 +1373,20 @@ async function captureSettlementTransaction(
       assert.ok(leased[0].claimTxid, 'The claim transaction ID is committed before settlement starts')
       return { txid: waiter.txid, monitorTxid: monitor.monitorTxid, claimTxid: leased[0].claimTxid }
     })
-    const committed = holder.release()
+    committed = holder.release()
     assert.ok(batch, 'The settlement batch started under the capture barrier')
     const settled = await batch
     await committed
     return { ...holder.result, batch: settled }
   } finally {
-    // Failure-safe release: holdBillingTransaction already opens its barrier
-    // on every failure path, so the worker promise is observed, never left
-    // to dangle without an unhandled rejection.
-    if (batch) await batch.catch(() => undefined)
+    // Failure-safe observation: every failure path observes and settles both
+    // started promises, so neither the settlement batch nor the barrier
+    // transaction can dangle unobserved. holdBillingTransaction already
+    // opens its barrier latch on its own failure paths; this additionally
+    // covers rejections of either promise after the latch was handed over.
+    const settled = (promise: Promise<unknown> | undefined) =>
+      promise ? promise.then(() => undefined, () => undefined) : undefined
+    await Promise.all([settled(batch), settled(committed)].filter(Boolean) as Promise<void>[])
   }
 }
 
@@ -1499,18 +1525,21 @@ test('0017 races an independently verified fetch against webhook settlement in b
     assert.deepEqual(await provenance(), canonical, 'settlement provenance stays immutable across replay')
     assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
       { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
-    // #245: the transaction ID observed on the blocked worker backend is the
-    // committed settlement provenance itself, and none of the adjacent
-    // transactions — the observer monitor, the delivery claim, the delivery
-    // completion — can satisfy the equality. The receipt-state witness
-    // corroborates that the same transaction flipped the receipt to processed.
+    // #245: the epoch-qualified transaction identity observed on the blocked
+    // worker backend equals billing_settlement_provenance.application_txid on
+    // the canonical settled payment, and none of the adjacent transactions —
+    // the observer monitor, the delivery claim, the delivery completion —
+    // can satisfy the equality. The receipt-state witness corroborates that
+    // the same transaction flipped the receipt to processed. Every value is
+    // an epoch-qualified 64-bit transaction ID compared as exact decimal
+    // text; no value is derived from the persisted provenance under test.
     assert.ok(expectedReceipt)
     assert.ok(settlement, 'the settlement batch ran under an independent transaction capture')
     const witness = await one<{ committedTxid: string }>(world.admin.db, sql`
       select committed_txid::text as "committedTxid" from public.billing_event_application_commits
       where webhook_event_id = ${expectedReceipt}`)
     const completed = await one<{ completionTxid: string }>(world.admin.db, sql`
-      select xmin::text as "completionTxid" from public.billing_outbox_events
+      select committed_txid::text as "completionTxid" from public.billing_outbox_delivery_commits
       where webhook_event_id = ${expectedReceipt}`)
     assert.equal(canonical.application_txid, settlement.txid,
       'the captured in-flight settlement transaction equals the committed application_txid')
