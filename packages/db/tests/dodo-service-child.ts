@@ -6,8 +6,9 @@ import type { DodoServiceBinding } from '../src/dodo-service-identity.ts'
 
 const input = createInterface({ input: process.stdin })
 const messages = input[Symbol.asyncIterator]()
-const report = (status: string, count = 0, exposed = false) =>
-  console.log(JSON.stringify({ uid: process.getuid!(), gid: process.getgid!(), pid: process.pid, status, count, exposed }))
+const report = (status: string, details: { port?: number; exposed?: boolean; uncertain?: string;
+  counts?: { reads: number; creates: number } } = {}) =>
+  console.log(JSON.stringify({ uid: process.getuid!(), gid: process.getgid!(), pid: process.pid, status, ...details }))
 const budget = () => ({ deadline: Date.now() + 10_000, signal: AbortSignal.timeout(10_000) })
 
 async function main() {
@@ -29,7 +30,7 @@ async function main() {
     const { startDodoVerifier } = await import('../src/dodo-verifier-runtime.ts')
     const { product, payment, reference, uncertainId } = payload
     const credentials = JSON.parse(payload.credentialJson)['key.1']
-    let starts = 0
+    const counts = { reads: 0, creates: 0 }
     const verifier = await startDodoVerifier(binding, payload.databaseUrl, payload.endpoint, payload.credentialJson, {
       products: [product], financialProof: [{ businessRef: product.businessRef, comparablePaymentVersion: true,
         taxInclusiveCharge: true, completeCumulativeRefund: true, comparableDisputeTransition: true }],
@@ -39,37 +40,39 @@ async function main() {
         const kind = request.method === 'POST' ? 'checkout' : 'read'
         if (capability.permission !== kind || capability.apiKey !== credentials[kind] ||
             capability.businessRef !== product.businessRef || capability.merchantAccountId !== product.merchantAccountId) throw new Error()
-        starts++
-        if (kind === 'checkout' && JSON.parse(request.body!).metadata.checkout_id === uncertainId) {
-          return { ok: false, reason: 'timeout' }
-        }
-        const body = kind === 'checkout' ? {
-          business_id: product.businessRef, id: reference, expires_at: new Date(Date.now() + JSON.parse(request.body!).ttl_minutes * 60_000).toISOString(),
-          url: 'https://api.dodopayments.test/checkout/' + reference,
+        const creation = kind === 'checkout' ? JSON.parse(request.body!) : undefined
+        if (creation) counts.creates++
+        else counts.reads++
+        const session = creation ? 'cs_' + creation.metadata.checkout_id : undefined
+        const body = creation ? {
+          business_id: product.businessRef, id: session, expires_at: new Date(Date.now() + creation.ttl_minutes * 60_000).toISOString(),
+          url: 'https://api.dodopayments.test/checkout/' + session,
         } : request.path === '/checkouts/' + reference ? {
           checkout_session_id: reference, business_id: product.businessRef, payment_id: payment.payment_id,
         } : request.path === '/payments/' + payment.payment_id ? payment : undefined
         if (!body) throw new Error()
+        if (creation?.metadata.checkout_id === uncertainId) return { ok: false, reason: 'timeout' }
         return { ok: true, status: 200, complete: true, body: Buffer.from(JSON.stringify(body)) }
       },
     })
     try {
-      report('listening', verifier.port)
+      report('listening', { port: verifier.port })
       await messages.next()
     } finally { await verifier.close() }
-    report('drained', starts)
+    report('drained', { counts })
     return
   }
-  if (Object.keys(payload).sort().join() !== 'admission,binding,context,databaseUrl,role') throw new Error()
+  if (Object.keys(payload).sort().join() !== 'admission,binding,context,databaseUrl,role,uncertainId') throw new Error()
   const { startDodoCommerce } = await import('../src/dodo-commerce-runtime.ts')
   const commerce = await startDodoCommerce(binding, payload.databaseUrl, payload.context)
   try {
     if (payload.role === 'dispatch') {
       const result = await commerce.checkout(payload.admission, budget(), async () => true)
-      report(result.status, 0, result.checkoutUrl !== undefined)
+      report(result.status, { exposed: result.checkoutUrl !== undefined })
     } else {
       const pass = await commerce.driver.reconcileObligations(budget(), 10)
-      report(pass.handled.find(item => item.obligation.recordId === payload.admission.checkoutId)?.status ?? 'absent')
+      const status = (id: string) => pass.handled.find(item => item.obligation.recordId === id)?.status ?? 'absent'
+      report(status(payload.admission.checkoutId), { uncertain: status(payload.uncertainId) })
     }
   } finally { await commerce.close() }
 }

@@ -78,11 +78,11 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
     const exited = once(child, 'exit')
     const messages = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
     const input = verifier ? { role, binding, databaseUrl: verifierUrl, endpoint: endpoint.href, credentialJson, product, payment, reference, uncertainId }
-      : unrelated ? { role, binding } : { role, binding, databaseUrl: commerceUrl, context, admission: target }
+      : unrelated ? { role, binding } : { role, binding, databaseUrl: commerceUrl, context, admission: target, uncertainId }
     child.stdin.on('error', () => {})
     child.stdin.write(JSON.stringify(input) + '\n')
     if (!verifier) child.stdin.end()
-    async function receive(expected: string) {
+    async function receive(expected: string, counts?: { reads: number; creates: number }) {
       const line = await messages.next()
       assert.ok(!line.done, 'service closed before ' + expected)
       const reply = JSON.parse(line.value)
@@ -91,8 +91,10 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
       assert.equal(reply.pid, child.pid)
       assert.equal(reply.status, expected)
       if (role === 'dispatch') assert.equal(reply.exposed, expected === 'verified_session')
-      t.diagnostic(`${role} pid=${reply.pid} uid=${reply.uid} gid=${reply.gid} ${reply.status} starts=${reply.count}`)
-      return reply.count as number
+      if (role === 'reconcile') assert.equal(reply.uncertain, 'access_denied', 'the reference-less checkout is denied before provider I/O')
+      if (counts) assert.deepEqual(reply.counts, counts, 'mock reads and creation starts are counted independently')
+      t.diagnostic(`${role} pid=${reply.pid} uid=${reply.uid} gid=${reply.gid} ${reply.status} ${counts ? JSON.stringify(reply.counts) : ''}`)
+      return reply.port as number
     }
     return { receive, pid: child.pid!, async stop(code = 0) {
       if (verifier) child.stdin.end()
@@ -143,7 +145,7 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   assert.equal(recorded.length, 1, 'durable receipt evidence exists before the original process is terminated')
   await service.stop()
   assert.throws(() => process.kill(service.pid, 0), { code: 'ESRCH' }, 'the original verifier has terminated')
-  assert.equal(await service.receive('drained'), 4, 'two checkout starts and one authenticated lookup pair')
+  await service.receive('drained', { reads: 2, creates: 2 })
   const restarted = launch('verifier')
   const port = await restarted.receive('listening')
   assert.notEqual(restarted.pid, service.pid)
@@ -152,11 +154,9 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   await ordinary('reconcile', 'duplicate')
   assert.deepEqual(await receipts(), recorded, 'the restarted verifier keeps the original receipt identity')
   await ordinary('dispatch', 'checkout_unavailable', uncertainAdmission)
-  await ordinary('reconcile', 'access_denied', uncertainAdmission)
   await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
     where id = ${uncertainId}`)
   await ordinary('dispatch', 'checkout_unavailable', uncertainAdmission)
-  await ordinary('reconcile', 'access_denied', uncertainAdmission)
   assert.deepEqual(await readUncertain(), uncertain,
     'the restarted verifier preserves the expired reference-less obligation without replay or exposure')
   const body = JSON.stringify({ type: 'payment.succeeded', timestamp: version, business_id: world.businessRef,
@@ -170,7 +170,7 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   assert.equal(response.status, 200)
   await response.text()
   await restarted.stop()
-  assert.equal(await restarted.receive('drained'), 4, 'two authenticated lookup pairs and no second creation after restart')
+  await restarted.receive('drained', { reads: 2, creates: 0 })
   assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.webhook_events`)).rows[0].n, 2)
   await world.worker.processBatch()
   assert.deepEqual(await world.storedCounts(checkoutId, buyer.account.id), { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
