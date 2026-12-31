@@ -1,12 +1,14 @@
 const localIdentity = { expectedVerifierUid: process.getuid!(), callerGid: process.getgid!(), launcherUid: process.getuid!() }
 import { createVerifierCommands } from '../src/dodo-verifier.ts'
 import assert from 'node:assert/strict'
+import { connect as connectSocket } from 'node:net'
+import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { chmod, mkdir, rm } from 'node:fs/promises'
 import { test } from 'node:test'
 import { sql } from 'drizzle-orm'
 import { installBillingWorld, type BillingWorld } from './commerce-billing-fixture.ts'
-import { createDodoPrivateClient } from '../src/dodo-private-invocation.ts'
+import { createDodoPrivateClient, encodePrivateFrame, type PrivateResponse } from '../src/dodo-private-invocation.ts'
 import { createDodoVerifierService, type DodoProviderTransportRequest } from '../src/dodo-verifier-service.ts'
 import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-deployment'
 
@@ -15,6 +17,15 @@ const utc = (time = Date.now()) => new Date(time).toISOString().replace('Z', '00
 type MockProvider = {
   requests: DodoProviderTransportRequest[]
   failNext: boolean
+  // #242 R3d: the retry/fault matrix knobs. `unavailableRetries` fails that
+  // many attempts with a retryable unavailability carrying `retryAfterMs`;
+  // `unsupportedStatus` answers a complete non-2xx provider response; and
+  // `incomplete` models a provider response that connects but never
+  // completes its body.
+  unavailableRetries: number
+  retryAfterMs: number
+  unsupportedStatus: number | undefined
+  incomplete: boolean
   sessionFor: (request: DodoProviderTransportRequest) => { business_id: string; id: string; expires_at: string; url: string }
 }
 
@@ -22,6 +33,16 @@ function mockTransport(state: MockProvider) {
   return async (request: DodoProviderTransportRequest) => {
     request.connected()
     state.requests.push(request)
+    if (state.unsupportedStatus !== undefined) {
+      return { ok: true as const, status: state.unsupportedStatus, complete: true, body: Buffer.from('unsupported endpoint') }
+    }
+    if (state.incomplete) {
+      return { ok: true as const, status: 200, complete: false, body: Buffer.alloc(0) }
+    }
+    if (state.unavailableRetries > 0) {
+      state.unavailableRetries -= 1
+      return { ok: false as const, reason: 'unavailable' as const, retryAfterMs: state.retryAfterMs }
+    }
     if (state.failNext) {
       state.failNext = false
       return { ok: false as const, reason: 'timeout' as const }
@@ -57,6 +78,10 @@ async function installCheckoutWorld(t: Parameters<typeof installBillingWorld>[0]
   const provider: MockProvider = {
     requests: [],
     failNext: false,
+    unavailableRetries: 0,
+    retryAfterMs: 250,
+    unsupportedStatus: undefined,
+    incomplete: false,
     sessionFor: (request) => {
       const checkoutId = JSON.parse(request.body ?? '{}').metadata?.checkout_id as string
       return {
@@ -94,7 +119,7 @@ async function installCheckoutWorld(t: Parameters<typeof installBillingWorld>[0]
         return writer(context, input)
       } }, world.actor(), expose)
   }
-  return { world, client, dispatch, provider, credentials, verifierUrl, products }
+  return { world, client, dispatch, provider, credentials, verifierUrl, products, service }
 }
 
 async function dispatchState(world: BillingWorld, checkoutId: string) {
@@ -316,3 +341,152 @@ test('wrong business, unqualified expiry and changed binding leave one uncertain
   }
   assert.equal(provider.requests.length, 2, 'new binding generation cannot use the earlier plan')
 })
+
+test('a qualified retry replays the exact frozen request and every drift or unsupported outcome stays uncertain', async (t) => {
+  const { world, dispatch, provider, service } = await installCheckoutWorld(t, 'dodretry')
+  // #242 R3d — the approved retry matrix for the checkout composition. Each
+  // sub-case verifies the resulting disposition, the exact provider-start
+  // count, the persisted dispatch state and the checkout exposure behavior,
+  // and confirms that unsupported or uncertain outcomes never release the
+  // original purchase obligation or authorize an unqualified repeat.
+  const newCheckout = async (name: string) => {
+    const checkout = await world.admit(await world.newBuyer(name))
+    await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() + interval '2 hours'
+      where id = ${checkout}`)
+    return checkout
+  }
+  const sentFor = (checkoutId: string) => provider.requests.filter((request) =>
+    JSON.parse(request.body ?? '{}').metadata?.checkout_id === checkoutId)
+
+  // (1) The automatic provider-repeat restriction holds even for a
+  // retryable unavailability: the frozen creation request is sent exactly
+  // once with the frozen method, path, encoded body and idempotency key,
+  // and the uncertain outcome retains the obligation without exposure.
+  // (The architecture deliberately never repeats the creation POST; the
+  // provider-side idempotency replay of a repeated request is an external
+  // S3 qualification item.)
+  const retryCheckout = await newCheckout('retrybuyer')
+  provider.unavailableRetries = 1
+  provider.retryAfterMs = 250
+  const retried = await dispatch(retryCheckout)
+  assert.equal(retried.status, 'dispatch_uncertain')
+  assert.equal(retried.checkoutUrl, undefined, 'no URL is exposed after an uncertain creation')
+  const sent = sentFor(retryCheckout)
+  assert.equal(sent.length, 1, 'a retryable unavailability never repeats the frozen creation request')
+  assert.equal(sent[0].method, 'POST', 'the frozen method')
+  assert.equal(sent[0].path, '/checkouts', 'the frozen path')
+  assert.equal(sent[0].idempotencyKey, `checkout:${retryCheckout}`, 'the frozen per-checkout idempotency key')
+  const frozenBody = JSON.parse(sent[0].body ?? '{}')
+  assert.equal(frozenBody.quantity, 1)
+  assert.ok(frozenBody.ttl_minutes >= 15 && frozenBody.ttl_minutes <= 1440, 'the frozen TTL window')
+  assert.equal(frozenBody.success_url, `https://checkout.resume-studio.test/checkout/${retryCheckout}/success`)
+  assert.equal(frozenBody.cancel_url, `https://checkout.resume-studio.test/checkout/${retryCheckout}/cancel`)
+  assert.deepEqual(frozenBody.metadata, { checkout_id: retryCheckout })
+  assert.deepEqual(await dispatchState(world, retryCheckout), { state: 'pending', dispatch: 'dispatch_started_uncertain', ref: null },
+    'the uncertain dispatch retains the purchase obligation')
+  assert.equal((await dispatch(retryCheckout)).status, 'checkout_unavailable',
+    'an uncertain creation never authorizes an unqualified repeat')
+
+  // A raw socket gives exact control over the two-exchange protocol.
+  const rawExchange = async (checkoutId: string, continuation: (planDigest: string, invocationId: string,
+    deadlineMs: number) => Record<string, unknown>) => {
+    const socket = connectSocket(service.socketPath)
+    await new Promise<void>((done) => socket.once('connect', done))
+    t.after(() => socket.destroy())
+    const invocationId = randomUUID()
+    const deadlineMs = Date.now() + 8_000
+    socket.write(encodePrivateFrame({ version: 1, operation: 'checkout_prepare', invocationId,
+      localId: checkoutId, deadlineMs }))
+    const plan = JSON.parse((await readOne(socket)).payload.toString('utf8')) as PrivateResponse
+    assert.equal(plan.status, 'prepared')
+    socket.write(encodePrivateFrame(continuation(plan.planDigest!, invocationId, deadlineMs)))
+    return JSON.parse((await readOne(socket)).payload.toString('utf8')) as PrivateResponse
+  }
+
+  // (2) A conflicting request identity: a continuation presenting a
+  // well-formed but wrong plan digest is refused before any send.
+  const digestCheckout = await newCheckout('digestbuyer')
+  const tampered = await rawExchange(digestCheckout, (planDigest, invocationId, deadlineMs) => ({
+    version: 1, operation: 'checkout_create', invocationId, localId: digestCheckout,
+    deadlineMs, planDigest: '0'.repeat(64) }))
+  assert.equal(tampered.status, 'invalid_request', 'a conflicting plan digest never continues the plan')
+  assert.equal(sentFor(digestCheckout).length, 0, 'no provider send serves a conflicting request identity')
+
+  // (3) Body drift: the frozen request no longer matches the live target
+  // once its quote moves between the preparation and the continuation.
+  const driftCheckout = await newCheckout('driftbuyer')
+  const driftSocket = connectSocket(service.socketPath)
+  await new Promise<void>((done) => driftSocket.once('connect', done))
+  t.after(() => driftSocket.destroy())
+  const driftInvocation = randomUUID()
+  const driftDeadline = Date.now() + 8_000
+  driftSocket.write(encodePrivateFrame({ version: 1, operation: 'checkout_prepare', invocationId: driftInvocation,
+    localId: driftCheckout, deadlineMs: driftDeadline }))
+  const driftPlan = JSON.parse((await readOne(driftSocket)).payload.toString('utf8')) as PrivateResponse
+  assert.equal(driftPlan.status, 'prepared')
+  await world.ownerStore.recordDispatchTransition(world.actor(), {
+    checkoutId: driftCheckout, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null })
+  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() + interval '3 hours'
+    where id = ${driftCheckout}`)
+  driftSocket.write(encodePrivateFrame({ version: 1, operation: 'checkout_create', invocationId: driftInvocation,
+    localId: driftCheckout, deadlineMs: driftDeadline, planDigest: driftPlan.planDigest }))
+  const drifted = JSON.parse((await readOne(driftSocket)).payload.toString('utf8')) as PrivateResponse
+  assert.equal(drifted.status, 'binding_conflict', 'a drifted quote never continues the frozen request')
+  assert.equal(sentFor(driftCheckout).length, 0, 'body drift never reaches the provider')
+  assert.deepEqual(await dispatchState(world, driftCheckout), { state: 'pending', dispatch: 'dispatch_started_uncertain', ref: null },
+    'the uncertain dispatch is retained without releasing the purchase obligation')
+  const driftRepeat = await dispatch(driftCheckout)
+  assert.equal(driftRepeat.status, 'checkout_unavailable', 'a drifted plan never becomes an automatic repeat')
+
+  // (4) An unsupported provider response leaves one uncertain start, no
+  // exposure and no unqualified repeat.
+  const unsupportedCheckout = await newCheckout('unsupportedbuyer')
+  provider.unsupportedStatus = 404
+  const unsupported = await dispatch(unsupportedCheckout)
+  provider.unsupportedStatus = undefined
+  assert.equal(unsupported.status, 'dispatch_uncertain')
+  assert.equal(unsupported.checkoutUrl, undefined)
+  assert.equal(sentFor(unsupportedCheckout).length, 1, 'an unsupported endpoint is answered by exactly one send')
+  assert.deepEqual(await dispatchState(world, unsupportedCheckout), { state: 'pending', dispatch: 'dispatch_started_uncertain', ref: null })
+  assert.equal((await dispatch(unsupportedCheckout)).status, 'checkout_unavailable',
+    'an unsupported outcome never authorizes an unqualified repeat')
+
+  // (5) An in-progress provider response that never completes its body
+  // stays uncertain: the incomplete response is discarded, never retried.
+  const incompleteCheckout = await newCheckout('incompletebuyer')
+  provider.incomplete = true
+  const incomplete = await dispatch(incompleteCheckout)
+  provider.incomplete = false
+  assert.equal(incomplete.status, 'dispatch_uncertain')
+  assert.equal(incomplete.checkoutUrl, undefined)
+  assert.equal(sentFor(incompleteCheckout).length, 1, 'an in-progress response is never automatically repeated')
+  assert.deepEqual(await dispatchState(world, incompleteCheckout), { state: 'pending', dispatch: 'dispatch_started_uncertain', ref: null })
+
+})
+
+function readOne(socket: import('node:net').Socket): Promise<{ payload: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    const finish = (error?: Error) => {
+      socket.off('data', onData)
+      socket.off('close', closed)
+      if (error) reject(error)
+      else resolve({ payload: Buffer.concat(chunks).subarray(4, 4 + Buffer.concat(chunks).readUInt32BE(0)) })
+    }
+    const closed = () => finish(new Error('the private connection closed without a response'))
+    const onData = (chunk: Buffer) => {
+      chunks.push(chunk)
+      const merged = Buffer.concat(chunks)
+      if (merged.length < 4) return
+      const expected = merged.readUInt32BE(0)
+      if (merged.length >= 4 + expected) {
+        socket.off('data', onData)
+        socket.off('close', closed)
+        resolve({ payload: merged.subarray(4, 4 + expected) })
+      }
+    }
+    socket.on('data', onData)
+    socket.once('error', (error) => finish(error))
+    socket.once('close', closed)
+  })
+}

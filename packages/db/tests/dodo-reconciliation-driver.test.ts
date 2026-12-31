@@ -16,7 +16,7 @@ import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-
 const utc = (time = Date.now()) => new Date(time).toISOString().replace('Z', '000Z')
 const signingKey = () => Buffer.from('checkpoint 241 disposable webhook signing key')
 
-type ProviderState = { beforePaymentRead?: () => Promise<void>; mode?: 'stall' | 'oversize' | 'truncated' | 'retry'; merchant: string; requests: string[]; sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
+type ProviderState = { beforePaymentRead?: () => Promise<void>; mode?: 'stall' | 'oversize' | 'truncated' | 'retry'; retryAfterMs?: number; merchant: string; requests: string[]; sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
 type Delivery = { id: string; timestamp: number; body: Uint8Array; headers: [string, string][] }
 
 function mockTransport(state: ProviderState) {
@@ -36,7 +36,7 @@ function mockTransport(state: ProviderState) {
     }
     if (state.mode === 'retry') {
       state.mode = undefined
-      return { ok: false as const, reason: 'unavailable' as const, retryAfterMs: 1 }
+      return { ok: false as const, reason: 'unavailable' as const, retryAfterMs: state.retryAfterMs ?? 1 }
     }
     if (state.nextFetchFails) {
       state.nextFetchFails = false
@@ -534,6 +534,33 @@ test('current outbound limits count starts across publication and rollback and b
   const stalled = performance.now()
   assert.equal((await lookup()).status, 'provider_unavailable')
   assert.ok(performance.now() - stalled < 2000, 'live connect deadline cancels a stalled transport')
+
+  // #242 R3d — the qualified read retry replays the exact frozen request:
+  // both authenticated attempts carry the identical method and path (reads
+  // carry no body or idempotency key), and the retry lands within the
+  // published provider deadline.
+  provider.mode = 'retry'
+  provider.retryAfterMs = 250
+  const beforeRetry = provider.requests.length
+  assert.equal((await lookup()).status, 'duplicate', 'the already-recorded reconciliation replays its receipt')
+  const pair = provider.requests.slice(beforeRetry)
+  assert.equal(pair.length, 3, 'one retried session read plus the payment read')
+  assert.deepEqual(pair[0], pair[1], 'the retry replays the exact frozen read request')
+  assert.ok(pair[0].startsWith('/checkouts/') && pair[2].startsWith('/payments/'))
+
+  // Retry expiry: when the published provider deadline cannot fit the
+  // retry backoff, exactly one authenticated read is sent and the operation
+  // fails closed without waiting the backoff out.
+  const beforeExpiry = await world.currentPublication()
+  await world.publishCommercePrice(1002, { ...providerOperationCeilings, providerDeadlineMs: 300 })
+  provider.mode = 'retry'
+  provider.retryAfterMs = 5_000
+  const beforeExpiryRequests = provider.requests.length
+  const expiryStart = performance.now()
+  assert.equal((await lookup()).status, 'provider_unavailable', 'a retry past the provider deadline fails closed')
+  assert.ok(performance.now() - expiryStart < 1_500, 'the expired backoff is not waited out')
+  assert.equal(provider.requests.length - beforeExpiryRequests, 1,
+    'exactly one read is sent when the retry backoff exceeds the deadline')
 })
 
 test('payment proof preserves unrounded wire tokens and rejects ambiguous totals and tax', async () => {
