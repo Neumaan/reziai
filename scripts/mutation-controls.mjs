@@ -1149,6 +1149,25 @@ const controls = [
     ]],
     assertion: 'the first merchant redelivery is its own duplicate',
   },
+  {
+    // 7.8.3 (Topic 7.8 §4.5 row 6): the obligation window must never admit
+    // provider_ingress_observations. A regressed reader that unions the
+    // observation rows into read_billing_obligations — here backdated so they
+    // sort before every real obligation and labeled with a store-accepted
+    // kind, which is the shape the change would take in practice — displaces
+    // the real window, and the saturation regression's complete-window
+    // comparison detects it. The original 0014 definition cannot express this
+    // mutation because it is created before the 0017 observation table
+    // exists, so the control redefines the function at the end of migration
+    // 0017 where the table is available.
+    name: '7.8.3 observations admitted into the obligation window',
+    file: migration17, tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'observation saturation',
+    edits: [[
+      'GRANT EXECUTE ON FUNCTION commerce_access.has_provisioned_merchant_binding(public.governance_environment,text,uuid)\n  TO resume_commerce_runtime;',
+      'GRANT EXECUTE ON FUNCTION commerce_access.has_provisioned_merchant_binding(public.governance_environment,text,uuid)\n  TO resume_commerce_runtime;\n--> statement-breakpoint\nCREATE OR REPLACE FUNCTION commerce_access.read_billing_obligations(bound_environment public.governance_environment, row_limit integer)\nRETURNS TABLE (kind text, record_id uuid, first_observed_at timestamptz, reason text)\nLANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$\n  WITH merchant_ids AS MATERIALIZED (\n    SELECT m.id FROM public.payment_merchant_accounts m WHERE m.environment = $1 AND commerce_access.billing_local($1)\n  ), obligations AS (\n    SELECT \'payment\'::text, p.id, p.created_at, \'requires_resolution\'::text\n      FROM public.payments p WHERE p.merchant_account_id IN (SELECT id FROM merchant_ids) AND p.status = \'requires_resolution\'\n    UNION ALL\n    SELECT \'receipt\', e.id, e.received_at, coalesce(e.last_error_code, \'processing_pending\')\n      FROM public.webhook_events e WHERE e.merchant_account_id IN (SELECT id FROM merchant_ids)\n        AND (e.processing_state = \'quarantined\' OR (e.processing_state = \'received\' AND e.received_at <= clock_timestamp()))\n    UNION ALL\n    SELECT \'conflict\', f.id, f.received_at, \'identity_conflict\'\n      FROM public.billing_event_conflicts f JOIN public.webhook_events e ON e.id = f.original_event_id\n      WHERE e.merchant_account_id IN (SELECT id FROM merchant_ids)\n    UNION ALL\n    SELECT \'delivery\', q.webhook_event_id, q.created_at, \'delivery_failed\'\n      FROM public.billing_outbox_events q JOIN public.webhook_events e ON e.id = q.webhook_event_id\n      WHERE e.merchant_account_id IN (SELECT id FROM merchant_ids) AND q.state = \'dead\'\n    UNION ALL\n    SELECT \'checkout\', c.id, c.created_at,\n      CASE WHEN d.checkout_id IS NULL THEN \'dispatch_evidence_missing\'\n        WHEN d.dispatch_state = \'dispatch_started_uncertain\' THEN \'dispatch_uncertain\' ELSE \'checkout_unresolved\' END\n      FROM public.checkouts c LEFT JOIN public.checkout_dispatch_state d ON d.checkout_id = c.id\n      WHERE c.state = \'pending\' AND c.merchant_account_id IN (SELECT id FROM merchant_ids)\n        AND (d.checkout_id IS NULL OR d.dispatch_state = \'dispatch_started_uncertain\'\n          OR (d.dispatch_state = \'dispatched\' AND c.expires_at <= clock_timestamp()))\n    UNION ALL\n    SELECT \'receipt\'::text, o.id, o.received_at - interval \'1 hour\', \'observation\'\n      FROM commerce_access.provider_ingress_observations o\n      WHERE o.environment = $1\n  )\n  SELECT * FROM obligations ORDER BY 3, 2, 1 LIMIT CASE WHEN $2 BETWEEN 1 AND 100 THEN $2 ELSE 0 END\n$$;',
+    ]],
+    assertion: 'seeding more observations than the obligation cap leaves the complete window identical',
+  },
 ]
 
 // --inventory derives the registered control set programmatically from this
@@ -1200,7 +1219,11 @@ try {
     let mutated = original
     for (const [before, after] of control.edits) {
       assert.equal(mutated.split(before).length, 2, `Unique mutation site required for ${control.name}`)
-      mutated = mutated.replace(before, after)
+      // Function-form replacement: the plain string form would interpret the
+      // replacement's `$` patterns (`$$` collapses to a single `$`, corrupting
+      // SQL dollar-quoting and parameter references), while the function form
+      // inserts the replacement verbatim.
+      mutated = mutated.replace(before, () => after)
     }
     try {
       writeFileSync(file, mutated)
