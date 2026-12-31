@@ -3,7 +3,9 @@ import { createVerifierCommands } from '../src/dodo-verifier.ts'
 import assert from 'node:assert/strict'
 import { createHmac, randomUUID } from 'node:crypto'
 import { chmod, mkdir, rm } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { test } from 'node:test'
+import timers from 'node:timers/promises'
 import { sql } from 'drizzle-orm'
 import { installBillingWorld } from './commerce-billing-fixture.ts'
 import { createBillingReconciliation, type BillingReconciliationStore } from '../src/billing-reconciliation.ts'
@@ -16,7 +18,7 @@ import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-
 const utc = (time = Date.now()) => new Date(time).toISOString().replace('Z', '000Z')
 const signingKey = () => Buffer.from('checkpoint 241 disposable webhook signing key')
 
-type ProviderState = { beforePaymentRead?: () => Promise<void>; afterRetryResponse?: () => void; mode?: 'stall' | 'oversize' | 'truncated' | 'retry' | 'connectedStall' | 'lateOk'; retryAfterMs?: number; merchant: string; requests: string[]; sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
+type ProviderState = { beforePaymentRead?: () => Promise<void>; mode?: 'stall' | 'oversize' | 'truncated' | 'retry' | 'connectedStall' | 'lateOk'; retryAfterMs?: number; merchant: string; requests: string[]; sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
 type Delivery = { id: string; timestamp: number; body: Uint8Array; headers: [string, string][] }
 
 function mockTransport(state: ProviderState) {
@@ -53,11 +55,6 @@ function mockTransport(state: ProviderState) {
     }
     if (state.mode === 'retry') {
       state.mode = undefined
-      // Deterministic interruption arming (#242 R3d): the interrupted-backoff
-      // case awaits this notification before aborting, so the first read has
-      // certainly been sent and the backoff is certainly running — never a
-      // race with the pre-send database work under a loaded runner.
-      state.afterRetryResponse?.()
       return { ok: false as const, reason: 'unavailable' as const, retryAfterMs: state.retryAfterMs ?? 1 }
     }
     if (state.nextFetchFails) {
@@ -599,35 +596,51 @@ test('current outbound limits count starts across publication and rollback and b
   assert.equal(provider.requests.length - beforeExpiryRequests, 1,
     'exactly one read is sent when the retry backoff exceeds the deadline')
 
-  // Interrupted backoff: a request whose caller aborts during the retry
-  // backoff fails closed immediately — the backoff never outlives the
-  // request, and exactly one read was sent. The interruption is armed
-  // deterministically rather than by a wall-clock budget: the abort fires
-  // only after the mock reports the retryable answer, so the first read has
-  // certainly been sent and the backoff is certainly running (a fixed
-  // pre-send timeout could expire before the first read on a loaded runner
-  // and observe zero sends — the hosted CI failure this construction
-  // replaces). The backoff exceeds every deadline, so only the caller's
-  // abort can end the operation.
-  await world.publishCommercePrice(1004, { ...providerOperationCeilings })
+})
+
+test('caller disconnect cancels the entered verifier retry backoff', async t => {
+  const { world, provider, client, succeededSession, counts } = await installDriverWorld(t, 'dodbackoff')
+  const checkout = await world.admit(await world.newBuyer('backoff'))
+  await world.dispatch(checkout)
+  succeededSession(checkout, randomUUID())
   provider.mode = 'retry'
-  provider.retryAfterMs = 60_000
-  const beforeInterrupted = provider.requests.length
-  let retryAnswered!: () => void
-  const answered = new Promise<void>((resolve) => { retryAnswered = resolve })
-  provider.afterRetryResponse = retryAnswered
+  provider.retryAfterMs = 2_000
+
+  const entered = Promise.withResolvers<void>()
+  const ended = Promise.withResolvers<'aborted' | 'elapsed' | 'failed'>()
+  const delay = timers.setTimeout
+  // Observe the real timers/promises call made on the verifier side. Losing
+  // the caller's signal lets this timer finish even if the client is gone.
+  const timer = t.mock.method(timers, 'setTimeout', <T>(...args: Parameters<typeof delay<T>>) => {
+    const waiting = delay(...args)
+    if (args[0] === provider.retryAfterMs) {
+      entered.resolve()
+      void waiting.then(() => ended.resolve('elapsed'),
+        (error: Error) => ended.resolve(error.name === 'AbortError' ? 'aborted' : 'failed'))
+    }
+    return waiting
+  })
+  syncBuiltinESMExports()
   const controller = new AbortController()
-  const interrupted = client.invoke('reconcile_checkout', checkout, {
-    context: { deadline: Date.now() + 10_000, signal: controller.signal } })
-  await answered
-  await new Promise((resolve) => setTimeout(resolve, 25))
-  const interruptionStart = performance.now()
-  controller.abort()
-  const outcome = await interrupted
-  provider.afterRetryResponse = undefined
-  assert.equal(outcome.status, 'provider_unavailable', 'an interrupted backoff fails closed')
-  assert.ok(performance.now() - interruptionStart < 500, 'the backoff does not outlive the request')
-  assert.equal(provider.requests.length - beforeInterrupted, 1, 'exactly one read precedes the interruption')
+  try {
+    const lookup = client.invoke('reconcile_checkout', checkout, {
+      context: { deadline: Date.now() + 10_000, signal: controller.signal },
+    })
+    assert.equal(await Promise.race([entered.promise.then(() => 'entered'), lookup.then(result => result.status)]),
+      'entered', 'the verifier enters the retry wait before cancellation')
+    assert.deepEqual(provider.requests, ['/checkouts/' + world.dispatchRef(checkout)])
+    controller.abort()
+    assert.equal((await lookup).status, 'provider_unavailable')
+    assert.equal(await ended.promise, 'aborted', 'the verifier aborts its active retry timer on disconnect')
+    assert.equal(provider.requests.length, 1, 'cancellation does not start another provider read')
+    assert.equal(await counts.webhookEvents(), 0)
+    assert.equal((await client.invoke('reconcile_checkout', checkout)).status, 'recorded',
+      'a fresh operation progresses after the cancelled wait is cleaned up')
+  } finally {
+    controller.abort()
+    timer.mock.restore()
+    syncBuiltinESMExports()
+  }
 })
 
 test('payment proof preserves unrounded wire tokens and rejects ambiguous totals and tax', async () => {

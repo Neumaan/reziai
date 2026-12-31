@@ -825,74 +825,83 @@ test('a lost acknowledgment after the durable commit replays exactly once throug
   const { transactionRef, raw } = evidence(world.dispatchRef(checkout))
   const delivery = sign(raw)
 
-  const server: Server = createServer(createDodoWebhookHttpHandler(ingress))
+  const firstResult = Promise.withResolvers<number>()
+  const releaseFirstReply = Promise.withResolvers<void>()
+  let first = true
+  const server = createServer(createDodoWebhookHttpHandler({
+    ...ingress,
+    async handle(request) {
+      const hold = first
+      first = false
+      const result = await ingress.handle(request)
+      if (hold) {
+        firstResult.resolve(result.status)
+        await releaseFirstReply.promise
+      }
+      return result
+    },
+  }))
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+  t.after(() => releaseFirstReply.resolve())
   t.after(() => new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections() }))
   const port = (server.address() as { port: number }).port
   const url = `http://127.0.0.1:${port}/api/webhooks/dodo`
   const headers = Object.fromEntries(delivery.headers)
+  const body = Buffer.from(delivery.body)
 
-  // #242 R3b — the first request commits durably but the caller never
-  // receives the acknowledgment: the raw request is written, the receipt is
-  // awaited in the database (proving the commit happened), and the socket is
-  // destroyed while the response remains unread. This is distinct from an
-  // ordinary redelivery, where the first acknowledgment is observed: here
-  // the caller has no way to know the delivery succeeded.
-  const outgoing = request(url, { method: 'POST', headers }, () => {
-    // The response may begin arriving; it is deliberately never read and the
-    // socket below is destroyed before any acknowledgment is observed.
+  const clientClosed = Promise.withResolvers<void>()
+  let firstStatus: number | undefined
+  let firstError: string | undefined
+  const outgoing = request(url, { method: 'POST', headers: { ...headers, connection: 'close' } }, response => {
+    firstStatus = response.statusCode
+    response.resume()
   })
-  // Destroying the socket mid-response surfaces as a request error on the
-  // caller side — that connection error is itself part of the lost
-  // acknowledgment being simulated (the caller learns only that the
-  // connection failed), so it is observed here and never allowed to escape
-  // as an unhandled failure.
-  outgoing.on('error', () => {})
-  outgoing.end(Buffer.from(delivery.body))
-  const eventId = `dodo:w:${world.digestHex(delivery.id)}`
-  const committed = Date.now()
-  for (;;) {
-    const { rows } = await world.admin.db.execute<{ id: string }>(sql`
-      select id from public.webhook_events where provider_event_id = ${eventId}`)
-    if (rows.length === 1) break
-    if (Date.now() - committed > 8_000) assert.fail('the first delivery never committed')
-    await new Promise((resolve) => setTimeout(resolve, 25))
-  }
-  outgoing.destroy()
-  const snapshot = (await world.admin.db.execute<{ id: string; occurred_at: string; digest: string }>(sql`
-    select id, occurred_at::text as occurred_at, encode(payload_digest, 'hex') as digest
-    from public.webhook_events where provider_event_id = ${eventId}`)).rows[0]
-  assert.ok(snapshot, 'the first request committed despite the caller receiving no acknowledgment')
-  assert.ok(outgoing.destroyed, 'the caller destroyed the socket before any acknowledgment was observed')
+  outgoing.setTimeout(8_000, () => outgoing.destroy(new Error('timed out waiting for first reply')))
+  outgoing.on('error', (error: NodeJS.ErrnoException) => { firstError = error.code })
+  outgoing.once('close', () => clientClosed.resolve())
+  outgoing.end(body)
 
-  // The exact redelivery of the same signed request through the ingress. An
-  // ingress that fails closed (503 unavailable under transient load — the
-  // deadline signal aborting the confirmation path, as may also happen to
-  // the first delivery above) commits nothing and is retried exactly as a
-  // provider retries an unacknowledged webhook: the idempotency claim is
-  // about the processed redelivery, and every unavailable attempt must
-  // leave the canonical records untouched.
-  let redelivered: Awaited<ReturnType<typeof fetch>> | undefined
-  for (let attempt = 0; attempt < 10 && redelivered === undefined; attempt++) {
-    const response = await fetch(url, { method: 'POST', body: Buffer.from(delivery.body), headers })
-    if (response.status !== 503) redelivered = response
-    else { await response.text(); await new Promise((resolve) => setTimeout(resolve, 100)) }
+  const eventId = `dodo:w:${world.digestHex(delivery.id)}`
+  const snapshot = async () => ({
+    ...(await world.admin.db.execute<{
+      receipts: object[]; facts: object[]; outbox: object[]; observations: number; conflicts: number
+    }>(sql`
+      select (select coalesce(jsonb_agg(to_jsonb(e) order by id), '[]') from public.webhook_events e) as receipts,
+        (select coalesce(jsonb_agg(to_jsonb(f) order by webhook_event_id), '[]') from public.billing_event_facts f) as facts,
+        (select coalesce(jsonb_agg(to_jsonb(q) order by webhook_event_id), '[]') from public.billing_outbox_events q) as outbox,
+        (select count(*)::int from commerce_access.provider_ingress_observations) as observations,
+        (select count(*)::int from public.billing_event_conflicts) as conflicts
+    `)).rows[0],
+    ...(await world.storedCounts(checkout, buyer.account.id)),
+  })
+  assert.equal(await Promise.race([firstResult.promise, clientClosed.promise]), 200,
+    'the ingress confirms commit before the first response is released')
+  const committed = await snapshot()
+  assert.equal(committed.receipts.length, 1)
+  assert.equal((committed.receipts[0] as { provider_event_id: string }).provider_event_id, eventId)
+  assert.equal(committed.facts.length, 1)
+  assert.equal(committed.outbox.length, 1)
+  assert.deepEqual([committed.observations, committed.conflicts, committed.payments, committed.grants, committed.ledger], [0, 0, 0, 0, 0])
+  outgoing.destroy()
+  await clientClosed.promise
+  assert.deepEqual({ status: firstStatus, bytes: outgoing.socket?.bytesRead, error: firstError },
+    { status: undefined, bytes: 0, error: 'ECONNRESET' }, 'the caller received zero acknowledgment bytes after commit')
+  releaseFirstReply.resolve()
+
+  const redeliver = async () => {
+    const response = await fetch(url, { method: 'POST', body, headers, signal: AbortSignal.timeout(8_000) })
+    await response.text()
+    return response.status
   }
-  assert.ok(redelivered, 'a redelivery is eventually processed')
-  assert.equal(redelivered.status, 200, 'the redelivery is idempotent')
-  const receipts = (await world.admin.db.execute<{ id: string }>(sql`
-    select id from public.webhook_events where provider_event_id = ${eventId}`)).rows
-  assert.equal(receipts.length, 1, 'the original receipt identity is retained')
-  assert.equal(receipts[0].id, snapshot.id, 'no second authoritative receipt is created')
-  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.billing_outbox_events`)).rows[0].n, 1,
-    'no additional outbox entry is created')
-  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from billing_event_conflicts`)).rows[0].n, 0,
-    'the exact redelivery is not retained as a conflict')
-  const afterRedelivery = (await world.admin.db.execute<{ occurred_at: string; digest: string }>(sql`
-    select occurred_at::text as occurred_at, encode(payload_digest, 'hex') as digest
-    from public.webhook_events where id = ${snapshot.id}`)).rows[0]
-  assert.equal(afterRedelivery.occurred_at, snapshot.occurred_at, 'the original immutable provenance is unchanged')
-  assert.equal(afterRedelivery.digest, snapshot.digest, 'the original immutable payload digest is unchanged')
+  // Force exactly one unavailable attempt using a real restricted SQL wait.
+  // Compare the complete canonical state after that attempt and after recovery.
+  await world.admin.db.transaction(async tx => {
+    await tx.execute(sql`lock table public.webhook_events in access exclusive mode`)
+    assert.equal(await redeliver(), 503, 'a blocked exact redelivery fails closed')
+  })
+  assert.deepEqual(await snapshot(), committed, 'the unavailable attempt leaves canonical persisted state untouched')
+  assert.equal(await redeliver(), 200, 'the identical signed redelivery is acknowledged after recovery')
+  assert.deepEqual(await snapshot(), committed, 'recovery preserves the original receipt, facts, work and financial state')
 
   // One financial effect, exactly once.
   assert.equal((await world.worker.processBatch()).results.filter((result) => result.reason === 'settled').length, 1)

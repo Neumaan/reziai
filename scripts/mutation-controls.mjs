@@ -1214,6 +1214,22 @@ const controls = [
     assertion: 'the raw body never enters the parser before signature verification',
   },
   {
+    name: '7.8.3 complete first acknowledgment reaches the caller',
+    file: 'packages/db/tests/dodo-webhook-ingress.test.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'a lost acknowledgment',
+    // Disable the injected network loss and let Connection: close deliver
+    // the entire reply before the client closes.
+    edits: [['  outgoing.destroy()\n  await clientClosed.promise', '  releaseFirstReply.resolve()\n  await clientClosed.promise']],
+    assertion: 'the caller received zero acknowledgment bytes after commit',
+  },
+  {
+    name: '7.8.3 verifier retry timer ignores disconnect',
+    file: 'packages/db/src/dodo-outbound.ts',
+    tests: ['tests/dodo-reconciliation-driver.test.ts'], pattern: 'entered verifier retry',
+    edits: [['await delay(retry, undefined, { signal: request.signal })', 'await delay(retry)']],
+    assertion: 'the verifier aborts its active retry timer on disconnect',
+  },
+  {
     // 7.8.3 (Topic 7.8 §3.2 / §4.5 row 3): evidence writes must bind the
     // caller-captured active publication UUID. Removing both stale-publication
     // EXISTS checks in record_dodo_evidence (the pre-write gate and the
