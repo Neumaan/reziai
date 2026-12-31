@@ -1134,6 +1134,21 @@ const controls = [
     ],
     assertion: 'the captured in-flight settlement transaction equals the committed application_txid',
   },
+  {
+    // 7.8.3 (Topic 7.8 §4.5 row 1): the duplicate resolution in record_verified_event
+    // must stay scoped to the delivering merchant. Dropping the merchant
+    // predicate lets one merchant's redelivery of a shared opaque webhook id
+    // resolve the other merchant's receipt as well: the unscoped INTO STRICT
+    // selects both receipts and the delivery fails closed instead of replaying
+    // as its own duplicate.
+    name: '7.8.3 redelivery identity ignores the merchant account',
+    file: migration14, tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'two merchants records isolated receipts',
+    edits: [[
+      'WHERE event.merchant_account_id = $2 AND event.provider_event_id = $3 FOR UPDATE OF event;',
+      'WHERE event.provider_event_id = $3 FOR UPDATE OF event;',
+    ]],
+    assertion: 'the first merchant redelivery is its own duplicate',
+  },
 ]
 
 // --inventory derives the registered control set programmatically from this
