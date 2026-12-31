@@ -66,7 +66,7 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
     fixedOneTimeCharge: true, discounts: false, addedTax: false, adaptivePricing: false, addOns: false }
   const admission = { checkoutId, checkoutRequestId: row.request_id, merchantAccountId: world.merchantId }
   const uncertainAdmission = { checkoutId: uncertainId, checkoutRequestId: uncertainRow.request_id, merchantAccountId: world.merchantId }
-  function launch(role: 'verifier' | 'dispatch' | 'reconcile' | 'unrelated', target = admission) {
+  function launch(role: 'verifier' | 'commerce' | 'unrelated') {
     const verifier = role === 'verifier'
     const unrelated = role === 'unrelated'
     const uid = verifier ? binding.expectedVerifierUid : unrelated ? 41003 : binding.commerceUid
@@ -78,33 +78,38 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
     const exited = once(child, 'exit')
     const messages = createInterface({ input: child.stdout })[Symbol.asyncIterator]()
     const input = verifier ? { role, binding, databaseUrl: verifierUrl, endpoint: endpoint.href, credentialJson, product, payment, reference, uncertainId }
-      : unrelated ? { role, binding } : { role, binding, databaseUrl: commerceUrl, context, admission: target, uncertainId }
+      : unrelated ? { role, binding } : { role, binding, databaseUrl: commerceUrl, context }
     child.stdin.on('error', () => {})
     child.stdin.write(JSON.stringify(input) + '\n')
-    if (!verifier) child.stdin.end()
-    async function receive(expected: string, counts?: { reads: number; creates: number }) {
+    if (unrelated) child.stdin.end()
+    async function receive(expected: string, details: { exposed?: boolean; uncertain?: string;
+      counts?: { reads: number; creates: number } } = {}) {
       const line = await messages.next()
       assert.ok(!line.done, 'service closed before ' + expected)
       const reply = JSON.parse(line.value)
       assert.equal(reply.uid, uid)
       assert.equal(reply.gid, gid)
       assert.equal(reply.pid, child.pid)
+      t.diagnostic(`${role} pid=${reply.pid} uid=${reply.uid} gid=${reply.gid} ${reply.status}${reply.counts ? ' ' + JSON.stringify(reply.counts) : ''}`)
       assert.equal(reply.status, expected)
-      if (role === 'dispatch') assert.equal(reply.exposed, expected === 'verified_session')
-      if (role === 'reconcile') assert.equal(reply.uncertain, 'access_denied', 'the reference-less checkout is denied before provider I/O')
-      if (counts) assert.deepEqual(reply.counts, counts, 'mock reads and creation starts are counted independently')
-      t.diagnostic(`${role} pid=${reply.pid} uid=${reply.uid} gid=${reply.gid} ${reply.status} ${counts ? JSON.stringify(reply.counts) : ''}`)
+      if (details.exposed !== undefined) assert.equal(reply.exposed, details.exposed)
+      if (details.uncertain !== undefined) {
+        assert.equal(reply.uncertain, details.uncertain, 'the reference-less checkout is denied before provider I/O')
+      }
+      if (details.counts) assert.deepEqual(reply.counts, details.counts, 'mock reads and creation starts are counted independently')
       return reply.port as number
     }
-    return { receive, pid: child.pid!, async stop(code = 0) {
-      if (verifier) child.stdin.end()
+    return { receive, pid: child.pid!, send(command: object) {
+      child.stdin.write(JSON.stringify(command) + '\n')
+    }, async stop(code = 0) {
+      if (!unrelated) child.stdin.end()
       const [status] = await exited
       assert.equal(status, code)
     } }
   }
-  async function ordinary(role: 'dispatch' | 'reconcile' | 'unrelated', result: string, target = admission) {
-    const child = launch(role, target)
-    await child.receive(result)
+  async function checkUnauthorizedCaller() {
+    const child = launch('unrelated')
+    await child.receive('denied')
     await child.stop()
   }
   await writeFile(leaf, 'stale')
@@ -117,11 +122,23 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   await service.receive('listening')
   const stat = await lstat(leaf)
   assert.ok(stat.isSocket() && stat.uid === 41001 && stat.gid === 42002 && (stat.mode & 0o777) === 0o660)
-  await ordinary('unrelated', 'denied')
-  await ordinary('dispatch', 'verified_session')
+  await checkUnauthorizedCaller()
+  // Keep the ordinary process and its size-one pool alive across both
+  // verifier lifetimes. Each operation still gets a fresh bounded budget.
+  const commerce = launch('commerce')
+  await commerce.receive('ready')
+  async function dispatch(expected: string, target = admission) {
+    commerce.send({ operation: 'dispatch', admission: target, uncertainId })
+    await commerce.receive(expected, { exposed: expected === 'verified_session' })
+  }
+  async function reconcile(expected: string) {
+    commerce.send({ operation: 'reconcile', admission, uncertainId })
+    await commerce.receive(expected, { uncertain: 'access_denied' })
+  }
+  await dispatch('verified_session')
   const stored = (await world.admin.db.execute(sql`select provider_checkout_ref from public.checkouts where id = ${checkoutId}`)).rows[0]
   assert.equal(stored.provider_checkout_ref, reference)
-  await ordinary('dispatch', 'dispatch_uncertain', uncertainAdmission)
+  await dispatch('dispatch_uncertain', uncertainAdmission)
   const readUncertain = async () => (await world.admin.db.execute(sql`
     select c.state, d.dispatch_state, d.provider_checkout_ref, d.updated_at::text as dispatch_updated_at
     from public.checkouts c join public.checkout_dispatch_state d on d.checkout_id = c.id
@@ -138,25 +155,25 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   // only on persisted state — never on in-memory tracking, cached
   // credentials or the original process identity.
   await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute' where id = ${checkoutId}`)
-  await ordinary('reconcile', 'recorded')
+  await reconcile('recorded')
   const receipts = async () => (await world.admin.db.execute<{ id: string }>(sql`
     select id from public.webhook_events order by id`)).rows
   const recorded = await receipts()
   assert.equal(recorded.length, 1, 'durable receipt evidence exists before the original process is terminated')
   await service.stop()
   assert.throws(() => process.kill(service.pid, 0), { code: 'ESRCH' }, 'the original verifier has terminated')
-  await service.receive('drained', { reads: 2, creates: 2 })
+  await service.receive('drained', { counts: { reads: 2, creates: 2 } })
   const restarted = launch('verifier')
   const port = await restarted.receive('listening')
   assert.notEqual(restarted.pid, service.pid)
-  await ordinary('unrelated', 'denied')
-  await ordinary('dispatch', 'checkout_unavailable')
-  await ordinary('reconcile', 'duplicate')
+  await checkUnauthorizedCaller()
+  await dispatch('checkout_unavailable')
+  await reconcile('duplicate')
   assert.deepEqual(await receipts(), recorded, 'the restarted verifier keeps the original receipt identity')
-  await ordinary('dispatch', 'checkout_unavailable', uncertainAdmission)
+  await dispatch('checkout_unavailable', uncertainAdmission)
   await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
     where id = ${uncertainId}`)
-  await ordinary('dispatch', 'checkout_unavailable', uncertainAdmission)
+  await dispatch('checkout_unavailable', uncertainAdmission)
   assert.deepEqual(await readUncertain(), uncertain,
     'the restarted verifier preserves the expired reference-less obligation without replay or exposure')
   const body = JSON.stringify({ type: 'payment.succeeded', timestamp: version, business_id: world.businessRef,
@@ -170,7 +187,8 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   assert.equal(response.status, 200)
   await response.text()
   await restarted.stop()
-  await restarted.receive('drained', { reads: 2, creates: 0 })
+  await restarted.receive('drained', { counts: { reads: 2, creates: 0 } })
+  await commerce.stop()
   assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.webhook_events`)).rows[0].n, 2)
   await world.worker.processBatch()
   assert.deepEqual(await world.storedCounts(checkoutId, buyer.account.id), { state: 'resolved', payments: 1, grants: 1, ledger: 1 })

@@ -62,17 +62,24 @@ async function main() {
     report('drained', { counts })
     return
   }
-  if (Object.keys(payload).sort().join() !== 'admission,binding,context,databaseUrl,role,uncertainId') throw new Error()
+  if (payload.role !== 'commerce' || Object.keys(payload).sort().join() !== 'binding,context,databaseUrl,role') throw new Error()
   const { startDodoCommerce } = await import('../src/dodo-commerce-runtime.ts')
   const commerce = await startDodoCommerce(binding, payload.databaseUrl, payload.context)
   try {
-    if (payload.role === 'dispatch') {
-      const result = await commerce.checkout(payload.admission, budget(), async () => true)
-      report(result.status, { exposed: result.checkoutUrl !== undefined })
-    } else {
-      const pass = await commerce.driver.reconcileObligations(budget(), 10)
-      const status = (id: string) => pass.handled.find(item => item.obligation.recordId === id)?.status ?? 'absent'
-      report(status(payload.admission.checkoutId), { uncertain: status(payload.uncertainId) })
+    report('ready')
+    for (;;) {
+      const next = await messages.next()
+      if (next.done) break
+      const command = JSON.parse(next.value)
+      if (Object.keys(command).sort().join() !== 'admission,operation,uncertainId') throw new Error()
+      if (command.operation === 'dispatch') {
+        const result = await commerce.checkout(command.admission, budget(), async () => true)
+        report(result.status, { exposed: result.checkoutUrl !== undefined })
+      } else if (command.operation === 'reconcile') {
+        const pass = await commerce.driver.reconcileObligations(budget(), 10)
+        const status = (id: string) => pass.handled.find(item => item.obligation.recordId === id)?.status ?? 'absent'
+        report(status(command.admission.checkoutId), { uncertain: status(command.uncertainId) })
+      } else throw new Error()
     }
   } finally { await commerce.close() }
 }
