@@ -12,3 +12,9 @@ export async function provisionDodoBinding(db: Executor, deploymentId: string, m
     from public.payment_merchant_accounts where id = ${merchantId}
   `)
 }
+
+export function fixtureLatch<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(done => { resolve = done })
+  return { promise, resolve }
+}

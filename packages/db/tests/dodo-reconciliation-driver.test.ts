@@ -7,6 +7,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { test } from 'node:test'
 import timers from 'node:timers/promises'
 import { sql } from 'drizzle-orm'
+import { fixtureLatch } from './provider-fixture.ts'
 import { installBillingWorld } from './commerce-billing-fixture.ts'
 import { createBillingReconciliation, type BillingReconciliationStore } from '../src/billing-reconciliation.ts'
 import { createBillingReconciliationPrivateClient, createDodoPrivateClient } from '../src/dodo-private-invocation.ts'
@@ -606,8 +607,8 @@ test('caller disconnect cancels the entered verifier retry backoff', async t => 
   provider.mode = 'retry'
   provider.retryAfterMs = 2_000
 
-  const entered = Promise.withResolvers<void>()
-  const ended = Promise.withResolvers<'aborted' | 'elapsed' | 'failed'>()
+  const entered = fixtureLatch<void>()
+  const ended = fixtureLatch<'aborted' | 'elapsed' | 'failed'>()
   const delay = timers.setTimeout
   // Observe the real timers/promises call made on the verifier side. Losing
   // the caller's signal lets this timer finish even if the client is gone.

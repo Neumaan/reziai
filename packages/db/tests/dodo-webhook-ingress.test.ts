@@ -5,7 +5,7 @@ import { createHmac, randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { sql } from 'drizzle-orm'
 import { installBillingWorld, type BillingWorld } from './commerce-billing-fixture.ts'
-import { provisionDodoBinding } from './provider-fixture.ts'
+import { fixtureLatch, provisionDodoBinding } from './provider-fixture.ts'
 import { createDodoWebhookHttpHandler, createDodoWebhookIngress, type DodoWebhookIngress } from '../src/dodo-ingress.ts'
 import { DodoIngressLimited, createLocalDodoIngressLimiter } from '../src/dodo-ingress-limiter.ts'
 import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-deployment'
@@ -825,8 +825,8 @@ test('a lost acknowledgment after the durable commit replays exactly once throug
   const { transactionRef, raw } = evidence(world.dispatchRef(checkout))
   const delivery = sign(raw)
 
-  const firstResult = Promise.withResolvers<number>()
-  const releaseFirstReply = Promise.withResolvers<void>()
+  const firstResult = fixtureLatch<number>()
+  const releaseFirstReply = fixtureLatch<void>()
   let first = true
   const server = createServer(createDodoWebhookHttpHandler({
     ...ingress,
@@ -849,7 +849,7 @@ test('a lost acknowledgment after the durable commit replays exactly once throug
   const headers = Object.fromEntries(delivery.headers)
   const body = Buffer.from(delivery.body)
 
-  const clientClosed = Promise.withResolvers<void>()
+  const clientClosed = fixtureLatch<void>()
   let firstStatus: number | undefined
   let firstError: string | undefined
   const outgoing = request(url, { method: 'POST', headers: { ...headers, connection: 'close' } }, response => {

@@ -1,6 +1,7 @@
 const localIdentity = { expectedVerifierUid: process.getuid!(), callerGid: process.getgid!(), launcherUid: process.getuid!() }
 import { createVerifierCommands } from '../src/dodo-verifier.ts'
 import assert from 'node:assert/strict'
+import { isDeepStrictEqual } from 'node:util'
 import { connect as connectSocket } from 'node:net'
 import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
@@ -10,12 +11,14 @@ import { sql } from 'drizzle-orm'
 import { installBillingWorld, type BillingWorld } from './commerce-billing-fixture.ts'
 import { createDodoPrivateClient, encodePrivateFrame, type PrivateResponse } from '../src/dodo-private-invocation.ts'
 import { createDodoVerifierService, type DodoProviderTransportRequest } from '../src/dodo-verifier-service.ts'
+import type { DodoProviderTransport } from '../src/dodo-outbound.ts'
 import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-deployment'
 
 const utc = (time = Date.now()) => new Date(time).toISOString().replace('Z', '000Z')
 
 type MockProvider = {
   requests: DodoProviderTransportRequest[]
+  qualifiedFixture?: DodoProviderTransport
   failNext: boolean
   // #242 R3d: the retry/fault matrix knobs. `unavailableRetries` fails that
   // many attempts with a retryable unavailability carrying `retryAfterMs`;
@@ -95,12 +98,13 @@ async function installCheckoutWorld(t: Parameters<typeof installBillingWorld>[0]
     catalogPriceId: world.price.id, currency: 'CAD', amountMinor: String(world.price.amount_minor), providerProductRef: 'fixture_price_1',
     fixedOneTimeCharge: true, adaptivePricing: false, addedTax: false, addOns: false, discounts: false } as const
   const products = [product]
+  const transport = mockTransport(provider)
   const service = createDodoVerifierService({ ...localIdentity,
     commands, products,
     deployment: { environment: 'test', deploymentId: world.deploymentId },
     credentials,
     socketDirectory,
-    transport: mockTransport(provider),
+    transport: (request, capability) => provider.qualifiedFixture?.(request, capability) ?? transport(request),
     providerOrigin: 'https://api.dodopayments.test',
     returnUrlBase: 'https://checkout.resume-studio.test',
   })
@@ -342,7 +346,7 @@ test('wrong business, unqualified expiry and changed binding leave one uncertain
   assert.equal(provider.requests.length, 2, 'new binding generation cannot use the earlier plan')
 })
 
-test('a qualified retry replays the exact frozen request and every drift or unsupported outcome stays uncertain', async (t) => {
+test('unqualified checkout creation stays uncertain after transport or provider failures and denies drift', async (t) => {
   const { world, dispatch, provider, service } = await installCheckoutWorld(t, 'dodretry')
   // #242 R3d — the approved retry matrix for the checkout composition. Each
   // sub-case verifies the resulting disposition, the exact provider-start
@@ -451,17 +455,152 @@ test('a qualified retry replays the exact frozen request and every drift or unsu
   assert.equal((await dispatch(unsupportedCheckout)).status, 'checkout_unavailable',
     'an unsupported outcome never authorizes an unqualified repeat')
 
-  // (5) An in-progress provider response that never completes its body
-  // stays uncertain: the incomplete response is discarded, never retried.
+  // (5) An incomplete response is discarded and never retried.
   const incompleteCheckout = await newCheckout('incompletebuyer')
   provider.incomplete = true
   const incomplete = await dispatch(incompleteCheckout)
   provider.incomplete = false
   assert.equal(incomplete.status, 'dispatch_uncertain')
   assert.equal(incomplete.checkoutUrl, undefined)
-  assert.equal(sentFor(incompleteCheckout).length, 1, 'an in-progress response is never automatically repeated')
+  assert.equal(sentFor(incompleteCheckout).length, 1, 'an incomplete response is never automatically repeated')
   assert.deepEqual(await dispatchState(world, incompleteCheckout), { state: 'pending', dispatch: 'dispatch_started_uncertain', ref: null })
 
+  const pendingCheckout = await newCheckout('inprogressbuyer')
+  provider.qualifiedFixture = async request => {
+    request.connected()
+    provider.requests.push(request)
+    return { ok: true, status: 409, complete: true, body: Buffer.from('{"code":"idempotency_in_progress"}') }
+  }
+  const pending = await dispatch(pendingCheckout)
+  assert.equal(pending.status, 'dispatch_uncertain')
+  assert.equal(pending.checkoutUrl, undefined)
+  assert.equal((await dispatch(pendingCheckout)).status, 'checkout_unavailable')
+  assert.equal(sentFor(pendingCheckout).length, 1, 'in-progress creation never authorizes an automatic repeat POST')
+  assert.deepEqual(await dispatchState(world, pendingCheckout), { state: 'pending', dispatch: 'dispatch_started_uncertain', ref: null })
+
+})
+
+// Topic 7.8 §4.4 A-1 and §4.5. Model an already qualified endpoint only
+// inside the test transport. The actual verifier invokes this transport once;
+// it has no repeat-send authority or fixture switch in its shipped composition.
+test('fixture-qualified checkout POST replay honors the frozen request, quote and retention', async t => {
+  const { world, dispatch, provider } = await installCheckoutWorld(t, 'dodqualified')
+  await world.admin.db.execute(sql`create table commerce_fixture.qualified_checkout_requests (
+    checkout_id uuid primary key, request jsonb not null, started_at timestamptz not null
+  )`)
+  type FrozenRequest = { origin: string; merchant: string; method: string; path: string; body: string; key: string }
+  const minute = 60_000
+  const retention = 24 * 60 * minute
+  const backoff = 250
+  const cases = ['timeout', 'in_progress', 'body_drift', 'quote_expires', 'inside_retention', 'at_retention'] as const
+
+  for (const scenario of cases) {
+    const checkout = await world.admit(await world.newBuyer(scenario.replaceAll('_', '')))
+    await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() + interval '50 hours'
+      where id = ${checkout}`)
+    const starts: FrozenRequest[] = []
+    let providerCreations = 0
+    let qualifiedResult: string | undefined
+    const firstReply = scenario === 'in_progress' ? 'in_progress' : 'timeout'
+    let transportInvocations = 0
+
+    provider.qualifiedFixture = async (request, capability) => {
+      request.connected()
+      transportInvocations++
+      if (capability.permission !== 'checkout' || capability.merchantAccountId !== world.merchantId) {
+        return { ok: false, reason: 'unavailable' }
+      }
+      const committed = (await world.admin.db.execute<{ state: string; updated: string; expiry: string }>(sql`
+        select d.dispatch_state as state, d.updated_at::text as updated, c.expires_at::text as expiry
+        from public.checkouts c join public.checkout_dispatch_state d on d.checkout_id = c.id where c.id = ${checkout}
+      `)).rows[0]
+      if (committed?.state !== 'dispatch_started_uncertain') return { ok: false, reason: 'unavailable' }
+
+      const frozen = Object.freeze({ origin: request.origin, merchant: capability.merchantAccountId, method: request.method,
+        path: request.path, body: request.body!, key: request.idempotencyKey! })
+      // Stand in for Topic 12.3's future durable request proof. Commit it
+      // in the disposable fixture before the first mock provider operation.
+      await world.admin.db.execute(sql`insert into commerce_fixture.qualified_checkout_requests
+        values (${checkout}, ${JSON.stringify(frozen)}::jsonb, ${committed.updated}::timestamptz)`)
+      const responses = new Map<string, { request: FrozenRequest; at: number; body: Uint8Array }>()
+      function providerStart(input: FrozenRequest, at: number) {
+        starts.push(input)
+        const scope = input.merchant + '/' + input.key
+        const cached = responses.get(scope)
+        if (cached && at < cached.at + retention) {
+          return isDeepStrictEqual(cached.request, input)
+            ? { ok: true as const, status: 201, complete: true, body: cached.body }
+            : { ok: true as const, status: 409, complete: true, body: Buffer.from('{"code":"idempotency_conflict"}') }
+        }
+        providerCreations++
+        const body = Buffer.from(JSON.stringify(provider.sessionFor(request)))
+        responses.set(scope, { request: input, at, body })
+        return { ok: true as const, status: 201, complete: true, body }
+      }
+      providerStart(frozen, Date.parse(committed.updated))
+      const prior = firstReply === 'timeout'
+        ? { ok: false as const, reason: 'timeout' as const }
+        : { ok: true as const, status: 409, complete: true, body: Buffer.from('{"code":"idempotency_in_progress"}') }
+      const durable = (await world.admin.db.execute<{ request: FrozenRequest; started_at: string }>(sql`
+        select request, started_at::text from commerce_fixture.qualified_checkout_requests where checkout_id = ${checkout}
+      `)).rows[0]
+      if (!durable) return prior
+      const firstStart = Date.parse(durable.started_at)
+      const ttl = JSON.parse(durable.request.body).ttl_minutes * minute
+      const quoteExpiry = Date.parse(committed.expiry)
+      const candidate = scenario === 'body_drift' ? { ...durable.request, body: durable.request.body + ' ' } : durable.request
+
+      // Advance a fixture clock without making the caller wait for 24 hours.
+      // The live attempt deadline is still checked and never extended.
+      const retryAt = scenario === 'quote_expires' ? quoteExpiry - ttl - 1
+        : scenario === 'inside_retention' ? firstStart + retention - backoff - 1
+          : scenario === 'at_retention' ? firstStart + retention - backoff : firstStart + 1
+      const sentAt = retryAt + backoff
+      if (!isDeepStrictEqual(candidate, durable.request)) { qualifiedResult = 'body_drift'; return prior }
+      if (sentAt + ttl > quoteExpiry) { qualifiedResult = 'quote_expires'; return prior }
+      if (sentAt >= firstStart + retention) { qualifiedResult = 'at_retention'; return prior }
+      if (request.signal.aborted || Date.now() + backoff >= request.deadlineMs) {
+        qualifiedResult = 'deadline'; return prior
+      }
+      qualifiedResult = 'replayed'
+      return providerStart(candidate, sentAt)
+    }
+
+    let exposureChecks = 0
+    const result = await dispatch(checkout, undefined, undefined, async () => {
+      exposureChecks++
+      const stored = await dispatchState(world, checkout)
+      return stored.dispatch === 'dispatched' && stored.ref === 'session_' + checkout
+    })
+    const expected = scenario === 'body_drift' || scenario === 'quote_expires' || scenario === 'at_retention'
+      ? scenario : 'replayed'
+    assert.equal(qualifiedResult, expected, `qualified fixture ${scenario} decision`)
+    assert.equal(transportInvocations, 1, 'the actual verifier starts the creation transport once')
+    assert.equal(providerCreations, 1, 'the provider creates one session for one frozen key')
+    assert.equal(starts.length, expected === 'replayed' ? 2 : 1, 'only an eligible fixture-qualified case starts the exact replay POST')
+    assert.deepEqual(starts[0], {
+      origin: 'https://api.dodopayments.test', merchant: world.merchantId, method: 'POST', path: '/checkouts',
+      body: JSON.stringify({ product_id: 'fixture_price_1', quantity: 1, confirm: false, ttl_minutes: 1440,
+        success_url: `https://checkout.resume-studio.test/checkout/${checkout}/success`,
+        cancel_url: `https://checkout.resume-studio.test/checkout/${checkout}/cancel`, metadata: { checkout_id: checkout } }),
+      key: 'checkout:' + checkout,
+    })
+    if (expected === 'replayed') {
+      assert.deepEqual(starts[1], starts[0], 'the fixture replay sends identical origin, merchant, method, path, raw body and key')
+      assert.equal(result.status, 'verified_session')
+      assert.equal(result.providerCheckoutRef, 'session_' + checkout)
+      assert.equal(result.checkoutUrl, 'https://api.dodopayments.test/checkout/session_' + checkout)
+      assert.equal(exposureChecks, 1)
+      assert.deepEqual(await dispatchState(world, checkout), { state: 'pending', dispatch: 'dispatched', ref: 'session_' + checkout })
+    } else {
+      assert.equal(result.status, 'dispatch_uncertain')
+      assert.equal(result.checkoutUrl, undefined)
+      assert.equal(exposureChecks, 0)
+      assert.deepEqual(await dispatchState(world, checkout), { state: 'pending', dispatch: 'dispatch_started_uncertain', ref: null })
+    }
+    assert.equal((await dispatch(checkout)).status, 'checkout_unavailable')
+    assert.equal(transportInvocations, 1, 'a fresh ordinary call never repeats the creation')
+  }
 })
 
 function readOne(socket: import('node:net').Socket): Promise<{ payload: Buffer }> {
