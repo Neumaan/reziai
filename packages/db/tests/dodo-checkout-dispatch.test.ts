@@ -496,7 +496,10 @@ test('fixture-qualified checkout POST replay honors the frozen request, quote an
 
   for (const scenario of cases) {
     const checkout = await world.admit(await world.newBuyer(scenario.replaceAll('_', '')))
-    await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() + interval '50 hours'
+    // Keep the quote-expiry trial strictly within provider retention so
+    // the retention guard cannot independently deny the mutated retry.
+    const quoteHours = scenario === 'quote_expires' ? 25 : 50
+    await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() + ${quoteHours} * interval '1 hour'
       where id = ${checkout}`)
     const starts: FrozenRequest[] = []
     let providerCreations = 0
