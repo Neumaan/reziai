@@ -116,11 +116,31 @@ test('the ingress enforces the signed-envelope boundaries before any evidence is
   // Duplicate headers never verify.
   const duplicate = await handle(sign(raw), { headers: [...sign(raw).headers, ['Webhook-Id', 'evt_other']] })
   assert.equal(duplicate.status, 400)
-  // Timestamp boundaries: the absolute skew ceiling is exactly 300 seconds.
-  const boundary = await handle(sign(raw, Math.floor(Date.now() / 1000) + 300))
-  assert.equal(boundary.status, 200, 'exactly 300 seconds of skew is accepted')
-  const beyond = await handle(sign(raw, Math.floor(Date.now() / 1000) + 301))
-  assert.equal(beyond.status, 400, 'a stale signed attempt is rejected')
+  // Timestamp boundaries: the symmetric skew ceiling is exactly 300 seconds,
+  // enforced at two independent layers — the envelope check in
+  // verifyDodoWebhook (against the freshest clock the ingress can observe:
+  // max of the caller's now and the wall clock) and the authority check in
+  // dodo_webhook_live (against the database clock at commit time). The
+  // pre-#242 form signed with floor(signTime/1000) + 301 and let the ingress
+  // sample its own clock, so the intended 301 s staleness was really only
+  // 301 s − sub-second-offset − elapsed-time: one second of runner delay
+  // between signing and verification moved the delivery inside the window
+  // and the assertion observed 200 instead of 400 (preserved CI evidence,
+  // PR #250 attempt 1). The corrected construction exercises each edge at
+  // the layer where it is deterministic: the future-accept edge under the
+  // real clock (elapsed time only moves a future stamp closer to both
+  // clocks, so acceptance cannot flake), and the past-accept, past-reject
+  // and future-reject edges under a controlled clock placed 60 s in the
+  // future and aligned to an integer second, so the integer-second signed
+  // timestamps land exactly on the tolerance edges with the authority
+  // window still comfortably satisfied (240 s at the database).
+  assert.equal((await handle(sign(raw, Math.floor(Date.now() / 1000) + 300))).status, 200,
+    'exactly 300 seconds of future skew is accepted')
+  const clock = Math.floor(Date.now() / 1000) * 1000 + 60_000
+  const at = (offset: number) => handle(sign(raw, clock / 1000 + offset), { now: clock })
+  assert.equal((await at(-300)).status, 200, 'exactly 300 seconds of past skew is accepted (symmetric window)')
+  assert.equal((await at(-301)).status, 400, 'a stale signed attempt is rejected')
+  assert.equal((await at(301)).status, 400, 'a future signed attempt beyond the window is rejected')
   // A wrong method never parses.
   assert.equal((await handle(sign(raw), { method: 'GET' })).status, 400)
   // A foreign business is positively scoped out with 403 and no write.
@@ -161,6 +181,23 @@ test('the ingress enforces the signed-envelope boundaries before any evidence is
   assert.equal((await world.admin.db.execute(sql`select count(*)::int as count from public.webhook_events
     where provider_transaction_ref = ${ambiguousTransaction}`)).rows[0].count, 0,
     'no rejected or non-authoritative delivery persists any receipt')
+  // #242: rejected and non-authoritative deliveries leave no unauthorized
+  // evidence anywhere. Exactly the two on-the-boundary deliveries recorded
+  // receipts (both accepted by the symmetric tolerance); every rejected,
+  // denied, ignored and non-authoritative delivery recorded none; the
+  // ambiguous delivery staged exactly one evidence-only observation; and no
+  // payment, grant, ledger effect or further queue work exists.
+  const persisted = async (query: ReturnType<typeof sql>) =>
+    (await world.admin.db.execute<{ n: number }>(query)).rows[0].n
+  assert.equal(await persisted(sql`select count(*)::int as n from public.webhook_events`), 2,
+    'only the two exactly-on-the-boundary deliveries recorded receipts')
+  assert.equal(await persisted(sql`select count(*)::int as n from public.billing_outbox_events`), 2,
+    'no rejected or non-authoritative delivery enqueues work')
+  assert.equal(await persisted(sql`select count(*)::int as n from commerce_access.provider_ingress_observations`), 1,
+    'the ambiguous delivery staged exactly one evidence-only observation')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'pending', payments: 0, grants: 0, ledger: 0 },
+    'no rejected or non-authoritative delivery reaches any financial effect')
 })
 
 test('a rotated or revoked slot fails closed without persisting evidence, and the HTTP adapter enforces the transport ceilings', async (t) => {
