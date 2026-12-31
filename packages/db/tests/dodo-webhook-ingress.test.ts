@@ -230,8 +230,8 @@ test('the same opaque webhook id from two merchants records isolated receipts', 
   const evidenceRow = (await world.admin.db.execute<{ evidence: string }>(sql`
     select evidence::text as evidence from public.identity_qualifications
     where environment = 'test' and deployment_id = ${world.deploymentId} and id = ${second.route.qualification}`)).rows[0]
-  const registryRoute = async (route: object, evidence: string) =>
-    (await world.admin.db.execute<{ approved: boolean }>(sql`
+  const registryRoute = async (route: object, evidence: string, db: Pick<typeof world.admin.db, 'execute'> = world.admin.db) =>
+    (await db.execute<{ approved: boolean }>(sql`
       select commerce_access.assert_registry_route('test'::public.governance_environment, ${world.deploymentId},
         ${JSON.stringify(route)}::jsonb, ${evidence}::jsonb) as approved`)).rows[0].approved
   assert.equal(await registryRoute(second.route, evidenceRow.evidence), true,
@@ -296,53 +296,62 @@ test('the same opaque webhook id from two merchants records isolated receipts', 
   assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
     { state: 'pending', payments: 0, grants: 0, ledger: 0 },
     'no financial effect exists before any worker runs')
-  // The negative side: a third merchant provisioned with a well-formed but
-  // wrongly bound digest (computed over merchant A's credential references
-  // instead of its own) is detected by the same canonical check, so an
-  // incorrectly bound approval can never masquerade as a qualified route.
-  const wrongMerchant = randomUUID()
-  const wrongRouteId = randomUUID()
-  const wrongApprovalId = randomUUID()
-  const wrongRoute = { ...second.route,
-    routeKey: `route.${world.suffix}.wrong`, routeVersionId: wrongRouteId, merchantAccountId: wrongMerchant,
-    qualification: `route.${world.suffix}.wrong` }
-  const wrongDigest = commerceRouteApprovalDigest(wrongRoute,
-    { ...second.registry, apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1' })
-  await world.admin.db.transaction(async (tx) => {
-    await tx.execute(sql`
-      insert into public.payment_merchant_accounts
-        (id,environment,seller_id,provider,provider_merchant_ref,api_credential_ref,webhook_secret_ref,state)
-      select ${wrongMerchant},environment,seller_id,provider,${`wrong-business-${world.suffix}`},'key.3','hook.3','active'
-      from public.payment_merchant_accounts where id = ${world.merchantId}`)
-    await tx.execute(sql`
-      insert into public.release_approvals
-        (id,environment,deployment_id,signer_account_id,designation_version,publication_id,catalog_id,purpose,target_evidence_digest)
-      select ${wrongApprovalId},a.environment,a.deployment_id,a.signer_account_id,a.designation_version,
-        a.publication_id,a.catalog_id,a.purpose,${wrongDigest}
-      from public.settlement_route_versions v
-      join public.release_approvals a on a.environment=v.environment and a.id=v.release_approval_id
-      where v.id=${world.routeVersionId}`)
-    await tx.execute(sql`insert into public.settlement_route_versions
-      (id,environment,seller_id,merchant_account_id,route_key,version,supported_markets,charge_currency,
-        remittance_currency,bank_credit_currency,seller_disclosure_ref,seller_disclosure_label,settlement_account_ref,
-        evidence_ref,release_approval_id,digest_sha256)
-      select ${wrongRouteId},environment,seller_id,${wrongMerchant},${wrongRoute.routeKey},${second.registry.version},
-        supported_markets,${wrongRoute.chargeCurrency},${wrongRoute.remittanceCurrency},${wrongRoute.bankCreditCurrency},
-        ${wrongRoute.sellerOfRecord.reference},${wrongRoute.sellerOfRecord.label},${second.registry.settlementAccountRef},
-        ${second.registry.evidenceRef},${wrongApprovalId},${wrongDigest}
-      from public.settlement_route_versions where id=${world.routeVersionId}`)
-    const { qualification, ...qualified } = wrongRoute
-    await tx.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
-      values ('test', ${world.deploymentId}, ${qualification}, ${JSON.stringify({
-        ...qualified, id: qualification, environment: 'test', kind: 'commerce-seller-route',
-        source: 'local-publication', status: 'current', releaseOwnerApprovalDigest: wrongDigest,
-      })}::jsonb)`)
-  })
-  assert.equal(await registryRoute(wrongRoute, JSON.stringify({
-    ...(({ qualification, ...qualified }) => qualified)(wrongRoute), id: wrongRoute.qualification, environment: 'test',
-    kind: 'commerce-seller-route', source: 'local-publication', status: 'current',
-    releaseOwnerApprovalDigest: wrongDigest,
-  })), false, 'an incorrectly bound approval digest fails the canonical route check')
+  // Use the same fully provisioned tuple twice. Roll back the first trial so
+  // immutable route and approval rows can be inserted again with only the
+  // credential references fed into their digest changed.
+  const merchantId = randomUUID()
+  const routeId = randomUUID()
+  const approvalId = randomUUID()
+  const route = { ...second.route, routeKey: `route.${world.suffix}.3`, routeVersionId: routeId,
+    merchantAccountId: merchantId, qualification: `route.${world.suffix}.3` }
+  const registry = { ...second.registry, providerMerchantRef: `fixture-third-${world.suffix}`,
+    apiCredentialRef: 'key.3', webhookSecretRef: 'hook.3' }
+  const { qualification, ...qualified } = route
+  const rollback = new Error('discard trial route')
+  async function approve(digest: string) {
+    let approved: boolean | undefined
+    try {
+      await world.admin.db.transaction(async (tx) => {
+        await tx.execute(sql`
+          insert into public.payment_merchant_accounts
+            (id,environment,seller_id,provider,provider_merchant_ref,api_credential_ref,webhook_secret_ref,state)
+          select ${merchantId},environment,seller_id,provider,${registry.providerMerchantRef},${registry.apiCredentialRef},${registry.webhookSecretRef},'active'
+          from public.payment_merchant_accounts where id = ${world.merchantId}`)
+        await tx.execute(sql`
+          insert into public.release_approvals
+            (id,environment,deployment_id,signer_account_id,designation_version,publication_id,catalog_id,purpose,target_evidence_digest)
+          select ${approvalId},a.environment,a.deployment_id,a.signer_account_id,a.designation_version,
+            a.publication_id,a.catalog_id,a.purpose,${digest}
+          from public.settlement_route_versions v
+          join public.release_approvals a on a.environment=v.environment and a.id=v.release_approval_id
+          where v.id=${world.routeVersionId}`)
+        await tx.execute(sql`insert into public.settlement_route_versions
+          (id,environment,seller_id,merchant_account_id,route_key,version,supported_markets,charge_currency,
+            remittance_currency,bank_credit_currency,seller_disclosure_ref,seller_disclosure_label,settlement_account_ref,
+            evidence_ref,release_approval_id,digest_sha256)
+          select ${routeId},environment,seller_id,${merchantId},${route.routeKey},${registry.version},
+            supported_markets,${route.chargeCurrency},${route.remittanceCurrency},${route.bankCreditCurrency},
+            ${route.sellerOfRecord.reference},${route.sellerOfRecord.label},${registry.settlementAccountRef},
+            ${registry.evidenceRef},${approvalId},${digest}
+          from public.settlement_route_versions where id=${world.routeVersionId}`)
+        await provisionDodoBinding(tx, world.deploymentId, merchantId)
+        const evidence = JSON.stringify({ ...qualified, id: qualification, environment: 'test',
+          kind: 'commerce-seller-route', source: 'local-publication', status: 'current', releaseOwnerApprovalDigest: digest })
+        await tx.execute(sql`insert into identity_qualifications (environment, deployment_id, id, evidence)
+          values ('test', ${world.deploymentId}, ${qualification}, ${evidence}::jsonb)`)
+        approved = await registryRoute(route, evidence, tx)
+        throw rollback
+      })
+    } catch (error) {
+      if (error !== rollback) throw error
+    }
+    return approved
+  }
+  assert.equal(await approve(commerceRouteApprovalDigest(route, registry)), true,
+    'the fully provisioned trial route qualifies with the correct digest')
+  assert.equal(await approve(commerceRouteApprovalDigest(route,
+    { ...registry, apiCredentialRef: 'key.1', webhookSecretRef: 'hook.1' })), false,
+    'an incorrectly bound approval digest fails the canonical route check')
 })
 
 test('the ingress enforces the signed-envelope boundaries before any evidence is written', async (t) => {
@@ -397,17 +406,24 @@ test('the ingress enforces the signed-envelope boundaries before any evidence is
     data: { payload_type: 'Payment', payment_id: `pay_${randomUUID()}`, status: 'failed', total_amount: 1000,
       tax: 0, currency: 'CAD', created_at: utc(), updated_at: utc() },
   }))
+  const decode = TextDecoder.prototype.decode
+  let payloadDecodes = 0
+  const decoder = t.mock.method(TextDecoder.prototype, 'decode', function (this: TextDecoder, ...args: Parameters<TextDecoder['decode']>) {
+    if (args[0] === stray) payloadDecodes++
+    return decode.apply(this, args)
+  })
   const ignored = await handle(sign(stray))
   assert.equal(ignored.status, 200)
   assert.equal(ignored.disposition, 'ignored')
-  // #242 R4 — the same out-of-scope event signed by the WRONG key is rejected
-  // by the signature check first: parsing never runs before successful
-  // verification, so the parsed event type alone can never earn even the
-  // bounded ignored acknowledgment.
+  assert.equal(payloadDecodes, 1, 'the decoder probe sees the authenticated body enter the parser')
+  // Observe parsing independently of the disposition for the same bytes.
+  payloadDecodes = 0
   const unsignedStray = sign(stray, undefined, Buffer.from('checkpoint 242 wrong signing key'))
   const rejectedFirst = await handle(unsignedStray)
+  decoder.mock.restore()
   assert.equal(rejectedFirst.status, 400, 'an unsigned out-of-scope delivery is rejected, never acknowledged as ignored')
   assert.equal(rejectedFirst.disposition, 'rejected')
+  assert.equal(payloadDecodes, 0, 'the raw body never enters the parser before signature verification')
   // A correctly signed structurally malformed supported event is a bounded 400.
   const malformedEvent = Buffer.from(JSON.stringify({
     type: 'payment.succeeded', business_id: world.businessRef, timestamp: utc(),

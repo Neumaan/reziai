@@ -1179,7 +1179,8 @@ const controls = [
     // control models the realistic coupling the order enables. The
     // regression detects it: an out-of-scope delivery signed by the wrong
     // key must be rejected by the signature check, never acknowledged as
-    // ignored.
+    // ignored. The separate pure-reorder control checks execution order
+    // independently of that disposition.
     name: '7.8.3 ingress parses before signature verification',
     file: 'packages/db/src/dodo-ingress.ts',
     tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'signed-envelope boundaries',
@@ -1188,6 +1189,29 @@ const controls = [
       "      try { if (JSON.parse(new TextDecoder().decode(body)).type === 'payment.failed') return { status: 200, disposition: 'ignored' } } catch {}\n      // Verify the exact raw body. No parsed field selects a key.\n      const verified = verifyDodoWebhook(delivery.headers, body, signing, Math.max(delivery.now, Date.now()))",
     ]],
     assertion: 'an unsigned out-of-scope delivery is rejected, never acknowledged as ignored',
+  },
+  {
+    name: '7.8.3 canonical approval ignores credential references',
+    file: migration17, tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'two merchants records isolated receipts',
+    edits: [[
+      "      AND a.target_evidence_digest = encode(sha256(convert_to(array_to_json(ARRAY[\n        'commerce-route.1', v.environment::text, bound_deployment, v.id::text, v.route_key,\n        v.version::text, s.id::text, s.founder_account_id::text, s.support_contact_ref,\n        m.id::text, m.provider, m.provider_merchant_ref, m.api_credential_ref, m.webhook_secret_ref,\n        v.seller_disclosure_ref, v.seller_disclosure_label,\n        (SELECT string_agg(code, ',' ORDER BY position)\n          FROM jsonb_array_elements_text(v.supported_markets) WITH ORDINALITY AS market(code, position)),\n        v.charge_currency, v.remittance_currency, v.bank_credit_currency, v.settlement_account_ref, v.evidence_ref\n      ])::text, 'UTF8')), 'hex')\n",
+      '',
+    ]],
+    assertion: 'an incorrectly bound approval digest fails the canonical route check',
+  },
+  {
+    // Preserve all signature and error dispositions, but parse eagerly.
+    name: '7.8.3 pure parser reorder before signature verification',
+    file: 'packages/db/src/dodo-webhook.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'signed-envelope boundaries',
+    edits: [
+      ['  const keys = new Map<string, string>()',
+        '  let envelope: StrictJson | undefined\n  let parseFailed = false\n  let parseError: unknown\n' +
+        '  try { envelope = parseStrictJson(body) } catch (error) { parseFailed = true; parseError = error }\n' +
+        '  const keys = new Map<string, string>()'],
+      ['    const envelope = parseStrictJson(body)', '    if (parseFailed) throw parseError'],
+    ],
+    assertion: 'the raw body never enters the parser before signature verification',
   },
   {
     // 7.8.3 (Topic 7.8 §3.2 / §4.5 row 3): evidence writes must bind the
