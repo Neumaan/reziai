@@ -400,6 +400,14 @@ test('the ingress enforces the signed-envelope boundaries before any evidence is
   const ignored = await handle(sign(stray))
   assert.equal(ignored.status, 200)
   assert.equal(ignored.disposition, 'ignored')
+  // #242 R4 — the same out-of-scope event signed by the WRONG key is rejected
+  // by the signature check first: parsing never runs before successful
+  // verification, so the parsed event type alone can never earn even the
+  // bounded ignored acknowledgment.
+  const unsignedStray = sign(stray, undefined, Buffer.from('checkpoint 242 wrong signing key'))
+  const rejectedFirst = await handle(unsignedStray)
+  assert.equal(rejectedFirst.status, 400, 'an unsigned out-of-scope delivery is rejected, never acknowledged as ignored')
+  assert.equal(rejectedFirst.disposition, 'rejected')
   // A correctly signed structurally malformed supported event is a bounded 400.
   const malformedEvent = Buffer.from(JSON.stringify({
     type: 'payment.succeeded', business_id: world.businessRef, timestamp: utc(),
@@ -860,4 +868,46 @@ test('a lost acknowledgment after the durable commit replays exactly once throug
   assert.deepEqual(await world.claim(), [])
   assert.equal((await world.admin.db.execute<{ n: number }>(sql`
     select count(*)::int as n from public.webhook_events where provider_transaction_ref = ${transactionRef}`)).rows[0].n, 1)
+})
+
+test('a publication change during a delivery never acknowledges the stale evidence', async (t) => {
+  const { world, ingress, sign, evidence } = await installIngressWorld(t, 'dodpub')
+  const buyer = await world.newBuyer('publicationbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const { transactionRef, raw } = evidence(world.dispatchRef(checkout))
+  const delivery = sign(raw)
+
+  // #242 R4 — a genuine stale publication binding through the Dodo
+  // authority path: the scope (including the active publication) is read
+  // first, the publication moves while the body is still being read, and
+  // the evidence write then carries the caller-captured publication UUID
+  // against a fresh database-side policy. The stale binding is retriable
+  // and never acknowledged; nothing is recorded.
+  const result = await ingress.handle({ method: 'POST', headers: delivery.headers, source: '127.0.0.1',
+    now: Date.now(), deadlineMs: Date.now() + 8_000,
+    async body() {
+      await world.publishCommercePrice(Number(world.price.amount_minor))
+      return delivery.body
+    } })
+  assert.equal(result.status, 503, 'a stale publication binding is never acknowledged')
+  assert.equal(result.disposition, 'unavailable')
+  const nothing = async (query: ReturnType<typeof sql>) =>
+    (await world.admin.db.execute<{ n: number }>(query)).rows[0].n
+  assert.equal(await nothing(sql`select count(*)::int as n from public.webhook_events where provider_transaction_ref = ${transactionRef}`), 0,
+    'the stale publication records no receipt')
+  assert.equal(await nothing(sql`select count(*)::int as n from public.billing_outbox_events`), 0,
+    'the stale publication enqueues no work')
+  assert.equal(await nothing(sql`select count(*)::int as n from commerce_access.provider_ingress_observations`), 0,
+    'the stale publication stages no observation')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'pending', payments: 0, grants: 0, ledger: 0 },
+    'the stale publication reaches no financial effect')
+
+  // A fresh delivery after the publication settled records normally.
+  const fresh = await ingress.handle({ method: 'POST', headers: delivery.headers, body: delivery.body,
+    source: '127.0.0.1', now: Date.now(), deadlineMs: Date.now() + 8_000 })
+  assert.equal(fresh.status, 200, 'a delivery from fresh verification proceeds after the publication settles')
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.webhook_events
+    where provider_transaction_ref = ${transactionRef}`)).rows[0].n, 1)
 })

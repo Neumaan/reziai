@@ -16,7 +16,7 @@ import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-
 const utc = (time = Date.now()) => new Date(time).toISOString().replace('Z', '000Z')
 const signingKey = () => Buffer.from('checkpoint 241 disposable webhook signing key')
 
-type ProviderState = { beforePaymentRead?: () => Promise<void>; mode?: 'stall' | 'oversize' | 'truncated' | 'retry'; retryAfterMs?: number; merchant: string; requests: string[]; sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
+type ProviderState = { beforePaymentRead?: () => Promise<void>; mode?: 'stall' | 'oversize' | 'truncated' | 'retry' | 'connectedStall' | 'lateOk'; retryAfterMs?: number; merchant: string; requests: string[]; sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
 type Delivery = { id: string; timestamp: number; body: Uint8Array; headers: [string, string][] }
 
 function mockTransport(state: ProviderState) {
@@ -24,6 +24,23 @@ function mockTransport(state: ProviderState) {
     if (state.mode === 'stall') {
       await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
       return { ok: false as const, reason: 'timeout' as const }
+    }
+    // #242 R5 — the injected cancellation probes. 'connectedStall' signals
+    // its connection and then stalls until the attempt deadline aborts it;
+    // its promise settles only after the cancellation cleanup. 'lateOk'
+    // does the same but answers with a complete valid response after the
+    // cancellation, which the outbound layer must discard.
+    if (state.mode === 'connectedStall') {
+      request.connected()
+      await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+      return { ok: false as const, reason: 'timeout' as const }
+    }
+    if (state.mode === 'lateOk') {
+      request.connected()
+      await new Promise<void>(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }))
+      const identifier = decodeURIComponent(request.path.split('/').pop() ?? '')
+      const late = state.sessions.get(identifier)
+      return { ok: true as const, status: 200, complete: true, body: Buffer.from(JSON.stringify(late ?? {})) }
     }
     request.connected()
     if (auth.permission !== 'read' || auth.merchantAccountId !== state.merchant ||
@@ -535,6 +552,22 @@ test('current outbound limits count starts across publication and rollback and b
   assert.equal((await lookup()).status, 'provider_unavailable')
   assert.ok(performance.now() - stalled < 2000, 'live connect deadline cancels a stalled transport')
 
+  // #242 R5 — cancellation after connection: the transport signals its
+  // connection and then stalls; the attempt deadline aborts it, the
+  // quota is retained until the cancellation cleanup settles the
+  // transport promise, and a subsequent lookup still sends (the quota
+  // was released by that cleanup).
+  await world.publishCommercePrice(1002, { ...providerOperationCeilings, providerAttemptMs: 300 })
+  provider.mode = 'connectedStall'
+  const connectedStall = performance.now()
+  assert.equal((await lookup()).status, 'provider_unavailable')
+  assert.ok(performance.now() - connectedStall < 2000, 'the attempt deadline cancels a connected stalled transport')
+  provider.mode = undefined
+  assert.equal((await lookup()).status, 'duplicate', 'the transport quota is released by the cancellation cleanup')
+  provider.mode = 'lateOk'
+  assert.equal((await lookup()).status, 'provider_unavailable', 'a late complete response after cancellation is discarded')
+  provider.mode = undefined
+
   // #242 R3d — the qualified read retry replays the exact frozen request:
   // both authenticated attempts carry the identical method and path (reads
   // carry no body or idempotency key), and the retry lands within the
@@ -551,8 +584,7 @@ test('current outbound limits count starts across publication and rollback and b
   // Retry expiry: when the published provider deadline cannot fit the
   // retry backoff, exactly one authenticated read is sent and the operation
   // fails closed without waiting the backoff out.
-  const beforeExpiry = await world.currentPublication()
-  await world.publishCommercePrice(1002, { ...providerOperationCeilings, providerDeadlineMs: 300 })
+  await world.publishCommercePrice(1003, { ...providerOperationCeilings, providerDeadlineMs: 300 })
   provider.mode = 'retry'
   provider.retryAfterMs = 5_000
   const beforeExpiryRequests = provider.requests.length
@@ -561,6 +593,19 @@ test('current outbound limits count starts across publication and rollback and b
   assert.ok(performance.now() - expiryStart < 1_500, 'the expired backoff is not waited out')
   assert.equal(provider.requests.length - beforeExpiryRequests, 1,
     'exactly one read is sent when the retry backoff exceeds the deadline')
+
+  // Interrupted backoff: a request whose caller aborts during the retry
+  // backoff fails closed immediately — the backoff never outlives the
+  // request, and exactly one read was sent.
+  provider.mode = 'retry'
+  provider.retryAfterMs = 300
+  const beforeInterrupted = provider.requests.length
+  const interruptionStart = performance.now()
+  const interrupted = await client.invoke('reconcile_checkout', checkout, {
+    context: { deadline: Date.now() + 2_000, signal: AbortSignal.timeout(100) } })
+  assert.equal(interrupted.status, 'provider_unavailable', 'an interrupted backoff fails closed')
+  assert.ok(performance.now() - interruptionStart < 1_000, 'the backoff does not outlive the request')
+  assert.equal(provider.requests.length - beforeInterrupted, 1, 'exactly one read precedes the interruption')
 })
 
 test('payment proof preserves unrounded wire tokens and rejects ambiguous totals and tax', async () => {

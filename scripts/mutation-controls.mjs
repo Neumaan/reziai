@@ -1168,6 +1168,49 @@ const controls = [
     ]],
     assertion: 'seeding more observations than the obligation cap leaves the complete window identical',
   },
+  {
+    // 7.8.3 (Topic 7.8 §3.1): the raw body is verified before any JSON parsing
+    // can influence authority. The mutation parses the event type before the
+    // signature verification and acknowledges unsigned out-of-scope
+    // deliveries as ignored — exactly the hazard of parsing first: the
+    // parsed field alone would decide the outcome. A pure reorder with no
+    // semantic change is observationally equivalent (parseStrictJson is
+    // pure and both orders reject malformed input the same way), so the
+    // control models the realistic coupling the order enables. The
+    // regression detects it: an out-of-scope delivery signed by the wrong
+    // key must be rejected by the signature check, never acknowledged as
+    // ignored.
+    name: '7.8.3 ingress parses before signature verification',
+    file: 'packages/db/src/dodo-ingress.ts',
+    tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'signed-envelope boundaries',
+    edits: [[
+      "      // Verify the exact raw body. No parsed field selects a key.\n      const verified = verifyDodoWebhook(delivery.headers, body, signing, Math.max(delivery.now, Date.now()))",
+      "      try { if (JSON.parse(new TextDecoder().decode(body)).type === 'payment.failed') return { status: 200, disposition: 'ignored' } } catch {}\n      // Verify the exact raw body. No parsed field selects a key.\n      const verified = verifyDodoWebhook(delivery.headers, body, signing, Math.max(delivery.now, Date.now()))",
+    ]],
+    assertion: 'an unsigned out-of-scope delivery is rejected, never acknowledged as ignored',
+  },
+  {
+    // 7.8.3 (Topic 7.8 §3.2 / §4.5 row 3): evidence writes must bind the
+    // caller-captured active publication UUID. Removing both stale-publication
+    // EXISTS checks in record_dodo_evidence (the pre-write gate and the
+    // post-write recheck) lets a delivery whose publication moved between
+    // the scope read and the evidence write commit anyway. The regression
+    // detects it: a publication change during the delivery body read must
+    // return 503 with nothing recorded, never an acknowledged receipt.
+    name: '7.8.3 stale publication accepted for evidence',
+    file: migration17, tests: ['tests/dodo-webhook-ingress.test.ts'], pattern: 'publication change during a delivery',
+    edits: [
+      [
+        "    OR binding.generation::text IS DISTINCT FROM evidence->>'binding_generation'\n    OR NOT EXISTS (SELECT FROM commerce_access.dodo_policy(scope.environment) policy WHERE policy.publication_id = $2)\n",
+        "    OR binding.generation::text IS DISTINCT FROM evidence->>'binding_generation'\n",
+      ],
+      [
+        "    IF commerce_access.dodo_scope() IS DISTINCT FROM scope\n      OR NOT EXISTS (SELECT FROM commerce_access.dodo_policy(scope.environment) policy WHERE policy.publication_id = $2)\n",
+        "    IF commerce_access.dodo_scope() IS DISTINCT FROM scope\n",
+      ],
+    ],
+    assertion: 'a stale publication binding is never acknowledged',
+  },
 ]
 
 // --inventory derives the registered control set programmatically from this
