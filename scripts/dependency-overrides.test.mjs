@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync, realpathSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { test } from 'node:test'
 
 function parseOverrides(text, sectionPattern = /^overrides:\n((?:  [^\n]*\n?)*)/m) {
@@ -44,6 +44,8 @@ test('dependency overrides use one canonical source and resolve scoped transitiv
     'svgo>css-select': '^7.0.0',
     'svgo>css-what': '^8.1.0',
     '@esbuild-kit/core-utils>esbuild': '0.28.2',
+    '@cloudflare/vite-plugin>ws': '^8.23.2',
+    'miniflare>ws': '^8.23.2',
   }
   assert.deepEqual(workspace, expectedOverrides)
   for (const key of Object.keys(workspace)) {
@@ -106,4 +108,41 @@ test('installed dependency graph matches scoped overrides without stale resoluti
     resolved('drizzle-kit@0.31.11/node_modules/esbuild'),
     /\/esbuild@0\.25\.12\/node_modules\/esbuild$/,
   )
+  // The ws override (^8.23.2) covers every relevant store entry of both
+  // overridden parents, not just the first match. The version check is a
+  // numeric semantic-version comparison, so any compatible future patch or
+  // minor resolution inside the declared range passes while any vulnerable
+  // resolution below 8.23.2 (or a different major, or a prerelease outside
+  // the range) is rejected. Entries without a ws dependency are not relevant
+  // to the override; each parent must still have at least one relevant entry.
+  const wsStoreVersion = (storeEntry) => {
+    if (!existsSync(`node_modules/.pnpm/${storeEntry}/node_modules/ws`)) return undefined
+    const wsPath = resolved(`${storeEntry}/node_modules/ws`)
+    const version = /\/ws@([^/]+)\/node_modules\/ws$/.exec(wsPath)?.[1]
+    assert.ok(version, `resolved ws version under ${storeEntry}: ${wsPath}`)
+    return version
+  }
+  const satisfiesCaret = (version, [major, minor, patch]) => {
+    const parts = version.split(/[+-]/)
+    if (parts.length !== 1) return false // no prerelease/build resolutions from this range
+    const core = parts[0].split('.').map(Number)
+    assert.ok(core.length === 3 && core.every(Number.isInteger),
+      `semantic-version core in ${version}`)
+    return core[0] === major &&
+      (core[1] > minor || (core[1] === minor && core[2] >= patch))
+  }
+  const floor = [8, 23, 2]
+  for (const parent of ['@cloudflare+vite-plugin', 'miniflare']) {
+    const relevant = readdirSync('node_modules/.pnpm')
+      .filter(entry => entry.startsWith(`${parent}@`))
+      .flatMap(entry => {
+        const version = wsStoreVersion(entry)
+        return version ? [{ entry, version }] : []
+      })
+    assert.ok(relevant.length >= 1, `resolved ${parent} store entries carrying ws`)
+    for (const { entry, version } of relevant) {
+      assert.ok(satisfiesCaret(version, floor),
+        `ws under ${entry} resolves to ${version}, inside ^8.23.2 (GHSA-rx28-c24h-x234)`)
+    }
+  }
 })

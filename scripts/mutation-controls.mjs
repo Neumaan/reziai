@@ -836,8 +836,8 @@ const controls = [
     name: '7.8.1 closure: wrong capture becomes canonical',
     file: 'packages/db/tests/provider-ingress.test.ts', tests: ['tests/provider-ingress.test.ts'],
     pattern: '0017 races an independently verified fetch',
-    edits: [["        await fetch.release()\n        assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')",
-      "        await incoming.release()\n        assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')"]],
+    edits: [["        await fetch.release()\n        settlement = await captureSettlementTransaction(world, () => world.worker.processBatch())",
+      "        await incoming.release()\n        settlement = await captureSettlementTransaction(world, () => world.worker.processBatch())"]],
     assertion: 'the first committed reconciliation receipt is the canonical settlement provenance',
   },
   {
@@ -1079,7 +1079,76 @@ const controls = [
     edits: [['AND commerce_access.dodo_comparison_session_matches(scope, $1, evidence) IS NOT TRUE', 'AND false']],
     assertion: 'commit-time comparison rejects a newly pinned conflicting session',
   },
+  {
+    // #245: the settlement must record its own transaction ID in
+    // payments.application_txid. Corrupting the recorded value while relaxing
+    // the two storage-side same-transaction guards (so the corrupted value
+    // actually reaches storage instead of being rejected earlier) must fail
+    // exactly the independent in-flight capture assertion — proving the
+    // fixture detects incorrect settlement transaction provenance instead
+    // of trusting the persisted value.
+    name: '#245 settlement records a wrong transaction ID',
+    file: migration14, tests: ['tests/provider-ingress.test.ts'],
+    pattern: 'races an independently verified fetch against webhook settlement',
+    edits: [
+      [
+        "        VALUES (payment_key, receipt.id, txid_current());\n      PERFORM commerce_access.billing_finish_receipt(receipt.id, $5, 'processed', NULL, payment_key);\n    ELSE\n",
+        "        VALUES (payment_key, receipt.id, txid_current() + 1);\n      PERFORM commerce_access.billing_finish_receipt(receipt.id, $5, 'processed', NULL, payment_key);\n    ELSE\n",
+      ],
+      [
+        "  IF NEW.application_txid <> txid_current()\n    OR NOT EXISTS (\n      SELECT 1 FROM public.billing_payment_creations created\n      WHERE created.payment_id = NEW.payment_id AND created.created_txid = NEW.application_txid\n    )\n  THEN RAISE EXCEPTION 'Settlement provenance must bind a payment created in this transaction' USING ERRCODE = '23514'; END IF;",
+        "  IF NEW.application_txid <> NEW.application_txid\n  THEN RAISE EXCEPTION 'Settlement provenance must bind a payment created in this transaction' USING ERRCODE = '23514'; END IF;",
+      ],
+      [
+        "        AND provenance.application_txid = txid_current()\n",
+        "        AND provenance.application_txid IS NOT NULL\n",
+      ],
+    ],
+    assertion: 'the captured in-flight settlement transaction equals the committed application_txid',
+  },
+  {
+    // #245 R1: the recorded provenance must carry the correct transaction
+    // EPOCH, not merely the correct low 32 bits. Storing txid_current() plus
+    // 2^32 keeps the observed 32-bit backend_xid identical while displacing
+    // the epoch by one, so a wraparound-blind comparison would pass; the
+    // epoch-qualified capture must reject it. The two storage-side
+    // same-transaction guards are relaxed (as in the wrong-transaction
+    // control) so the wrong-epoch value reaches storage instead of being
+    // rejected earlier, and the test fails exactly the designated equality.
+    name: '#245 wrong epoch recorded in settlement provenance',
+    file: migration14, tests: ['tests/provider-ingress.test.ts'],
+    pattern: 'races an independently verified fetch against webhook settlement',
+    edits: [
+      [
+        "        VALUES (payment_key, receipt.id, txid_current());\n      PERFORM commerce_access.billing_finish_receipt(receipt.id, $5, 'processed', NULL, payment_key);\n    ELSE\n",
+        "        VALUES (payment_key, receipt.id, txid_current() + 4294967296);\n      PERFORM commerce_access.billing_finish_receipt(receipt.id, $5, 'processed', NULL, payment_key);\n    ELSE\n",
+      ],
+      [
+        "  IF NEW.application_txid <> txid_current()\n    OR NOT EXISTS (\n      SELECT 1 FROM public.billing_payment_creations created\n      WHERE created.payment_id = NEW.payment_id AND created.created_txid = NEW.application_txid\n    )\n  THEN RAISE EXCEPTION 'Settlement provenance must bind a payment created in this transaction' USING ERRCODE = '23514'; END IF;",
+        "  IF NEW.application_txid <> NEW.application_txid\n  THEN RAISE EXCEPTION 'Settlement provenance must bind a payment created in this transaction' USING ERRCODE = '23514'; END IF;",
+      ],
+      [
+        "        AND provenance.application_txid = txid_current()\n",
+        "        AND provenance.application_txid IS NOT NULL\n",
+      ],
+    ],
+    assertion: 'the captured in-flight settlement transaction equals the committed application_txid',
+  },
 ]
+
+// --inventory derives the registered control set programmatically from this
+// runner's own controls definition (including controls generated by spread
+// mappings, which literal `grep` counts understate) and exits without
+// touching the database or git. Verification records cite these counts
+// instead of hand counts.
+if (process.argv.includes('--inventory')) {
+  const names = controls.map((control) => control.name)
+  assert.equal(new Set(names).size, names.length, 'Registered control names must be unique')
+  const duplicates = names.filter((name, index) => names.indexOf(name) !== index)
+  assert.deepEqual(duplicates, [])
+  console.log(JSON.stringify({ registered: names.length, controls: names }, null, 2))
+  process.exit(0)
+}
 
 assert.ok(process.env.TEST_DATABASE_URL, 'Provide TEST_DATABASE_URL for a disposable PostgreSQL test cluster')
 const ref = execFileSync('git', ['rev-parse', '--verify', '--end-of-options', `${process.argv[2] ?? 'HEAD'}^{commit}`],
@@ -1123,12 +1192,16 @@ try {
       const result = test(control.tests, control.pattern)
       // Accept both the Node 22 structured detail (`error: '<message>'` inside a `---` block)
       // and the Node 24 failure header (`AssertionError [ERR_ASSERTION]: <message>`), so the
-      // controls run under either toolchain.
-      const headerPattern = new RegExp(`AssertionError \\[ERR_ASSERTION\\]: (?:Missing expected rejection: )?${control.assertion.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)}\n`)
+      // controls run under either toolchain. Node 24 also names the awaited promise in
+      // `assert.rejects` failures ("Missing expected rejection (name): …") and prints
+      // diagnostic lines with trailing commas; both forms carry the exact same assertion
+      // text, so recognizing them changes no control's detection strength.
+      const headerPattern = new RegExp(`AssertionError \\[ERR_ASSERTION\\]: (?:Missing expected rejection(?: \\([^)]*\\))?: )?${control.assertion.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`)}\n`)
       const assertion = result.output.split('  ---\n').some(block => {
         const lines = block.split('\n').map(line => line.trim())
-        return lines.includes("code: 'ERR_ASSERTION'") &&
-          (['', 'Missing expected rejection: '].some(prefix => lines.includes(`error: '${prefix}${control.assertion}'`)) ||
+        return lines.some(line => line === "code: 'ERR_ASSERTION'" || line === "code: 'ERR_ASSERTION',") &&
+          (lines.includes(`error: '${control.assertion}'`) ||
+            lines.some(line => line.startsWith('error: \'Missing expected rejection') && line.endsWith(`: ${control.assertion}'`)) ||
             block.includes(control.assertion))
       }) || headerPattern.test(result.output)
       assert.equal(result.status, 1, `${control.name} must fail an assertion\n${result.output}`)
