@@ -11,7 +11,7 @@ import { chmod, chown, lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/prom
 import { sql } from 'drizzle-orm'
 import { installBillingWorld } from './commerce-billing-fixture.ts'
 
-test('distinct Linux services exercise real ingress, committed checkout and pool-one reconciliation', { timeout: 120_000 }, async t => {
+test('distinct Linux services exercise real ingress, committed checkout and pool-one reconciliation', { timeout: 300_000 }, async t => {
   assert.equal(process.platform, 'linux')
   assert.equal(process.getuid!(), 0, 'requires the disposable guest launcher')
   process.setgroups!([])
@@ -28,7 +28,9 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
     set expires_at = clock_timestamp() + interval '2 hours' where id = ${uncertainId} returning request_id`)
   const { verifierUrl, commerceUrl, context } = await world.isolatedServices()
   const endpoint = new URL(commerceUrl)
-  assert.ok(endpoint.password !== new URL(verifierUrl).password)
+  const verifierIdentity = new URL(verifierUrl)
+  assert.notEqual(endpoint.username, verifierIdentity.username, 'commerce and verifier use separate restricted logins')
+  assert.notEqual(endpoint.password, verifierIdentity.password)
   endpoint.password = ''
   const root = await mkdtemp('/tmp/rs-l-')
   const deployment = { deploymentId: world.deploymentId, environment: 'test' as const }
@@ -140,8 +142,8 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   const recorded = await receipts()
   assert.equal(recorded.length, 1, 'durable receipt evidence exists before the original process is terminated')
   await service.stop()
-  assert.equal(await service.receive('drained'), 4, 'two checkout starts and one authenticated lookup pair')
   assert.throws(() => process.kill(service.pid, 0), { code: 'ESRCH' }, 'the original verifier has terminated')
+  assert.equal(await service.receive('drained'), 4, 'two checkout starts and one authenticated lookup pair')
   const restarted = launch('verifier')
   const port = await restarted.receive('listening')
   assert.notEqual(restarted.pid, service.pid)

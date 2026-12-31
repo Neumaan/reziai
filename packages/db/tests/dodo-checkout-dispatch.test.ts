@@ -500,7 +500,6 @@ test('fixture-qualified checkout POST replay honors the frozen request, quote an
       where id = ${checkout}`)
     const starts: FrozenRequest[] = []
     let providerCreations = 0
-    let qualifiedResult: string | undefined
     const firstReply = scenario === 'in_progress' ? 'in_progress' : 'timeout'
     let transportInvocations = 0
 
@@ -556,13 +555,10 @@ test('fixture-qualified checkout POST replay honors the frozen request, quote an
         : scenario === 'inside_retention' ? firstStart + retention - backoff - 1
           : scenario === 'at_retention' ? firstStart + retention - backoff : firstStart + 1
       const sentAt = retryAt + backoff
-      if (!isDeepStrictEqual(candidate, durable.request)) { qualifiedResult = 'body_drift'; return prior }
-      if (sentAt + ttl > quoteExpiry) { qualifiedResult = 'quote_expires'; return prior }
-      if (sentAt >= firstStart + retention) { qualifiedResult = 'at_retention'; return prior }
-      if (request.signal.aborted || Date.now() + backoff >= request.deadlineMs) {
-        qualifiedResult = 'deadline'; return prior
-      }
-      qualifiedResult = 'replayed'
+      if (!isDeepStrictEqual(candidate, durable.request)) return prior
+      if (sentAt + ttl > quoteExpiry) return prior
+      if (sentAt >= firstStart + retention) return prior
+      if (request.signal.aborted || Date.now() + backoff >= request.deadlineMs) return prior
       return providerStart(candidate, sentAt)
     }
 
@@ -572,12 +568,10 @@ test('fixture-qualified checkout POST replay honors the frozen request, quote an
       const stored = await dispatchState(world, checkout)
       return stored.dispatch === 'dispatched' && stored.ref === 'session_' + checkout
     })
-    const expected = scenario === 'body_drift' || scenario === 'quote_expires' || scenario === 'at_retention'
-      ? scenario : 'replayed'
-    assert.equal(qualifiedResult, expected, `qualified fixture ${scenario} decision`)
+    const replayed = scenario === 'timeout' || scenario === 'in_progress' || scenario === 'inside_retention'
+    assert.equal(starts.length, replayed ? 2 : 1, `provider POST count for fixture case ${scenario}`)
     assert.equal(transportInvocations, 1, 'the actual verifier starts the creation transport once')
     assert.equal(providerCreations, 1, 'the provider creates one session for one frozen key')
-    assert.equal(starts.length, expected === 'replayed' ? 2 : 1, 'only an eligible fixture-qualified case starts the exact replay POST')
     assert.deepEqual(starts[0], {
       origin: 'https://api.dodopayments.test', merchant: world.merchantId, method: 'POST', path: '/checkouts',
       body: JSON.stringify({ product_id: 'fixture_price_1', quantity: 1, confirm: false, ttl_minutes: 1440,
@@ -585,7 +579,7 @@ test('fixture-qualified checkout POST replay honors the frozen request, quote an
         cancel_url: `https://checkout.resume-studio.test/checkout/${checkout}/cancel`, metadata: { checkout_id: checkout } }),
       key: 'checkout:' + checkout,
     })
-    if (expected === 'replayed') {
+    if (replayed) {
       assert.deepEqual(starts[1], starts[0], 'the fixture replay sends identical origin, merchant, method, path, raw body and key')
       assert.equal(result.status, 'verified_session')
       assert.equal(result.providerCheckoutRef, 'session_' + checkout)

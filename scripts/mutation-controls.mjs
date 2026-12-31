@@ -1230,20 +1230,20 @@ const controls = [
     assertion: 'the verifier aborts its active retry timer on disconnect',
   },
   ...[
-    ['eligible checkout replay is suppressed', "      qualifiedResult = 'replayed'\n      return providerStart(candidate, sentAt)",
+    ['eligible checkout replay is suppressed', '      return providerStart(candidate, sentAt)',
       '      return prior', 'timeout'],
-    ['qualified checkout replay ignores body drift', "      if (!isDeepStrictEqual(candidate, durable.request)) { qualifiedResult = 'body_drift'; return prior }\n",
+    ['qualified checkout replay ignores body drift', '      if (!isDeepStrictEqual(candidate, durable.request)) return prior\n',
       '', 'body_drift'],
-    ['qualified checkout replay ignores quote expiry', "      if (sentAt + ttl > quoteExpiry) { qualifiedResult = 'quote_expires'; return prior }\n",
+    ['qualified checkout replay ignores quote expiry', '      if (sentAt + ttl > quoteExpiry) return prior\n',
       '', 'quote_expires'],
-    ['qualified checkout replay extends retention', "      if (sentAt >= firstStart + retention) { qualifiedResult = 'at_retention'; return prior }",
-      "      if (sentAt > firstStart + retention) { qualifiedResult = 'at_retention'; return prior }", 'at_retention'],
+    ['qualified checkout replay extends retention', '      if (sentAt >= firstStart + retention) return prior',
+      '      if (sentAt > firstStart + retention) return prior', 'at_retention'],
   ].map(([name, before, after, scenario]) => ({
     name: '7.8.3 fixture ' + name,
     file: 'packages/db/tests/dodo-checkout-dispatch.test.ts',
     tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'fixture-qualified checkout',
     edits: [[before, after]],
-    assertion: `qualified fixture ${scenario} decision`,
+    assertion: `provider POST count for fixture case ${scenario}`,
   })),
   {
     // 7.8.3 (Topic 7.8 §3.2 / §4.5 row 3): evidence writes must bind the
