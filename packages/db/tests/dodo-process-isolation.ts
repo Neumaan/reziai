@@ -15,6 +15,22 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   assert.equal(process.platform, 'linux')
   assert.equal(process.getuid!(), 0, 'requires the disposable guest launcher')
   process.setgroups!([])
+  const children = new Set<ReturnType<typeof spawn>>()
+  let socketRoot: string | undefined
+  // Stop the ordinary pool and verifier before the database fixture drops
+  // their logins, including when a guest assertion fails mid-operation.
+  t.after(async () => {
+    try {
+      await Promise.all([...children].map(async child => {
+        if (child.exitCode != null || child.signalCode != null) return
+        const exited = once(child, 'exit')
+        child.kill('SIGKILL')
+        await exited
+      }))
+    } finally {
+      if (socketRoot !== undefined) await rm(socketRoot, { recursive: true, force: true })
+    }
+  })
   const world = await installBillingWorld(t, 'dodproc', { providerPolicy: true, withoutCredentials: true })
   const buyer = await world.newBuyer('isolated')
   const checkoutId = await world.admit(buyer)
@@ -33,21 +49,11 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   assert.notEqual(endpoint.password, verifierIdentity.password)
   endpoint.password = ''
   const root = await mkdtemp('/tmp/rs-l-')
+  socketRoot = root
   const deployment = { deploymentId: world.deploymentId, environment: 'test' as const }
   const socketDirectory = root + '/test/' + world.deploymentId + '/verifier'
   const binding = { deployment, socketDirectory, expectedVerifierUid: 41001, callerGid: 42002, commerceUid: 41002, launcherUid: 0 }
   checkDistinctServices(binding)
-  const children = new Set<ReturnType<typeof spawn>>()
-  t.after(async () => {
-    for (const child of children) {
-      if (child.exitCode == null && child.signalCode == null) {
-        const exited = once(child, 'exit')
-        child.kill('SIGKILL')
-        await exited
-      }
-    }
-    await rm(root, { recursive: true, force: true })
-  })
   await chmod(root, 0o755)
   await mkdir(socketDirectory, { recursive: true, mode: 0o755 })
   await chown(socketDirectory, binding.expectedVerifierUid, binding.callerGid)
