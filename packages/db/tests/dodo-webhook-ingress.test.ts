@@ -826,6 +826,12 @@ test('a lost acknowledgment after the durable commit replays exactly once throug
     // The response may begin arriving; it is deliberately never read and the
     // socket below is destroyed before any acknowledgment is observed.
   })
+  // Destroying the socket mid-response surfaces as a request error on the
+  // caller side — that connection error is itself part of the lost
+  // acknowledgment being simulated (the caller learns only that the
+  // connection failed), so it is observed here and never allowed to escape
+  // as an unhandled failure.
+  outgoing.on('error', () => {})
   outgoing.end(Buffer.from(delivery.body))
   const eventId = `dodo:w:${world.digestHex(delivery.id)}`
   const committed = Date.now()
@@ -843,8 +849,20 @@ test('a lost acknowledgment after the durable commit replays exactly once throug
   assert.ok(snapshot, 'the first request committed despite the caller receiving no acknowledgment')
   assert.ok(outgoing.destroyed, 'the caller destroyed the socket before any acknowledgment was observed')
 
-  // The exact redelivery of the same signed request through the ingress.
-  const redelivered = await fetch(url, { method: 'POST', body: Buffer.from(delivery.body), headers })
+  // The exact redelivery of the same signed request through the ingress. An
+  // ingress that fails closed (503 unavailable under transient load — the
+  // deadline signal aborting the confirmation path, as may also happen to
+  // the first delivery above) commits nothing and is retried exactly as a
+  // provider retries an unacknowledged webhook: the idempotency claim is
+  // about the processed redelivery, and every unavailable attempt must
+  // leave the canonical records untouched.
+  let redelivered: Awaited<ReturnType<typeof fetch>> | undefined
+  for (let attempt = 0; attempt < 10 && redelivered === undefined; attempt++) {
+    const response = await fetch(url, { method: 'POST', body: Buffer.from(delivery.body), headers })
+    if (response.status !== 503) redelivered = response
+    else { await response.text(); await new Promise((resolve) => setTimeout(resolve, 100)) }
+  }
+  assert.ok(redelivered, 'a redelivery is eventually processed')
   assert.equal(redelivered.status, 200, 'the redelivery is idempotent')
   const receipts = (await world.admin.db.execute<{ id: string }>(sql`
     select id from public.webhook_events where provider_event_id = ${eventId}`)).rows

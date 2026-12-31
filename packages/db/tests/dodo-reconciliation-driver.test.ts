@@ -16,7 +16,7 @@ import { readVerifierCommerceCredentials } from '@resume-studio/config/commerce-
 const utc = (time = Date.now()) => new Date(time).toISOString().replace('Z', '000Z')
 const signingKey = () => Buffer.from('checkpoint 241 disposable webhook signing key')
 
-type ProviderState = { beforePaymentRead?: () => Promise<void>; mode?: 'stall' | 'oversize' | 'truncated' | 'retry' | 'connectedStall' | 'lateOk'; retryAfterMs?: number; merchant: string; requests: string[]; sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
+type ProviderState = { beforePaymentRead?: () => Promise<void>; afterRetryResponse?: () => void; mode?: 'stall' | 'oversize' | 'truncated' | 'retry' | 'connectedStall' | 'lateOk'; retryAfterMs?: number; merchant: string; requests: string[]; sessions: Map<string, Record<string, unknown>>; nextFetchFails: boolean }
 type Delivery = { id: string; timestamp: number; body: Uint8Array; headers: [string, string][] }
 
 function mockTransport(state: ProviderState) {
@@ -53,6 +53,11 @@ function mockTransport(state: ProviderState) {
     }
     if (state.mode === 'retry') {
       state.mode = undefined
+      // Deterministic interruption arming (#242 R3d): the interrupted-backoff
+      // case awaits this notification before aborting, so the first read has
+      // certainly been sent and the backoff is certainly running — never a
+      // race with the pre-send database work under a loaded runner.
+      state.afterRetryResponse?.()
       return { ok: false as const, reason: 'unavailable' as const, retryAfterMs: state.retryAfterMs ?? 1 }
     }
     if (state.nextFetchFails) {
@@ -596,15 +601,32 @@ test('current outbound limits count starts across publication and rollback and b
 
   // Interrupted backoff: a request whose caller aborts during the retry
   // backoff fails closed immediately — the backoff never outlives the
-  // request, and exactly one read was sent.
+  // request, and exactly one read was sent. The interruption is armed
+  // deterministically rather than by a wall-clock budget: the abort fires
+  // only after the mock reports the retryable answer, so the first read has
+  // certainly been sent and the backoff is certainly running (a fixed
+  // pre-send timeout could expire before the first read on a loaded runner
+  // and observe zero sends — the hosted CI failure this construction
+  // replaces). The backoff exceeds every deadline, so only the caller's
+  // abort can end the operation.
+  await world.publishCommercePrice(1004, { ...providerOperationCeilings })
   provider.mode = 'retry'
-  provider.retryAfterMs = 300
+  provider.retryAfterMs = 60_000
   const beforeInterrupted = provider.requests.length
+  let retryAnswered!: () => void
+  const answered = new Promise<void>((resolve) => { retryAnswered = resolve })
+  provider.afterRetryResponse = retryAnswered
+  const controller = new AbortController()
+  const interrupted = client.invoke('reconcile_checkout', checkout, {
+    context: { deadline: Date.now() + 10_000, signal: controller.signal } })
+  await answered
+  await new Promise((resolve) => setTimeout(resolve, 25))
   const interruptionStart = performance.now()
-  const interrupted = await client.invoke('reconcile_checkout', checkout, {
-    context: { deadline: Date.now() + 2_000, signal: AbortSignal.timeout(100) } })
-  assert.equal(interrupted.status, 'provider_unavailable', 'an interrupted backoff fails closed')
-  assert.ok(performance.now() - interruptionStart < 1_000, 'the backoff does not outlive the request')
+  controller.abort()
+  const outcome = await interrupted
+  provider.afterRetryResponse = undefined
+  assert.equal(outcome.status, 'provider_unavailable', 'an interrupted backoff fails closed')
+  assert.ok(performance.now() - interruptionStart < 500, 'the backoff does not outlive the request')
   assert.equal(provider.requests.length - beforeInterrupted, 1, 'exactly one read precedes the interruption')
 })
 
