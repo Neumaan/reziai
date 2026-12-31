@@ -718,3 +718,146 @@ test('complete signed positive tax remains a receipt quarantined by the billing 
   assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
     { state: 'pending', payments: 0, grants: 0, ledger: 0 })
 })
+
+test('a deterministic pre-commit failure rolls back the receipt writes and the exact redelivery recovers', async (t) => {
+  const { world, ingress, sign, evidence } = await installIngressWorld(t, 'dodrb')
+  const buyer = await world.newBuyer('rollbackbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const { transactionRef, raw } = evidence(world.dispatchRef(checkout))
+  const delivery = sign(raw)
+
+  // #242 R3a — a deterministic failure injected after meaningful writes but
+  // before the commit, through the actual restricted writer and ingress
+  // path. The trigger raises only when the receipt row is already visible
+  // inside the recording transaction, so the observed 503 proves the failure
+  // fired after the receipt and facts inserts: a failure before any write
+  // would let the delivery through and be acknowledged as recorded.
+  await world.admin.db.execute(sql`
+    create function commerce_fixture.fail_outbox_after_receipt() returns trigger language plpgsql as $fail$
+    begin
+      if exists (select 1 from public.webhook_events e where e.merchant_account_id = ${sql.raw(`'${world.merchantId}'::uuid`)}) then
+        raise exception 'injected pre-commit rollback' using errcode = 'P0001';
+      end if;
+      return new;
+    end $fail$`)
+  await world.admin.db.execute(sql`
+    create trigger fail_outbox_after_receipt before insert on public.billing_outbox_events
+      for each row execute function commerce_fixture.fail_outbox_after_receipt()`)
+
+  const server: Server = createServer(createDodoWebhookHttpHandler(ingress))
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+  t.after(() => new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections() }))
+  const port = (server.address() as { port: number }).port
+  const url = `http://127.0.0.1:${port}/api/webhooks/dodo`
+  const headers = Object.fromEntries(delivery.headers)
+
+  // The failed transaction returns no successful acknowledgment.
+  const failed = await fetch(url, { method: 'POST', body: Buffer.from(delivery.body), headers })
+  assert.equal(failed.status, 503, 'an uncommitted receipt is never acknowledged')
+  await failed.text()
+  const nothing = async (query: ReturnType<typeof sql>) =>
+    (await world.admin.db.execute<{ n: number }>(query)).rows[0].n
+  assert.equal(await nothing(sql`select count(*)::int as n from public.webhook_events`), 0,
+    'the rollback leaves no receipt')
+  assert.equal(await nothing(sql`select count(*)::int as n from public.billing_event_facts`), 0,
+    'the rollback leaves no evidence facts')
+  assert.equal(await nothing(sql`select count(*)::int as n from public.billing_outbox_events`), 0,
+    'the rollback leaves no outbox entry')
+  assert.equal(await nothing(sql`select count(*)::int as n from billing_event_conflicts`), 0,
+    'the rollback leaves no conflict variant')
+  assert.equal(await nothing(sql`select count(*)::int as n from commerce_access.provider_ingress_observations`), 0,
+    'the rollback leaves no observation')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'pending', payments: 0, grants: 0, ledger: 0 },
+    'the rollback leaves no payment or grant behind')
+
+  // The exact same signed request recovers once the injected fault is gone.
+  await world.admin.db.execute(sql`drop trigger fail_outbox_after_receipt on public.billing_outbox_events`)
+  const recovered = await fetch(url, { method: 'POST', body: Buffer.from(delivery.body), headers })
+  assert.equal(recovered.status, 200, 'the exact redelivery completes successfully')
+  assert.equal(recovered.headers.get('content-type'), 'application/json')
+  const receipts = (await world.admin.db.execute<{ id: string; provider_event_id: string }>(sql`
+    select id, provider_event_id from public.webhook_events where provider_transaction_ref = ${transactionRef}`)).rows
+  assert.equal(receipts.length, 1, 'exactly one canonical receipt exists after recovery')
+  assert.equal(receipts[0].provider_event_id, `dodo:w:${world.digestHex(delivery.id)}`)
+  assert.equal(await nothing(sql`select count(*)::int as n from public.billing_outbox_events`), 1,
+    'the recovered receipt enqueues exactly one work item')
+  assert.equal(await nothing(sql`select count(*)::int as n from billing_event_conflicts`), 0,
+    'the failed attempt left no conflict that could double the work')
+  assert.equal((await world.worker.processBatch()).results[0]?.reason, 'settled')
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 },
+    'successful recovery creates only the expected canonical records')
+  assert.deepEqual(await world.claim(), [], 'no second work item exists')
+})
+
+test('a lost acknowledgment after the durable commit replays exactly once through the real HTTP path', async (t) => {
+  const { request } = await import('node:http')
+  const { world, ingress, sign, evidence } = await installIngressWorld(t, 'dodla')
+  const buyer = await world.newBuyer('lostackbuyer')
+  const checkout = await world.admit(buyer)
+  await world.dispatch(checkout)
+  const { transactionRef, raw } = evidence(world.dispatchRef(checkout))
+  const delivery = sign(raw)
+
+  const server: Server = createServer(createDodoWebhookHttpHandler(ingress))
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
+  t.after(() => new Promise<void>((done) => { server.close(() => done()); server.closeAllConnections() }))
+  const port = (server.address() as { port: number }).port
+  const url = `http://127.0.0.1:${port}/api/webhooks/dodo`
+  const headers = Object.fromEntries(delivery.headers)
+
+  // #242 R3b — the first request commits durably but the caller never
+  // receives the acknowledgment: the raw request is written, the receipt is
+  // awaited in the database (proving the commit happened), and the socket is
+  // destroyed while the response remains unread. This is distinct from an
+  // ordinary redelivery, where the first acknowledgment is observed: here
+  // the caller has no way to know the delivery succeeded.
+  const outgoing = request(url, { method: 'POST', headers }, () => {
+    // The response may begin arriving; it is deliberately never read and the
+    // socket below is destroyed before any acknowledgment is observed.
+  })
+  outgoing.end(Buffer.from(delivery.body))
+  const eventId = `dodo:w:${world.digestHex(delivery.id)}`
+  const committed = Date.now()
+  for (;;) {
+    const { rows } = await world.admin.db.execute<{ id: string }>(sql`
+      select id from public.webhook_events where provider_event_id = ${eventId}`)
+    if (rows.length === 1) break
+    if (Date.now() - committed > 8_000) assert.fail('the first delivery never committed')
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  outgoing.destroy()
+  const snapshot = (await world.admin.db.execute<{ id: string; occurred_at: string; digest: string }>(sql`
+    select id, occurred_at::text as occurred_at, encode(payload_digest, 'hex') as digest
+    from public.webhook_events where provider_event_id = ${eventId}`)).rows[0]
+  assert.ok(snapshot, 'the first request committed despite the caller receiving no acknowledgment')
+  assert.ok(outgoing.destroyed, 'the caller destroyed the socket before any acknowledgment was observed')
+
+  // The exact redelivery of the same signed request through the ingress.
+  const redelivered = await fetch(url, { method: 'POST', body: Buffer.from(delivery.body), headers })
+  assert.equal(redelivered.status, 200, 'the redelivery is idempotent')
+  const receipts = (await world.admin.db.execute<{ id: string }>(sql`
+    select id from public.webhook_events where provider_event_id = ${eventId}`)).rows
+  assert.equal(receipts.length, 1, 'the original receipt identity is retained')
+  assert.equal(receipts[0].id, snapshot.id, 'no second authoritative receipt is created')
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from public.billing_outbox_events`)).rows[0].n, 1,
+    'no additional outbox entry is created')
+  assert.equal((await world.admin.db.execute(sql`select count(*)::int as n from billing_event_conflicts`)).rows[0].n, 0,
+    'the exact redelivery is not retained as a conflict')
+  const afterRedelivery = (await world.admin.db.execute<{ occurred_at: string; digest: string }>(sql`
+    select occurred_at::text as occurred_at, encode(payload_digest, 'hex') as digest
+    from public.webhook_events where id = ${snapshot.id}`)).rows[0]
+  assert.equal(afterRedelivery.occurred_at, snapshot.occurred_at, 'the original immutable provenance is unchanged')
+  assert.equal(afterRedelivery.digest, snapshot.digest, 'the original immutable payload digest is unchanged')
+
+  // One financial effect, exactly once.
+  assert.equal((await world.worker.processBatch()).results.filter((result) => result.reason === 'settled').length, 1)
+  assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
+    { state: 'resolved', payments: 1, grants: 1, ledger: 1 },
+    'financial effects remain singular after the lost acknowledgment and replay')
+  assert.deepEqual(await world.claim(), [])
+  assert.equal((await world.admin.db.execute<{ n: number }>(sql`
+    select count(*)::int as n from public.webhook_events where provider_transaction_ref = ${transactionRef}`)).rows[0].n, 1)
+})
