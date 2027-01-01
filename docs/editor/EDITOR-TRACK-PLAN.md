@@ -45,11 +45,11 @@ commercial dependency, shared migration/contract ownership, or a product-owner d
 
 | # | Editor checkpoint | Classification | Blocking facts |
 | --- | --- | --- | --- |
-| E1 | Typed editor policy contract (`packages/config/src/editor-policy.ts`): template/font/paper catalogs, typography/margins/spacing bounds and defaults, one-page fit policy, section registry, deterministic restore normalization, versioned render inputs; prototype migration to consume it | **A** | Approved by RS-009 + RS-003 + the RS-009 coverage row and the configuration-coverage audit finding ("move applicable policies to the typed contract"). No DB, migration, auth, entitlement or commercial-track file required. RS-003 permits code-registered technical defaults and fixture-driven consumption before runtime publication. |
+| E1 | Typed editor policy contract (`packages/config/src/editor-policy.ts`): template/font/paper catalogs, typography/margins/spacing bounds and defaults, one-page fit policy, section registry, deterministic restore recovery, renderer-safe effective settings and versioned render inputs; prototype migration to consume it | **A** | Approved by RS-009 + RS-003 + the RS-009 coverage row and the configuration-coverage audit finding ("move applicable policies to the typed contract"). No DB, migration, auth, entitlement or commercial-track file required. RS-003 permits code-registered technical defaults and fixture-driven consumption before runtime publication. |
 | E2 | Runtime publication wiring for the editor policy (new `editor` settings section in `draft.ts`, capability registration, reader projection, operator governance, DB reader) | **C** | Conflicts with the commercial track's in-flight changes to `draft.ts`, `capabilities.ts`, `runtime.ts` and `routes.ts` (all modified by PR #259). Requires the commercial track to merge first, then coordinated shared-file changes and independent review of the publication extension. |
-| E3 | Production workspace editor shell (responsive shared pane per `design.md#editor-layout-and-interaction`, production routes, accessibility) | **C** | Depends on RS-008 cloud revision storage for draft persistence, editor access/entitlement semantics tied to the commercial track, and the publication wiring of E2. Building it earlier would either duplicate the prototype or hardcode an unauthorized policy source. |
-| E4 | RS-008 draft/revision schema and cloud sync (account-owned revisions, IndexedDB cache, conflict semantics) | **C** | Requires new forward migrations. The commercial track owns `0019` in flight and the approved 12.3.2 checkpoint reserves `0020`; allocating competing migration numbers is forbidden without explicit product-owner coordination. Contract/schema design that needs no migration can proceed as a specification-faithful draft on an editor branch. |
-| E5 | Shared document/render package for server-validated PDF/DOCX delivery parity (RS-017 alignment) | **B** (after E1) | E1's versioned `RenderInputs` is the approved shared input contract. Server rendering and validation remain RS-017 territory and depend on commercial gates. |
+| E4 | RS-008 revision persistence (account-owned revisions, migration-backed storage, conflict semantics; the prototype's local autosave is the behavioral baseline only) | **C** | Requires new forward migrations. The commercial track owns `0019` in flight and the approved 12.3.2 checkpoint reserves `0020`; allocating competing migration numbers is forbidden without explicit product-owner coordination. Contract/schema design that needs no migration can proceed as a specification-faithful draft on an editor branch. |
+| E3 | Production workspace editor shell (responsive shared pane per `design.md#editor-layout-and-interaction`, production routes, accessibility) | **C** | Requires E2 (runtime policy publication), E4 (RS-008 draft persistence for production drafts) and the applicable commercial access/entitlement prerequisites. Building it before E2/E4 would either duplicate the prototype or hardcode an unauthorized policy source. |
+| E5 | Shared document/render package for server-validated PDF/DOCX delivery parity | **B** (independently after accepted E1) | E1's versioned `RenderInputs` and `EffectiveRenderSettings` are the approved shared input contract. E5 may proceed independently once E1 is accepted, using injected validated policies and fixtures (RS-003 fixture-driven consumption); it does not gate on E2 or E4. It does **not** authorize production backend generation, export delivery, publication or entitlement bypass — server-side rendering and validation remain RS-017 territory behind its own gates. |
 | E6 | Checker-to-editor import handoff (RS-010), confirmed facts (RS-011), job tailoring (RS-012), in-editor AI assistant (RS-015) | **C** | Depend on RS-005 pass/entitlement enforcement, the RS-013 AI gateway, and E3/E4. The prototype's assistant/matching behavior is preserved as the migration baseline only. |
 
 Prototype policies intentionally deferred to their owning checkpoints: assistant prompt
@@ -58,13 +58,17 @@ history limits `maxUndo`/`maxVersions` (RS-008 sync/cache bounds policy).
 
 ## 4. Checkpoint sequence and status
 
+Dependency-corrected order (E3 requires the RS-008 persistence of E4, so E4
+precedes E3; E5 may proceed independently after accepted E1 and is not gated
+on E2/E4):
+
 | Order | Checkpoint | Status |
 | --- | --- | --- |
-| 1 | **E1 · Typed editor policy contract + prototype migration** | Implemented on `glm/rs009-editor-policy-contract`; review-gated PR against `v1-development-handoff`; stops at the mandatory independent review and product-owner merge gate. |
+| 1 | **E1 · Typed editor policy contract + prototype migration** | Implemented on `glm/rs009-editor-policy-contract`; independent-review remediation applied on the same branch (PR #260); review-gated against `v1-development-handoff`; stops at the mandatory independent review and product-owner merge gate. |
 | 2 | E2 publication wiring | Blocked until the commercial track's shared publication files merge; then a coordinated, independently reviewed checkpoint. |
-| 3 | E3 production editor shell | After E2 and the RS-008 checkpoint that owns draft persistence. |
-| 4 | E4 RS-008 persistence | Migration-number coordination with the commercial track through the product owner; design-only work may proceed earlier. |
-| 5 | E5 render parity package | After E2; coordinates with RS-017 qualification. |
+| 3 | E4 RS-008 revision persistence | After (or alongside) E2, subject to migration-number coordination with the commercial track through the product owner and the RS-008 specification gates; design-only work may proceed earlier. |
+| 4 | E3 production editor shell | Requires E2, E4 and the applicable commercial access prerequisites. |
+| 5 | E5 render parity package | May proceed independently after accepted E1, using injected validated policy and fixtures; coordinates with RS-017 qualification for any server-side generation or delivery, which stays behind RS-017 and commercial gates. |
 | 6 | E6 dependent editor features | After their owning specifications' prerequisites land. |
 
 Each editor checkpoint: verify acceptance criteria and dependency boundaries → implement →
@@ -74,19 +78,36 @@ focused review-gated PR → stop at independent review and the merge gate.
 ## 5. E1 evidence record
 
 - Requirement-to-evidence matrix and executed results are recorded in the E1 pull request
-  description and mirrored in the pull request's review thread. Local evidence: config
-  suite 58/58 (36 pre-existing + this checkpoint's editor-policy coverage), prototype
-  suite 12/12 (8 pre-existing + 4 contract-consumption tests), workspace typecheck 9/9,
-  test 14/14 tasks, build 4/4, boundaries/dependency-overrides 4/4, full browser harness
-  (`prototype-studio` desktop and mobile, `axe_violations=0`, `console_errors=0`),
-  `pnpm audit --prod` clean.
+  description and mirrored in the pull request's review thread. Original checkpoint evidence:
+  config suite 58/58, prototype suite 12/12 (8 pre-existing + 4 contract-consumption
+  tests), workspace typecheck 9/9, test 14/14 tasks, build 4/4, boundaries/
+  dependency-overrides 4/4, full browser harness (`prototype-studio` desktop and
+  mobile, `axe_violations=0`, `console_errors=0`), `pnpm audit --prod` clean.
 - Not executed locally (no PostgreSQL 16 in the sandbox): the hosted PG16 suite runs in
   the PR's exact-head CI. E1 touches no database code or migration; the baseline PG
   evidence remains valid for unchanged files.
+- Independent-review remediation (GPT-6.2 Solution review of `fe950b7`, verdict BLOCK,
+  resolved on the same branch): destructive draft restoration corrected by separating
+  document-content validation from layout-metadata validation (saved preferences,
+  named snapshots and null/missing/malformed metadata preserved verbatim; effective
+  settings resolved per rendering attempt); generated-PDF/render-record disagreement
+  corrected by resolving and validating effective settings before rendering and
+  recording the exact fitted inputs of the selected bytes; policy schema hardened
+  (positive finite typography, complete unique section orders, cross-field paper/
+  margin geometry for every registered paper size, `maxFitScaleRungs` = 32 fit-work
+  bound, consumed-policy validation at the trusted boundary); competing new-draft
+  defaults removed (`newDraftDefaults.sectionOrder` reaches ordinary new-draft
+  creation). Remediation evidence: pre-fix reproductions of every finding (node and
+  real Chromium), 46 deterministic prototype tests + 65 config tests + real-Chromium
+  normal-entry regressions in the default hosted path, prototype-scoped boundary
+  verification, and 10/10 discriminating mutation controls
+  (`scripts/e1-mutation-controls.mjs`). The prior known limitation (silent restore-time
+  adjustments) is narrowed to: adjustments are recorded and recoverable, never
+  destructive; surfacing them in the UI remains future RS-008/RS-009 work.
 - Known limitations: restore-time render-settings adjustments are reconciled silently
-  (deterministic, content-preserving); surfacing them in the UI is future RS-008/RS-009
-  work. Editor publication through the operator settings path (coverage-row acceptance)
-  is E2.
+  in the UI (deterministic, content-preserving, recorded as recoverable findings);
+  surfacing them in the editor is future RS-008/RS-009 work. Editor publication through
+  the operator settings path (coverage-row acceptance) is E2.
 
 ## 6. Recovery protocol
 
