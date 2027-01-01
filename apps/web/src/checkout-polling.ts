@@ -36,6 +36,7 @@ export function createCheckoutPolling(
   // backoff but must not reset the original visit budget or a tighter deadline.
   let startedAt: number | undefined
   let stopAt = Infinity
+  let quote: { expiresAt: number; stopAt: number } | undefined
   let nextDelayMs: number | undefined
   let timer: PollingTimer | undefined
   let request: AbortController | undefined
@@ -81,7 +82,14 @@ export function createCheckoutPolling(
     const expiresAt = Date.parse(view.expiresAt)
     startedAt ??= elapsed
     stopAt = Math.min(stopAt, startedAt + view.polling.maxDurationMs)
-    const remaining = Math.min(expiresAt - clock.now(), stopAt - elapsed)
+    const observedQuoteStopAt = elapsed + (expiresAt - clock.now())
+    // A fresh response for the same quote can tighten its elapsed-time bound.
+    // Manual refresh and visibility cancellation do not discard that bound.
+    const quoteStopAt = quote?.expiresAt === expiresAt
+      ? Math.min(quote.stopAt, observedQuoteStopAt)
+      : observedQuoteStopAt
+    quote = { expiresAt, stopAt: quoteStopAt }
+    const remaining = Math.min(stopAt, quoteStopAt) - elapsed
     if (remaining <= 0) {
       stop()
       return
@@ -96,7 +104,9 @@ export function createCheckoutPolling(
       timer = undefined
       // The timer can run late. An expiry wake only stops the schedule, even if
       // wall time moved back since it was armed.
-      if (!isLive(generation) || clock.now() >= expiresAt || clock.elapsed() >= stopAt || delay >= remaining) {
+      const firedAt = clock.elapsed()
+      if (!isLive(generation) || clock.now() >= expiresAt || firedAt >= quoteStopAt ||
+          firedAt >= stopAt || delay >= remaining) {
         stop()
         return
       }

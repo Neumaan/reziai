@@ -313,3 +313,57 @@ test('a tighter visit deadline survives a missing policy and repeated manual rea
   clock.advance(5000)
   assert.deepEqual(fired, [], 'a restored policy may not extend a tighter visit deadline')
 })
+
+test('a delayed timer honors the armed quote deadline after a backward wall-clock adjustment', () => {
+  const clock = new FakeClock()
+  const reads: number[] = []
+  const controller = createCheckoutPolling(() => reads.push(clock.elapsed()), undefined, clock)
+  controller.schedule(1, view({ expiresAtMs: 1500 }))
+
+  // The callback was due inside the quote but runs after its monotonic deadline.
+  clock.nowMs = 1600
+  clock.wallOffsetMs = -1000
+  clock.advance(0)
+  assert.deepEqual(reads, [], 'wall-clock rollback does not permit a late automatic read')
+  assert.equal(clock.pendingCount(), 0)
+})
+
+test('automatic reads stop at exact monotonic quote equality', () => {
+  const clock = new FakeClock()
+  const reads: number[] = []
+  const controller = createCheckoutPolling(() => reads.push(clock.elapsed()), undefined, clock)
+  controller.schedule(1, view({ expiresAtMs: 1500 }))
+  clock.nowMs = 1500
+  clock.wallOffsetMs = -1000
+  clock.advance(0)
+  assert.deepEqual(reads, [], 'automatic reads stop at exact monotonic quote equality')
+})
+
+test('a delayed timer honors an expired wall-clock quote with no clock adjustment', () => {
+  const clock = new FakeClock()
+  const controller = createCheckoutPolling(() => assert.fail('a delayed callback must not recheck an expired quote'), undefined, clock)
+  controller.schedule(1, view({ expiresAtMs: 1500 }))
+  clock.nowMs = 1600
+  clock.advance(0)
+  assert.equal(clock.pendingCount(), 0)
+})
+
+test('a manual refresh after visibility loss cannot move the same quote deadline', () => {
+  const clock = new FakeClock()
+  const reads: number[] = []
+  const controller = createCheckoutPolling(() => reads.push(clock.elapsed()), undefined, clock)
+  const pending = view({ expiresAtMs: 1800 })
+  controller.schedule(1, pending)
+  clock.advance(400)
+  controller.cancel()
+
+  // A fresh manual result for the same quote arrives after the clock moved back.
+  clock.wallOffsetMs = -1000
+  const manual = controller.beginRead(1, 'manual')!
+  assert.ok(controller.finishRead(manual))
+  controller.schedule(1, pending)
+  clock.nowMs = 1900
+  clock.advance(0)
+  assert.deepEqual(reads, [], 'a manual response does not extend the original monotonic quote deadline')
+  assert.equal(clock.pendingCount(), 0)
+})
