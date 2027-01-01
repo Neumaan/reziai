@@ -1,5 +1,5 @@
 import { AlignmentType, Document, ExternalHyperlink, HeadingLevel, Packer, Paragraph, TextRun } from 'docx'
-import type { EffectiveRenderSettings } from '@resume-studio/config/editor-policy'
+import { editorPaperDimensions, type EffectiveRenderSettings } from '@resume-studio/config/editor-policy'
 import { contactItems, hasContent, hasEntryContent, safeLink, sectionLabels, type Resume } from './document.ts'
 
 // The Word export consumes the same renderer-safe effective settings as the
@@ -55,7 +55,13 @@ export async function renderDocx(resume: Resume, settings: EffectiveRenderSettin
   }
 
   const margin = Math.round(settings.margins * 20)
-  const dimensions = settings.pageSize === 'A4' ? { width: 11906, height: 16838 } : { width: 12240, height: 15840 }
+  // Page geometry derives from the contract's registered paper dimensions
+  // (PDF points converted to twips); the export defines no second geometry
+  // source (RS-009 configuration authority).
+  const dimensions = {
+    width: Math.round(editorPaperDimensions[settings.pageSize].width * 20),
+    height: Math.round(editorPaperDimensions[settings.pageSize].height * 20),
+  }
   return Packer.toBlob(new Document({
     title: resume.title,
     creator: basics.name,

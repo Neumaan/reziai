@@ -1,26 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  activeEditorPolicy,
-  applyFitScale,
-  assertRendererSafeSettings,
-  defaultEditorPolicy,
-  editorFontFamilies,
-  editorPaperDimensions,
-  editorPaperSizeIds,
-  editorPolicySchema,
-  editorPolicyVersion,
-  editorSectionIds,
-  editorTemplateIds,
-  maxFitScaleRungs,
-  parseEditorPolicy,
-  renderInputsFor,
-  renderInputsSchema,
-  renderSettingsSchema,
-  resolveEffectiveRenderSettings,
-  type EditorPolicy,
-  type EffectiveRenderSettings,
-  type RenderSettings,
+  activeEditorPolicy, applyFitScale, assertRendererSafeSettings, defaultEditorPolicy, editorFontFamilies,
+  editorPaperDimensions, editorPaperSizeIds, editorPolicySchema, editorPolicyVersion, editorSectionIds,
+  editorTemplateIds, maxFitScaleRungs, parseEditorPolicy, renderInputsFor, renderInputsSchema,
+  renderSettingsFields, renderSettingsSchema, resolveEffectiveRenderSettings,
+  type EditorPolicy, type EffectiveRenderSettings, type RenderSettings,
 } from '../src/editor-policy.ts'
 
 function validPolicyFixture(overrides: { path: string[]; value: unknown }[] = []): unknown {
@@ -271,13 +256,9 @@ test('resolution survives entirely malformed saved preferences without throwing 
     assert.equal(settings.pageSize, defaultEditorPolicy.newDraftDefaults.pageSize)
     assert.deepEqual(settings.sectionOrder, [...defaultEditorPolicy.sections.defaultOrder])
     // Null or missing metadata still yields one recoverable finding per field.
-    assert.equal(adjustments.length, renderSettingsFieldsLength())
+    assert.equal(adjustments.length, renderSettingsFields.length)
   }
 })
-
-function renderSettingsFieldsLength(): number {
-  return 7
-}
 
 test('resolution is a deterministic fixed point and stays idempotent', () => {
   const stored = {

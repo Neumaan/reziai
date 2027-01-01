@@ -280,6 +280,34 @@ test('prototype browser regressions through the real application', async (t) => 
       assert.equal(last, first, 'two additional open+autosave cycles leave the stored document byte-identical')
     })
 
+    await t.test('deleting local resume data leaves a content-free cleared marker that survives reopening', async () => {
+      await openWith({ resume: seededDraft, versions: [namedVersion] })
+      await page.evalJs(`[...document.querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === 'History').click(); true`)
+      await waitFor(`!!document.querySelector('dialog[open] .local-data .text-button')`)
+      await page.evalJs(`document.querySelector('dialog[open] .local-data .text-button').click(); true`)
+      await waitFor(`!!document.querySelector('dialog[open] .local-data .danger-button')`)
+      await page.evalJs(`document.querySelector('dialog[open] .local-data .danger-button').click(); true`)
+      await waitFor(`(() => { try { const parsed = JSON.parse(localStorage.getItem('${storageKey}')); return parsed?.cleared === true && typeof parsed.generation === 'string' && parsed.resume === undefined } catch { return false } })()`)
+      const marker = await page.evalJs<string | null>(`localStorage.getItem('${storageKey}')`)
+      const status = await page.evalJs<string>(`document.querySelector('.document-name small')?.textContent ?? ''`)
+      assert.ok(status.includes('No local draft stored'), 'the app reports the cleared state')
+      // Reopening neither resurrects the deleted draft nor overwrites the marker.
+      for (let cycle = 0; cycle < 2; cycle++) {
+        await page.navigate(origin)
+        await settle()
+        await sleep(150)
+      }
+      const after = await page.evalJs<string | null>(`localStorage.getItem('${storageKey}')`)
+      const markerBefore = JSON.parse(marker ?? '{}') as { generation?: string }
+      const afterMarker = JSON.parse(after ?? '{}') as { generation?: string }
+      assert.equal(after, marker, 'the cleared marker is byte-identical after two reopening cycles')
+      assert.equal(afterMarker.cleared, true, 'the cleared marker survives reopening')
+      assert.equal(afterMarker.generation, markerBefore.generation, 'the deletion generation is untouched by the reopened tabs')
+      assert.equal(afterMarker.resume, undefined, 'no deleted content is resurrected')
+      const finalStatus = await page.evalJs<string>(`document.querySelector('.document-name small')?.textContent ?? ''`)
+      assert.ok(finalStatus.includes('No local draft stored'), 'the reopened app stays cleared')
+    })
+
     await t.test('P1-2: the app preview renders the recovered complete order through its normal entry', async () => {
       const draft = { ...seededDraft, basics: { ...seededDraft.basics, name: 'Alex Morgan' }, summary: 'Seeded professional overview for the extraction probe.', experience: [{ id: 'e1', title: 'Product Role', organization: 'Seeded co', dates: '2020 – 2021', url: '', bullets: [{ id: 'b1', text: 'Owned the redesign end to end.' }], evidence: [] }], skills: ['Prototyping'], metadata: { template: 'classic', font: 'Lato', fontSize: 20, margins: 47, spacing: 1, pageSize: 'LETTER', sectionOrder: ['summary', 'summary'] } }
       await openWith({ resume: draft, versions: [] })

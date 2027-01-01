@@ -221,7 +221,9 @@ export function useResumeHistory() {
   }
 
   function restoreVersion(version: Version) {
-    update(() => version.resume)
+    // Copy the snapshot so the restored current draft is never the stored
+    // snapshot object by reference; the stored snapshot stays immutable.
+    update(() => ({ ...version.resume }))
   }
 
   function deleteLocalData(): boolean {

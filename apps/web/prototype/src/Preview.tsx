@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Expand, FileText, LoaderCircle, Minus, Plus, ScanText } from 'lucide-react'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
-import type { EditorPaperSizeId } from '@resume-studio/config/editor-policy'
+import { editorPaperDimensions, type EditorPaperSizeId } from '@resume-studio/config/editor-policy'
 import type { Resume } from './document.ts'
 import type { RenderedResume } from './pdf.tsx'
 import { extractPdfText, inspectReadingOrder } from './inspection.ts'
@@ -42,7 +42,7 @@ export function usePreview(resume: Resume, fit: boolean) {
 
 function PDFPage({ document, number, width }: { document: PDFDocumentProxy; number: number; width: number }) {
   const canvas = useRef<HTMLCanvasElement>(null)
-  const [ratio, setRatio] = useState(11 / 8.5)
+  const [ratio, setRatio] = useState(editorPaperDimensions.LETTER.height / editorPaperDimensions.LETTER.width)
   const [error, setError] = useState(false)
   useEffect(() => {
     let active = true
@@ -128,7 +128,7 @@ export function Preview({ rendered, pending, error, fit, setFit, pageSize }:
       </div> : <div className="paper-stack">
         {!!rendered && Array.from({ length: rendered.pdf.numPages }, (_, i) =>
           <PDFPage document={rendered.pdf} number={i + 1} width={width} key={i} />)}
-        {!rendered && <div className="paper paper-placeholder" style={{ width, aspectRatio: pageSize === 'A4' ? 210 / 297 : 8.5 / 11 }}>
+        {!rendered && <div className="paper paper-placeholder" style={{ width, aspectRatio: editorPaperDimensions[pageSize].width / editorPaperDimensions[pageSize].height }}>
           {error ? <p className="paper-error">{error}</p> : <LoaderCircle className="spinner" size={24} aria-label="Rendering preview" />}
         </div>}
       </div>}

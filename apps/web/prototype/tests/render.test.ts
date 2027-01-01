@@ -24,7 +24,7 @@ const fontSource = (family: string, weight: 400 | 700) => {
   return `data:font/woff;base64,${readFileSync(path).toString('base64')}`
 }
 Font.register({ family: 'Lato', fonts: [{ src: fontSource('lato', 400) }, { src: fontSource('lato', 700), fontWeight: 700 }] })
-Font.register({ family: 'Lora', fonts: [{ src: fontSource('lora', 400) }, { src: fontSource('lora', 400) && fontSource('lora', 700), fontWeight: 700 }] })
+Font.register({ family: 'Lora', fonts: [{ src: fontSource('lora', 400) }, { src: fontSource('lora', 700), fontWeight: 700 }] })
 
 type Generated = { pages: number; blob: Blob; doc: Awaited<ReturnType<typeof pdfjs.getDocument>['promise']> }
 async function generateReal(resume: Resume): Promise<(settings: EffectiveRenderSettings) => Promise<Generated>> {
