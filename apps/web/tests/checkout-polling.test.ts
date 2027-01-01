@@ -628,7 +628,7 @@ test('an interrupted in-flight automatic read re-arms within the original visit 
   const record = { sessionId: 'sess-a', accountId: 'acct-a', polling: visit,
     state: { kind: 'view' as const, view: view({ polling: bounded }) } }
   assert.equal(restoreCheckoutVisit(recreated, 2, record, true), 'resume')
-  assert.equal(clock.pendingCount(), 1)
+  assert.equal(clock.pendingCount(), 1, 'the interrupted read re-arms one continuation')
   assert.equal(recreated.active(), true)
   // The re-armed timer is due at the interrupt instant plus the retained cursor
   // (1000ms elapsed + 2000ms cursor), never later than the original visit budget.

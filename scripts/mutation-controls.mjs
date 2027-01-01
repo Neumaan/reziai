@@ -179,7 +179,7 @@ const controls = [
       "    if (visit.dueAt === undefined && visit.nextDelayMs !== undefined && !visit.stopped) {\n      visit.dueAt = clock.elapsed() + visit.nextDelayMs\n    }\n",
       '',
     ]],
-    assertion: 'the interrupted continuation recovered',
+    assertion: 'the interrupted read re-arms one continuation',
   },
   {
     // P2 (third-round review): reverting the active-status projection to the retained
