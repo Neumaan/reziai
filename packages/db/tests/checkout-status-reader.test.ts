@@ -316,11 +316,11 @@ test('the read-only checkout-status reader serves the ownership-bound account pr
           (${sql.raw(instantLit)} ${sql.raw(delta)})) as covered`)
       return covered
     }
+    assert.equal(await coveredAt(`+ interval '718 hours'`), false, 'coverage at the exact end boundary is false')
+    assert.equal(await coveredAt(`+ interval '717 hours'`), true, 'coverage just inside the end boundary is true')
     assert.equal(await coveredAt(`- interval '3 hours'`), false, 'coverage before the window is false')
     assert.equal(await coveredAt(`- interval '2 hours'`), true, 'coverage at the exact start boundary is true')
     assert.equal(await coveredAt(`- interval '1 hour'`), true, 'coverage inside the window is true')
-    assert.equal(await coveredAt(`+ interval '717 hours'`), true, 'coverage just inside the end boundary is true')
-    assert.equal(await coveredAt(`+ interval '718 hours'`), false, 'coverage at the exact end boundary is false')
     assert.equal(await coveredAt(`+ interval '719 hours'`), false, 'coverage after the window is false')
 
     // The reader itself evaluates the S5' boolean through the same single captured
