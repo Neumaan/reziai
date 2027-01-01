@@ -91,6 +91,35 @@ BEGIN
 END
 $$;
 --> statement-breakpoint
+-- P1-2 (checkpoint #255 independent review): the exact half-open S5' coverage predicate,
+-- extracted so ONE authoritative read instant is structurally shared by both window
+-- comparisons (the closed start and the open end can never observe different clocks).
+-- SECURITY DEFINER with no EXECUTE grant keeps the restricted read-only surface: no
+-- role invokes this helper directly; only the definer reader calls it with its single
+-- captured clock_timestamp(). The half-open interval and the read-only contract are
+-- unchanged.
+CREATE FUNCTION commerce_access.checkout_pass_covered_at(
+  bound_environment public.governance_environment,
+  bound_account uuid,
+  bound_checkout_id uuid,
+  read_at timestamptz
+) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.access_grants g
+    INNER JOIN public.payments p2 ON p2.id = g.payment_id AND p2.account_id = g.account_id
+    INNER JOIN public.checkouts c2 ON c2.id = p2.checkout_id AND c2.account_id = g.account_id
+    INNER JOIN public.catalog_prices cp2 ON cp2.id = c2.catalog_price_id
+    INNER JOIN public.catalog_versions cv2 ON cv2.id = cp2.catalog_version_id
+    WHERE g.account_id = bound_account AND g.state = 'granted'
+      AND g.starts_at <= read_at AND read_at < g.ends_at
+      AND c2.id = bound_checkout_id AND cv2.environment = bound_environment
+  )
+$$;
+--> statement-breakpoint
+REVOKE ALL ON FUNCTION commerce_access.checkout_pass_covered_at(public.governance_environment, uuid, uuid, timestamptz)
+  FROM PUBLIC;
+--> statement-breakpoint
 -- Ownership-bound read-only checkout status (Topic 12.3 §6). The reader follows the
 -- restricted effective_pass discipline: resolve the verified claim pair to an
 -- unrevoked identity on a live account, require equality with the requested account
@@ -127,6 +156,7 @@ DECLARE
   selected record;
   pending_flag boolean;
   effective_pass_flag boolean;
+  read_at timestamptz;
   poll_initial integer;
   poll_max_delay integer;
   poll_max_duration integer;
@@ -223,18 +253,15 @@ BEGIN
 
   -- Required boolean on a selected summary: the covering grant's payment/checkout chain
   -- must belong to the exact selected checkout and account and cover the read instant
-  -- (§6 Entitlement). Missing, expired, revoked, unbound or unrelated evidence is false,
-  -- and no grant, payment, checkout or provider identifier is returned for this check.
-  effective_pass_flag := EXISTS (
-    SELECT 1 FROM public.access_grants g
-    INNER JOIN public.payments p2 ON p2.id = g.payment_id AND p2.account_id = g.account_id
-    INNER JOIN public.checkouts c2 ON c2.id = p2.checkout_id AND c2.account_id = g.account_id
-    INNER JOIN public.catalog_prices cp2 ON cp2.id = c2.catalog_price_id
-    INNER JOIN public.catalog_versions cv2 ON cv2.id = cp2.catalog_version_id
-    WHERE g.account_id = resolved_account AND g.state = 'granted'
-      AND g.starts_at <= clock_timestamp() AND clock_timestamp() < g.ends_at
-      AND c2.id = selected.id AND cv2.environment = bound_environment
-  );
+  -- (§6 Entitlement). P1-2: ONE authoritative clock_timestamp() is captured for the
+  -- whole S5' coverage evaluation and reused for both the closed start and the open
+  -- end of every grant window, so the two comparisons can never observe different
+  -- instants (transaction- or statement-start timestamps are deliberately NOT used).
+  -- Missing, expired, revoked, unbound or unrelated evidence is false, and no grant,
+  -- payment, checkout or provider identifier is returned for this check.
+  read_at := clock_timestamp();
+  effective_pass_flag := commerce_access.checkout_pass_covered_at(
+    bound_environment, resolved_account, selected.id, read_at);
 
   -- Optional validated polling projection (§3.6): the status API projects only the
   -- three values, only for a live pending checkout, and only when the active

@@ -273,6 +273,75 @@ test('the read-only checkout-status reader serves the ownership-bound account pr
     assert.equal(view.effectivePassForSelectedCheckout, false, 'an expired window is not coverage')
   })
 
+  await t.test('P1-2: one captured read instant pins the exact half-open coverage boundaries', async () => {
+    const buyer = await world.newBuyer('boundary')
+    const checkoutId = await world.admit(buyer)
+    await world.dispatch(checkoutId)
+    await world.ingressCapture(`cap-${checkoutId}`, checkoutId, 10)
+    assert.equal((await world.worker.processBatch()).results[0].reason, 'settled')
+
+    // Owner-side window tamper (the V3 discipline: both grant guards suspended, the
+    // immutable 720-hour span preserved exactly) crafting the window
+    // [T0 - 2 hours, T0 + 718 hours] around one captured clock instant T0 (kept as the
+    // µs-precise server text so the crafted boundaries are exact).
+    const { rows: [{ instant }] } = await world.admin.db.execute<{ instant: string }>(sql`
+      select clock_timestamp()::text as instant`)
+    const craftWindow = async (startsExpr: string, endsExpr: string) => {
+      await world.admin.db.transaction(async (tx) => {
+        await tx.execute(sql`alter table public.access_grants disable trigger access_grants_guarded_lifecycle`)
+        await tx.execute(sql`alter table public.access_grants disable trigger access_grants_require_evidence`)
+        try {
+          await tx.execute(sql`update public.access_grants set starts_at = ${sql.raw(startsExpr)},
+            ends_at = ${sql.raw(endsExpr)} where payment_id in
+              (select p.id from public.payments p where p.checkout_id = ${checkoutId})`)
+        } finally {
+          await tx.execute(sql`alter table public.access_grants enable trigger access_grants_guarded_lifecycle`)
+          await tx.execute(sql`alter table public.access_grants enable trigger access_grants_require_evidence`)
+        }
+      })
+    }
+    const instantLit = `'${instant}'::timestamptz`
+    await craftWindow(
+      `${instantLit} - interval '2 hours'`,
+      `${instantLit} - interval '2 hours' + interval '720 hours'`)
+
+    // The extracted predicate answers for the exact crafted instants: the closed start
+    // is included, the open end is excluded, and every instant is judged by the SAME
+    // captured value. Two separate clock evaluations (the counterfactual in
+    // scripts/mutation-controls.mjs) would answer from the live clock instead and
+    // disagree with every crafted instant outside the wall-clock present.
+    const coveredAt = async (delta: string) => {
+      const { rows: [{ covered }] } = await world.admin.db.execute<{ covered: boolean }>(sql`
+        select commerce_access.checkout_pass_covered_at('test', ${buyer.account.id}::uuid, ${checkoutId}::uuid,
+          (${sql.raw(instantLit)} ${sql.raw(delta)})) as covered`)
+      return covered
+    }
+    assert.equal(await coveredAt(`- interval '3 hours'`), false, 'coverage before the window is false')
+    assert.equal(await coveredAt(`- interval '2 hours'`), true, 'coverage at the exact start boundary is true')
+    assert.equal(await coveredAt(`- interval '1 hour'`), true, 'coverage inside the window is true')
+    assert.equal(await coveredAt(`+ interval '717 hours'`), true, 'coverage just inside the end boundary is true')
+    assert.equal(await coveredAt(`+ interval '718 hours'`), false, 'coverage at the exact end boundary is false')
+    assert.equal(await coveredAt(`+ interval '719 hours'`), false, 'coverage after the window is false')
+
+    // The reader itself evaluates the S5' boolean through the same single captured
+    // instant: a window ending exactly at the fixture's now is excluded by the later
+    // read, and a window starting exactly at the fixture's now is included.
+    await craftWindow(`now() - interval '720 hours'`, `now()`)
+    const endView = await readStatus(buyer)
+    assert.equal(endView.status, 'selected')
+    if (endView.status === 'selected') {
+      assert.equal(endView.effectivePassForSelectedCheckout, false,
+        'the reader excludes a window that ended exactly at the fixture instant')
+    }
+    await craftWindow(`now()`, `now() + interval '720 hours'`)
+    const startView = await readStatus(buyer)
+    assert.equal(startView.status, 'selected')
+    if (startView.status === 'selected') {
+      assert.equal(startView.effectivePassForSelectedCheckout, true,
+        'the reader includes a window that starts exactly at the fixture instant')
+    }
+  })
+
   await t.test('V19: the shipped expiry writer establishes the S7 buyer proof and preserves S2 on null-reference uncertainty', async () => {
     // S7 through the committed Topic 6.6 expiry writer (record_dispatch_transition
     // 'not_dispatched'), never through a missing response.
@@ -547,12 +616,17 @@ test('the read-only checkout-status reader serves the ownership-bound account pr
   await t.test('restricted authority: the other application logins cannot execute the reader or the polling validator', async () => {
     // Role-name probes from the owner connection cover PUBLIC, every other application
     // group role and the provider verifier: only resume_commerce_runtime holds EXECUTE
-    // on the status reader, and no runtime role reaches the owner-private validator.
-    const { rows: privilegeRows } = await world.admin.db.execute<{ role_name: string, reader: boolean, validator: boolean }>(sql`
+    // on the status reader, and no runtime role reaches the owner-private validator or
+    // the P1-2 coverage helper (only the definer reader invokes it).
+    const { rows: privilegeRows } = await world.admin.db.execute<{
+      role_name: string, reader: boolean, validator: boolean, coverage: boolean
+    }>(sql`
       select r.rolname as role_name,
         has_function_privilege(r.rolname,
           'commerce_access.read_checkout_status(public.governance_environment, text, text, text, uuid)', 'EXECUTE') as reader,
-        has_function_privilege(r.rolname, 'commerce_access.checkout_status_polling_valid(jsonb)', 'EXECUTE') as validator
+        has_function_privilege(r.rolname, 'commerce_access.checkout_status_polling_valid(jsonb)', 'EXECUTE') as validator,
+        has_function_privilege(r.rolname,
+          'commerce_access.checkout_pass_covered_at(public.governance_environment, uuid, uuid, timestamptz)', 'EXECUTE') as coverage
       from (values ('public'), ('resume_governance_runtime'), ('resume_governance_publish'), ('resume_governance_authority'),
         ('resume_identity_runtime'), ('resume_privacy_runtime'), ('resume_eligibility_runtime'),
         ('resume_policy_runtime'), ('resume_provider_verifier'), ('resume_commerce_runtime')) as r(rolname)
@@ -567,6 +641,7 @@ test('the read-only checkout-status reader serves the ownership-bound account pr
     }
     for (const row of privilegeRows) {
       assert.equal(row.validator, false, `${row.role_name} must not execute the owner-private validator`)
+      assert.equal(row.coverage, false, `${row.role_name} must not execute the owner-private coverage helper`)
     }
   })
 
