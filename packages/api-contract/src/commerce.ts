@@ -120,11 +120,60 @@ export const passStatusErrorHttpStatus: Readonly<Record<PassStatusErrorBody['sta
   commerce_unavailable: 503,
 })
 
+// Topic 12.3 §6 / §1.1 (checkpoint 12.3.1): the account-scoped read-only checkout-status
+// view. The selected summary carries the closed S1–S7/S5′ buyer-state projection, the
+// durable checkout lifecycle and dispatch phase, the verified financial disposition, the
+// original expiry, the safe purchased terms, the pendingCheckout flag in read_pass_status
+// parity, the required effectivePassForSelectedCheckout boolean and the optional validated
+// polling projection. Never a provider reference, internal checkout/merchant/route
+// identifier, session lifetime, URL, attempt count or publication identifier.
+export const checkoutStatusState = z.enum([
+  'pending_preparing',
+  'pending_completing_verification',
+  'pending_awaiting_confirmation',
+  'pending_payment_received',
+  'completed',
+  'active',
+  'refunded',
+  'timed_out',
+])
+export type CheckoutStatusState = z.output<typeof checkoutStatusState>
+
+export const checkoutStatusPolling = z.strictObject({
+  initialMs: z.int().min(1000).max(30000),
+  maxDelayMs: z.int().min(1000).max(30000),
+  maxDurationMs: z.int().min(1000).max(300000),
+})
+export type CheckoutStatusPolling = z.output<typeof checkoutStatusPolling>
+
+export const checkoutStatus = z.discriminatedUnion('status', [
+  z.strictObject({
+    status: z.literal('no_checkout'),
+  }),
+  z.strictObject({
+    status: z.literal('selected'),
+    selection: z.enum(['unresolved', 'latest_closed']),
+    state: checkoutStatusState,
+    checkoutLifecycle: z.enum(['pending', 'resolved', 'unfulfilled']),
+    dispatchPhase: z.enum(['not_dispatched', 'dispatch_started_uncertain', 'dispatched']),
+    paymentDisposition: z.enum(['settled', 'requires_resolution', 'disputed', 'refunded']).nullable(),
+    expiresAt: z.iso.datetime(),
+    purchasedTerms: passPurchasedTerms,
+    pendingCheckout: z.boolean(),
+    effectivePassForSelectedCheckout: z.boolean(),
+    polling: checkoutStatusPolling.optional(),
+  }),
+])
+export type CheckoutStatus = z.output<typeof checkoutStatus>
+
 // Topic 12.1 §5 12.1.4 route contracts: the public offers projection (no identity input) and
 // the account-scoped pass-status read (verified claims only — no client-supplied account).
+// Topic 12.3 §6 adds the account-scoped read-only checkout-status read on the same
+// authenticated gateway (no query or path selectors).
 export const commerceContract = {
   publicOffers: oc.route({ method: 'GET', path: routes.apiPublicOffers }).output(publicOffersView),
   passStatus: oc.route({ method: 'GET', path: routes.apiPassStatus }).output(passStatus),
+  checkoutStatus: oc.route({ method: 'GET', path: routes.apiCheckoutStatus }).output(checkoutStatus),
 }
 
 export const commercePassError = z.strictObject({

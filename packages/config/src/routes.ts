@@ -21,6 +21,8 @@ export const routes = Object.freeze({
   apiPublicCommerce: '/api/commerce/routes',
   apiPublicOffers: '/api/commerce/offers',
   apiPassStatus: '/api/commerce/pass',
+  apiCheckoutStatus: '/api/commerce/checkout-status',
+  checkoutStatus: '/app/checkout/status',
   apiApproveCommerce: '/api/ops/commerce/approve',
   workspaceLegal: '/app/legal',
   policy: '/api/policy',
@@ -41,13 +43,24 @@ export function isAuthApiPath(pathname: string) {
     pathname === routes.privacy || pathname === routes.privacyConsent ||
     pathname === routes.eligibility || pathname === routes.eligibilityAttestation ||
     pathname === routes.policy || pathname === routes.policyAcceptance ||
-    pathname === routes.apiPassStatus
+    pathname === routes.apiPassStatus || pathname === routes.apiCheckoutStatus
 }
 
 export function isAuthShellPath(pathname: string) {
   return pathname === routes.workspace || pathname === routes.account ||
     pathname === routes.signUp || pathname === routes.signIn ||
-    pathname === routes.privacySettings || pathname === routes.policySettings
+    pathname === routes.privacySettings || pathname === routes.policySettings ||
+    pathname === routes.checkoutStatus
+}
+
+// Topic 12.3 §6 (checkpoint 12.3.1): the hosted-checkout return destinations are
+// navigation only. The buyer follows a provider redirect back to one of these paths,
+// and the browser strips the checkout UUID, callback outcome and any query data before
+// redirecting to the canonical account-status page — no return signal carries authority.
+const checkoutReturnPath = /^\/app\/checkout\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/(?:success|cancel)$/
+
+export function isCheckoutReturnPath(pathname: string) {
+  return checkoutReturnPath.test(pathname)
 }
 
 export function authContinuation(search: string) {

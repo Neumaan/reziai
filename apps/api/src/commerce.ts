@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
-import { commerceContract, passStatus, passStatusError, passStatusErrorHttpStatus } from '@resume-studio/api-contract/commerce'
-import type { createCommerceStore } from '@resume-studio/db/commerce'
+import { checkoutStatus, commerceContract, passStatus, passStatusError, passStatusErrorHttpStatus } from '@resume-studio/api-contract/commerce'
+import type { CheckoutStatus, CheckoutStatusState } from '@resume-studio/api-contract/commerce'
+import type { AccountCheckoutStatusView, createCommerceStore } from '@resume-studio/db/commerce'
 import { CommerceError } from '@resume-studio/db/commerce'
 import { ProtectedDomainError } from '@resume-studio/db/identity'
 import type { Identity, IdentityContext } from '@resume-studio/db/identity'
@@ -9,7 +10,7 @@ import type { AuthDependencies, PublishedRuntimeReader } from './auth.ts'
 
 export type CommerceStoreApi = Pick<
   ReturnType<typeof createCommerceStore>,
-  'environment' | 'issuer' | 'checkReadiness' | 'readPassStatus'
+  'environment' | 'issuer' | 'checkReadiness' | 'readPassStatus' | 'readCheckoutStatus'
 >
 
 // The verified actor the authenticated handler resolves: the claim pair, the claims-resolved
@@ -35,6 +36,62 @@ export function commerceFailure(reply: FastifyReply, request: FastifyRequest, er
     }
   }
   return reply.code(503).send(passStatusError.parse({ status: 'unavailable', trace: request.id }))
+}
+
+// Topic 12.3 §1.1 mapping rules (checkpoint 12.3.1): the closed S1–S7/S5′ buyer-state
+// projection is derived server-side from the durable reader fields only. Uncertainty,
+// delayed confirmation and verified-but-unresolved money (S2/S3/S4) are never payment
+// failure; no state infers a charge outcome a durable record does not establish; a
+// disputed purchase reports its verified disposition while the owning refund/dispute
+// surfaces display the rest; completion (S5) and activation (S5′) stay separate reads;
+// an unfulfilled checkout is the one permitted non-creation statement (S7), established
+// by committed not_dispatched evidence with no stored provider reference.
+function projectCheckoutBuyerState(view: Extract<AccountCheckoutStatusView, { status: 'selected' }>): CheckoutStatusState {
+  if (view.checkoutState === 'unfulfilled') return 'timed_out'
+  if (view.checkoutState === 'resolved') {
+    if (view.paymentStatus === 'refunded') return 'refunded'
+    // Resolution requires verified financial evidence (migration 0014 guard_checkout_resolution):
+    // a resolved checkout without a settled, disputed or refunded payment row fails closed.
+    if (view.paymentStatus === null || view.paymentStatus === 'requires_resolution') {
+      throw new CommerceError('commerce_unavailable')
+    }
+    return view.effectivePassForSelectedCheckout ? 'active' : 'completed'
+  }
+  // Pending: S1 (preparing), S2 (completing verification), S3 (awaiting confirmation) and
+  // S4 (verified payment received, completing) follow the dispatch evidence and the
+  // payment row. Pending refunds/disputes cannot coexist with the shipped state machine
+  // and fail closed rather than render an invented state.
+  if (view.paymentStatus === 'refunded' || view.paymentStatus === 'disputed') {
+    throw new CommerceError('commerce_unavailable')
+  }
+  if (view.dispatchState === 'not_dispatched') return 'pending_preparing'
+  if (view.dispatchState === 'dispatch_started_uncertain') return 'pending_completing_verification'
+  return view.paymentStatus === 'requires_resolution' || view.paymentStatus === 'settled'
+    ? 'pending_payment_received'
+    : 'pending_awaiting_confirmation'
+}
+
+// Topic 12.3 §6: the closed response projection — selection class, checkout lifecycle,
+// dispatch phase, verified financial disposition, original expiry, the safe purchased
+// terms, pendingCheckout parity, the required effectivePassForSelectedCheckout boolean
+// and the optional validated polling projection. Never a provider reference, internal
+// checkout/merchant/route identifier, session lifetime, URL, attempt count or
+// publication identifier.
+function projectCheckoutStatus(view: AccountCheckoutStatusView): CheckoutStatus {
+  if (view.status === 'no_checkout') return { status: 'no_checkout' as const }
+  return checkoutStatus.parse({
+    status: 'selected' as const,
+    selection: view.selection,
+    state: projectCheckoutBuyerState(view),
+    checkoutLifecycle: view.checkoutState,
+    dispatchPhase: view.dispatchState,
+    paymentDisposition: view.paymentStatus,
+    expiresAt: view.expiresAt,
+    purchasedTerms: view.purchasedTerms,
+    pendingCheckout: view.pendingCheckout,
+    effectivePassForSelectedCheckout: view.effectivePassForSelectedCheckout,
+    ...(view.polling ? { polling: view.polling } : {}),
+  })
 }
 
 // The verified account's coverage and pending state are read together on the commerce pool.
@@ -79,5 +136,18 @@ export function registerCommerceRoutes(
       }
       const view = await commerce.readPassStatus(actor, actor)
       return reply.send(passStatus.parse(view))
+    }))
+
+  // Topic 12.3 §6 (checkpoint 12.3.1): the read-only checkout-status read. The same
+  // verified commerce gateway, authenticated limiter, no-store/noindex/CSP headers and
+  // typed trace-error envelope as the pass-status read; no query or path selectors —
+  // the success/cancel return destinations are navigation only and carry no authority.
+  app.get(commerceContract.checkoutStatus['~orpc'].route.path!, { exposeHeadRoute: false },
+    wrap(async (request, reply, actor) => {
+      if (Object.keys(request.query ?? {}).length > 0) {
+        return reply.code(400).send(passStatusError.parse({ status: 'invalid_request' }))
+      }
+      const view = await commerce.readCheckoutStatus(actor, actor)
+      return reply.send(projectCheckoutStatus(view))
     }))
 }

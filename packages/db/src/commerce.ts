@@ -220,6 +220,31 @@ export type PassStatusView =
 
 export type AccountPassStatusView = PassStatusView & { pendingCheckout: boolean }
 
+// Topic 12.3 §6 (checkpoint 12.3.1): the read-only checkout-status view the store
+// projects from commerce_access.read_checkout_status. The durable fields only — the
+// S1–S7/S5′ buyer-state projection is derived by the API layer from exactly these
+// fields. No provider reference, internal checkout/merchant/route identifier, session
+// lifetime, URL, attempt count or publication identifier is ever carried.
+export type CheckoutStatusPollingView = {
+  initialMs: number
+  maxDelayMs: number
+  maxDurationMs: number
+}
+export type AccountCheckoutStatusView =
+  | { status: 'no_checkout' }
+  | {
+      status: 'selected'
+      selection: 'unresolved' | 'latest_closed'
+      checkoutState: 'pending' | 'resolved' | 'unfulfilled'
+      dispatchState: 'not_dispatched' | 'dispatch_started_uncertain' | 'dispatched'
+      paymentStatus: 'settled' | 'requires_resolution' | 'disputed' | 'refunded' | null
+      expiresAt: string
+      purchasedTerms: unknown
+      pendingCheckout: boolean
+      effectivePassForSelectedCheckout: boolean
+      polling: CheckoutStatusPollingView | null
+    }
+
 export type CheckoutAdmissionReceipt = {
   status: 'admitted'
   checkoutId: string
@@ -392,6 +417,24 @@ type EffectiveRow = {
   purchased_terms: unknown
 }
 
+// Topic 12.3 §6 reader row: the selected summary fields, the denial/no-checkout
+// variants carry every payload column as SQL NULL, and the optional polling
+// projection is only present for a live pending checkout under valid policy.
+type CheckoutStatusRow = {
+  outcome: string
+  selection: string | null
+  checkout_state: string | null
+  dispatch_state: string | null
+  payment_status: string | null
+  expires_at: Date | null
+  purchased_terms: unknown
+  pending_checkout: boolean | null
+  effective_pass_for_selected: boolean | null
+  polling_initial_ms: number | null
+  polling_max_delay_ms: number | null
+  polling_max_duration_ms: number | null
+}
+
 // Topic 6.6 §3 item 7 / §3.1 row shapes (exact SQL signatures delivered by 0014).
 type BillingReceiptRow = {
   outcome: string
@@ -536,6 +579,28 @@ function parsePurchasedTerms(raw: unknown) {
 function iso(value: Date | null, status: CommerceStatus) {
   if (!value || !Number.isFinite(new Date(value).getTime())) throw new CommerceError(status)
   return new Date(value).toISOString()
+}
+
+// The verified financial dispositions the durable payment record carries (migration
+// 0014 payments_status_state). An absent row projects as null.
+const checkoutStatusPaymentStatuses = new Set(['settled', 'requires_resolution', 'disputed', 'refunded'])
+
+// The optional validated polling projection (§3.6): present only as a complete,
+// in-range integral triple for a live pending checkout under valid active policy;
+// absent or partial values never project (the SQL validator guarantees shape, the
+// store fails closed on anything malformed reaching this boundary anyway).
+function readCheckoutPollingRow(row: Pick<CheckoutStatusRow, 'polling_initial_ms' | 'polling_max_delay_ms' | 'polling_max_duration_ms'>) {
+  const initialMs = row.polling_initial_ms
+  const maxDelayMs = row.polling_max_delay_ms
+  const maxDurationMs = row.polling_max_duration_ms
+  if (initialMs == null && maxDelayMs == null && maxDurationMs == null) return null
+  if (initialMs == null || maxDelayMs == null || maxDurationMs == null
+    || !Number.isInteger(initialMs) || !Number.isInteger(maxDelayMs) || !Number.isInteger(maxDurationMs)
+    || initialMs < 1000 || initialMs > 30000 || maxDelayMs < 1000 || maxDelayMs > 30000
+    || maxDurationMs < 1000 || maxDurationMs > 300000) {
+    throw new CommerceError('commerce_unavailable')
+  }
+  return { initialMs, maxDelayMs, maxDurationMs } as CheckoutStatusPollingView
 }
 
 function readEffectiveRow(row: EffectiveRow, actor: Pick<CommerceActor, 'accountId'>): PassStatusView {
@@ -745,6 +810,8 @@ export function createCommerceStore(db: Database, deployment: {
           and has_function_privilege(current_user,
             'commerce_access.read_pass_status(public.governance_environment, text, text, text, uuid)', 'EXECUTE')
           and has_function_privilege(current_user,
+            'commerce_access.read_checkout_status(public.governance_environment, text, text, text, uuid)', 'EXECUTE')
+          and has_function_privilege(current_user,
             'commerce_access.activate_pass(public.governance_environment, uuid)', 'EXECUTE')
           and has_function_privilege(current_user,
             'commerce_access.revoke_pass(public.governance_environment, text, uuid, uuid, uuid, text)', 'EXECUTE')
@@ -755,7 +822,9 @@ export function createCommerceStore(db: Database, deployment: {
           and not has_function_privilege(current_user,
             'commerce_access.activation_settlement(public.governance_environment, uuid)', 'EXECUTE')
           and not has_function_privilege(current_user,
-            'commerce_access.activation_controls_allow(public.governance_environment, uuid)', 'EXECUTE') as restricted
+            'commerce_access.activation_controls_allow(public.governance_environment, uuid)', 'EXECUTE')
+          and not has_function_privilege(current_user,
+            'commerce_access.checkout_status_polling_valid(jsonb)', 'EXECUTE') as restricted
       `)
       if (rows[0]?.restricted !== true) throw new Error('Commerce database role unavailable or overprivileged')
       // Topic 6.6 §3.1 requires every billing entry point on the sixth pool.
@@ -955,6 +1024,60 @@ export function createCommerceStore(db: Database, deployment: {
         const { pending_checkout, ...coverage } = row
         if (typeof pending_checkout !== 'boolean') throw new CommerceError('commerce_unavailable')
         return { ...readEffectiveRow(coverage, actor), pendingCheckout: pending_checkout }
+      })
+    },
+
+    // Topic 12.3 §6 (checkpoint 12.3.1): the read-only checkout-status read. Ownership
+    // binding is executable inside commerce_access.read_checkout_status (verified claim
+    // pair, claims-resolved account equality, consumed deployment approval and the
+    // catalog-environment binding including historical rows); the store maps the
+    // durable projection and fails closed on every malformed row, exactly as the
+    // pass-status read does. This read never performs a write, takes no row locks and
+    // cannot resolve, dispatch, settle or extend anything.
+    async readCheckoutStatus(actor: CommerceActor, context: IdentityContext): Promise<AccountCheckoutStatusView> {
+      if (actor.identity.provider !== 'clerk' || actor.identity.issuer !== issuer) {
+        throw new CommerceError('access_denied')
+      }
+      requireUuid(actor.accountId, () => new CommerceError('access_denied'))
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<CheckoutStatusRow>(sql`
+          select * from commerce_access.read_checkout_status(
+            ${environment}, ${deploymentId}, ${issuer}, ${actor.identity.subject}, ${actor.accountId}::uuid)
+        `)
+        if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
+        const row = rows[0]
+        const denial = typedDenial(effectivePassErrorMap, row)
+        if (denial) throw denial
+        if (row.outcome === 'no_checkout') {
+          if (hasOutcomePayload(row)) throw new CommerceError('commerce_unavailable')
+          return { status: 'no_checkout' as const }
+        }
+        if (row.outcome !== 'selected'
+          || row.selection !== 'unresolved' && row.selection !== 'latest_closed'
+          || row.checkout_state !== 'pending' && row.checkout_state !== 'resolved' && row.checkout_state !== 'unfulfilled'
+          || row.dispatch_state !== 'not_dispatched' && row.dispatch_state !== 'dispatch_started_uncertain'
+            && row.dispatch_state !== 'dispatched'
+          || row.payment_status !== null && !checkoutStatusPaymentStatuses.has(row.payment_status)
+          || typeof row.pending_checkout !== 'boolean'
+          || typeof row.effective_pass_for_selected !== 'boolean') {
+          throw new CommerceError('commerce_unavailable')
+        }
+        type SelectedCheckoutView = Extract<AccountCheckoutStatusView, { status: 'selected' }>
+        const paymentStatus = row.payment_status as SelectedCheckoutView['paymentStatus']
+        const expiresAt = iso(row.expires_at, 'commerce_unavailable')
+        const polling = readCheckoutPollingRow(row)
+        return {
+          status: 'selected' as const,
+          selection: row.selection,
+          checkoutState: row.checkout_state,
+          dispatchState: row.dispatch_state,
+          paymentStatus,
+          expiresAt,
+          purchasedTerms: parsePurchasedTerms(row.purchased_terms),
+          pendingCheckout: row.pending_checkout,
+          effectivePassForSelectedCheckout: row.effective_pass_for_selected,
+          polling,
+        }
       })
     },
 

@@ -52,10 +52,31 @@ export function commerceRouteApprovalDigest(route: CommerceRoute, registry: {
   ])
 }
 
+// Topic 12.3 §3.6 (checkpoint 12.3.1): the optional typed checkout status polling slice
+// of the commerce section. Closed object of integral milliseconds with the two cross-field
+// checks (initial delay never above the delay cap or the visit-duration cap). The
+// published shape is validated in SQL with exact numeric truncation equality by
+// migration 0019 (commerce_access.checkout_status_polling_valid), which also rejects the
+// two 0020-only keys (commerce.checkout, commerce.checkoutExpirySweep) by presence.
+export const checkoutStatusPollingSchema = z.strictObject({
+  initialMs: z.int().min(1000).max(30000),
+  maxDelayMs: z.int().min(1000).max(30000),
+  maxDurationMs: z.int().min(1000).max(300000),
+}).superRefine((policy, ctx) => {
+  if (policy.initialMs > policy.maxDelayMs) {
+    ctx.addIssue({ code: 'custom', path: ['initialMs'], message: 'Initial delay must not exceed the maximum delay' })
+  }
+  if (policy.initialMs > policy.maxDurationMs) {
+    ctx.addIssue({ code: 'custom', path: ['initialMs'], message: 'Initial delay must not exceed the visit duration' })
+  }
+})
+export type CheckoutStatusPolling = z.output<typeof checkoutStatusPollingSchema>
+
 const commerceFields = z.strictObject({
   activeSellerProfileId: z.uuid(),
   routes: z.array(commerceRouteSchema).min(1).max(64),
   providerOperations: providerOperationsSchema.optional(),
+  checkoutStatusPolling: checkoutStatusPollingSchema.optional(),
 })
 
 function checkRoutes(policy: z.output<typeof commerceFields>, ctx: z.RefinementCtx) {
