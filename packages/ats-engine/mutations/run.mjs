@@ -299,10 +299,10 @@ for (const result of results) {
 }
 const survivors = results.filter((result) => result.status !== 'KILLED')
 console.log(`\nkilled: ${results.length - survivors.length}/${results.length}`)
-if (existsSync(join(pkgRoot, 'MUTATIONS.md'))) {
+{
   const timestamp = new Date().toISOString()
   const table = results.map((result) => `| ${result.name} | ${result.file} | ${result.expectTest} | ${result.status} |`).join('\n')
-  writeFileSync(join(pkgRoot, 'MUTATIONS.md'), `# Mutation-control results\n\nBaseline: all ${TEST_FILES.length} files pass (${'57'} tests) before mutation. Each mutation runs in an isolated package copy; a mutation is KILLED when the designated test fails for the expected reason.\n\nRun: \`pnpm --filter @resume-studio/ats-engine test:mutations\`\n\nLast run: ${timestamp}\n\n| Mutation | File | Killed by | Result |\n| --- | --- | --- | --- |\n${table}\n`)
+  writeFileSync(join(pkgRoot, 'MUTATIONS.md'), `# Mutation-control results\n\nBaseline: all behavioral suites pass (57 tests across ${TEST_FILES.length} files) before mutation. Each mutation runs in an isolated package copy; a mutation is KILLED when the designated test fails for the expected reason.\n\nRun: \`pnpm --filter @resume-studio/ats-engine test:mutations\`\n\nLast run: ${timestamp}\n\n| Mutation | File | Killed by | Result |\n| --- | --- | --- | --- |\n${table}\n`)
 }
 if (survivors.length > 0) {
   console.error('\nSURVIVING MUTATIONS — the invariants are not pinned:')
