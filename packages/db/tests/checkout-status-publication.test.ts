@@ -628,15 +628,16 @@ test('the staged 0019 publication guard validates polling and rejects both defer
     for (const pollingJson of valid) {
       const request = await command(pollingJson)
       const before = await snapshotDurable()
+      const bom = pollingJson === valid[1] ? '\uFEFF' : ''
       if (pollingJson === valid[0]) {
         assert.equal((await api.settings('validate', request.proposal.slice(0, -1))).statusCode, 400, 'malformed JSON rejects')
         const padded = request.publish + ' '.repeat(64 * 1024)
         assert.equal((await api.settings('publish', padded)).statusCode, 400, 'the body limit rejects otherwise valid settings')
         assert.deepEqual(await snapshotDurable(), before, 'malformed and oversized requests leave the approval unused')
       }
-      assert.equal((await api.settings('validate', request.proposal)).statusCode, 200, `draft accepts ${pollingJson}`)
+      assert.equal((await api.settings('validate', bom + request.proposal)).statusCode, 200, `draft accepts ${pollingJson}`)
       assert.deepEqual(await snapshotDurable(), before, 'draft validation performs no durable write')
-      const published = await api.settings('publish', request.publish)
+      const published = await api.settings('publish', bom + request.publish)
       assert.equal(published.statusCode, 200, `publish accepts ${pollingJson}: ${published.body}`)
       assert.equal((await activePublication()).id, published.json().targetId)
       assert.deepEqual((await activeCommerce()).checkoutStatusPolling, request.rounded)

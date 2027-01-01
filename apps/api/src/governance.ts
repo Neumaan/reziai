@@ -57,7 +57,10 @@ export function registerGovernanceRoutes(app: FastifyInstance, auth: AuthDepende
     defaultJson(request, source, (error, value) => {
       if (error) return done(error)
       const path = request.routeOptions.url
-      done(null, path === validatePath || path === publishPath ? new SettingsJsonBody(source, value) : value)
+      if (path !== validatePath && path !== publishPath) return done(null, value)
+      // Match the secure decoder's existing acceptance of a leading BOM.
+      const json = source.charCodeAt(0) === 0xFEFF ? source.slice(1) : source
+      done(null, new SettingsJsonBody(json, value))
     }))
   app.post(grant['~orpc'].route.path!, post, wrap(async (request, reply, actor) =>
     reply.send(await governance.grant(actor, request.body))))
