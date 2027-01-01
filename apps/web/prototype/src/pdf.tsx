@@ -5,14 +5,15 @@ import latoRegular from '@fontsource/lato/files/lato-latin-400-normal.woff?url'
 import latoBold from '@fontsource/lato/files/lato-latin-700-normal.woff?url'
 import loraRegular from '@fontsource/lora/files/lora-latin-400-normal.woff?url'
 import loraBold from '@fontsource/lora/files/lora-latin-700-normal.woff?url'
-import { contactItems, hasContent, hasEntryContent, safeLink, sectionLabels, type Resume } from './document'
+import { defaultEditorPolicy, renderInputsFor, type RenderInputs } from '@resume-studio/config/editor-policy'
+import { contactItems, fittedResume, hasContent, hasEntryContent, safeLink, sectionLabels, type Resume } from './document'
 
 Font.register({ family: 'Lato', fonts: [{ src: latoRegular }, { src: latoBold, fontWeight: 700 }] })
 Font.register({ family: 'Lora', fonts: [{ src: loraRegular }, { src: loraBold, fontWeight: 700 }] })
 Font.registerHyphenationCallback((word) => [word])
 GlobalWorkerOptions.workerSrc = workerUrl
 
-export type RenderedResume = { resume: Resume; blob: Blob; pdf: PDFDocumentProxy; fitScale: number }
+export type RenderedResume = { resume: Resume; blob: Blob; pdf: PDFDocumentProxy; fitScale: number; inputs: RenderInputs }
 const ink = '#202634'
 const muted = '#465365'
 
@@ -66,19 +67,9 @@ function ResumePDF({ resume }: { resume: Resume }) {
   )
 }
 
-function fittedResume(resume: Resume, scale: number): Resume {
-  if (scale === 1) return resume
-  return {
-    ...resume,
-    metadata: {
-      ...resume.metadata,
-      fontSize: Math.min(resume.metadata.fontSize, Math.max(8.5, Math.round(resume.metadata.fontSize * scale * 10) / 10)),
-      margins: Math.min(resume.metadata.margins, Math.max(24, Math.round(resume.metadata.margins * scale))),
-      spacing: Math.min(resume.metadata.spacing, Math.max(0.78, resume.metadata.spacing * scale)),
-    },
-  }
-}
-
+// One-page fitting is owned by the shared editor policy contract; the pure
+// transformation lives with the document model (fittedResume in document.ts)
+// and this renderer only applies the policy's scale ladder.
 let renderQueue: Promise<unknown> = Promise.resolve()
 
 export function renderResume(resume: Resume, onePage: boolean, isCurrent = () => true): Promise<RenderedResume> {
@@ -88,10 +79,10 @@ export function renderResume(resume: Resume, onePage: boolean, isCurrent = () =>
 }
 
 async function buildPreview(resume: Resume, onePage: boolean, isCurrent: () => boolean): Promise<RenderedResume> {
-  const scales = onePage ? [1, 0.94, 0.88, 0.82, 0.75, 0.68] : [1]
+  const scales = onePage ? defaultEditorPolicy.onePageFit.scaleLadder : [1]
   for (const [index, scale] of scales.entries()) {
     if (!isCurrent()) throw new Error('Preview superseded')
-    const effective = fittedResume(resume, scale)
+    const effective = fittedResume(resume, scale, defaultEditorPolicy)
     // Retain the source bytes for download while PDF.js transfers its own buffer.
     const blob = await pdf(<ResumePDF resume={effective} />).toBlob()
     const document = await getDocument({ data: await blob.arrayBuffer() }).promise
@@ -100,7 +91,7 @@ async function buildPreview(resume: Resume, onePage: boolean, isCurrent: () => b
       throw new Error('Preview superseded')
     }
     if (document.numPages === 1 || index === scales.length - 1) {
-      return { resume: effective, blob, pdf: document, fitScale: scale }
+      return { resume: effective, blob, pdf: document, fitScale: scale, inputs: renderInputsFor(effective.metadata, defaultEditorPolicy) }
     }
     await document.loadingTask.destroy()
   }

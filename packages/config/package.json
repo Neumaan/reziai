@@ -17,6 +17,7 @@
     "./privacy-policy": "./src/privacy-policy.ts",
     "./privacy": "./src/privacy.ts",
     "./eligibility-policy": "./src/eligibility-policy.ts",
+    "./editor-policy": "./src/editor-policy.ts",
     "./legal-policy": "./src/legal-policy.ts",
     "./provider-operations": "./src/provider-operations.ts",
     "./commerce-route": "./src/commerce-route.ts",

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { applyProposal, createContactRedactor, prepareReview, resolveAssistantEndpoint, writingSuggestions } from '../src/assistant.ts'
-import { resumeText, reorder, safeLink, sampleResume } from '../src/document.ts'
+import { defaultEditorPolicy, editorPolicySchema, normalizeRenderSettings, type EditorPolicy } from '@resume-studio/config/editor-policy'
+import { defaultSettings, designControlsFor, fittedResume, resumeText, reorder, safeLink, sampleResume, sections } from '../src/document.ts'
 import { matchPosting } from '../src/matching.ts'
 
 test('a proposal updates only its original bullet and rejects a changed source', () => {
@@ -91,4 +92,96 @@ test('assistant endpoints must stay on origin and carry no URL credentials', () 
     '/api/review?key=secret', 'javascript:alert(1)']) {
     assert.equal(resolveAssistantEndpoint(endpoint, page), undefined)
   }
+})
+
+test('the editor consumes the shared typed policy contract instead of inline defaults', () => {
+  // The code-registered policy is a valid instance of its own schema.
+  assert.equal(editorPolicySchema.safeParse(defaultEditorPolicy).success, true)
+  // New-draft defaults come from the contract and reproduce the qualified behavior.
+  assert.deepEqual(defaultSettings, {
+    template: 'classic', font: 'Lato', fontSize: 11, margins: 47, spacing: 1,
+    pageSize: 'LETTER', sectionOrder: [...sections],
+  })
+  // Design controls derive their catalogs, bounds and steps from the contract.
+  const controls = designControlsFor(defaultEditorPolicy)
+  assert.deepEqual(controls, {
+    templates: ['classic', 'modern'],
+    fonts: ['Lato', 'Lora'],
+    paperSizes: ['LETTER', 'A4'],
+    fontSize: { min: 8.5, max: 15, step: 0.5, default: 11 },
+    margins: { min: 24, max: 72, step: 1, default: 47 },
+    spacing: { min: 0.75, max: 1.45, step: 0.05, default: 1 },
+  })
+})
+
+test('a changed policy reaches the design controls without a second policy source', () => {
+  const changed: EditorPolicy = structuredClone(defaultEditorPolicy) as EditorPolicy
+  changed.catalog.templates = ['modern']
+  changed.catalog.paperSizes = ['A4']
+  changed.typography.fontSize = { min: 9, max: 13, step: 0.5, default: 10 }
+  changed.typography.margins = { min: 30, max: 60, step: 1, default: 35 }
+  // The policy schema forces coherent policies: dependent fit floors and
+  // new-draft defaults must stay inside the narrowed catalogs and bounds.
+  changed.onePageFit.minimumFontSize = 9
+  changed.onePageFit.minimumMargins = 30
+  changed.newDraftDefaults.template = 'modern'
+  changed.newDraftDefaults.pageSize = 'A4'
+  changed.newDraftDefaults.fontSize = 10
+  changed.newDraftDefaults.margins = 35
+  assert.equal(editorPolicySchema.safeParse(changed).success, true)
+  const controls = designControlsFor(changed)
+  assert.deepEqual(controls.templates, ['modern'])
+  assert.deepEqual(controls.paperSizes, ['A4'])
+  assert.deepEqual(controls.fontSize, { min: 9, max: 13, step: 0.5, default: 10 })
+  assert.deepEqual(controls.margins, { min: 30, max: 60, step: 1, default: 35 })
+  // The default policy remains untouched by the mutated instance.
+  assert.deepEqual(designControlsFor(defaultEditorPolicy).templates, ['classic', 'modern'])
+})
+
+test('restored drafts are reconciled with the effective policy while content is preserved', () => {
+  const stored = {
+    template: 'elegant', font: 'Lora', fontSize: 16, margins: 10, spacing: 0.5,
+    pageSize: 'FOLIO', sectionOrder: ['summary', 'summary', 'skills'],
+  }
+  const { settings, adjustments } = normalizeRenderSettings(stored, defaultEditorPolicy)
+  assert.equal(settings.template, 'classic')
+  assert.equal(settings.font, 'Lora')
+  assert.equal(settings.fontSize, 15)
+  assert.equal(settings.margins, 24)
+  assert.equal(settings.spacing, 0.75)
+  assert.equal(settings.pageSize, 'LETTER')
+  assert.deepEqual(settings.sectionOrder, [...sections])
+  assert.deepEqual(adjustments.map(({ field, reason }) => `${field}:${reason}`), [
+    'template:unregistered', 'pageSize:unregistered', 'fontSize:out-of-bounds',
+    'margins:out-of-bounds', 'spacing:out-of-bounds', 'sectionOrder:malformed',
+  ])
+  // A valid stored draft is preserved exactly, including its section order.
+  const custom = {
+    template: 'modern', font: 'Lora', fontSize: 9, margins: 72, spacing: 1.45,
+    pageSize: 'A4', sectionOrder: [...sections].reverse(),
+  }
+  const kept = normalizeRenderSettings(custom, defaultEditorPolicy)
+  assert.deepEqual(kept.settings, custom)
+  assert.deepEqual(kept.adjustments, [])
+})
+
+test('one-page fitting applies the policy floors and never drops content', () => {
+  const resume = sampleResume()
+  const squeezed = fittedResume(resume, 0.68, defaultEditorPolicy)
+  assert.equal(squeezed.metadata.fontSize, Math.min(resume.metadata.fontSize,
+    Math.max(defaultEditorPolicy.onePageFit.minimumFontSize, Math.round(resume.metadata.fontSize * 0.68 * 10) / 10)))
+  assert.equal(squeezed.metadata.margins, Math.min(resume.metadata.margins,
+    Math.max(defaultEditorPolicy.onePageFit.minimumMargins, Math.round(resume.metadata.margins * 0.68))))
+  assert.ok(squeezed.metadata.spacing >= defaultEditorPolicy.onePageFit.minimumSpacing)
+  // Content is untouched by fitting.
+  assert.deepEqual(squeezed.experience, resume.experience)
+  assert.equal(squeezed.summary, resume.summary)
+  assert.equal(fittedResume(resume, 1, defaultEditorPolicy), resume)
+  // A changed fit floor changes the fitted result: the renderer reads the contract.
+  const raised: EditorPolicy = structuredClone(defaultEditorPolicy) as EditorPolicy
+  raised.onePageFit.minimumFontSize = 10
+  raised.onePageFit.minimumMargins = 40
+  const raisedFit = fittedResume(resume, 0.68, raised)
+  assert.ok(raisedFit.metadata.fontSize >= 10)
+  assert.ok(raisedFit.metadata.margins >= 40)
 })

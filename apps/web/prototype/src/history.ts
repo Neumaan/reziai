@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
-import { createId, emptyResume, sampleResume, sections, type Resume } from './document'
-
-export type Version = { id: string; name: string; date: string; resume: Resume }
+import { defaultEditorPolicy, normalizeRenderSettings } from '@resume-studio/config/editor-policy'
+import { createId, emptyResume, sampleResume, type Resume } from './document'
 type Change = (resume: Resume) => Resume
+export type Version = { id: string; name: string; date: string; resume: Resume }
 type History = {
   resume: Resume
   undo: Resume[]
@@ -24,14 +24,9 @@ function isResume(value: unknown): value is Resume {
   if (!value || typeof value !== 'object') return false
   const resume = value as Resume
   if (!resume.basics || !resume.metadata || typeof resume.title !== 'string' || typeof resume.id !== 'string') return false
-  const metadata = resume.metadata
-  const order = metadata.sectionOrder
+  if (Array.isArray(resume.metadata)) return false
   return ['name', 'headline', 'email', 'phone', 'location', 'website'].every((key) => typeof resume.basics[key as keyof Resume['basics']] === 'string')
     && typeof resume.summary === 'string'
-    && Array.isArray(order) && order.length === sections.length && sections.every((section) => order.includes(section))
-    && ['classic', 'modern'].includes(metadata.template) && ['Lato', 'Lora'].includes(metadata.font)
-    && ['A4', 'LETTER'].includes(metadata.pageSize) && Number.isFinite(metadata.fontSize)
-    && Number.isFinite(metadata.margins) && Number.isFinite(metadata.spacing)
     && Array.isArray(resume.skills) && resume.skills.every((skill) => typeof skill === 'string')
     && [resume.experience, resume.education, resume.projects, resume.certifications].every((entries) =>
       Array.isArray(entries) && entries.every((entry) => entry && ['id', 'title', 'organization', 'dates', 'url']
@@ -41,19 +36,29 @@ function isResume(value: unknown): value is Resume {
           && entry.evidence.every((fact) => typeof fact?.id === 'string' && typeof fact?.text === 'string'))))
 }
 
+// Render settings are validated against the shared typed editor policy: an
+// unregistered identifier or a value outside the registered bounds is
+// deterministically reconciled with the effective policy while the candidate's
+// content is preserved (RS-009 configuration coverage; RS-008 schema-version
+// compatibility for restored drafts).
+function restoredResume(resume: Resume): Resume {
+  return { ...resume, metadata: normalizeRenderSettings(resume.metadata, defaultEditorPolicy).settings }
+}
+
 function readHistory(): History {
   try {
     const stored = JSON.parse(localStorage.getItem(key) ?? 'null')
     if (stored?.cleared === true) return clearedHistory(stored.generation)
     if (isResume(stored?.resume)) {
       return {
-        resume: stored.resume,
+        resume: restoredResume(stored.resume),
         undo: [],
         redo: [],
         generation: typeof stored.generation === 'string' ? stored.generation : undefined,
         versions: Array.isArray(stored.versions)
           ? stored.versions.filter((version: Version) => typeof version?.id === 'string'
             && typeof version?.date === 'string' && typeof version?.name === 'string' && isResume(version.resume)).slice(0, maxVersions)
+            .map((version: Version) => ({ ...version, resume: restoredResume(version.resume) }))
           : [],
       }
     }

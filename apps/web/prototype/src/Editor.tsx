@@ -1,6 +1,7 @@
 import { useRef, useState, type ReactNode } from 'react'
 import { BriefcaseBusiness, ChevronDown, ChevronUp, FileBadge, Folder, GraduationCap, GripVertical, Plus, SlidersHorizontal, Trash2, Type, UserRound, Wrench } from 'lucide-react'
-import { createBullet, createEntry, reorder, sectionLabels, type Entry, type EntrySection, type Resume, type Section } from './document'
+import { defaultEditorPolicy, type EditorFontFamily, type EditorPaperSizeId, type EditorTemplateId } from '@resume-studio/config/editor-policy'
+import { createBullet, createEntry, designControlsFor, reorder, sectionLabels, type Entry, type EntrySection, type Resume, type Section } from './document'
 import type { useResumeHistory } from './history'
 
 type Update = ReturnType<typeof useResumeHistory>['update']
@@ -97,35 +98,42 @@ function SectionHeader({ icon, label, summary, open, onClick, handle, children }
   </div>
 }
 
+const templateLabels: Record<EditorTemplateId, string> = { classic: 'Classic', modern: 'Modern' }
+const paperLabels: Record<EditorPaperSizeId, string> = { LETTER: 'US Letter', A4: 'A4' }
+
 function Design({ resume, update }: { resume: Resume; update: Update }) {
   const settings = resume.metadata
+  const controls = designControlsFor(defaultEditorPolicy)
   const set = <K extends keyof Resume['metadata']>(name: K, value: Resume['metadata'][K]) =>
     update((current) => ({ ...current, metadata: { ...current.metadata, [name]: value } }), `design:${name}`)
   return <div className="design-options">
     <h2>Template</h2>
-    <div className="template-options">{(['classic', 'modern'] as const).map((template) =>
+    <div className="template-options">{controls.templates.map((template) =>
       <button className={`template-button ${template === settings.template ? 'active' : ''}`} aria-pressed={template === settings.template}
         key={template} onClick={() => set('template', template)}>
         <div className={`template-sheet ${template}`} aria-hidden="true"><b /><span /><i /><span /><span /><i /><span /></div>
-        <span>{template === 'classic' ? 'Classic' : 'Modern'}</span>
+        <span>{templateLabels[template]}</span>
       </button>)}</div>
     <h2>Typography & layout</h2>
     <div className="field-grid">
-      <label className="field"><span>Typeface</span><select value={settings.font} onChange={(event) => set('font', event.target.value as 'Lato' | 'Lora')}>
-        <option value="Lato">Lato</option><option value="Lora">Lora</option>
+      <label className="field"><span>Typeface</span><select value={settings.font} onChange={(event) => set('font', event.target.value as EditorFontFamily)}>
+        {controls.fonts.map((font) => <option key={font} value={font}>{font}</option>)}
       </select></label>
-      <label className="field"><span>Paper size</span><select value={settings.pageSize} onChange={(event) => set('pageSize', event.target.value as 'A4' | 'LETTER')}>
-        <option value="LETTER">US Letter</option><option value="A4">A4</option>
+      <label className="field"><span>Paper size</span><select value={settings.pageSize} onChange={(event) => set('pageSize', event.target.value as EditorPaperSizeId)}>
+        {controls.paperSizes.map((paper) => <option key={paper} value={paper}>{paperLabels[paper]}</option>)}
       </select></label>
     </div>
     <label className="range-field"><span>Font size <strong>{settings.fontSize} pt</strong></span>
-      <input aria-label="Font size" type="range" min={8.5} max={15} step={0.5} value={settings.fontSize} onChange={(event) => set('fontSize', +event.target.value)} />
+      <input aria-label="Font size" type="range" min={controls.fontSize.min} max={controls.fontSize.max} step={controls.fontSize.step}
+        value={settings.fontSize} onChange={(event) => set('fontSize', +event.target.value)} />
     </label>
     <label className="range-field"><span>Page margins <strong>{settings.margins} pt</strong></span>
-      <input aria-label="Page margins" type="range" min={24} max={72} value={settings.margins} onChange={(event) => set('margins', +event.target.value)} />
+      <input aria-label="Page margins" type="range" min={controls.margins.min} max={controls.margins.max} step={controls.margins.step}
+        value={settings.margins} onChange={(event) => set('margins', +event.target.value)} />
     </label>
     <label className="range-field"><span>Spacing <strong>{Math.round(settings.spacing * 100)}%</strong></span>
-      <input aria-label="Spacing" type="range" min={0.75} max={1.45} step={0.05} value={settings.spacing} onChange={(event) => set('spacing', +event.target.value)} />
+      <input aria-label="Spacing" type="range" min={controls.spacing.min} max={controls.spacing.max} step={controls.spacing.step}
+        value={settings.spacing} onChange={(event) => set('spacing', +event.target.value)} />
     </label>
   </div>
 }

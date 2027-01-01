@@ -1,6 +1,9 @@
-export const sections = ['summary', 'experience', 'education', 'projects', 'skills', 'certifications'] as const
+import {
+  defaultEditorPolicy, editorSectionIds, type EditorFontFamily, type EditorPaperSizeId,
+  type EditorPolicy, type EditorSectionId, type EditorTemplateId, type RenderSettings,
+} from '@resume-studio/config/editor-policy'
 
-export type Section = (typeof sections)[number]
+export type Section = EditorSectionId
 export type EntrySection = 'experience' | 'education' | 'projects' | 'certifications'
 export type Bullet = { id: string; text: string }
 export type Entry = {
@@ -22,16 +25,12 @@ export type Resume = {
   projects: Entry[]
   certifications: Entry[]
   skills: string[]
-  metadata: {
-    template: 'classic' | 'modern'
-    font: 'Lato' | 'Lora'
-    fontSize: number
-    margins: number
-    spacing: number
-    pageSize: 'A4' | 'LETTER'
-    sectionOrder: Section[]
-  }
+  metadata: RenderSettings
 }
+
+// The resume section registry is owned by the shared editor policy contract
+// (RS-009); the editor, preview and restore path consume it from there.
+export const sections: readonly Section[] = editorSectionIds
 
 export const sectionLabels: Record<Section, string> = {
   summary: 'Summary',
@@ -48,14 +47,16 @@ export const createEntry = (): Entry => ({
   id: createId(), title: '', organization: '', dates: '', url: '', bullets: [],
 })
 
-export const defaultSettings: Resume['metadata'] = {
-  template: 'classic',
-  font: 'Lato',
-  fontSize: 11,
-  margins: 47,
-  spacing: 1,
-  pageSize: 'LETTER',
-  sectionOrder: [...sections],
+// New-draft defaults come from the shared typed editor policy contract
+// (RS-009 through RS-003); the editor never defines a second policy source.
+export const defaultSettings: RenderSettings = {
+  template: defaultEditorPolicy.newDraftDefaults.template,
+  font: defaultEditorPolicy.newDraftDefaults.font,
+  fontSize: defaultEditorPolicy.newDraftDefaults.fontSize,
+  margins: defaultEditorPolicy.newDraftDefaults.margins,
+  spacing: defaultEditorPolicy.newDraftDefaults.spacing,
+  pageSize: defaultEditorPolicy.newDraftDefaults.pageSize,
+  sectionOrder: [...defaultEditorPolicy.sections.defaultOrder],
 }
 export function emptyResume(): Resume {
   return {
@@ -68,7 +69,7 @@ export function emptyResume(): Resume {
     projects: [],
     skills: [],
     certifications: [],
-    metadata: { ...defaultSettings, sectionOrder: [...sections] },
+    metadata: { ...defaultSettings, sectionOrder: [...defaultEditorPolicy.sections.defaultOrder] },
   }
 }
 
@@ -153,6 +154,48 @@ export function reorder<T>(array: readonly T[], from: number, to: number): T[] {
   const [item] = result.splice(from, 1)
   result.splice(to, 0, item)
   return result
+}
+
+// The design controls read their options, bounds and steps from the shared
+// editor policy contract so a policy change reaches the controls without a
+// second hardcoded source (RS-009 configuration coverage).
+export type DesignControls = {
+  templates: readonly EditorTemplateId[]
+  fonts: readonly EditorFontFamily[]
+  paperSizes: readonly EditorPaperSizeId[]
+  fontSize: { min: number; max: number; step: number }
+  margins: { min: number; max: number; step: number }
+  spacing: { min: number; max: number; step: number }
+}
+
+export function designControlsFor(policy: EditorPolicy): DesignControls {
+  return {
+    templates: [...policy.catalog.templates],
+    fonts: [...policy.catalog.fonts],
+    paperSizes: [...policy.catalog.paperSizes],
+    fontSize: { ...policy.typography.fontSize },
+    margins: { ...policy.typography.margins },
+    spacing: { ...policy.typography.spacing },
+  }
+}
+
+// One-page fitting condenses the layout without dropping content. The floors
+// and the attempted scale ladder are policy values; the arithmetic is the
+// renderer's deterministic implementation.
+export function fittedResume(resume: Resume, scale: number, policy: EditorPolicy): Resume {
+  if (scale === 1) return resume
+  return {
+    ...resume,
+    metadata: {
+      ...resume.metadata,
+      fontSize: Math.min(resume.metadata.fontSize,
+        Math.max(policy.onePageFit.minimumFontSize, Math.round(resume.metadata.fontSize * scale * 10) / 10)),
+      margins: Math.min(resume.metadata.margins,
+        Math.max(policy.onePageFit.minimumMargins, Math.round(resume.metadata.margins * scale))),
+      spacing: Math.min(resume.metadata.spacing,
+        Math.max(policy.onePageFit.minimumSpacing, resume.metadata.spacing * scale)),
+    },
+  }
 }
 
 export function resumeText(resume: Resume): string {
