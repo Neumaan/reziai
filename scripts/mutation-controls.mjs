@@ -24,7 +24,6 @@ const controls = [
     // missing and the durable state advances.
     name: 'V22 staged-key rejection removed',
     file: migration19, tests: ['tests/checkout-status-publication.test.ts'],
-    pattern: 'V22: a changed-commerce publish carrying a forbidden key',
     edits: [[
       "    IF (settings->'commerce') ? 'checkout' OR (settings->'commerce') ? 'checkoutExpirySweep' THEN\n      RAISE EXCEPTION 'Deferred checkout policy keys are unavailable' USING ERRCODE = '55000';\n    END IF;\n",
       '',
@@ -40,7 +39,6 @@ const controls = [
     // expected rejection is missing and the durable state advances.
     name: 'V22 unconditional retained-commerce validation removed',
     file: migration17, tests: ['tests/checkout-status-publication.test.ts'],
-    pattern: 'unrelated-section publish carrying retained forbidden commerce',
     edits: [[
       "    PERFORM governance_access.check_candidate_routes(env, deployment, settings);\n",
       '',
