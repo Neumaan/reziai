@@ -1,0 +1,225 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { createCheckoutPolling } from '../src/checkout-polling.ts'
+import type { CheckoutStatus, CheckoutStatusPolling } from '@resume-studio/api-contract/commerce'
+
+// P1-1 (checkpoint #255 independent review): the deterministic regression matrix for the
+// checkout-status polling schedule. The fake clock makes every timer decision —
+// pending-timer counts, fire times, visit budgets, delay caps and stop deadlines —
+// exact, so a duplicated timer or a duplicated scheduled read is observed directly
+// instead of inferred from wall-clock timing.
+
+class FakeClock {
+  private seq = 0
+  private timers = new Map<number, { handler: () => void, fireAt: number }>()
+  nowMs = 0
+
+  now() {
+    return this.nowMs
+  }
+
+  setTimer = (handler: () => void, delayMs: number): number => {
+    const id = ++this.seq
+    this.timers.set(id, { handler, fireAt: this.nowMs + delayMs })
+    return id
+  }
+
+  clearTimer = (handle: number): void => {
+    this.timers.delete(handle)
+  }
+
+  pendingCount(): number {
+    return this.timers.size
+  }
+
+  // Fire due timers in schedule order, re-reading the queue after each fire so a
+  // handler that (re)schedules is honored within the same advance window.
+  advance(ms: number): void {
+    const target = this.nowMs + ms
+    for (;;) {
+      let due: { id: number, fireAt: number } | undefined
+      for (const [id, timer] of this.timers) {
+        if (timer.fireAt <= target && (!due || timer.fireAt < due.fireAt)) due = { id, fireAt: timer.fireAt }
+      }
+      if (!due) break
+      const timer = this.timers.get(due.id)!
+      this.timers.delete(due.id)
+      this.nowMs = due.fireAt
+      timer.handler()
+    }
+    this.nowMs = target
+  }
+}
+
+const polling: CheckoutStatusPolling = { initialMs: 1000, maxDelayMs: 2000, maxDurationMs: 30000 }
+
+// The view's quote expiry is expressed on the fake clock's own timeline (the schedule
+// compares it with the clock's now), so expiry decisions are exact, never wall-clock.
+const farFutureMs = 1_000_000_000_000
+
+function view(options: {
+  polling?: CheckoutStatusPolling | null
+  selection?: 'unresolved' | 'latest_closed'
+  expiresAtMs?: number
+} = {}): CheckoutStatus {
+  return {
+    status: 'selected',
+    selection: options.selection ?? 'unresolved',
+    polling: options.polling === undefined ? polling : (options.polling ?? undefined),
+    expiresAt: new Date(options.expiresAtMs ?? farFutureMs).toISOString(),
+  } as CheckoutStatus
+}
+
+function terminalView(): CheckoutStatus {
+  return { status: 'no_checkout' } as CheckoutStatus
+}
+
+test('a manual recheck while an automatic timeout is pending leaves exactly one live timer', () => {
+  const clock = new FakeClock()
+  let generation = 1
+  const fired: number[] = []
+  const controller = createCheckoutPolling(
+    (gen) => fired.push(gen),
+    (gen) => gen === generation,
+    clock,
+  )
+  // The first response starts the visit: one automatic recheck at +1000ms.
+  controller.schedule(1, view())
+  assert.equal(clock.pendingCount(), 1, 'the initial schedule leaves one live timer')
+
+  // The manual recheck's response arrives while the +1000ms timer is still pending.
+  clock.advance(100)
+  controller.schedule(1, view())
+  assert.equal(clock.pendingCount(), 1,
+    'manual recheck while an automatic timeout is pending must leave exactly one live timer')
+
+  // The replaced timer must never fire: advancing past its original 1000ms fire time
+  // yields no read. The replacement fires at 100 + 2000 (the doubled, capped delay).
+  clock.advance(901)
+  assert.deepEqual(fired, [], 'the replaced pending timer must never fire')
+  clock.advance(1099)
+  assert.deepEqual(fired, [1], 'the replacement timer fires exactly one read')
+  assert.equal(clock.pendingCount(), 0)
+})
+
+test('repeated manual rechecks keep at most one live timer and one read per interval', () => {
+  const clock = new FakeClock()
+  const fired: number[] = []
+  const controller = createCheckoutPolling((gen) => fired.push(gen), undefined, clock)
+  controller.schedule(1, view())
+  for (const step of [50, 50, 50]) {
+    clock.advance(step)
+    controller.schedule(1, view())
+    assert.equal(clock.pendingCount(), 1, 'each repeated manual recheck leaves exactly one live timer')
+  }
+  clock.advance(5000)
+  // Only the last schedule's timer remains: exactly one read, at its own fire time.
+  assert.deepEqual(fired, [1], 'repeated manual rechecks schedule exactly one next read')
+})
+
+test('an automatic read racing a manual one yields one schedule, never two', () => {
+  const clock = new FakeClock()
+  const fired: number[] = []
+  const controller = createCheckoutPolling((gen) => fired.push(gen), undefined, clock)
+  controller.schedule(1, view())
+  // The automatic timer fires at +1000 and its read is in flight.
+  clock.advance(1000)
+  assert.deepEqual(fired, [1])
+  // The manual response completes first and schedules the next recheck...
+  controller.schedule(1, view())
+  assert.equal(clock.pendingCount(), 1)
+  // ...then the automatic response arrives late and reschedules on the same state.
+  controller.schedule(1, view())
+  assert.equal(clock.pendingCount(), 1, 'overlapping automatic and manual responses leave one live timer')
+  clock.advance(3000)
+  assert.deepEqual(fired, [1, 1], 'exactly one read fires from the overlapping pair')
+})
+
+test('a stale response cannot recreate a cancelled schedule nor disturb the live one', () => {
+  const clock = new FakeClock()
+  let generation = 1
+  const fired: number[] = []
+  const controller = createCheckoutPolling(
+    (gen) => fired.push(gen),
+    (gen) => gen === generation,
+    clock,
+  )
+  // Unmount semantics: the previous generation's schedule was stopped and the
+  // generation advanced; a late response from that generation must not reschedule.
+  controller.schedule(1, view())
+  assert.equal(clock.pendingCount(), 1)
+  controller.stop()
+  generation = 2
+  controller.schedule(1, view())
+  assert.equal(clock.pendingCount(), 0, 'a stale response cannot recreate a cancelled schedule')
+  clock.advance(60000)
+  assert.deepEqual(fired, [], 'a cancelled schedule never fires')
+
+  // A live schedule is not disturbed by a stale-generation response arriving after it.
+  controller.schedule(2, view())
+  assert.equal(clock.pendingCount(), 1)
+  controller.schedule(1, view())
+  assert.equal(clock.pendingCount(), 1, 'a stale response does not disturb the live schedule')
+  clock.advance(1000)
+  assert.deepEqual(fired, [2], 'only the live generation fires')
+})
+
+test('terminal responses and unmount stop the schedule with no further reads', () => {
+  const clock = new FakeClock()
+  const fired: number[] = []
+  const controller = createCheckoutPolling((gen) => fired.push(gen), undefined, clock)
+  controller.schedule(1, view())
+  assert.ok(controller.active())
+  // A terminal (no-checkout) response stops the schedule outright.
+  controller.schedule(1, terminalView())
+  assert.ok(!controller.active())
+  assert.equal(clock.pendingCount(), 0, 'a terminal response leaves no pending timer')
+  // A latest_closed selection is equally terminal for polling.
+  controller.schedule(1, view({ selection: 'latest_closed' }))
+  assert.ok(!controller.active(), 'a terminal selection stops the schedule')
+  clock.advance(60000)
+  assert.deepEqual(fired, [], 'no read fires after terminal responses')
+
+  // Unmount stops the schedule mid-visit: the pending timer is cancelled.
+  controller.schedule(1, view())
+  assert.equal(clock.pendingCount(), 1)
+  controller.stop()
+  assert.ok(!controller.active())
+  clock.advance(60000)
+  assert.deepEqual(fired, [], 'unmount leaves no pending timer and no read')
+})
+
+test('visit budget, delay cap and stop deadlines keep the approved limits', () => {
+  const bounded: CheckoutStatusPolling = { initialMs: 1000, maxDelayMs: 4000, maxDurationMs: 5000 }
+  const clock = new FakeClock()
+  const fired: number[] = []
+  const controller = createCheckoutPolling((gen) => fired.push(gen), undefined, clock)
+  // Fire times with the doubling capped at 4000ms: 1000, 3000, then the visit budget
+  // (5000ms) stops the third timer when it fires at 7000 — before its read.
+  controller.schedule(1, view({ polling: bounded }))
+  clock.advance(1000)
+  controller.schedule(1, view({ polling: bounded }))
+  clock.advance(2000)
+  controller.schedule(1, view({ polling: bounded }))
+  clock.advance(4000)
+  assert.deepEqual(fired, [1, 1], 'the visit budget stops the automatic recheck')
+  assert.ok(!controller.active())
+
+  // A later response may only shorten the visit budget; it can never renew it.
+  const shortened = new FakeClock()
+  const firedShort: number[] = []
+  const shortening = createCheckoutPolling((gen) => firedShort.push(gen), undefined, shortened)
+  shortening.schedule(1, view({ polling: bounded }))
+  shortened.advance(1000)
+  shortening.schedule(1, view({ polling: { ...bounded, maxDurationMs: 3000 } }))
+  shortened.advance(2000)
+  assert.deepEqual(firedShort, [1], 'the shortened budget stops at its own deadline')
+  assert.ok(!shortening.active(), 'a shortened budget cannot be renewed')
+
+  // A quote window that has already closed stops the schedule immediately.
+  const expired = new FakeClock()
+  const expiredController = createCheckoutPolling(() => assert.fail('no read'), undefined, expired)
+  expiredController.schedule(1, view({ polling: bounded, expiresAtMs: -1 }))
+  assert.ok(!expiredController.active(), 'a closed quote window stops the schedule immediately')
+  expired.advance(60000)
+})

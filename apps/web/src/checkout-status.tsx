@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { checkoutStatus } from '@resume-studio/api-contract/commerce'
-import type { CheckoutStatus, CheckoutStatusPolling } from '@resume-studio/api-contract/commerce'
+import type { CheckoutStatus } from '@resume-studio/api-contract/commerce'
 import { routes } from '@resume-studio/config/routes'
+import { createCheckoutPolling, type CheckoutPollingController } from './checkout-polling.ts'
 import { accountLink, Notice } from './auth-frame.tsx'
 
 // Topic 12.3 §6 / §1.1 (checkpoint 12.3.1): the buyer-facing checkout-status screen.
@@ -127,24 +128,18 @@ export function CheckoutStatusScreen({
   const [state, setState] = useState<LoadState>({ kind: 'loading' })
   const [refreshing, setRefreshing] = useState(false)
 
-  // §3.6 polling budget state (request-scoped, never persisted): the visit starts at the
-  // first response that supplies a polling projection; a later response can only
-  // shorten the in-progress visit budget, never renew it. No last-good schedule is
-  // retained after a stop.
+  // §3.6 polling state (request-scoped, never persisted): the visit starts at the first
+  // response that supplies a polling projection; a later response can only shorten the
+  // in-progress visit budget, never renew it. No last-good schedule is retained after a
+  // stop. The controller keeps at most ONE live timer (P1-1): a manual recheck arriving
+  // while an automatic recheck is pending replaces that timer instead of duplicating it,
+  // and a stale response can never recreate a cancelled schedule.
   const generation = useRef(0)
   const controllerRef = useRef<AbortController | null>(null)
-  const pollingRef = useRef<{
-    startedAt: number
-    stopAt: number
-    nextDelayMs: number
-    timer: ReturnType<typeof setTimeout> | null
-    polling: CheckoutStatusPolling
-  } | null>(null)
+  const pollingRef = useRef<CheckoutPollingController | null>(null)
 
   function stopPolling() {
-    const polling = pollingRef.current
-    if (polling?.timer != null) clearTimeout(polling.timer)
-    pollingRef.current = null
+    pollingRef.current?.stop()
   }
 
   async function load(gen: number): Promise<LoadState['kind'] | undefined> {
@@ -182,7 +177,7 @@ export function CheckoutStatusScreen({
       }
       const view = parsed.data
       setState({ kind: 'view', view })
-      scheduleNextPoll(gen, view)
+      pollingRef.current?.schedule(gen, view)
       return 'view'
     } catch {
       if (controller.signal.aborted || generation.current !== gen) return
@@ -192,47 +187,11 @@ export function CheckoutStatusScreen({
     }
   }
 
-  // §3.6 stop rules: the automatic recheck stops by the earliest of the original visit
-  // budget, the latest response's tighter budget, quote expiry, terminal or no-checkout
-  // response, unavailable policy/read, cancellation, navigation or visibility loss. A
-  // response without a polling projection stops the schedule without impairing the
-  // manual recheck.
-  function scheduleNextPoll(gen: number, view: CheckoutStatus) {
-    if (view.status !== 'selected' || view.selection !== 'unresolved' || !view.polling) {
-      stopPolling()
-      return
-    }
-    const now = Date.now()
-    const polling = pollingRef.current
-    if (polling == null) {
-      pollingRef.current = {
-        startedAt: now,
-        stopAt: now + view.polling.maxDurationMs,
-        nextDelayMs: view.polling.initialMs,
-        timer: null,
-        polling: view.polling,
-      }
-    } else {
-      // A later response may shorten the visit budget; it cannot renew it.
-      polling.stopAt = Math.min(polling.stopAt, polling.startedAt + view.polling.maxDurationMs)
-      polling.polling = view.polling
-    }
-    const current = pollingRef.current
-    if (!current) return
-    if (Date.parse(view.expiresAt) <= now || current.stopAt <= now) {
-      stopPolling()
-      return
-    }
-    const delay = Math.min(current.nextDelayMs, current.polling.maxDelayMs)
-    current.nextDelayMs = Math.min(current.nextDelayMs * 2, current.polling.maxDelayMs)
-    current.timer = setTimeout(() => {
-      const active = pollingRef.current
-      if (active && generation.current === gen) {
-        if (Date.now() >= active.stopAt) stopPolling()
-        else void load(gen)
-      }
-    }, delay)
-  }
+  // §3.6 stop rules (see checkout-polling.ts): the automatic recheck stops by the
+  // earliest of the original visit budget, the latest response's tighter budget, quote
+  // expiry, terminal or no-checkout response, unavailable policy/read, cancellation,
+  // navigation or visibility loss. A response without a polling projection stops the
+  // schedule without impairing the manual recheck.
 
   function manualRecheck() {
     setRefreshing(true)
@@ -243,6 +202,15 @@ export function CheckoutStatusScreen({
     generation.current += 1
     const gen = generation.current
     setState({ kind: 'loading' })
+    // The bounded recheck schedule for this visit: at most one live timer, replaced
+    // (never duplicated) on overlapping responses, and stale responses (an old
+    // generation, or an arrival after navigation/unmount) cannot recreate it.
+    pollingRef.current = createCheckoutPolling(
+      (fireGen) => {
+        if (generation.current === fireGen) void load(fireGen)
+      },
+      (liveGen) => generation.current === liveGen,
+    )
     void load(gen)
     // Navigation and visibility loss stop the automatic recheck (§3.6): the timer and
     // any in-flight read are cancelled, and no last-good schedule is retained.
@@ -263,6 +231,7 @@ export function CheckoutStatusScreen({
       window.removeEventListener('pagehide', onPageHide)
       generation.current += 1
       stopPolling()
+      pollingRef.current = null
       controllerRef.current?.abort()
     }
     // Re-evaluate the authoritative status whenever the authenticated session changes.
@@ -338,7 +307,7 @@ export function CheckoutStatusScreen({
 
   const { state: buyerState, selection, expiresAt, purchasedTerms, pendingCheckout, paymentDisposition, polling } = view
   const copy = stateCopy[buyerState]
-  const automaticRechecks = pollingRef.current != null
+  const automaticRechecks = pollingRef.current?.active() ?? false
   return (
     <div role="status" aria-live="polite">
       <h1 className="font-editorial text-3xl text-ink">{selection === 'unresolved' ? 'Current checkout' : 'Latest checkout'}</h1>

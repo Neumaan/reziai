@@ -16,6 +16,38 @@ const migration18 = 'packages/db/migrations/0018_dodo_comparison_session.sql'
 const migration19 = 'packages/db/migrations/0019_checkout_status.sql'
 const controls = [
   {
+    // P1-1 (checkpoint #255 independent review): removing the pending-timer
+    // replacement lets a manual-recheck response ADD a second live timer while the
+    // automatic recheck is still pending, duplicating every subsequent scheduled
+    // read. The deterministic scheduler regression detects the duplicate immediately
+    // (one live timer must remain, and the replaced timer must never fire).
+    name: 'P1-1 duplicate polling timer replacement removed',
+    file: 'apps/web/src/checkout-polling.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      "    if (current.timer != null) clock.clearTimer(current.timer)\n    current.timer = null\n",
+      '',
+    ]],
+    assertion: 'manual recheck while an automatic timeout is pending must leave exactly one live timer',
+  },
+  {
+    // P1-2 (checkpoint #255 independent review): reverting the shared read instant to
+    // two separate clock evaluations makes the coverage answer depend on the live
+    // wall clock at each comparison instead of the single authoritative captured
+    // instant. The exact-boundary regression detects it deterministically: crafted
+    // instants outside the wall-clock present (the exact end boundary, before the
+    // window) then answer from the live clock and disagree with the crafted truth —
+    // the inconsistent result two separate clocks produce.
+    name: 'P1-2 pass coverage uses separate clock instants',
+    file: migration19,
+    tests: ['tests/checkout-status-reader.test.ts'],
+    edits: [[
+      "      AND g.starts_at <= read_at AND read_at < g.ends_at\n",
+      "      AND g.starts_at <= clock_timestamp() AND clock_timestamp() < g.ends_at\n",
+    ]],
+    assertion: 'coverage at the exact end boundary is false',
+  },
+  {
     // V22 (Topic 12.3 §3.4/§3.6, checkpoint #255): removing only the 0019
     // key-presence rejection lets a changed-commerce publish carrying either
     // deferred 0020-only key commit. The changed-commerce acceptance's first
