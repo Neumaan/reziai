@@ -1,0 +1,89 @@
+/**
+ * Date parsing, duration interpretation and chronology checks.
+ *
+ * Deterministic parsers for the date notations the architecture table lists:
+ * month/year, year-only, and current roles ("Present"). Impossible ranges and
+ * format inconsistency are flagged; concurrent roles are allowed (not a
+ * defect); legitimate career gaps are never penalized (fairness rule).
+ */
+
+import type { DateRange } from './types.ts'
+
+const MONTHS: ReadonlyMap<string, number> = new Map([
+  ['jan', 1], ['january', 1], ['feb', 2], ['february', 2], ['mar', 3], ['march', 3],
+  ['apr', 4], ['april', 4], ['may', 5], ['jun', 6], ['june', 6], ['jul', 7], ['july', 7],
+  ['aug', 8], ['august', 8], ['sep', 9], ['sept', 9], ['september', 9], ['oct', 10], ['october', 10],
+  ['nov', 11], ['november', 11], ['dec', 12], ['december', 12],
+])
+
+/** Resolve a month name or abbreviation token to its number. */
+function monthToken(token: string): number | undefined {
+  const key = token.toLowerCase().replace(/\.$/, '')
+  return MONTHS.get(key) ?? MONTHS.get(key.slice(0, 3)) ?? (key === 'sept' ? 9 : undefined)
+}
+
+const MONTH_GROUP = String.raw`((?:jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)[a-z]*)\.?`
+const YEAR_GROUP = String.raw`(\d{4})`
+
+export type DateParseFailure = { readonly raw: string; readonly reason: 'unrecognized-date-format' }
+
+/** Parse a single resume-style date or date range string. */
+export function parseDateRange(raw: string): DateRange | DateParseFailure {
+  const text = raw.trim().replace(/[\u2013\u2014]/g, '-')
+  const range = new RegExp(
+    `^\\s*(?:${MONTH_GROUP}\\s+)?${YEAR_GROUP}\\s*(?:-|to)\\s*(?:(present|current|now)|(?:${MONTH_GROUP}\\s+)?${YEAR_GROUP})?\\s*$`,
+    'i',
+  ).exec(text)
+  if (range) {
+    const startMonth = range[1] ? monthToken(range[1]) : undefined
+    const startYear = Number(range[2])
+    const present = Boolean(range[3])
+    const endMonth = range[4] ? monthToken(range[4]) : undefined
+    const endYear = range[5] !== undefined ? Number(range[5]) : undefined
+    return { startYear, startMonth, endYear, endMonth, present, raw }
+  }
+  const single = new RegExp(`^\\s*(?:${MONTH_GROUP}\\s+)?${YEAR_GROUP}\\s*(?:-|to)?\\s*$`, 'i').exec(text)
+  if (single) {
+    const month = single[1] ? monthToken(single[1]) : undefined
+    const year = Number(single[2])
+    return { startYear: year, startMonth: month, endYear: year, endMonth: month, present: false, raw }
+  }
+  return { raw, reason: 'unrecognized-date-format' }
+}
+
+/** Months of experience covered by a range (approximation when months are absent). */
+export function rangeMonths(range: DateRange, now: { year: number; month: number }): number | undefined {
+  if (!range.startYear) return undefined
+  const startMonth = range.startMonth ?? 1
+  const endYear = range.present ? now.year : range.endYear
+  if (endYear === undefined) return undefined
+  const endMonth = range.present ? now.month : (range.endMonth ?? 12)
+  const months = (endYear - range.startYear) * 12 + (endMonth - startMonth)
+  return months >= 0 ? months : undefined
+}
+
+export type ChronologyIssue =
+  | { readonly kind: 'impossible-range'; readonly raw: string }
+  | { readonly kind: 'future-start'; readonly raw: string }
+  | { readonly kind: 'inconsistent-formats' }
+
+/**
+ * Chronology consistency over parsed entry date ranges. Concurrent roles and
+ * career gaps are explicitly NOT issues (fairness rule).
+ */
+export function checkChronology(ranges: readonly DateRange[], now: { year: number; month: number }): ChronologyIssue[] {
+  const issues: ChronologyIssue[] = []
+  const formats = new Set<string>()
+  for (const range of ranges) {
+    if (range.startYear && range.endYear && !range.present && range.endYear < range.startYear) {
+      issues.push({ kind: 'impossible-range', raw: range.raw })
+    }
+    if (range.startYear && (range.startYear > now.year || (range.startYear === now.year && (range.startMonth ?? 1) > now.month))) {
+      issues.push({ kind: 'future-start', raw: range.raw })
+    }
+    const hasMonths = range.startMonth !== undefined && (range.endMonth !== undefined || range.present)
+    formats.add(hasMonths ? 'month-year' : 'year-only')
+  }
+  if (formats.size > 1) issues.push({ kind: 'inconsistent-formats' })
+  return issues
+}
