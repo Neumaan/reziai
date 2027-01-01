@@ -44,7 +44,7 @@ const controls = [
       '    visit.stopped = true\n    visit.startedAt = undefined\n    visit.stopAt = Infinity\n  }',
       'a manual response cannot renew an already exhausted visit'],
     ['automatic request may preempt a manual GET',
-      " || (kind === 'automatic' && request)", '',
+      "    if (kind === 'automatic' && serving) return\n", '',
       'an automatic read must not start while a manual GET is in flight'],
     ['stale generation may replace the current timer',
       '    if (!isLive(generation)) return\n    if (view.status',
@@ -205,6 +205,31 @@ const controls = [
       '      visit.startedAt = clock.elapsed()\n      visit.stopAt = Infinity\n      visit.dueAt = clock.elapsed() + visit.nextDelayMs',
     ]],
     assertion: 'the re-armed read respects the original visit deadline',
+  },
+  {
+    // P1 (follow-up): blocking the automatic read on any held request — including an
+    // aborted-but-unsettled one — strands the initial read across rapid visibility
+    // restoration. The rapid-restore regression detects it at the designated assert.
+    name: 'P1 rapid restore cannot re-acquire the canceled initial read',
+    file: 'apps/web/src/checkout-polling.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      "    const serving = request !== undefined && !request.signal.aborted\n    if (kind === 'automatic' && serving) return\n",
+      "    const serving = request !== undefined && !request.signal.aborted\n    if (kind === 'automatic' && request) return\n",
+    ]],
+    assertion: 'a rapid restore re-acquires the initial read before the canceled one settles',
+  },
+  {
+    // P2 (follow-up): a natural cutoff that does not notify the renderer leaves the
+    // polling marker claiming automatic rechecks with no timer and no in-flight read.
+    name: 'P2 natural cutoff omits the renderer notification',
+    file: 'apps/web/src/checkout-polling.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      "      if (wallExpired || firedAt >= quoteStopAt || firedAt >= visit.stopAt || dueAt >= cutoff) {\n        stop()\n        // Natural cutoff ends the continuation with no response settling and no\n        // visibility event: without notifying the renderer the polling marker keeps\n        // claiming active rechecks with no timer and no in-flight read.\n        onContinuationChange?.()\n        return\n      }\n",
+      "      if (wallExpired || firedAt >= quoteStopAt || firedAt >= visit.stopAt || dueAt >= cutoff) {\n        stop()\n        return\n      }\n",
+    ]],
+    assertion: 'natural cutoff notifies the renderer exactly once without unrelated renders',
   },
   {
     // V22 (Topic 12.3 §3.4/§3.6, checkpoint #255): removing only the 0019
