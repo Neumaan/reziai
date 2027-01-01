@@ -422,7 +422,7 @@ test('same-session controller recreation resumes the original schedule without r
   assert.equal(visit.stopped, false)
   const restored = restoreCheckoutVisit(recreated, 2, {
     sessionId: 'sess-a', accountId: 'acct-a', polling: visit, state: record,
-  })
+  }, true)
   assert.equal(restored, 'resume')
   assert.equal(clock.pendingCount(), 1, 'the recreated controller leaves one live timer')
   assert.equal(recreated.active(), true)
@@ -453,7 +453,7 @@ test('same-session revalidation cannot discard the original monotonic quote dead
   assert.equal(restoreCheckoutVisit(recreated, 2, {
     sessionId: 'sess-a', accountId: 'acct-a', polling: visit,
     state: { kind: 'view', view: quote },
-  }), 'resume')
+  }, true), 'resume')
   clock.advance(0)
   clock.advance(10000)
   assert.deepEqual(fired, [], 'wall-clock rollback and revalidation cannot extend the monotonic quote deadline')
@@ -475,7 +475,7 @@ test('a terminal automatic-polling stop is preserved across same-session revalid
   const restored = restoreCheckoutVisit(recreated, 2, {
     sessionId: 'sess-a', accountId: 'acct-a', polling: visit,
     state: { kind: 'view', view: terminal },
-  })
+  }, true)
   assert.equal(restored, 'resume', 'a retained terminal view must not trigger an automatic load')
   assert.equal(recreated.active(), false)
   assert.equal(clock.pendingCount(), 0)
@@ -499,7 +499,7 @@ test('an expired same quote manual refresh cannot be rearmed after revalidation'
   restoreCheckoutVisit(recreated, 2, {
     sessionId: 'sess-a', accountId: 'acct-a', polling: visit,
     state: { kind: 'view', view: quote },
-  })
+  }, true)
   // A manual refresh after automatic polling stopped observes the same quote again.
   const manual = recreated.beginRead(2, 'manual')!
   assert.ok(recreated.finishRead(manual))
@@ -547,4 +547,166 @@ test('session or account replacement creates a fresh visit with no inherited pol
   assert.notEqual(replacedAccount, original)
   assert.equal(replacedAccount.state, undefined)
   assert.equal(replacedAccount.polling.stopAt, Infinity)
+})
+
+// P1 (third-round): authentication completing while the page is hidden must not
+// strand the visit in loading. The reconcile decision suspends while hidden and,
+// once visible, a visit with no completed read is eligible for exactly one initial
+// read — repeated restores cannot duplicate it while the read is in flight.
+test('a hidden-mounted visit restores to exactly one eligible initial read when visible', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const fired: number[] = []
+  const controller = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+  const record = { sessionId: 'sess-a', accountId: 'acct-a', polling: visit }
+
+  // The screen mounts while hidden: suspend, no read, no timer.
+  assert.equal(restoreCheckoutVisit(controller, 1, record, false), 'suspend')
+  assert.equal(controller.active(), false)
+  clock.advance(5000)
+  assert.deepEqual(fired, [], 'no automatic read while the page is hidden')
+
+  // Becoming visible triggers the eligible initial read.
+  assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load')
+  // The read is in flight: repeated visible restores do not duplicate it.
+  assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load')
+  const signal = controller.beginRead(1, 'automatic')!
+  assert.equal(controller.beginRead(1, 'automatic'), undefined, 'the initial read is single-flight')
+  controller.finishRead(signal)
+  // An aborted initial read cannot strand the visit: the eligibility remains.
+  const aborted = controller.beginRead(1, 'automatic')!
+  controller.cancel()
+  assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load',
+    'an aborted initial read stays eligible for recovery')
+  controller.finishRead(aborted)
+
+  // A completed read ends the initial-read eligibility for the visit.
+  const completed = controller.beginRead(1, 'automatic')!
+  controller.finishRead(completed)
+  controller.schedule(1, view({ polling }))
+  const withView = { ...record, state: { kind: 'view' as const, view: view({ polling }) } }
+  assert.equal(restoreCheckoutVisit(controller, 1, withView, true), 'resume')
+  clock.advance(0)
+  assert.deepEqual(fired, [], 'a completed visit no longer performs initial reads')
+
+  // A failure state leaves the visit to its approved recovery controls: the failed
+  // read stops the schedule, restore returns none, and no automatic read restarts.
+  controller.stop()
+  const failed = { ...record, state: { kind: 'error' as const } }
+  assert.equal(restoreCheckoutVisit(controller, 1, failed, true), 'none')
+  clock.advance(10000)
+  assert.deepEqual(fired, [], 'a failure state never restarts an automatic read')
+})
+
+// P2 (third-round): an in-flight automatic read interrupted by a revalidation
+// unmount must leave a recoverable continuation. The recreated controller re-arms
+// at the retained backoff cursor, and arm() bounds the recheck by the ORIGINAL
+// visit deadline, so the interruption can never renew either budget.
+test('an interrupted in-flight automatic read re-arms within the original visit deadline', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const fired: number[] = []
+  const bounded: CheckoutStatusPolling = { initialMs: 1000, maxDelayMs: 2000, maxDurationMs: 5000 }
+  const controller = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+  controller.schedule(1, view({ polling: bounded }))
+  clock.advance(1000)
+  assert.deepEqual(fired, [1])
+  // The automatic read is in flight when the revalidation unmounts the screen.
+  const signal = controller.beginRead(1, 'automatic')!
+  assert.ok(signal)
+  assert.equal(controller.active(), true, 'an in-flight automatic read is a live continuation')
+  controller.cancel()
+  assert.equal(controller.active(), false)
+
+  // The recreated controller over the same visit: no continuation is live yet, and
+  // the reported status is truthful — the retained cursor alone is not a continuation.
+  const recreated = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+  assert.equal(recreated.active(), false, 'no live continuation immediately after remount')
+
+  // The visible restore re-arms the interrupted read at the retained cursor.
+  const record = { sessionId: 'sess-a', accountId: 'acct-a', polling: visit,
+    state: { kind: 'view' as const, view: view({ polling: bounded }) } }
+  assert.equal(restoreCheckoutVisit(recreated, 2, record, true), 'resume')
+  assert.equal(clock.pendingCount(), 1)
+  assert.equal(recreated.active(), true)
+  // The re-armed timer is due at the interrupt instant plus the retained cursor
+  // (1000ms elapsed + 2000ms cursor), never later than the original visit budget.
+  clock.advance(1999)
+  assert.deepEqual(fired, [1], 'the re-armed read has not fired early')
+  clock.advance(1)
+  assert.deepEqual(fired, [1, 2], 'the interrupted continuation recovered')
+  // The original 5000ms visit budget still bounds the recovered schedule: the next
+  // recheck cannot be scheduled past it.
+  const recovered = recreated.beginRead(2, 'automatic')!
+  recreated.finishRead(recovered)
+  recreated.schedule(2, view({ polling: { ...bounded, maxDurationMs: 30000 } }))
+  clock.advance(10000)
+  assert.deepEqual(fired, [1, 2], 'the re-armed read respects the original visit deadline')
+  assert.equal(recreated.active(), false)
+  assert.equal(clock.pendingCount(), 0)
+})
+
+// P2 (third-round): the reported polling status must reflect a live continuation
+// only — a scheduled timer or an in-flight automatic read — never the retained
+// backoff cursor, a suspended schedule, or a terminal stop.
+test('the reported polling status reflects only a live continuation', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const fired: number[] = []
+  const controller = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+
+  // Before any schedule the cursor is absent: inactive.
+  assert.equal(controller.active(), false)
+  controller.schedule(1, view({ polling }))
+  assert.equal(controller.active(), true, 'a scheduled timer is a live continuation')
+
+  // The timer fires and the automatic read runs in flight: still live.
+  clock.advance(1000)
+  assert.deepEqual(fired, [1])
+  const signal = controller.beginRead(1, 'automatic')!
+  assert.equal(controller.active(), true, 'an in-flight automatic read is live')
+
+  // A manual read in flight with no timer is not an automatic continuation.
+  controller.cancel()
+  const manualSignal = controller.beginRead(1, 'manual')!
+  assert.equal(controller.active(), false, 'a manual read alone does not claim automatic rechecks')
+  controller.finishRead(manualSignal)
+
+  // A suspended schedule (hidden or unmount) reports inactive even though the
+  // cursor and the pending recheck remain retained.
+  controller.schedule(1, view({ polling }))
+  controller.cancel()
+  assert.equal(controller.active(), false, 'a suspended schedule is not a live continuation')
+
+  // A terminal stop reports inactive even with a stale cursor value present.
+  const stopped = createCheckoutPollingVisit()
+  stopped.nextDelayMs = 2000
+  const terminal = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, stopped)
+  assert.equal(terminal.active(), false, 'a terminal stop is never a live continuation')
+})
+
+// P2 (third-round): repeated revalidations around an interrupted read cannot
+// create duplicate continuations — one timer, one read at a time.
+test('repeated revalidation around an interrupted read stays single-continuation', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const fired: number[] = []
+  const bounded: CheckoutStatusPolling = { initialMs: 1000, maxDelayMs: 2000, maxDurationMs: 10000 }
+  const first = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+  first.schedule(1, view({ polling: bounded }))
+  clock.advance(1000)
+  const signal = first.beginRead(1, 'automatic')!
+  first.cancel()
+
+  // A second revalidation before the remount completes: the recreated controller
+  // is itself cancelled, and a third recreation still leaves exactly one timer.
+  const second = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+  second.resume(2)
+  assert.equal(clock.pendingCount(), 1)
+  second.cancel()
+  const third = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+  third.resume(3)
+  assert.equal(clock.pendingCount(), 1, 'only one continuation survives repeated revalidation')
+  clock.advance(2000)
+  assert.deepEqual(fired, [1, 3], 'exactly one read recovers the interrupted continuation')
 })

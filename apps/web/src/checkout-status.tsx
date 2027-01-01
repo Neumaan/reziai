@@ -199,6 +199,19 @@ export function CheckoutStatusScreen({
   // navigation or visibility loss. A response without a polling projection stops the
   // schedule without impairing the manual recheck.
 
+  // The one reconcile entry point for mount and visibility restoration: hidden
+  // suspends every continuation; visible restores a schedule within its original
+  // deadlines, or starts the eligible initial read when none has completed. Repeated
+  // events cannot duplicate the initial read — load's read guard rejects a second
+  // in-flight request — and the revision bump keeps the polling marker truthful.
+  function reconcile(gen: number) {
+    const polling = pollingRef.current
+    if (!polling || generation.current !== gen) return
+    const restored = restoreCheckoutVisit(polling, gen, record, document.visibilityState === 'visible')
+    if (restored === 'load') void load(gen, 'automatic')
+    setPollingRevision((value) => value + 1)
+  }
+
   function manualRecheck() {
     void load(generation.current, 'manual')
   }
@@ -219,30 +232,25 @@ export function CheckoutStatusScreen({
       record.polling,
     )
     pollingRef.current = polling
-    const restored = document.visibilityState === 'hidden'
-      ? 'none'
-      : restoreCheckoutVisit(polling, gen, record)
-    if (restored === 'resume') {
-      // Same-session revalidation/screen recreation restores the retained status
-      // without an automatic GET; an active poll resumes under its original
-      // deadlines, and a terminal or expired poll stays stopped.
-      setPollingRevision((value) => value + 1)
-    } else if (restored === 'load') {
-      void load(gen, 'automatic')
-    }
-    // Visibility loss and navigation discard the schedule while retaining the
-    // original bounds for any later authorized manual read.
+    // P1: mount and every visibility restoration run the same reconcile decision, so
+    // authentication completing while hidden can never strand the visit in loading —
+    // becoming visible starts the eligible initial read. P2: reconcile also restores an
+    // interrupted automatic continuation within its original deadlines.
+    reconcile(gen)
+    // Visibility loss discards the automatic schedule while retaining the original
+    // bounds for any later authorized manual read; page navigation does the same.
     function stopForVisibility() {
       polling.stop()
       polling.cancel()
     }
-    function onHide() {
+    function onVisibility() {
       if (document.visibilityState === 'hidden') stopForVisibility()
+      else reconcile(gen)
     }
-    document.addEventListener('visibilitychange', onHide)
+    document.addEventListener('visibilitychange', onVisibility)
     window.addEventListener('pagehide', stopForVisibility)
     return () => {
-      document.removeEventListener('visibilitychange', onHide)
+      document.removeEventListener('visibilitychange', onVisibility)
       window.removeEventListener('pagehide', stopForVisibility)
       generation.current += 1
       pollingRef.current?.cancel()

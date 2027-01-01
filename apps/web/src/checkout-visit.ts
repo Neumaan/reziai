@@ -39,14 +39,22 @@ export function checkoutVisitFor(
     : createCheckoutVisit(sessionId, accountId)
 }
 
-// On mount, a retained view is restored without an automatic GET and any live
-// poll resumes under its original deadlines; a terminal or expired stop stays
-// stopped. Only a visit with no retained state starts the initial automatic GET.
+// The single reconcile decision for a mounted visit (P1/P2): hidden suspends every
+// continuation without discarding the eligible initial read; visible restores a live
+// schedule within its original deadlines, starts the eligible initial read when no
+// read has ever completed, and leaves failure states to their approved recovery
+// controls. A terminal stop stays stopped, and repeated reconcile events cannot
+// duplicate the initial read (the read guard rejects a second in-flight request).
 export function restoreCheckoutVisit(
   polling: CheckoutPollingController,
   generation: number,
   visit: CheckoutVisit,
-): 'resume' | 'load' | 'none' {
+  visible: boolean,
+): 'suspend' | 'resume' | 'load' | 'none' {
+  if (!visible) {
+    polling.cancel()
+    return 'suspend'
+  }
   if (visit.state?.kind === 'view') {
     polling.resume(generation)
     return 'resume'

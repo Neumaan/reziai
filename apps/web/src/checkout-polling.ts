@@ -53,6 +53,7 @@ export function createCheckoutPolling(
 ): CheckoutPollingController {
   let timer: PollingTimer | undefined
   let request: AbortController | undefined
+  let readKind: ReadKind | undefined
   let paused = false
 
   function clearTimer() {
@@ -82,12 +83,14 @@ export function createCheckoutPolling(
     visit.dueAt = undefined
     request?.abort()
     request = new AbortController()
+    readKind = kind
     return request.signal
   }
 
   function finishRead(signal: AbortSignal) {
     if (request?.signal !== signal) return false
     request = undefined
+    readKind = undefined
     return true
   }
 
@@ -161,11 +164,20 @@ export function createCheckoutPolling(
 
   function resume(generation: number) {
     if (visit.quote) observeQuote(visit.quote.expiresAt)
+    // P2: an interrupted in-flight automatic read left no pending timer. Restore the
+    // continuation at the retained backoff cursor; arm() still bounds the recheck by
+    // the original visit and quote deadlines, so this can never renew either budget.
+    if (visit.dueAt === undefined && visit.nextDelayMs !== undefined && !visit.stopped) {
+      visit.dueAt = clock.elapsed() + visit.nextDelayMs
+    }
     return arm(generation)
   }
 
   return {
-    active: () => !paused && !visit.stopped && visit.nextDelayMs !== undefined,
+    // P2: a live automatic continuation exists only while a timer is armed or an
+    // automatic read is in flight. The retained backoff cursor alone is not a
+    // continuation, so the UI can never claim active rechecks with nothing running.
+    active: () => !paused && !visit.stopped && (timer !== undefined || readKind === 'automatic'),
     stop,
     cancel,
     resume,
