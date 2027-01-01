@@ -128,7 +128,12 @@ const controls = [
     id: 6,
     mutation: 'Generate PDF bytes from raw settings while recording normalized inputs',
     file: 'apps/web/prototype/src/pdf.tsx',
-    apply: () => applyMutation(`${repo}apps/web/prototype/src/pdf.tsx`, [{
+    apply: () => applyMutation(`${repo}apps/web/prototype/src/pdf.tsx`, [
+      {
+        find: "import {\n  activeEditorPolicy, resolveEffectiveRenderSettings,\n  type EffectiveRenderSettings, type RenderInputs,\n} from '@resume-studio/config/editor-policy'",
+        replace: "import {\n  activeEditorPolicy, renderInputsFor, resolveEffectiveRenderSettings,\n  type EffectiveRenderSettings, type RenderInputs,\n} from '@resume-studio/config/editor-policy'",
+      },
+      {
       find: `  const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   const { output, settings, fitScale, inputs } = await renderWithAdaptiveFit({
     base,
@@ -154,7 +159,8 @@ const controls = [
   const blob = await pdf(<ResumePDF resume={resume} settings={(resume.metadata ?? {}) as never} />).toBlob()
   const document = await getDocument({ data: await blob.arrayBuffer() }).promise
   return { resume, settings: base, blob, pdf: document, fitScale: 1, inputs: renderInputsFor(base, activeEditorPolicy) }`,
-    }]),
+      },
+    ]),
     designated: protoTest('browser.test.ts', '.*', browserBin ? { BROWSER_BIN: browserBin } : {}),
     expectedReason: 'must appear exactly once as a rendered section heading',
     requiresBrowser: true,
