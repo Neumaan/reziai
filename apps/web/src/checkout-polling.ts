@@ -23,10 +23,13 @@ type ReadKind = 'automatic' | 'manual'
 // controller owns exactly one continuation, which is live only while a recheck
 // timer is armed or an automatic read is in flight. Two loss severities are
 // explicit and must never silently swap:
-//   visibility loss (hide, pagehide, a response settling while hidden) DISCARDS
-//     the automatic schedule — the §3.6 stop rule: stop, then cancel; only manual
-//     reads remain, and a later response may schedule a fresh recheck within the
-//     original visit budget.
+//   visibility loss DISCARDS the automatic schedule — the §3.6 stop rule: stop,
+//     then cancel; only manual reads remain, and a later response may schedule a
+//     fresh recheck within the original visit budget. Observed by the mounted
+//     screen (hide, pagehide, a response settling while hidden) AND by the auth
+//     shell for the retained visit while the screen is unmounted during an
+//     authentication revalidation — the observation never depends on the mounted
+//     screen alone.
 //   the revalidation unmount CONCEALS (cancel-only); the recreated controller
 //     resumes the retained backoff cursor within the original deadlines.
 // Transitions:

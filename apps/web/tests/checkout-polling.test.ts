@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createCheckoutPolling, createCheckoutPollingVisit } from '../src/checkout-polling.ts'
-import { checkoutVisitFor, createCheckoutVisit, restoreCheckoutVisit } from '../src/checkout-visit.ts'
+import { checkoutVisitFor, createCheckoutVisit, discardCheckoutVisitSchedule, restoreCheckoutVisit } from '../src/checkout-visit.ts'
 import type { CheckoutStatus, CheckoutStatusPolling } from '@resume-studio/api-contract/commerce'
 
 // P1-1 (checkpoint #255 independent review): the deterministic regression matrix for the
@@ -868,4 +868,83 @@ test('visibility loss discards the schedule while concealment retains it', () =>
   assert.equal(clock.pendingCount(), 1, 'the concealed schedule re-arms within the deadlines')
   clock.advance(2000)
   assert.deepEqual(fired, [1, 2], 'the concealed schedule fires within the deadlines')
+})
+
+// Fifth-round review: visibility loss during an authentication-revalidation window
+// must be observed even though the checkout screen is unmounted and its listener is
+// gone — the auth shell (the visit owner) discards the retained schedule at the visit
+// level. Authentication completion must not resurrect the discarded continuation.
+test('visibility loss during revalidation concealment keeps the schedule discarded', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const fired: number[] = []
+  const controller = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+  const record = { sessionId: 'sess-a', accountId: 'acct-a', polling: visit,
+    state: { kind: 'view' as const, view: view({ polling }) } }
+  controller.schedule(1, view({ polling }))
+  assert.equal(clock.pendingCount(), 1)
+  // Authentication revalidation unmounts the screen: concealment (cancel-only).
+  controller.cancel()
+  assert.equal(clock.pendingCount(), 0)
+  // Repeated visibility transitions while the screen is unmounted: the shell's
+  // visit-level observation discards (idempotently) on every hidden event.
+  discardCheckoutVisitSchedule(record)
+  discardCheckoutVisitSchedule(record)
+  // Authentication completes and the screen remounts visible.
+  const recreated = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+  assert.equal(restoreCheckoutVisit(recreated, 2, record, true), 'resume')
+  clock.advance(20000)
+  assert.deepEqual(fired, [], 'visibility loss during revalidation keeps the concealed schedule discarded')
+  assert.equal(recreated.active(), false, 'the discarded schedule reports inactive')
+  assert.equal(clock.pendingCount(), 0)
+  // The eligible initial read is unaffected by the discarded mark, and a manual
+  // recheck's response schedules a fresh recheck within the original visit budget.
+  const manual = recreated.beginRead(2, 'manual')!
+  assert.ok(manual)
+  assert.ok(recreated.finishRead(manual))
+  recreated.schedule(2, view({ polling }))
+  assert.equal(recreated.active(), true, 'the manual response schedules a fresh recheck')
+  clock.advance(1000)
+  assert.deepEqual(fired, [2], 'the fresh recheck fires within the original budget')
+})
+
+// Fifth-round review: a visit budget that expires during the revalidation unmount
+// (concealment, no visibility loss) must not re-arm on the remount.
+test('a visit budget exhausted during concealment is not re-armed', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const fired: number[] = []
+  const bounded: CheckoutStatusPolling = { initialMs: 1000, maxDelayMs: 4000, maxDurationMs: 5000 }
+  const controller = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+  controller.schedule(1, view({ polling: bounded }))
+  controller.cancel()
+  // The whole 5000ms visit budget passes while the screen is unmounted.
+  clock.advance(6000)
+  const recreated = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+  const record = { sessionId: 'sess-a', accountId: 'acct-a', polling: visit,
+    state: { kind: 'view' as const, view: view({ polling: bounded }) } }
+  assert.equal(restoreCheckoutVisit(recreated, 2, record, true), 'resume')
+  clock.advance(10000)
+  assert.deepEqual(fired, [], 'a budget exhausted during the unmount never re-arms')
+  assert.equal(recreated.active(), false)
+  assert.equal(clock.pendingCount(), 0)
+})
+
+// Fifth-round review: a discarded retained visit cannot affect a replacement
+// session, account or visit — every replacement starts idle.
+test('a discarded visit cannot affect its replacement', () => {
+  const original = createCheckoutVisit('sess-a', 'acct-a')
+  original.polling.nextDelayMs = 2000
+  original.polling.dueAt = 1500
+  discardCheckoutVisitSchedule(original)
+  assert.equal(original.polling.stopped, true)
+  const replacedSession = checkoutVisitFor(original, 'sess-b', 'acct-a')
+  assert.notEqual(replacedSession, original)
+  assert.equal(replacedSession.polling.stopped, false, 'the replacement session starts idle')
+  assert.equal(replacedSession.polling.nextDelayMs, undefined)
+  assert.equal(replacedSession.polling.dueAt, undefined)
+  const replacedAccount = checkoutVisitFor(original, 'sess-a', 'acct-b')
+  assert.notEqual(replacedAccount, original)
+  assert.equal(replacedAccount.polling.stopped, false, 'the replacement account starts idle')
+  assert.equal(checkoutVisitFor(original, 'sess-a', 'acct-a'), original, 'the same tuple retains the visit')
 })

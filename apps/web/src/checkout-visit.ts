@@ -39,6 +39,23 @@ export function checkoutVisitFor(
     : createCheckoutVisit(sessionId, accountId)
 }
 
+// The §3.6 visibility-loss stop rule applied to a retained visit while no checkout
+// screen is mounted to reconcile it: the authentication-revalidation window (the
+// screen is unmounted, its visibility listener gone), a transient access failure,
+// or the shell-level observation while the screen happens to be mounted (idempotent
+// with the mounted screen's discard through restoreCheckoutVisit). No controller
+// exists in that window, so the discard marks the visit's schedule state directly:
+// stopped, no retained backoff cursor, no pending due time. A later visibility
+// restoration cannot erase the recorded discard; a manual recheck's response may
+// still schedule a fresh recheck within the original visit budget (schedule resets
+// the stop). The eligible initial read is unaffected — beginRead never consults the
+// stopped mark.
+export function discardCheckoutVisitSchedule(visit: CheckoutVisit): void {
+  visit.polling.stopped = true
+  visit.polling.dueAt = undefined
+  visit.polling.nextDelayMs = undefined
+}
+
 // The single reconcile decision for a mounted visit (P1/P2). Two severities are
 // explicit and must never silently swap:
 //   visibility loss (hidden at mount, visibilitychange→hidden, pagehide, a response

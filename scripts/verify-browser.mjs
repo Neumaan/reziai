@@ -1421,7 +1421,97 @@ async function verifyCheckoutLiveness(browser, servers) {
     await waitForCount(3, 5000)
     assert.equal(await pendingTimers(), 1, 'exactly one recheck timer after rapid restoration')
 
-    console.log(`PASS checkout liveness: hidden auth 0→visible initial read, single-flight flips, revalidation recovery 1 timer, interrupted automatic recovers within budget, marker consistent, replacement isolated, rapid restoration re-acquires (${scenario.reads} GETs)`)
+    // Remaining blocker (fifth-round review): visibility loss during authentication
+    // revalidation. The checkout screen unmounts and removes its visibility listener
+    // while the visit schedule stays retained concealed; repeated hide/show pairs
+    // during the pending revalidation must leave the automatic schedule discarded
+    // (§3.6) — authentication completion must not resurrect it.
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.maxDurationMs = 300_000
+    scenario.maxDelayMs = 2000
+    scenario.expiry = Date.now() + 60_000
+    const loaded7 = browser.once('Page.loadEventFired')
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await loaded7
+    await waitForHeading(browser, 'Current checkout', label)
+    assert.equal(await pendingTimers(), 1, 'one scheduled recheck before revalidation')
+    const reauthHold = Promise.withResolvers()
+    servers.sessionScenario.holdNextResponse = reauthHold.promise
+    await focus()
+    await waitForBodyText(browser, 'Verifying account access', label)
+    assert.equal(await pendingTimers(), 0, 'the revalidation concealment clears the scheduled timer')
+    // Repeated visibility transitions while authentication remains pending.
+    await visibility('hidden')
+    await visibility('visible')
+    await visibility('hidden')
+    await visibility('visible')
+    reauthHold.resolve()
+    await waitForHeading(browser, 'Current checkout', label)
+    // §3.6: no automatic GET, no automatic timer, no automatic request in flight,
+    // and the rendered marker offers manual rechecks only.
+    await assertStableCount(1, 2000)
+    assert.equal(await pendingTimers(), 0, 'no automatic recheck timer after the discard')
+    assert.equal(scenario.inFlight, 0, 'no automatic request in flight after the discard')
+    assert.equal(await pollingMode(), 'manual', 'the discarded schedule renders manual rechecks')
+    // The explicit manual recheck follows the approved contract: one read, and its
+    // response schedules a fresh recheck within the original visit budget.
+    await clickWhenReady(browser, 'recheck status button',
+      `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Recheck status')`, label)
+    await waitForCount(2, 4000)
+    await sleep(400)
+    assert.equal(await pendingTimers(), 1, 'the manual response schedules one fresh recheck')
+    assert.equal(await pollingMode(), 'automatic', 'the manual response restores a live continuation')
+    assert.ok(scenario.maxInFlight <= 1, `concurrent checkout GETs through the manual recheck: ${scenario.maxInFlight}`)
+
+    // Adjacent: session replacement during authentication revalidation — the
+    // discarded retained visit (and every listener) cannot affect the fresh visit.
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.maxDurationMs = 300_000
+    scenario.maxDelayMs = 2000
+    scenario.expiry = Date.now() + 60_000
+    const loaded8 = browser.once('Page.loadEventFired')
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await loaded8
+    await waitForHeading(browser, 'Current checkout', label)
+    const revalReplaceHold = Promise.withResolvers()
+    servers.sessionScenario.holdNextResponse = revalReplaceHold.promise
+    await focus()
+    await waitForBodyText(browser, 'Verifying account access', label)
+    await visibility('hidden')
+    await browser.evalJs(`window.replaceFixtureSession('sess_reval_b'); true`)
+    revalReplaceHold.resolve()
+    // The replacement mounts while hidden (no initial read — §3.6), then the
+    // eligible initial read fires exactly once on the visible restoration.
+    await visibility('visible')
+    await waitForCount(2, 5000)
+    await waitForHeading(browser, 'Current checkout', label)
+    assert.ok(scenario.maxInFlight <= 1, `concurrent checkout GETs across revalidation replacement: ${scenario.maxInFlight}`)
+    await sleep(1500)
+    assert.ok(scenario.reads >= 2, 'the replacement visit reads on its own schedule')
+
+    // Adjacent: natural cutoff during the temporary unmount — the visit budget
+    // expires while authentication is pending; the remount must not re-arm.
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.maxDurationMs = 3000
+    scenario.maxDelayMs = 2000
+    scenario.expiry = Date.now() + 60_000
+    const loaded9 = browser.once('Page.loadEventFired')
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await loaded9
+    await waitForHeading(browser, 'Current checkout', label)
+    const cutoffHold = Promise.withResolvers()
+    servers.sessionScenario.holdNextResponse = cutoffHold.promise
+    await focus()
+    await waitForBodyText(browser, 'Verifying account access', label)
+    // The 3000ms visit budget expires during the concealment window.
+    await sleep(3600)
+    cutoffHold.resolve()
+    await waitForHeading(browser, 'Current checkout', label)
+    await assertStableCount(1, 2000)
+    assert.equal(await pendingTimers(), 0, 'a budget exhausted during the unmount never re-arms')
+    assert.equal(await pollingMode(), 'manual', 'the exhausted budget renders manual rechecks')
+
+    console.log(`PASS checkout liveness: hidden auth 0→visible initial read, single-flight flips, revalidation recovery 1 timer, interrupted automatic recovers within budget, marker consistent, replacement isolated, rapid restoration re-acquires, revalidation visibility discard preserved (${scenario.reads} GETs)`)
   } finally {
     servers.sessionScenario.holdNextResponse = null
     servers.checkoutStatusScenario.holdNextResponse = null

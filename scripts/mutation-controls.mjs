@@ -246,6 +246,20 @@ const controls = [
     assertion: 'visibility loss keeps the automatic schedule discarded',
   },
   {
+    // Fifth-round review: no-op the visit-level visibility-loss observation so a
+    // concealed schedule survives hide/show pairs during an authentication
+    // revalidation window, where the mounted screen's listener is gone and only
+    // the auth shell's visit-level observation discards.
+    name: 'visibility loss during revalidation is not observed',
+    file: 'apps/web/src/checkout-visit.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      "export function discardCheckoutVisitSchedule(visit: CheckoutVisit): void {\n  visit.polling.stopped = true\n  visit.polling.dueAt = undefined\n  visit.polling.nextDelayMs = undefined\n}\n",
+      "export function discardCheckoutVisitSchedule(visit: CheckoutVisit): void {\n  void visit\n}\n",
+    ]],
+    assertion: 'visibility loss during revalidation keeps the concealed schedule discarded',
+  },
+  {
     // V22 (Topic 12.3 §3.4/§3.6, checkpoint #255): removing only the 0019
     // key-presence rejection lets a changed-commerce publish carrying either
     // deferred 0020-only key commit. The changed-commerce acceptance's first

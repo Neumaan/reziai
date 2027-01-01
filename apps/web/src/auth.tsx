@@ -4,7 +4,7 @@ import { accountLink as link, IdentityFrame, Notice } from './auth-frame.tsx'
 import { PrivacyScreen } from './privacy.tsx'
 import { EligibilityGate } from './eligibility.tsx'
 import { CheckoutStatusScreen } from './checkout-status.tsx'
-import { checkoutVisitFor } from './checkout-visit.ts'
+import { checkoutVisitFor, discardCheckoutVisitSchedule } from './checkout-visit.ts'
 import type { CheckoutVisit } from './checkout-visit.ts'
 import { PolicyAcceptanceGate, PolicyChangeBanner } from './policy.tsx'
 import { authError, authIngress, sessionResult } from '@resume-studio/api-contract/auth'
@@ -63,14 +63,29 @@ function SessionAccess({ signInTitle }: { signInTitle: string }) {
       visitRef.current = undefined
     } else if (visitRef.current) {
       // A transient auth failure retains the caps but discards the automatic schedule.
-      const polling = visitRef.current.polling
-      polling.stopped = true
-      polling.dueAt = undefined
-      polling.nextDelayMs = undefined
+      discardCheckoutVisitSchedule(visitRef.current)
     }
     setView({ sessionId: verifiedSession, result, checkout })
   }
 
+  // §3.6: the shell owns the retained checkout visit, so it observes visibility
+  // loss across the visit's complete lifetime — including authentication-revalidation
+  // windows where the checkout screen is unmounted and its own visibility listener
+  // is gone. Actual visibility loss discards the retained schedule at the visit
+  // level (idempotent with the mounted screen's discard); authentication
+  // revalidation alone conceals and permits eligible restoration. A later show
+  // cannot erase the recorded discard, and a manual recheck's response may still
+  // schedule a fresh recheck within the original visit budget.
+  useEffect(() => {
+    if (path !== routes.checkoutStatus) return
+    const discardRetainedVisit = () => {
+      if (document.visibilityState !== 'hidden') return
+      const visit = visitRef.current
+      if (visit) discardCheckoutVisitSchedule(visit)
+    }
+    document.addEventListener('visibilitychange', discardRetainedVisit)
+    return () => document.removeEventListener('visibilitychange', discardRetainedVisit)
+  }, [path])
   useEffect(() => {
     if (!sessionId) return
     const controller = new AbortController()
