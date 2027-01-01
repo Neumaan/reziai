@@ -57,6 +57,16 @@ const controls = [
     assertion: 'the restricted reader uses the first instant even if a second evaluation would cross the end',
   },
   {
+    name: 'Polling projection casts validated decimals directly from text',
+    file: migration19,
+    tests: ['tests/checkout-status-publication.test.ts'],
+    edits: [[
+      "'initialMs')::numeric::int,",
+      "'initialMs')::int,",
+    ]],
+    assertion: 'a published exact-integral polling value must survive the restricted status read',
+  },
+  {
     // V22 (Topic 12.3 §3.4/§3.6, checkpoint #255): removing only the 0019
     // key-presence rejection lets a changed-commerce publish carrying either
     // deferred 0020-only key commit. The changed-commerce acceptance's first

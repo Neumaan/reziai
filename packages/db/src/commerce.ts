@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm'
-import { commerceCurrency, commerceRouteSchema, publicCommerceRoute } from '@resume-studio/config/commerce-route'
+import { checkoutStatusPollingSchema, commerceCurrency, commerceRouteSchema, publicCommerceRoute } from '@resume-studio/config/commerce-route'
 import type { readCommerceCredentials } from '@resume-studio/config/commerce-deployment'
 import { canonicalMarketCode } from '@resume-studio/config/eligibility-policy'
 import type { RuntimeContext } from '@resume-studio/config/runtime'
@@ -594,18 +594,9 @@ function readCheckoutPollingRow(row: Pick<CheckoutStatusRow, 'polling_initial_ms
   const maxDelayMs = row.polling_max_delay_ms
   const maxDurationMs = row.polling_max_duration_ms
   if (initialMs == null && maxDelayMs == null && maxDurationMs == null) return null
-  if (initialMs == null || maxDelayMs == null || maxDurationMs == null
-    || !Number.isInteger(initialMs) || !Number.isInteger(maxDelayMs) || !Number.isInteger(maxDurationMs)
-    || initialMs < 1000 || initialMs > 30000 || maxDelayMs < 1000 || maxDelayMs > 30000
-    || maxDurationMs < 1000 || maxDurationMs > 300000
-    // The §3.6 cross-field ordering at the store boundary (defense-in-depth: the SQL
-    // reader projects only validator-passing slices, so a cross-field-invalid triple
-    // here would mean a mutated reader — fail closed with the typed denial rather
-    // than project it).
-    || initialMs > maxDelayMs || initialMs > maxDurationMs) {
-    throw new CommerceError('commerce_unavailable')
-  }
-  return { initialMs, maxDelayMs, maxDurationMs } as CheckoutStatusPollingView
+  const parsed = checkoutStatusPollingSchema.safeParse({ initialMs, maxDelayMs, maxDurationMs })
+  if (!parsed.success) throw new CommerceError('commerce_unavailable')
+  return parsed.data
 }
 
 function readEffectiveRow(row: EffectiveRow, actor: Pick<CommerceActor, 'accountId'>): PassStatusView {

@@ -1,6 +1,7 @@
 import { oc } from '@orpc/contract'
 import { z } from 'zod'
 import { publicOffersProjectionSchema } from '@resume-studio/config/commerce-offers'
+import { checkoutStatusPollingSchema } from '@resume-studio/config/commerce-route'
 import { routes } from '@resume-studio/config/routes'
 
 const canonicalMarketCode = z.string().min(2).max(32).regex(/^[A-Z0-9]{2,16}(?:-[A-Z0-9]{1,16})*$/)
@@ -139,22 +140,7 @@ export const checkoutStatusState = z.enum([
 ])
 export type CheckoutStatusState = z.output<typeof checkoutStatusState>
 
-// The §3.6 cross-field ordering (initial delay never above the delay cap nor the visit
-// duration) is enforced at every TS parse boundary — the same rules the config draft
-// schema and the SQL validator apply — so a malformed combination never passes any
-// consumer of this contract.
-export const checkoutStatusPolling = z.strictObject({
-  initialMs: z.int().min(1000).max(30000),
-  maxDelayMs: z.int().min(1000).max(30000),
-  maxDurationMs: z.int().min(1000).max(300000),
-}).superRefine((policy, ctx) => {
-  if (policy.initialMs > policy.maxDelayMs) {
-    ctx.addIssue({ code: 'custom', path: ['initialMs'], message: 'Initial delay must not exceed the maximum delay' })
-  }
-  if (policy.initialMs > policy.maxDurationMs) {
-    ctx.addIssue({ code: 'custom', path: ['initialMs'], message: 'Initial delay must not exceed the visit duration' })
-  }
-})
+export const checkoutStatusPolling = checkoutStatusPollingSchema
 export type CheckoutStatusPolling = z.output<typeof checkoutStatusPolling>
 
 export const checkoutStatus = z.discriminatedUnion('status', [

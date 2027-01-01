@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { sql } from 'drizzle-orm'
+import { checkoutStatusFixture } from '../../../apps/api/tests/checkout-status-fixture.ts'
+import { createIdentityStore } from '../src/identity.ts'
 import { verificationRuntimeContext } from '@resume-studio/config/runtime'
 import { deployment as testDeployment, fixtureBindings } from '../../auth/tests/fixtures.ts'
 import { installBillingWorld, type BillingPerson } from './commerce-billing-fixture.ts'
@@ -455,8 +457,11 @@ test('the staged 0019 publication guard validates polling and rejects both defer
     assert.notEqual((await activePublication()).id, before.pointer)
   })
 
-  await t.test('V22: exact-integral polling spellings commit through the protected command; near-integers reject', async () => {
+  await t.test('V22: exact-integral polling spellings reach the pending status API; malformed values reject', async (subtest) => {
     const before = await snapshotDurable()
+    const api = checkoutStatusFixture(world.store, createIdentityStore(world.connect('identity')), buyer.identity.subject)
+    subtest.after(() => api.close())
+
     // The successor settings are spliced as JSON TEXT with the raw numeric token
     // preserved (a duplicate trailing commerce key wins the jsonb cast), so the SQL
     // validator sees the exact spelling (the composed TS gateway normalizes JS numbers
@@ -467,10 +472,13 @@ test('the staged 0019 publication guard validates polling and rejects both defer
       return `${stored.slice(0, -1)},"commerce":${commerceText}}`
     }
 
-    // Integral decimal and exponent spellings accept: 1000.0, 2e3 and 30000.000.
-    for (const token of ['{"initialMs": 1000.0, "maxDelayMs": 30000, "maxDurationMs": 120000}',
+    // Include both inclusive field bounds and exact equality at the cross-field bounds.
+    const accepted = [
+      '{"initialMs": 1000.0, "maxDelayMs": 1000.000, "maxDurationMs": 1000.00}',
       '{"initialMs": 2e3, "maxDelayMs": 30000, "maxDurationMs": 120000}',
-      '{"initialMs": 1000, "maxDelayMs": 30000.000, "maxDurationMs": 120000}']) {
+      '{"initialMs": 30000, "maxDelayMs": 30000.000, "maxDurationMs": 300000.00}',
+    ]
+    for (const token of accepted) {
       const successorText = await rawPollingSuccessor(token)
       const approval = await approveSuccessor(successorText, 'Staged polling spelling')
       const active = await activePublication()
@@ -482,8 +490,25 @@ test('the staged 0019 publication guard validates polling and rejects both defer
         },
         commerceTransition: { approvalId: approval, reconciliations: {} },
       })
-      assert.deepEqual((await activeCommerce()).checkoutStatusPolling, JSON.parse(token),
+      const expected = JSON.parse(token)
+      assert.deepEqual((await activeCommerce()).checkoutStatusPolling, expected,
         `the exact-integral spelling ${token} publishes`)
+      if (token === accepted[0]) {
+        const { rows: [row] } = await world.admin.db.execute<{ initial: string }>(sql`
+          select settings #>> '{commerce,checkoutStatusPolling,initialMs}' as initial
+          from public.settings_versions where id = ${(await activePublication()).settings_id}`)
+        assert.equal(row.initial, '1000.0', 'the fixture retains the fractional zero in persisted JSONB')
+      }
+      const http = await api.read()
+      assert.equal(http.statusCode, 200, 'a published exact-integral polling value must survive the restricted status read')
+      assert.ok(http.view.success)
+      assert.equal(http.view.data.status, 'selected')
+      assert.equal(http.view.data.selection, 'unresolved')
+      assert.equal(http.view.data.checkoutLifecycle, 'pending')
+      assert.deepEqual(http.view.data.polling, expected)
+      const stored = await readStatus()
+      assert.equal(stored.status, 'selected')
+      assert.deepEqual(stored.polling, expected)
     }
 
     // Near-integers, fractions, strings, booleans, nulls, unknown and missing keys
@@ -491,6 +516,10 @@ test('the staged 0019 publication guard validates polling and rejects both defer
     const rejected = [
       '{"initialMs": 999.999999999999999999, "maxDelayMs": 30000, "maxDurationMs": 120000}',
       '{"initialMs": 1000.5, "maxDelayMs": 30000, "maxDurationMs": 120000}',
+      '{"initialMs": 1000, "maxDelayMs": 30001, "maxDurationMs": 120000}',
+      '{"initialMs": 1000, "maxDelayMs": 30000, "maxDurationMs": 300001}',
+      '{"initialMs": 2000, "maxDelayMs": 1000, "maxDurationMs": 120000}',
+      '{"initialMs": 2000, "maxDelayMs": 30000, "maxDurationMs": 1000}',
       '{"initialMs": "1000", "maxDelayMs": 30000, "maxDurationMs": 120000}',
       '{"initialMs": true, "maxDelayMs": 30000, "maxDurationMs": 120000}',
       '{"initialMs": null, "maxDelayMs": 30000, "maxDurationMs": 120000}',
@@ -513,7 +542,20 @@ test('the staged 0019 publication guard validates polling and rejects both defer
       }), (error: unknown) => /Checkout status polling policy unavailable/.test(pgMessage(error) ?? ''), token)
       assert.deepEqual(await snapshotDurable(), stable, `the rejected spelling ${token} commits nothing`)
     }
+    const stillCurrent = await api.read()
+    assert.equal(stillCurrent.statusCode, 200)
+    assert.ok(stillCurrent.view.success && stillCurrent.view.data.status === 'selected')
+    assert.deepEqual(stillCurrent.view.data.polling, JSON.parse(accepted.at(-1)!))
     assert.ok(afterAccepted.publications > before.publications)
+
+    const expiredBuyer = await world.newBuyer('expired-polling')
+    const expiredCheckout = await world.admit(expiredBuyer)
+    await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 second'
+      where id = ${expiredCheckout}`)
+    const expired = await world.store.readCheckoutStatus(actor(expiredBuyer), context())
+    assert.equal(expired.status, 'selected')
+    assert.equal(expired.selection, 'unresolved')
+    assert.equal(expired.polling, null, 'an expired pending quote remains readable without automatic polling')
   })
 
   await t.test('a completed polling publication projects through the reader and replays stay receipts', async () => {

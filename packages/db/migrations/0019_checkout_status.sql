@@ -267,10 +267,12 @@ BEGIN
   -- three values, only for a live pending checkout, and only when the active
   -- publication carries a valid slice. Absent, invalid or stale policy omits the
   -- projection and stops automatic polling without impairing the manual read.
-  IF selected.checkout_state = 'pending' THEN
-    SELECT (s.settings->'commerce'->'checkoutStatusPolling'->>'initialMs')::int,
-        (s.settings->'commerce'->'checkoutStatusPolling'->>'maxDelayMs')::int,
-        (s.settings->'commerce'->'checkoutStatusPolling'->>'maxDurationMs')::int
+  IF selected.checkout_state = 'pending' AND selected.expires_at > read_at THEN
+    -- The validator admits exact integers even when JSONB retains fractional
+    -- zeroes. Convert through numeric after validation so those values project.
+    SELECT (s.settings->'commerce'->'checkoutStatusPolling'->>'initialMs')::numeric::int,
+        (s.settings->'commerce'->'checkoutStatusPolling'->>'maxDelayMs')::numeric::int,
+        (s.settings->'commerce'->'checkoutStatusPolling'->>'maxDurationMs')::numeric::int
       INTO poll_initial, poll_max_delay, poll_max_duration
       FROM public.active_config_publications acp
       INNER JOIN public.config_publications pub ON pub.environment = acp.environment AND pub.id = acp.publication_id

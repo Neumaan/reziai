@@ -159,4 +159,3 @@ test('the checkout status polling contract enforces the cross-field ordering at 
   assert.ok(!checkoutStatus.safeParse(view).success, 'a cross-field-invalid polling triple rejects the view')
   assert.ok(checkoutStatus.safeParse({ ...view, polling: { initialMs: 1000, maxDelayMs: 30000, maxDurationMs: 120000 } }).success)
 })
-
