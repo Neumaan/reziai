@@ -356,6 +356,7 @@ test('a manual refresh after visibility loss cannot move the same quote deadline
   const pending = view({ expiresAtMs: 1800 })
   controller.schedule(1, pending)
   clock.advance(400)
+  controller.stop()
   controller.cancel()
 
   // A fresh manual result for the same quote arrives after the clock moved back.
