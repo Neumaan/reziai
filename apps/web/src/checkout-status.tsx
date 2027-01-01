@@ -199,8 +199,9 @@ export function CheckoutStatusScreen({
   // navigation or visibility loss. A response without a polling projection stops the
   // schedule without impairing the manual recheck.
 
-  // The one reconcile entry point for mount and visibility restoration: hidden
-  // suspends every continuation; visible restores a schedule within its original
+  // The one reconcile entry point for mount and both visibility directions: hidden
+  // discards every continuation (the §3.6 visibility-loss stop rule); visible
+  // restores whatever a revalidation concealment retained within its original
   // deadlines, or starts the eligible initial read when none has completed. Repeated
   // events cannot duplicate the initial read — load's read guard rejects a second
   // in-flight request — and the revision bump keeps the polling marker truthful.
@@ -238,8 +239,9 @@ export function CheckoutStatusScreen({
     pollingRef.current = polling
     // P1: mount and every visibility restoration run the same reconcile decision, so
     // authentication completing while hidden can never strand the visit in loading —
-    // becoming visible starts the eligible initial read. P2: reconcile also restores an
-    // interrupted automatic continuation within its original deadlines.
+    // becoming visible starts the eligible initial read. P2: reconcile also restores
+    // an automatic continuation interrupted by a revalidation concealment within its
+    // original deadlines (a visibility-loss discard restores nothing by design).
     reconcile(gen)
     // Visibility loss discards the automatic schedule while retaining the original
     // bounds for any later authorized manual read; pagehide does the same. Both
