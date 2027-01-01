@@ -21,25 +21,29 @@ type ReadKind = 'automatic' | 'manual'
 // The authoritative continuation model for one checkout visit (§3.6). The visit is
 // owned by the verified session, never by a mounted screen or controller; the
 // controller owns exactly one continuation, which is live only while a recheck
-// timer is armed or an automatic read is in flight. Transitions:
+// timer is armed or an automatic read is in flight. Two loss severities are
+// explicit and must never silently swap:
+//   visibility loss (hide, pagehide, a response settling while hidden) DISCARDS
+//     the automatic schedule — the §3.6 stop rule: stop, then cancel; only manual
+//     reads remain, and a later response may schedule a fresh recheck within the
+//     original visit budget.
+//   the revalidation unmount CONCEALS (cancel-only); the recreated controller
+//     resumes the retained backoff cursor within the original deadlines.
+// Transitions:
 //
 //   mount (visible)      idle → serving   (the eligible initial read, single-flight)
-//                         suspended → scheduled (resume within the ORIGINAL deadlines)
-//   mount/hidden, hide   any → suspended (cancel: timer cleared, in-flight aborted,
-//                         deadlines retained; a response settling while hidden
-//                         discards the schedule outright — stop)
-//   visible again        suspended → scheduled (within the original deadlines)
+//                         concealed → scheduled (resume within the ORIGINAL deadlines)
+//   visibility loss      any → discarded (stop + cancel: timer cleared, in-flight
+//                         aborted, backoff dropped — no later show re-arms it)
 //   timer fires          scheduled → serving (onFire) — or stopped at the natural
 //                         cutoff (budget/quote/armed-deadline), which must notify the
 //                         renderer because no response settles to re-render it
-//   read settles         serving → scheduled (response re-arms, deadlines only
+//   read settles          serving → scheduled (response re-arms, deadlines only
 //                         tighten) or stopped (terminal/failure) — the state commit
 //                         re-renders; a settlement of an aborted or replaced signal
 //         releases nothing (signal identity is the only releaser's proof)
 //   manual recheck       any → serving (manual): takes over the pending timer and
 //                         any older request; never renews either deadline
-//   revalidation         cancel-only suspension; the recreated controller resumes
-//                         from the retained backoff cursor within the deadlines
 //   replace session/     fresh idle visit; a stale generation or signal can never
 //   account/generation   restart a request on the new visit
 //

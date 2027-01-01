@@ -561,7 +561,7 @@ test('a hidden-mounted visit restores to exactly one eligible initial read when 
   const record = { sessionId: 'sess-a', accountId: 'acct-a', polling: visit }
 
   // The screen mounts while hidden: suspend, no read, no timer.
-  assert.equal(restoreCheckoutVisit(controller, 1, record, false), 'suspend')
+  assert.equal(restoreCheckoutVisit(controller, 1, record, false), 'discard')
   assert.equal(controller.active(), false)
   clock.advance(5000)
   assert.deepEqual(fired, [], 'no automatic read while the page is hidden')
@@ -726,17 +726,21 @@ test('a rapid restore before the canceled initial read settles re-acquires it', 
   // The initial GET is in flight when the page hides: the request is aborted but
   // has not settled (the fetch rejection is still queued behind this task).
   const canceled = controller.beginRead(1, 'automatic')!
-  assert.equal(restoreCheckoutVisit(controller, 1, record, false), 'suspend')
+  assert.equal(restoreCheckoutVisit(controller, 1, record, false), 'discard')
   // Rapid restoration in the same task, before the canceled GET settles.
   assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load')
   const reacquired = controller.beginRead(1, 'automatic')
   assert.ok(reacquired, 'a rapid restore re-acquires the initial read before the canceled one settles')
-  assert.equal(controller.active(), true, 'the re-acquired initial read is a live continuation')
+  // The discarded recheck schedule reports inactive while the re-acquired INITIAL
+  // read runs — the initial read is not a recheck continuation. Its response will
+  // schedule a fresh recheck (schedule resets the discarded stop) within the
+  // original visit budget.
+  assert.equal(controller.active(), false, 'the discarded schedule stays inactive while the re-acquired initial read runs')
   // The canceled GET settles afterwards: it cannot release or disturb the re-acquired
   // request, and its settlement restarts nothing on its own.
   assert.equal(controller.finishRead(canceled), false, 'a canceled settlement cannot release the re-acquired read')
   // Repeated rapid flips around the re-acquired read stay single-flight.
-  assert.equal(restoreCheckoutVisit(controller, 1, record, false), 'suspend')
+  assert.equal(restoreCheckoutVisit(controller, 1, record, false), 'discard')
   assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load')
   const again = controller.beginRead(1, 'automatic')
   assert.ok(again, 'repeated rapid restoration keeps re-acquiring single-flight')
@@ -760,14 +764,14 @@ test('a canceled initial read that settles before restoration stays eligible', (
   const record = { sessionId: 'sess-a', accountId: 'acct-a', polling: visit }
   assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load')
   const canceled = controller.beginRead(1, 'automatic')!
-  assert.equal(restoreCheckoutVisit(controller, 1, record, false), 'suspend')
+  assert.equal(restoreCheckoutVisit(controller, 1, record, false), 'discard')
   // The aborted GET's settlement runs while the page is still hidden.
   assert.ok(controller.finishRead(canceled), 'the canceled read settles first')
   assert.equal(controller.active(), false)
   assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load')
   const fresh = controller.beginRead(1, 'automatic')
   assert.ok(fresh, 'the visit stays eligible after an early-settling cancellation')
-  assert.equal(controller.active(), true)
+  assert.equal(controller.active(), false, 'the discarded schedule reports inactive while the initial read is re-acquired')
   controller.finishRead(fresh!)
   controller.schedule(1, view({ polling }))
   clock.advance(1000)
@@ -784,7 +788,7 @@ test('session replacement during a canceled read isolates the new visit', () => 
   const old = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, oldVisit.polling)
   assert.equal(restoreCheckoutVisit(old, 1, oldVisit, true), 'load')
   const canceled = old.beginRead(1, 'automatic')!
-  assert.equal(restoreCheckoutVisit(old, 1, oldVisit, false), 'suspend')
+  assert.equal(restoreCheckoutVisit(old, 1, oldVisit, false), 'discard')
   // The session is replaced while the cancellation is still unsettled.
   const replacement = checkoutVisitFor(oldVisit, 'sess-b', 'acct-a')
   assert.notEqual(replacement, oldVisit)
@@ -823,4 +827,45 @@ test('natural cutoff propagates the continuation change to the renderer', () => 
   assert.equal(notified[0], 5000, 'natural cutoff propagates the continuation change to the renderer')
   assert.equal(controller.active(), false)
   assert.equal(clock.pendingCount(), 0)
+})
+
+// Consolidation (adversarial review): the two loss severities must never silently
+// swap. Visibility loss DISCARDS the automatic schedule (§3.6 stop rule) — a later
+// show restores no recheck; the revalidation unmount CONCEALS (cancel-only) and its
+// visible restore re-arms within the original deadlines.
+test('visibility loss discards the schedule while concealment retains it', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const fired: number[] = []
+  const bounded: CheckoutStatusPolling = { initialMs: 1000, maxDelayMs: 2000, maxDurationMs: 30000 }
+  const controller = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+  const record = { sessionId: 'sess-a', accountId: 'acct-a', polling: visit,
+    state: { kind: 'view' as const, view: view({ polling: bounded }) } }
+  // The visit is established with one armed recheck.
+  controller.schedule(1, view({ polling: bounded }))
+  assert.equal(clock.pendingCount(), 1)
+  // Visibility loss discards: the recheck is dropped and the visit is stopped.
+  assert.equal(restoreCheckoutVisit(controller, 1, record, false), 'discard')
+  assert.equal(clock.pendingCount(), 0)
+  // Becoming visible restores nothing: no re-arm, no read, the status is truthful.
+  assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'resume')
+  clock.advance(20000)
+  assert.deepEqual(fired, [], 'visibility loss keeps the automatic schedule discarded')
+  assert.equal(controller.active(), false, 'the discarded schedule reports inactive')
+  // A manual read still works, and its response schedules a fresh recheck within
+  // the original visit budget.
+  const manual = controller.beginRead(1, 'manual')!
+  assert.ok(controller.finishRead(manual))
+  controller.schedule(1, view({ polling: bounded }))
+  assert.equal(controller.active(), true, 'a manual response schedules a fresh recheck')
+  clock.advance(1000)
+  assert.deepEqual(fired, [1], 'the fresh recheck fires within the original budget')
+  // The concealment severity is different: the revalidation unmount's cancel-only
+  // suspension re-arms within the retained deadlines.
+  controller.cancel()
+  const recreated = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+  assert.equal(restoreCheckoutVisit(recreated, 2, record, true), 'resume')
+  assert.equal(clock.pendingCount(), 1, 'the concealed schedule re-arms within the deadlines')
+  clock.advance(2000)
+  assert.deepEqual(fired, [1, 2], 'the concealed schedule fires within the deadlines')
 })

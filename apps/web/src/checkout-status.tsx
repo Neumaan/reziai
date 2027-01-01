@@ -242,20 +242,22 @@ export function CheckoutStatusScreen({
     // interrupted automatic continuation within its original deadlines.
     reconcile(gen)
     // Visibility loss discards the automatic schedule while retaining the original
-    // bounds for any later authorized manual read; page navigation does the same.
-    function stopForVisibility() {
+    // bounds for any later authorized manual read; pagehide does the same. Both
+    // visibility directions run the one reconcile decision — hidden discards
+    // (§3.6 stop rule), visible restores the eligible initial read or whatever the
+    // revalidation concealment retained.
+    function discardForVisibility() {
       polling.stop()
       polling.cancel()
     }
     function onVisibility() {
-      if (document.visibilityState === 'hidden') stopForVisibility()
-      else reconcile(gen)
+      reconcile(gen)
     }
     document.addEventListener('visibilitychange', onVisibility)
-    window.addEventListener('pagehide', stopForVisibility)
+    window.addEventListener('pagehide', discardForVisibility)
     return () => {
       document.removeEventListener('visibilitychange', onVisibility)
-      window.removeEventListener('pagehide', stopForVisibility)
+      window.removeEventListener('pagehide', discardForVisibility)
       generation.current += 1
       pollingRef.current?.cancel()
       pollingRef.current = null

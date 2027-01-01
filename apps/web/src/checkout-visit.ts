@@ -39,21 +39,32 @@ export function checkoutVisitFor(
     : createCheckoutVisit(sessionId, accountId)
 }
 
-// The single reconcile decision for a mounted visit (P1/P2): hidden suspends every
-// continuation without discarding the eligible initial read; visible restores a live
-// schedule within its original deadlines, starts the eligible initial read when no
-// read has ever completed, and leaves failure states to their approved recovery
-// controls. A terminal stop stays stopped, and repeated reconcile events cannot
-// duplicate the initial read (the read guard rejects a second in-flight request).
+// The single reconcile decision for a mounted visit (P1/P2). Two severities are
+// explicit and must never silently swap:
+//   visibility loss (hidden at mount, visibilitychange→hidden, pagehide, a response
+//     settling while hidden) DISCARDS the automatic schedule — the approved §3.6
+//     stop rule: the timer is cleared, an in-flight read is aborted and the retained
+//     backoff is dropped. Only manual rechecks remain, and a later response may
+//     still schedule a fresh recheck within the original visit budget.
+//   the revalidation unmount CONCEALS (cancel-only) — the controller is recreated
+//     over the same visit and a visible restore re-arms the retained schedule only
+//   within its original deadlines.
+// Visible restore also starts the eligible initial read when no read has completed,
+// and leaves failure states to their approved recovery controls. A terminal stop
+// stays stopped, and repeated reconcile events cannot duplicate the initial read
+// (the read guard rejects a second in-flight request).
 export function restoreCheckoutVisit(
   polling: CheckoutPollingController,
   generation: number,
   visit: CheckoutVisit,
   visible: boolean,
-): 'suspend' | 'resume' | 'load' | 'none' {
+): 'discard' | 'resume' | 'load' | 'none' {
   if (!visible) {
+    // The approved visibility-loss stop rule: discard, not conceal — a later show
+    // restores no automatic schedule (unlike the revalidation unmount's concealment).
+    polling.stop()
     polling.cancel()
-    return 'suspend'
+    return 'discard'
   }
   if (visit.state?.kind === 'view') {
     polling.resume(generation)
