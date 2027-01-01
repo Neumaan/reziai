@@ -66,7 +66,7 @@ test('the destructive-restoration scenario from the independent review is correc
   const draft = draftWith(null)
   const version = versionOf(draft, 'v1', 'Offer draft', { template: 'modern', font: 'Lora', fontSize: 12, margins: 40, spacing: 1, pageSize: 'A4', sectionOrder: ['summary', 'experience', 'education', 'projects', 'skills', 'certifications'] })
   const restored = restoreWorkspace({ resume: draft, versions: [version] })
-  assert.equal(restored.sampleFallback, false)
+  assert.equal(restored.sampleFallback, false, 'an intact draft with null saved metadata must not fall back to the sample')
   assert.equal(restored.resume.basics.name, 'Dana Kim')
   assert.equal(restored.resume.summary, 'Intact seeded summary.')
   assert.equal(restored.resume.metadata, null, 'the null saved preferences are preserved verbatim')

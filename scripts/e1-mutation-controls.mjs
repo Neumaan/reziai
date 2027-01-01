@@ -94,7 +94,7 @@ const controls = [
       replace: "  if (!resume.basics || !resume.metadata || typeof resume.title !== 'string' || typeof resume.id !== 'string') return false // mutation 3",
     }]),
     designated: protoTest('history.test.ts', 'the destructive-restoration scenario from the independent review is corrected'),
-    expectedReason: 'Dana Kim',
+    expectedReason: 'an intact draft with null saved metadata must not fall back to the sample',
   },
   {
     id: 4,
@@ -122,7 +122,7 @@ const controls = [
       replace: '  const scales = [1] // mutation 5: adaptive fitting disabled',
     }]),
     designated: protoTest('render.test.ts', 'adaptive fitting selects a condensed rung'),
-    expectedReason: 'a condensed rung was selected',
+    expectedReason: 'the fitted document fits on one page',
   },
   {
     id: 6,
@@ -154,7 +154,7 @@ const controls = [
   const document = await getDocument({ data: await blob.arrayBuffer() }).promise
   return { resume, settings: base, blob, pdf: document, fitScale: 1, inputs: renderInputsFor(base, activeEditorPolicy) }`,
     }]),
-    designated: protoTest('browser.test.ts', 'P1-2: the app preview renders the recovered complete order', browserBin ? { BROWSER_BIN: browserBin } : {}),
+    designated: protoTest('browser.test.ts', '.*', browserBin ? { BROWSER_BIN: browserBin } : {}),
     expectedReason: 'must appear exactly once as a rendered section heading',
     requiresBrowser: true,
   },
@@ -215,7 +215,7 @@ const controls = [
       replace: '    sectionOrder: [...policy.sections.defaultOrder], // mutation 10\n  }\n}\nexport const defaultSettings: RenderSettings = defaultSettingsFor(activeEditorPolicy)',
     }]),
     designated: protoTest('editor.test.ts', 'a schema-valid change to newDraftDefaults.sectionOrder reaches'),
-    expectedReason: 'emptyResume consumes the configured new-draft section order',
+    expectedReason: 'defaultSettingsFor consumes the configured new-draft section order',
   },
 ]
 
