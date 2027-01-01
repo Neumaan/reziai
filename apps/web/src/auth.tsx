@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import { accountLink as link, IdentityFrame, Notice } from './auth-frame.tsx'
 import { PrivacyScreen } from './privacy.tsx'
 import { EligibilityGate } from './eligibility.tsx'
+import { CheckoutStatusScreen } from './checkout-status.tsx'
 import { PolicyAcceptanceGate, PolicyChangeBanner } from './policy.tsx'
 import { authError, authIngress, sessionResult } from '@resume-studio/api-contract/auth'
 import type { authPresentationSchema } from '@resume-studio/config/auth-presentation'
@@ -146,6 +147,16 @@ function SessionAccess({ signInTitle }: { signInTitle: string }) {
               <a href={routes.account} className={link}>Account settings</a>
               <a href={routes.terms} className={link}>Terms</a>
               <a href={routes.privacyPage} className={link}>Privacy Notice</a>
+            </nav>
+          </>
+        ) : path === routes.checkoutStatus ? (
+          <>
+            <PolicyChangeBanner sessionId={sessionId} />
+            <CheckoutStatusScreen sessionId={sessionId} onSessionLost={retry} />
+            <nav aria-label="Workspace and account links" className="mt-6 flex flex-wrap gap-4 border-t border-slate-200 pt-4 text-sm">
+              <a href={routes.workspace} className={link}>Workspace</a>
+              <a href={routes.account} className={link}>Account settings</a>
+              <a href={routes.policySettings} className={link}>Policy &amp; terms</a>
             </nav>
           </>
         ) : (
