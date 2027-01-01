@@ -1256,7 +1256,30 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
 
   // 15. The reconciliation reads stay internal and scoped.
   await t.test('the ledger comparison read serves the internal reconciliation surface', async () => {
-    const comparison = await store.readLedgerComparison(context(), new Date(Date.UTC(2026, 1, 1)))
+    const { rows: [bounds] } = await admin.db.execute<{
+      first_received_at: string | null
+      last_received_at: string | null
+    }>(sql`
+      select min(received_at)::text as first_received_at, max(received_at)::text as last_received_at
+      from (
+        select e.received_at
+        from public.webhook_events e
+        join public.payment_merchant_accounts m on m.id = e.merchant_account_id
+        where m.environment = 'test'
+        union all
+        select o.received_at
+        from commerce_access.provider_ingress_observations o
+        where o.environment = 'test'
+      ) fixture_evidence
+    `)
+    assert.equal(typeof bounds?.first_received_at, 'string')
+    assert.equal(typeof bounds?.last_received_at, 'string')
+    const firstReceivedAt = new Date(bounds.first_received_at!)
+    const lastReceivedAt = new Date(bounds.last_received_at!)
+    assert.equal(Number.isFinite(firstReceivedAt.getTime()), true)
+    assert.equal(Number.isFinite(lastReceivedAt.getTime()), true)
+
+    const comparison = await store.readLedgerComparison(context(), firstReceivedAt)
     assert.ok(Array.isArray(comparison))
     const captureRow = comparison.find((row) => row.providerEventId === `cap-${settleCheckout}`)
     assert.ok(captureRow)
@@ -1268,8 +1291,22 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
     assert.ok(refundRow)
     assert.equal(refundRow.eventType, 'payment.refunded')
     assert.equal(refundRow.disposition, 'refunded')
-    // Since before every observation excludes later rows.
-    const none = await store.readLedgerComparison(context(), new Date(Date.UTC(2027, 0, 1)))
+
+    // The persisted capture timestamp exercises the inclusive SQL boundary at full PG precision.
+    const equality = await admin.db.execute(sql`
+      select exact_boundary.event_id
+      from commerce_access.read_ledger_comparison(
+        'test',
+        (select received_at from public.webhook_events
+          where merchant_account_id = ${merchant.id}
+            and provider_event_id = ${`cap-${settleCheckout}`})
+      ) exact_boundary
+      where exact_boundary.provider_event_id = ${`cap-${settleCheckout}`}
+    `)
+    assert.equal(equality.rows.length, 1, 'since equal to received_at includes the persisted event')
+
+    // A bound one millisecond past the latest persisted timestamp excludes every fixture row.
+    const none = await store.readLedgerComparison(context(), new Date(lastReceivedAt.getTime() + 1))
     assert.equal(none.length, 0)
     await assert.rejects(() => store.readLedgerComparison(context(), new Date('invalid')),
       hasStatus('invalid_request'))
