@@ -567,7 +567,8 @@ test('a hidden-mounted visit restores to exactly one eligible initial read when 
   assert.deepEqual(fired, [], 'no automatic read while the page is hidden')
 
   // Becoming visible triggers the eligible initial read.
-  assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load')
+  assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load',
+    'becoming visible triggers the eligible initial read')
   // The read is in flight: repeated visible restores do not duplicate it.
   assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load')
   const signal = controller.beginRead(1, 'automatic')!

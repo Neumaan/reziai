@@ -67,11 +67,11 @@ const controls = [
   })),
   ...[
     ['revalidation forgets the original quote bound', 'checkout-polling.ts',
-      '    if (visit.quote) observeQuote(visit.quote.expiresAt)\n    return arm(generation)',
+      '    if (visit.quote) observeQuote(visit.quote.expiresAt)\n    if (visit.dueAt === undefined && visit.nextDelayMs !== undefined && !visit.stopped) {\n      visit.dueAt = clock.elapsed() + visit.nextDelayMs\n    }\n    return arm(generation)',
       '    if (visit.quote) {\n      const { expiresAt } = visit.quote\n      visit.quote = undefined\n      observeQuote(expiresAt)\n    }\n    return arm(generation)',
       'wall-clock rollback and revalidation cannot extend the monotonic quote deadline'],
     ['revalidation renews the original visit budget', 'checkout-polling.ts',
-      '    if (visit.quote) observeQuote(visit.quote.expiresAt)\n    return arm(generation)',
+      '    if (visit.quote) observeQuote(visit.quote.expiresAt)\n    if (visit.dueAt === undefined && visit.nextDelayMs !== undefined && !visit.stopped) {\n      visit.dueAt = clock.elapsed() + visit.nextDelayMs\n    }\n    return arm(generation)',
       '    visit.startedAt = undefined\n    visit.stopAt = Infinity\n    if (visit.quote) observeQuote(visit.quote.expiresAt)\n    return arm(generation)',
       'revalidation does not renew the visit deadline'],
     ['revalidation discards terminal status', 'checkout-visit.ts',
@@ -155,6 +155,56 @@ const controls = [
     tests: ['tests/checkout-status-publication.test.ts'],
     edits: [["        if (decoded.exact) {", "        {"]],
     assertion: 'an inexact request cannot replay the exact command receipt',
+  },
+  {
+    // P1 (third-round review): removing the initial-read recovery decision lets a
+    // visit mounted while hidden strand in loading — becoming visible performs no
+    // read. The hidden-mounted restore regression detects it deterministically.
+    name: 'P1 initial-read recovery omitted',
+    file: 'apps/web/src/checkout-visit.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      "  if (visit.state === undefined) return 'load'\n",
+      '',
+    ]],
+    assertion: 'becoming visible triggers the eligible initial read',
+  },
+  {
+    // P2 (third-round review): removing the interrupted-read re-arm leaves a
+    // revalidation-interrupted automatic GET with no continuation.
+    name: 'P2 lost continuation after interruption',
+    file: 'apps/web/src/checkout-polling.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      "    if (visit.dueAt === undefined && visit.nextDelayMs !== undefined && !visit.stopped) {\n      visit.dueAt = clock.elapsed() + visit.nextDelayMs\n    }\n",
+      '',
+    ]],
+    assertion: 'the interrupted continuation recovered',
+  },
+  {
+    // P2 (third-round review): reverting the active-status projection to the retained
+    // backoff cursor makes the UI claim automatic rechecks with nothing running —
+    // the exact reported inconsistency.
+    name: 'P2 active status reports the backoff cursor',
+    file: 'apps/web/src/checkout-polling.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      '    active: () => !paused && !visit.stopped && (timer !== undefined || readKind === \'automatic\'),',
+      '    active: () => !paused && !visit.stopped && visit.nextDelayMs !== undefined,',
+    ]],
+    assertion: 'a suspended schedule is not a live continuation',
+  },
+  {
+    // P2 (third-round review): a re-arm that resets the visit budget would renew the
+    // deadline through the interruption recovery path.
+    name: 'P2 re-arm renews the visit deadline',
+    file: 'apps/web/src/checkout-polling.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      '      visit.dueAt = clock.elapsed() + visit.nextDelayMs',
+      '      visit.startedAt = clock.elapsed()\n      visit.stopAt = Infinity\n      visit.dueAt = clock.elapsed() + visit.nextDelayMs',
+    ]],
+    assertion: 'the re-armed read respects the original visit deadline',
   },
   {
     // V22 (Topic 12.3 §3.4/§3.6, checkpoint #255): removing only the 0019
