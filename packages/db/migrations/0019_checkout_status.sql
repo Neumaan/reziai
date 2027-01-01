@@ -15,27 +15,32 @@
 -- is not. Cross-field checks require initial <= max delay and initial <= duration.
 CREATE FUNCTION commerce_access.checkout_status_polling_valid(policy jsonb)
 RETURNS boolean LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp AS $$
-DECLARE slice jsonb;
+DECLARE
+  slice jsonb;
+  initial numeric;
+  max_delay numeric;
+  max_duration numeric;
 BEGIN
   IF jsonb_typeof(policy) IS DISTINCT FROM 'object' THEN RETURN false; END IF;
   IF NOT (policy ? 'checkoutStatusPolling') THEN RETURN true; END IF;
   slice := policy->'checkoutStatusPolling';
   IF jsonb_typeof(slice) IS DISTINCT FROM 'object' THEN RETURN false; END IF;
   IF (SELECT count(*) FROM jsonb_object_keys(slice)) <> 3 THEN RETURN false; END IF;
-  RETURN NOT EXISTS (
-    SELECT FROM (VALUES
-        ('initialMs', 1000, 30000),
-        ('maxDelayMs', 1000, 30000),
-        ('maxDurationMs', 1000, 300000)
-      ) AS bounds(field, minimum, maximum)
-    WHERE NOT (slice ? bounds.field
-      AND jsonb_typeof(slice->bounds.field) = 'number'
-      AND trunc((slice->>bounds.field)::numeric) = (slice->>bounds.field)::numeric
-      AND (slice->>bounds.field)::numeric >= bounds.minimum
-      AND (slice->>bounds.field)::numeric <= bounds.maximum)
-  )
-  AND (slice->>'initialMs')::numeric <= (slice->>'maxDelayMs')::numeric
-  AND (slice->>'initialMs')::numeric <= (slice->>'maxDurationMs')::numeric;
+  -- Every field must be a JSON number before any numeric cast runs, so a
+  -- non-numeric value (string, boolean, null, array, object) is a typed failure
+  -- rather than a cast error.
+  IF jsonb_typeof(slice->'initialMs') IS DISTINCT FROM 'number'
+    OR jsonb_typeof(slice->'maxDelayMs') IS DISTINCT FROM 'number'
+    OR jsonb_typeof(slice->'maxDurationMs') IS DISTINCT FROM 'number' THEN RETURN false; END IF;
+  initial := (slice->>'initialMs')::numeric;
+  max_delay := (slice->>'maxDelayMs')::numeric;
+  max_duration := (slice->>'maxDurationMs')::numeric;
+  RETURN trunc(initial) = initial AND trunc(max_delay) = max_delay AND trunc(max_duration) = max_duration
+    AND initial BETWEEN 1000 AND 30000
+    AND max_delay BETWEEN 1000 AND 30000
+    AND max_duration BETWEEN 1000 AND 300000
+    AND initial <= max_delay
+    AND initial <= max_duration;
 END
 $$;
 --> statement-breakpoint

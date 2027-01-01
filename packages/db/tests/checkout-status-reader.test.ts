@@ -257,8 +257,8 @@ test('the read-only checkout-status reader serves the ownership-bound account pr
       await tx.execute(sql`alter table public.access_grants disable trigger access_grants_guarded_lifecycle`)
       await tx.execute(sql`alter table public.access_grants disable trigger access_grants_require_evidence`)
       try {
-        await tx.execute(sql`update public.access_grants set starts_at = clock_timestamp() - interval '800 hours',
-          ends_at = clock_timestamp() - interval '80 hours' where payment_id in
+        await tx.execute(sql`update public.access_grants set starts_at = now() - interval '800 hours',
+          ends_at = now() - interval '80 hours' where payment_id in
             (select p.id from public.payments p where p.checkout_id = ${checkoutId})`)
       } finally {
         await tx.execute(sql`alter table public.access_grants enable trigger access_grants_guarded_lifecycle`)

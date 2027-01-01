@@ -65,6 +65,10 @@ export type BillingWorld = {
   createOwnerStore(): { store: CommerceStore; db: Database }
   createCommerceStore(poolMax?: number): { store: CommerceStore; db: Database }
   governanceDb: Database
+  // #255: the internally-composed restricted publication gateway (governance login
+  // db + authority connection), exposed so staged-key acceptance reuses the exact
+  // fixture composition instead of reconstructing a drifted one.
+  governance: ReturnType<typeof createPublicationGovernance>
   governanceActor(): ReturnType<typeof context> & {
     identity: BillingPerson['identity']; accountId: string; identityPolicyVersion: string; sessionExpiresAt: number
   }
@@ -759,7 +763,7 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
     // row masked. It reads system views only; no fixture data or runtime
     // authority flows through it.
     observer: cluster.db,
-    store, ownerStore, workerStore, governanceStore, worker,
+    store, ownerStore, workerStore, governanceStore, worker, governance,
     merchantId: merchant.id,
     routeVersionId,
     connect: (group, poolMax) => connect(group as keyof typeof logins, poolMax),
