@@ -232,6 +232,20 @@ const controls = [
     assertion: 'natural cutoff notifies the renderer exactly once without unrelated renders',
   },
   {
+    // Consolidation (adversarial review): downgrading the visibility-loss discard to a
+    // cancel-only concealment would let a later show re-arm the automatic schedule —
+    // the approved §3.6 stop rule requires the discard severity to stay distinct from
+    // the revalidation concealment.
+    name: 'visibility loss conceals instead of discards',
+    file: 'apps/web/src/checkout-visit.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      "  if (!visible) {\n    // The approved visibility-loss stop rule: discard, not conceal — a later show\n    // restores no automatic schedule (unlike the revalidation unmount's concealment).\n    polling.stop()\n    polling.cancel()\n    return 'discard'\n  }\n",
+      "  if (!visible) {\n    polling.cancel()\n    return 'discard'\n  }\n",
+    ]],
+    assertion: 'visibility loss keeps the automatic schedule discarded',
+  },
+  {
     // V22 (Topic 12.3 §3.4/§3.6, checkpoint #255): removing only the 0019
     // key-presence rejection lets a changed-commerce publish carrying either
     // deferred 0020-only key commit. The changed-commerce acceptance's first
