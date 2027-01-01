@@ -192,7 +192,7 @@ const controls = [
       '    active: () => !paused && !visit.stopped && (timer !== undefined || readKind === \'automatic\'),',
       '    active: () => !paused && !visit.stopped && visit.nextDelayMs !== undefined,',
     ]],
-    assertion: 'a suspended schedule is not a live continuation',
+    assertion: 'no live continuation immediately after remount',
   },
   {
     // P2 (third-round review): a re-arm that resets the visit budget would renew the
