@@ -240,6 +240,28 @@ function startStaticServers() {
     reads: 0,
     posts: [],
   }
+  // #255 (Topic 12.3 §6): the checkout-status fixture projection. The states and
+  // polling triple mirror the api-contract checkoutStatus view exactly; this is
+  // technical browser verification of the read-only page, never D9 acceptance of
+  // the buyer-facing copy (docs/v1.0/255-D9-COPY-INVENTORY.md).
+  const checkoutTerms = {
+    durationDays: 30,
+    refundTermsRef: 'synthetic-refund.1',
+    expiryTermsRef: 'synthetic-refund.1',
+    allowances: {
+      allowancesSchemaVersion: 1,
+      units: [
+        { unit: 'ai.completions.budget', definitionVersion: 1, included: 4 },
+        { unit: 'exports.document.credits', definitionVersion: 1, included: 2 },
+      ],
+    },
+  }
+  const checkoutStatusScenario = { name: 'pending_preparing', reads: 0 }
+
+  function resetCheckoutStatusScenario(name) {
+    checkoutStatusScenario.name = name
+    checkoutStatusScenario.reads = 0
+  }
 
   function resetEligibilityScenario(name) {
     eligibilityScenario.name = name
@@ -305,6 +327,27 @@ function startStaticServers() {
       authConfigReads++
       const enabled = eligibilityScenario.name !== 'fallback' || policyScenario.name !== 'fallback'
       sendJson(res, 200, enabled ? authConfig : { status: 'verification_disabled' })
+      return
+    }
+    if (url.pathname === '/api/commerce/checkout-status' && req.method === 'GET') {
+      checkoutStatusScenario.reads++
+      if (checkoutStatusScenario.name === 'no_checkout') {
+        sendJson(res, 200, { status: 'no_checkout' })
+        return
+      }
+      sendJson(res, 200, {
+        status: 'selected',
+        selection: 'unresolved',
+        state: checkoutStatusScenario.name === 'awaiting' ? 'pending_awaiting_confirmation' : 'pending_preparing',
+        checkoutLifecycle: 'pending',
+        dispatchPhase: 'not_dispatched',
+        paymentDisposition: null,
+        expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+        purchasedTerms: checkoutTerms,
+        pendingCheckout: true,
+        effectivePassForSelectedCheckout: false,
+        polling: { initialMs: 1000, maxDelayMs: 2000, maxDurationMs: 300_000 },
+      })
       return
     }
     if (url.pathname === '/api/auth/session' && req.method === 'GET') {
@@ -596,6 +639,8 @@ function startStaticServers() {
           eligibilityScenario,
           resetPolicyScenario,
           policyScenario,
+          resetCheckoutStatusScenario,
+          checkoutStatusScenario,
           close: () => new Promise((done) => {
             webServer.closeAllConnections?.()
             protoServer.closeAllConnections?.()
@@ -1467,6 +1512,80 @@ async function run() {
         }
         await checkPageAccessibility(browser, label, scenario.finalHeading, unexpectedConsoleErrors, exceptions)
       }
+    }
+
+    // #255 (Topic 12.3 §6): the read-only checkout-status page against the fixture
+    // endpoint. Technical browser verification only — the copy rendered here is the
+    // D9-proposed text pending product-owner and legal approval
+    // (docs/v1.0/255-D9-COPY-INVENTORY.md); this section claims no D9 acceptance.
+    {
+      const label = 'checkout-status [desktop]'
+      consoleErrors.length = 0
+      exceptions.length = 0
+      await browser.send('Emulation.setDeviceMetricsOverride', {
+        width: 1440, height: 900, deviceScaleFactor: 1, mobile: false,
+      })
+      await browser.send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+      })
+
+      // Enter through the real authenticated shell: attested eligibility and an
+      // accepted contractual policy gate the checkout-status route.
+      servers.resetEligibilityScenario('attestation')
+      const shellLoaded = browser.once('Page.loadEventFired')
+      await browser.send('Page.navigate', { url: `${servers.webOrigin}/app` })
+      await shellLoaded
+      await waitForHeading(browser, 'Confirm market and adult eligibility', label)
+      await clickWhenReady(browser, 'market US radio', `document.querySelector('#elig-market-US')`, label)
+      await clickWhenReady(browser, 'attestation confirmation checkbox', `document.querySelector('#eligibility-confirm-checkbox')`, label)
+      await clickWhenReady(browser, 'attestation submit button',
+        `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Confirm and submit self-attestation')`, label)
+      await waitForHeading(browser, 'Workspace ready', label)
+      servers.policyScenario.name = 'initial-accept'
+      const policyReload = browser.once('Page.loadEventFired')
+      await browser.send('Page.navigate', { url: `${servers.webOrigin}/app/settings/policy` })
+      await policyReload
+      await waitForHeading(browser, 'Accept current contractual terms', label)
+      await clickWhenReady(browser, 'policy acceptance checkbox', `document.querySelector('#policy-accept-checkbox')`, label)
+      await clickWhenReady(browser, 'accept policy submit button',
+        `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Accept current terms')`, label)
+      await waitForEval(browser, 'policy acceptance committed',
+        `[...document.querySelectorAll('button')].every((b) => b.textContent?.trim() !== 'Accept current terms')`, label)
+
+      // The read-only status page itself.
+      servers.resetCheckoutStatusScenario('pending_preparing')
+      const statusLoaded = browser.once('Page.loadEventFired')
+      await browser.send('Page.navigate', { url: `${servers.webOrigin}/app/checkout/status` })
+      await statusLoaded
+      await waitForHeading(browser, 'Current checkout', label)
+      await waitForBodyText(browser, 'Pending — preparing', label)
+      await waitForBodyText(browser, 'Your checkout is being prepared. Nothing is reported about any charge at this stage.', label)
+      await waitForBodyText(browser, 'Quote window closes:', label)
+      await waitForBodyText(browser, '30-day pass', label)
+      await waitForEval(browser, 'automatic recheck marker',
+        `document.querySelector('[data-checkout-polling="automatic"]') != null`, label)
+      // §3.6: the automatic recheck fires (initialMs 1000, doubling capped at 2000).
+      await new Promise((done) => setTimeout(done, 1700))
+      assert.ok(servers.checkoutStatusScenario.reads >= 2, `${label} automatic recheck reads`)
+      // A manual recheck transitions the server-side projection (the S3 state).
+      servers.resetCheckoutStatusScenario('awaiting')
+      await clickWhenReady(browser, 'recheck status button',
+        `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Recheck status')`, label)
+      await waitForBodyText(browser, 'Pending — awaiting confirmation', label)
+      assert.ok(servers.checkoutStatusScenario.reads >= 1, `${label} manual recheck read`)
+      // A no_checkout response renders the no-checkout branch and stops the schedule.
+      servers.resetCheckoutStatusScenario('no_checkout')
+      await clickWhenReady(browser, 'recheck status button',
+        `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Recheck status')`, label)
+      await waitForHeading(browser, 'No checkout', label)
+      await waitForBodyText(browser, 'There is no checkout for this account yet.', label)
+      const readsAtStop = servers.checkoutStatusScenario.reads
+      await new Promise((done) => setTimeout(done, 2500))
+      assert.equal(servers.checkoutStatusScenario.reads, readsAtStop,
+        `${label} polling must stop after the no-checkout response`)
+      // The same accessibility and console-error discipline as every other page.
+      await checkPageAccessibility(browser, label, 'No checkout', consoleErrors, exceptions)
+      console.log(`PASS ${label} automatic_reads>=2 manual_recheck=state_change polling_stops=no_checkout`)
     }
   } finally {
     await browser?.close()
