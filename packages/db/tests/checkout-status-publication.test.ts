@@ -396,7 +396,8 @@ test('the staged 0019 publication guard validates polling and rejects both defer
         expectedActivePublication: { kind: 'published', publication: { id: active.id, version: active.version } },
         changes: [{ section: 'presentation', values: brand }],
       },
-    }), (error: unknown) => pgCode(error) === '55000' && /Deferred checkout policy keys are unavailable/.test(pgMessage(error) ?? ''))
+    }), (error: unknown) => pgCode(error) === '55000' && /Deferred checkout policy keys are unavailable/.test(pgMessage(error) ?? ''),
+      'the retained-commerce publish commits a forbidden commerce key')
     assert.deepEqual(await snapshotDurable(), before,
       'the retained-commerce publish commits no pointer, settings, publication, catalog, audit, outbox or transition change')
 

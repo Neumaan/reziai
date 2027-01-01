@@ -13,7 +13,40 @@ const migration14 = 'packages/db/migrations/0014_billing_event_integrity.sql'
 const migration16 = 'packages/db/migrations/0016_fence_deferred_billing_claims.sql'
 const migration17 = 'packages/db/migrations/0017_provider_ingress.sql'
 const migration18 = 'packages/db/migrations/0018_dodo_comparison_session.sql'
+const migration19 = 'packages/db/migrations/0019_checkout_status.sql'
 const controls = [
+  {
+    // V22 (Topic 12.3 §3.4/§3.6, checkpoint #255): removing only the 0019
+    // key-presence rejection lets a changed-commerce publish carrying either
+    // deferred 0020-only key commit. The changed-commerce acceptance's first
+    // case (commerce.checkout = {"quoteWindowMinutes":60}) is the designated
+    // assertion: the publication succeeds, so the expected rejection is
+    // missing and the durable state advances.
+    name: 'V22 staged-key rejection removed',
+    file: migration19, tests: ['tests/checkout-status-publication.test.ts'],
+    pattern: 'V22: a changed-commerce publish carrying a forbidden key',
+    edits: [[
+      "    IF (settings->'commerce') ? 'checkout' OR (settings->'commerce') ? 'checkoutExpirySweep' THEN\n      RAISE EXCEPTION 'Deferred checkout policy keys are unavailable' USING ERRCODE = '55000';\n    END IF;\n",
+      '',
+    ]],
+    assertion: 'checkout = {"quoteWindowMinutes":60}',
+  },
+  {
+    // V22 counterfactual (Topic 12.3 §7.2, checkpoint #255): removing only the
+    // unconditional retained-commerce call in 0017 check_publication_sections
+    // lets an otherwise valid unrelated-section publish carry the seeded
+    // forbidden active commerce forward. The §7.2 durable-state acceptance is
+    // the designated assertion: the retained-commerce publish succeeds, so the
+    // expected rejection is missing and the durable state advances.
+    name: 'V22 unconditional retained-commerce validation removed',
+    file: migration17, tests: ['tests/checkout-status-publication.test.ts'],
+    pattern: 'unrelated-section publish carrying retained forbidden commerce',
+    edits: [[
+      "    PERFORM governance_access.check_candidate_routes(env, deployment, settings);\n",
+      '',
+    ]],
+    assertion: 'the retained-commerce publish commits a forbidden commerce key',
+  },
   {
     name: 'Denial payload validation', file: commerce,
     edits: [[
