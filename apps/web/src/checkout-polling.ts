@@ -144,7 +144,6 @@ export function createCheckoutPolling(
       return
     }
     const expiresAt = Date.parse(view.expiresAt)
-    if (visit.quote && visit.quote.expiresAt !== expiresAt) visit.nextDelayMs = undefined
     const { elapsed } = observeQuote(expiresAt)
     const polling = view.polling
     if (!polling) {

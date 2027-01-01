@@ -257,7 +257,7 @@ function startStaticServers() {
     },
   }
   const checkoutStatusScenario = { name: 'pending_preparing', reads: 0, holdNextResponse: null,
-    expiry: null, maxDurationMs: 300_000, maxDelayMs: 2000 }
+    expiry: Date.now() + 10 * 60_000, maxDurationMs: 300_000, maxDelayMs: 2000 }
   const sessionScenario = { holdNextResponse: null }
 
   function resetCheckoutStatusScenario(name) {
@@ -340,7 +340,7 @@ function startStaticServers() {
         checkoutLifecycle: 'pending',
         dispatchPhase: 'not_dispatched',
         paymentDisposition: null,
-        expiresAt: new Date(checkoutStatusScenario.expiry ?? Date.now() + 10 * 60_000).toISOString(),
+        expiresAt: new Date(checkoutStatusScenario.expiry).toISOString(),
         purchasedTerms: checkoutTerms,
         pendingCheckout: true,
         effectivePassForSelectedCheckout: false,
@@ -1211,7 +1211,7 @@ async function verifyCheckoutRevalidation(browser, servers) {
     console.log('PASS checkout auth revalidation: hidden 1→1, manual 1→2, retained visit 1→2 only, new quote 2→4, new session 4→5, logout 5→5, terminal 7→7 GETs')
   } finally {
     servers.sessionScenario.holdNextResponse = null
-    scenario.expiry = null
+    scenario.expiry = Date.now() + 10 * 60_000
     scenario.maxDurationMs = 300_000
     scenario.maxDelayMs = 2000
     await browser.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: clock.identifier })

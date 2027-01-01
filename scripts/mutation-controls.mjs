@@ -49,7 +49,7 @@ const controls = [
     ['stale generation may replace the current timer',
       '    if (!isLive(generation)) return\n    if (view.status',
       '    if (view.status',
-      'a stale response cannot recreate a cancelled schedule'],
+      'a stale response does not disturb the live schedule'],
     ['a restored policy extends a tighter deadline',
       '    visit.stopAt = Math.min(visit.stopAt, visit.startedAt + polling.maxDurationMs)',
       '    visit.stopAt = visit.startedAt + polling.maxDurationMs',
