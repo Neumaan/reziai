@@ -3,7 +3,10 @@ import type { ReactNode } from 'react'
 import { checkoutStatus } from '@resume-studio/api-contract/commerce'
 import type { CheckoutStatus } from '@resume-studio/api-contract/commerce'
 import { routes } from '@resume-studio/config/routes'
-import { createCheckoutPolling, type CheckoutPollingController } from './checkout-polling.ts'
+import { createCheckoutPolling } from './checkout-polling.ts'
+import type { CheckoutPollingController } from './checkout-polling.ts'
+import { restoreCheckoutVisit } from './checkout-visit.ts'
+import type { CheckoutVisit, LoadState } from './checkout-visit.ts'
 import { accountLink, Notice } from './auth-frame.tsx'
 
 // Topic 12.3 §6 / §1.1 (checkpoint 12.3.1): the buyer-facing checkout-status screen.
@@ -21,14 +24,6 @@ import { accountLink, Notice } from './auth-frame.tsx'
 // the triggering link.
 
 type SelectedStatus = Extract<CheckoutStatus, { status: 'selected' }>
-
-type LoadState =
-  | { kind: 'loading' }
-  | { kind: 'view'; view: CheckoutStatus }
-  | { kind: 'rate_limited'; retryAfterSeconds?: string }
-  | { kind: 'unavailable' }
-  | { kind: 'error' }
-  | { kind: 'signed_out' }
 
 const primaryButton = 'rounded-md bg-primary px-5 py-3 font-semibold text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-primary disabled:opacity-60'
 const secondaryButton = 'rounded-md border border-slate-400 bg-white px-4 py-2.5 font-semibold text-ink focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-primary disabled:opacity-60'
@@ -119,21 +114,26 @@ const stateCopy: Record<SelectedStatus['state'], { heading: string; body: (view:
 }
 
 export function CheckoutStatusScreen({
-  sessionId,
-  onSessionLost,
+  visit: record,
 }: {
-  sessionId?: string
-  onSessionLost?: () => void
+  visit: CheckoutVisit
 }) {
-  const [state, setState] = useState<LoadState>({ kind: 'loading' })
+  const [state, setState] = useState<LoadState>(() => record.state ?? { kind: 'loading' })
   const [refreshing, setRefreshing] = useState(false)
+  const [, setPollingRevision] = useState(0)
 
-  // §3.6 polling state (request-scoped, never persisted): the visit starts at the first
-  // response that supplies a polling projection; a later response can only shorten the
-  // in-progress visit budget, never renew it. No last-good schedule is retained after a
-  // stop. The controller keeps at most ONE live timer (P1-1): a manual recheck arriving
-  // while an automatic recheck is pending replaces that timer instead of duplicating it,
-  // and a stale response can never recreate a cancelled schedule.
+  function commitState(next: LoadState) {
+    record.state = next
+    setState(next)
+  }
+
+  // §3.6 polling state (session-scoped in memory, never persisted): the visit starts at
+  // the first response that supplies a polling projection; a later response or a
+  // same-session authentication revalidation can only preserve or shorten the
+  // in-progress visit budget, never renew it. The controller keeps at most ONE live
+  // timer (P1-1): a manual recheck arriving while an automatic recheck is pending
+  // replaces that timer instead of duplicating it, and a stale response can never
+  // recreate a cancelled schedule.
   const generation = useRef(0)
   const pollingRef = useRef<CheckoutPollingController | null>(null)
 
@@ -155,33 +155,39 @@ export function CheckoutStatusScreen({
       if (signal.aborted || generation.current !== gen) return
       if (response.status === 401 || response.status === 403) {
         stopPolling()
-        setState({ kind: 'signed_out' })
+        commitState({ kind: 'signed_out' })
         return
       }
       if (response.status === 429) {
         stopPolling()
-        setState({ kind: 'rate_limited', retryAfterSeconds: validRetryAfter(response.headers.get('retry-after')) })
+        commitState({ kind: 'rate_limited', retryAfterSeconds: validRetryAfter(response.headers.get('retry-after')) })
         return
       }
       if (!response.ok) {
         stopPolling()
-        setState({ kind: response.status === 503 ? 'unavailable' : 'error' })
+        commitState({ kind: response.status === 503 ? 'unavailable' : 'error' })
         return
       }
       const parsed = checkoutStatus.safeParse(await response.json())
       if (signal.aborted || generation.current !== gen) return
       if (!parsed.success) {
         stopPolling()
-        setState({ kind: 'error' })
+        commitState({ kind: 'error' })
         return
       }
       const view = parsed.data
-      setState({ kind: 'view', view })
-      if (document.visibilityState !== 'hidden') polling.schedule(gen, view)
+      commitState({ kind: 'view', view })
+      // Record the response's deadlines even while hidden, but leave no pending
+      // timer or in-flight request while the page is not visible.
+      polling.schedule(gen, view)
+      if (document.visibilityState === 'hidden') {
+        polling.stop()
+        polling.cancel()
+      }
     } catch {
       if (signal.aborted || generation.current !== gen) return
       stopPolling()
-      setState({ kind: 'error' })
+      commitState({ kind: 'error' })
     } finally {
       if (polling.finishRead(signal) && kind === 'manual' && generation.current === gen) setRefreshing(false)
     }
@@ -200,40 +206,51 @@ export function CheckoutStatusScreen({
   useEffect(() => {
     generation.current += 1
     const gen = generation.current
-    setState({ kind: 'loading' })
     setRefreshing(false)
     // The bounded recheck schedule for this visit: at most one live timer, replaced
     // (never duplicated) on overlapping responses, and stale responses (an old
     // generation, or an arrival after navigation/unmount) cannot recreate it.
-    pollingRef.current = createCheckoutPolling(
+    const polling = createCheckoutPolling(
       (fireGen) => {
         if (document.visibilityState !== 'hidden') void load(fireGen, 'automatic')
       },
       (liveGen) => generation.current === liveGen,
+      undefined,
+      record.polling,
     )
-    void load(gen, 'automatic')
-    // Navigation and visibility loss stop the automatic recheck (§3.6): the timer and
-    // any in-flight read are cancelled, and no last-good schedule is retained.
-    function onHide() {
-      if (document.visibilityState === 'hidden') {
-        pollingRef.current?.cancel()
-      }
+    pollingRef.current = polling
+    const restored = document.visibilityState === 'hidden'
+      ? 'none'
+      : restoreCheckoutVisit(polling, gen, record)
+    if (restored === 'resume') {
+      // Same-session revalidation/screen recreation restores the retained status
+      // without an automatic GET; an active poll resumes under its original
+      // deadlines, and a terminal or expired poll stays stopped.
+      setPollingRevision((value) => value + 1)
+    } else if (restored === 'load') {
+      void load(gen, 'automatic')
     }
-    function onPageHide() {
-      pollingRef.current?.cancel()
+    // Visibility loss and navigation discard the schedule while retaining the
+    // original bounds for any later authorized manual read.
+    function stopForVisibility() {
+      polling.stop()
+      polling.cancel()
+    }
+    function onHide() {
+      if (document.visibilityState === 'hidden') stopForVisibility()
     }
     document.addEventListener('visibilitychange', onHide)
-    window.addEventListener('pagehide', onPageHide)
+    window.addEventListener('pagehide', stopForVisibility)
     return () => {
       document.removeEventListener('visibilitychange', onHide)
-      window.removeEventListener('pagehide', onPageHide)
+      window.removeEventListener('pagehide', stopForVisibility)
       generation.current += 1
       pollingRef.current?.cancel()
       pollingRef.current = null
     }
     // Re-evaluate the authoritative status whenever the authenticated session changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId])
+  }, [record])
 
   if (state.kind === 'loading') {
     return (

@@ -256,7 +256,9 @@ function startStaticServers() {
       ],
     },
   }
-  const checkoutStatusScenario = { name: 'pending_preparing', reads: 0, holdNextResponse: null }
+  const checkoutStatusScenario = { name: 'pending_preparing', reads: 0, holdNextResponse: null,
+    expiry: null, maxDurationMs: 300_000, maxDelayMs: 2000 }
+  const sessionScenario = { holdNextResponse: null }
 
   function resetCheckoutStatusScenario(name) {
     checkoutStatusScenario.name = name
@@ -338,11 +340,11 @@ function startStaticServers() {
         checkoutLifecycle: 'pending',
         dispatchPhase: 'not_dispatched',
         paymentDisposition: null,
-        expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+        expiresAt: new Date(checkoutStatusScenario.expiry ?? Date.now() + 10 * 60_000).toISOString(),
         purchasedTerms: checkoutTerms,
         pendingCheckout: true,
         effectivePassForSelectedCheckout: false,
-        polling: { initialMs: 1000, maxDelayMs: 2000, maxDurationMs: 300_000 },
+        polling: { initialMs: 1000, maxDelayMs: checkoutStatusScenario.maxDelayMs, maxDurationMs: checkoutStatusScenario.maxDurationMs },
       }
       const held = checkoutStatusScenario.holdNextResponse
       checkoutStatusScenario.holdNextResponse = null
@@ -358,7 +360,10 @@ function startStaticServers() {
         sendJson(res, 503, { status: 'unavailable' })
         return
       }
-      sendJson(res, 200, {
+      const held = sessionScenario.holdNextResponse
+      sessionScenario.holdNextResponse = null
+      if (held) await held
+      if (!res.destroyed) sendJson(res, 200, {
         status: 'verified',
         accountId: '00000000-0000-4000-8000-000000000001',
         policyVersion: 'identity.1',
@@ -644,6 +649,7 @@ function startStaticServers() {
           policyScenario,
           resetCheckoutStatusScenario,
           checkoutStatusScenario,
+          sessionScenario,
           close: () => new Promise((done) => {
             webServer.closeAllConnections?.()
             protoServer.closeAllConnections?.()
@@ -907,7 +913,7 @@ const CLERK_STUB_SCRIPT = `(() => {
     getToken: async () => 'browser-verify-token',
   };
   const user = { id: 'user_browser_verify', organizationMemberships: [] };
-  const state = { user, session, organization: null, client: { sessions: [session] } };
+  let state = { user, session, organization: null, client: { sessions: [session] } };
   const listeners = new Set();
   const statusListeners = new Set();
   const Clerk = {
@@ -943,10 +949,17 @@ const CLERK_STUB_SCRIPT = `(() => {
         try { listener(Clerk.status); } catch {}
       }
     },
-    signOut: async () => {},
+    signOut: async () => globalThis.replaceFixtureSession(null),
     __internal_updateProps: async () => {},
   };
   globalThis.Clerk = Clerk;
+  globalThis.replaceFixtureSession = (id) => {
+    const nextSession = id ? { ...session, id } : null;
+    const client = { sessions: nextSession ? [nextSession] : [] };
+    state = { user: nextSession ? user : null, session: nextSession, organization: null, client };
+    Object.assign(Clerk, { ...state, __internal_lastEmittedResources: state });
+    for (const listener of [...listeners]) listener(state);
+  };
 })();`
 
 const CLERK_UI_STUB_SCRIPT = `globalThis.__internal_ClerkUICtor = globalThis.__internal_ClerkUICtor || function ClerkUI() {};`
@@ -1083,6 +1096,128 @@ async function checkPageAccessibility(browser, label, heading, consoleErrors, ex
   console.log(`PASS ${label} h1="${heading}" axe_violations=0 console_errors=0`)
 }
 
+async function verifyCheckoutRevalidation(browser, servers) {
+  const label = 'checkout auth revalidation'
+  const scenario = servers.checkoutStatusScenario
+  servers.resetPolicyScenario('initial-accept')
+  servers.policyScenario.accepted = true
+  const clock = await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+    (() => {
+      const wall = Date.now.bind(Date)
+      const elapsed = performance.now.bind(performance)
+      window.quoteClocks = { wall: 0, elapsed: 0 }
+      Date.now = () => wall() + window.quoteClocks.wall
+      performance.now = () => elapsed() + window.quoteClocks.elapsed
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    })()
+  ` })
+
+  async function visit({ quoteMs = 30000, durationMs = 30000 } = {}) {
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.maxDurationMs = durationMs
+    scenario.maxDelayMs = 1000
+    scenario.expiry = Date.now() + quoteMs
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await waitForHeading(browser, 'Current checkout', label)
+    assert.equal(scenario.reads, 1, 'one initial checkout status read')
+  }
+
+  const setClocks = (wall, elapsed) => browser.evalJs(
+    `Object.assign(window.quoteClocks, {wall:${wall}, elapsed:${elapsed}}); true`)
+  const visibility = (state) => browser.evalJs(`
+    Object.defineProperty(document, 'visibilityState', {configurable:true, value:${JSON.stringify(state)}})
+    document.dispatchEvent(new Event('visibilitychange')); true`)
+  const focus = () => browser.evalJs(`window.dispatchEvent(new Event('focus')); true`)
+  const manual = () => clickWhenReady(browser, 'manual status recheck',
+    `[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Recheck status')`, label)
+  async function waitForCount(wanted) {
+    for (let attempt = 0; attempt < 80 && scenario.reads < wanted; attempt++) await sleep(25)
+    assert.equal(scenario.reads, wanted, 'checkout GET count')
+  }
+  async function assertNoFurtherGets(count, assertion) {
+    await sleep(1150)
+    assert.equal(scenario.reads, count, assertion)
+  }
+
+  try {
+    await visit({ quoteMs: 8000 })
+    await visibility('hidden')
+    await setClocks(-60000, 8500)
+    await visibility('visible')
+    await focus()
+    await waitForHeading(browser, 'Current checkout', label)
+    assert.equal(scenario.reads, 1, 'refocus after monotonic quote expiry performs no automatic GET')
+    await manual()
+    await waitForCount(2)
+    await assertNoFurtherGets(2, 'manual recheck after rollback retains the original quote deadline')
+
+    await visit({ durationMs: 4000 })
+    const verify = Promise.withResolvers()
+    servers.sessionScenario.holdNextResponse = verify.promise
+    try {
+      await focus()
+      await waitForHeading(browser, 'Checking your session', label)
+      assert.equal(await browser.evalJs(`!![...document.querySelectorAll('h1')].find(h => h.textContent === 'Current checkout')`), false,
+        'protected checkout content is hidden while authentication is unresolved')
+      await focus()
+      await focus()
+    } finally {
+      verify.resolve()
+    }
+    await waitForHeading(browser, 'Current checkout', label)
+    assert.equal(scenario.reads, 1, 'repeated focus performs no new immediate GET')
+    await waitForCount(2)
+    await setClocks(0, 4500)
+    await assertNoFurtherGets(2, 'same-session revalidation does not renew the visit deadline')
+
+    await visit()
+    await setClocks(35000, 0)
+    const authResponse = Promise.withResolvers()
+    servers.sessionScenario.holdNextResponse = authResponse.promise
+    try {
+      await focus()
+      await waitForHeading(browser, 'Checking your session', label)
+    } finally {
+      authResponse.resolve()
+    }
+    await waitForHeading(browser, 'Current checkout', label)
+    await setClocks(0, 0)
+    await manual()
+    await waitForCount(2)
+    await assertNoFurtherGets(2, 'wall-clock expiry observed on revalidation remains stopped')
+
+    scenario.expiry = Date.now() + 60000
+    await manual()
+    await waitForCount(3)
+    await waitForCount(4)
+    await browser.evalJs(`window.replaceFixtureSession('sess_replacement'); true`)
+    await waitForCount(5)
+    await waitForHeading(browser, 'Current checkout', label)
+    const signOut = 'Sign out'
+    await clickWhenReady(browser, signOut,
+      `[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Sign out')`, label)
+    await waitForHeading(browser, 'Sign in to Resume Studio', label)
+    await assertNoFurtherGets(5, 'logout cancels all previous-session timers')
+    await browser.evalJs(`window.replaceFixtureSession('sess_signed_back_in'); true`)
+    await waitForCount(6)
+
+    scenario.name = 'no_checkout'
+    await manual()
+    await waitForHeading(browser, 'No checkout', label)
+    await waitForCount(7)
+    await focus()
+    await waitForHeading(browser, 'No checkout', label)
+    await assertNoFurtherGets(7, 'refocus preserves the terminal automatic polling stop')
+    console.log('PASS checkout auth revalidation: hidden 1→1, manual 1→2, retained visit 1→2 only, new quote 2→4, new session 4→5, logout 5→5, terminal 7→7 GETs')
+  } finally {
+    servers.sessionScenario.holdNextResponse = null
+    scenario.expiry = null
+    scenario.maxDurationMs = 300_000
+    scenario.maxDelayMs = 2000
+    await browser.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: clock.identifier })
+  }
+}
+
 async function run() {
   const servers = await startStaticServers()
   let marketing
@@ -1091,12 +1226,16 @@ async function run() {
   const exceptions = []
 
   try {
-    marketing = await startMarketingWorker()
+    if (!process.argv.includes('--checkout-revalidation')) marketing = await startMarketingWorker()
     browser = await launchBrowser()
     await browser.send('Page.enable')
     await browser.send('Runtime.enable')
     await browser.send('Log.enable')
     await installClerkInterception(browser)
+    if (process.argv.includes('--checkout-revalidation')) {
+      await verifyCheckoutRevalidation(browser, servers)
+      return
+    }
     // #255 P1-1: instrument window.setTimeout/clearTimeout so the checkout-status
     // section can observe the polling schedule's live timers. Only recheck-scale
     // delays (>= 900ms) are tracked; short incidental timers are ignored, and a
@@ -1634,6 +1773,7 @@ async function run() {
       await checkPageAccessibility(browser, label, 'No checkout', consoleErrors, exceptions)
       console.log(`PASS ${label} automatic_reads>=2 manual_recheck=state_change polling_stops=no_checkout`)
     }
+    await verifyCheckoutRevalidation(browser, servers)
   } finally {
     await browser?.close()
     await marketing?.close()

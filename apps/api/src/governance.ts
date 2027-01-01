@@ -1,6 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { governanceAudit, governanceContract, governanceStatus, operatorReceipt, settingsHistory } from '@resume-studio/api-contract/governance'
-import { parseSettingsJson } from '@resume-studio/config/draft'
 import { operatorRequestBytes } from '@resume-studio/config/governance'
 import { GovernanceError } from '@resume-studio/db/governance'
 import type { createGovernance } from '@resume-studio/db/governance'
@@ -10,11 +9,9 @@ import type { AuthDependencies } from './auth.ts'
 type Modules = ReturnType<typeof createGovernance>
 class SettingsJsonBody {
   readonly source: string
-  readonly value: unknown
 
-  constructor(source: string, value: unknown) {
+  constructor(source: string) {
     this.source = source
-    this.value = value
   }
 }
 
@@ -60,7 +57,7 @@ export function registerGovernanceRoutes(app: FastifyInstance, auth: AuthDepende
       if (path !== validatePath && path !== publishPath) return done(null, value)
       // Match the secure decoder's existing acceptance of a leading BOM.
       const json = source.charCodeAt(0) === 0xFEFF ? source.slice(1) : source
-      done(null, new SettingsJsonBody(json, value))
+      done(null, new SettingsJsonBody(json))
     }))
   app.post(grant['~orpc'].route.path!, post, wrap(async (request, reply, actor) =>
     reply.send(await governance.grant(actor, request.body))))
@@ -80,12 +77,8 @@ export function registerGovernanceRoutes(app: FastifyInstance, auth: AuthDepende
     const { rollback, settingsHistory: publicationHistory, publishGovernance, approveCommerce } = governanceContract
     app.post(publishPath, post, wrap(async (request, reply, actor) => {
       if (!(request.body instanceof SettingsJsonBody)) throw new GovernanceError('invalid_request')
-      try {
-        parseSettingsJson(request.body.source, 'publish')
-      } catch {
-        throw new GovernanceError('invalid_request')
-      }
-      return reply.send(operatorReceipt.parse(await governance.publishSettings(actor, request.body.value)))
+      return reply.send(operatorReceipt.parse(
+        await governance.publishSettings(actor, request.body.source)))
     }))
     app.post(rollback['~orpc'].route.path!, post, wrap(async (request, reply, actor) =>
       reply.send(operatorReceipt.parse(await governance.rollbackSettings(actor, request.body)))))

@@ -1,9 +1,11 @@
 import { ClerkFailed, ClerkLoaded, ClerkLoading, ClerkProvider, SignIn, UserProfile, useAuth, useClerk } from '@clerk/react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { accountLink as link, IdentityFrame, Notice } from './auth-frame.tsx'
 import { PrivacyScreen } from './privacy.tsx'
 import { EligibilityGate } from './eligibility.tsx'
 import { CheckoutStatusScreen } from './checkout-status.tsx'
+import { checkoutVisitFor } from './checkout-visit.ts'
+import type { CheckoutVisit } from './checkout-visit.ts'
 import { PolicyAcceptanceGate, PolicyChangeBanner } from './policy.tsx'
 import { authError, authIngress, sessionResult } from '@resume-studio/api-contract/auth'
 import type { authPresentationSchema } from '@resume-studio/config/auth-presentation'
@@ -34,20 +36,45 @@ async function readAccess(signal: AbortSignal, setup = false) {
 function SessionAccess({ signInTitle }: { signInTitle: string }) {
   const { sessionId, getToken } = useAuth()
   const { signOut } = useClerk()
-  const [view, setView] = useState<{ sessionId: string; result: AuthView }>()
+  const [view, setView] = useState<{ sessionId: string; result: AuthView; checkout?: CheckoutVisit }>()
   const [attempt, setAttempt] = useState(0)
   const [operation, setOperation] = useState<'setup' | 'signout' | 'signout_failed'>()
   const [operationController, setOperationController] = useState<AbortController>()
+  // One bounded in-memory checkout visit survives same-session revalidation but is
+  // discarded on sign-out, session replacement, revocation or account change.
+  const accessRead = useRef<AbortController | undefined>(undefined)
+  const visitRef = useRef<CheckoutVisit | undefined>(undefined)
   const path = window.location.pathname
   const continuation = authContinuation(window.location.search)
   function retry() {
+    accessRead.current?.abort()
     setView(undefined)
     setAttempt((value) => value + 1)
+  }
+
+  function applyAccess(verifiedSession: string, result: AuthView) {
+    let checkout: CheckoutVisit | undefined
+    if (result.status === 'verified') {
+      if (path === routes.checkoutStatus) checkout = checkoutVisitFor(visitRef.current, verifiedSession, result.accountId)
+      visitRef.current = checkout
+    } else if (result.status === 'setup_required' || result.status === 'access_denied' ||
+        result.status === 'enrollment_closed' || result.status === 'sign_in_required' ||
+        result.status === 'session_expired') {
+      visitRef.current = undefined
+    } else if (visitRef.current) {
+      // A transient auth failure retains the caps but discards the automatic schedule.
+      const polling = visitRef.current.polling
+      polling.stopped = true
+      polling.dueAt = undefined
+      polling.nextDelayMs = undefined
+    }
+    setView({ sessionId: verifiedSession, result, checkout })
   }
 
   useEffect(() => {
     if (!sessionId) return
     const controller = new AbortController()
+    accessRead.current = controller
     const refresh = () => {
       if (document.visibilityState === 'visible') retry()
     }
@@ -61,7 +88,7 @@ function SessionAccess({ signInTitle }: { signInTitle: string }) {
           result = { status: 'unavailable' }
         }
       }
-      if (!controller.signal.aborted) setView({ sessionId, result })
+      if (!controller.signal.aborted) applyAccess(sessionId, result)
     })()
     return () => {
       window.removeEventListener('focus', refresh)
@@ -77,13 +104,15 @@ function SessionAccess({ signInTitle }: { signInTitle: string }) {
     setOperation('setup')
     const result = await readAccess(controller.signal, true)
     if (!controller.signal.aborted) {
-      setView({ sessionId, result })
+      applyAccess(sessionId, result)
       setOperation(undefined)
     }
   }
 
   async function endSession() {
     operationController?.abort()
+    accessRead.current?.abort()
+    visitRef.current = undefined
     setView(undefined)
     setOperation('signout')
     try {
@@ -106,6 +135,7 @@ function SessionAccess({ signInTitle }: { signInTitle: string }) {
   ) : <Notice title={signInTitle}><a href={routes.signIn + continuation} className={link}>Sign in</a></Notice>
 
   const result = view?.sessionId === sessionId ? view.result : undefined
+  const checkoutVisit = view?.sessionId === sessionId ? view.checkout : undefined
   return (
     <>
       {!result && <Notice title="Checking your session">Verifying account access.</Notice>}
@@ -149,10 +179,10 @@ function SessionAccess({ signInTitle }: { signInTitle: string }) {
               <a href={routes.privacyPage} className={link}>Privacy Notice</a>
             </nav>
           </>
-        ) : path === routes.checkoutStatus ? (
+        ) : checkoutVisit ? (
           <>
             <PolicyChangeBanner sessionId={sessionId} />
-            <CheckoutStatusScreen sessionId={sessionId} onSessionLost={retry} />
+            <CheckoutStatusScreen key={checkoutVisit.accountId} visit={checkoutVisit} />
             <nav aria-label="Workspace and account links" className="mt-6 flex flex-wrap gap-4 border-t border-slate-200 pt-4 text-sm">
               <a href={routes.workspace} className={link}>Workspace</a>
               <a href={routes.account} className={link}>Account settings</a>

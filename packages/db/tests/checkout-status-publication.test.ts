@@ -36,7 +36,7 @@ const pgMessage = (error: unknown): string | undefined => {
 type CommerceSection = Record<string, unknown> & { version?: string, offers?: Record<string, unknown> }
 
 test('the staged 0019 publication guard validates polling and rejects both deferred keys on every protected path', async (t) => {
-  const world = await installBillingWorld(t, 'c123p')
+  const world = await installBillingWorld(t, 'c123p', { scopedGovernance: true })
   const context = () => ({ deadline: Date.now() + 15_000, signal: AbortSignal.timeout(15_000) })
   const actor = (person: BillingPerson) => ({ ...context(), accountId: person.account.id, identity: person.identity })
   const govActor = world.governanceActor()
@@ -589,10 +589,60 @@ test('the staged 0019 publication guard validates polling and rejects both defer
       return { proposal, publish, rounded }
     }
 
+    async function scopedApi(role: 'presentation-operator' | 'history-operator') {
+      const operator = await world.newBuyer(role.replace('-', '_'))
+      await world.admin.db.execute(sql`
+        insert into privileged_role_assignments(environment, account_id, role_id, role_kind, granted_by)
+        values ('test', ${operator.account.id}, ${role}, 'operator', ${govActor.accountId})
+      `)
+      const scoped = checkoutStatusFixture(world.store, createIdentityStore(world.connect('identity')),
+        buyer.identity.subject, { governance, subject: operator.identity.subject })
+      subtest.after(() => scoped.close())
+      return scoped
+    }
+    const presentationOperator = await scopedApi('presentation-operator')
+    const historyOperator = await scopedApi('history-operator')
+    const fractional = await command('"checkoutStatusPolling":{"initialMs":1000.5,"maxDelayMs":30000,"maxDurationMs":130000}')
+    const beforeFraction = await snapshotDurable()
+    const draftResponse = await api.settings('validate', fractional.proposal)
+    assert.equal(draftResponse.statusCode, 400)
+    assert.equal(draftResponse.json().status, 'invalid', 'recognized commerce retains its typed draft validation result')
+    assert.deepEqual(draftResponse.json().findings.map(({ code, path }: { code: string; path: string }) => ({ code, path })),
+      [{ code: 'invalid_type', path: 'commerce.checkoutStatusPolling.initialMs' }],
+      'fractional draft reports only the allowlisted field and code')
+    const publishResponse = await api.settings('publish', fractional.publish)
+    assert.equal(publishResponse.statusCode, 400)
+    assert.equal(publishResponse.json().status, 'invalid_request')
+    for (const [scoped, scope] of [[presentationOperator, 'commerce section'], [historyOperator, 'settings action']] as const) {
+      const draftDenied = await scoped.settings('validate', fractional.proposal)
+      assert.equal(draftDenied.statusCode, 403, `draft checks ${scope} scope before numeric findings`)
+      assert.equal(draftDenied.json().status, 'access_denied')
+      const publishDenied = await scoped.settings('publish', fractional.publish)
+      assert.equal(publishDenied.statusCode, 403, `publish checks ${scope} scope before numeric rejection`)
+      assert.equal(publishDenied.json().status, 'access_denied')
+    }
+    const mixed = JSON.parse(fractional.proposal)
+    mixed.changes.unshift({ section: 'presentation', values: {
+      ...verificationRuntimeFixture('test').policies.presentation!.brand, '--rs-brand-highlight': '#FFDE93',
+    } })
+    const mixedDraft = await api.settings('validate', JSON.stringify(mixed))
+    assert.equal(mixedDraft.statusCode, 400)
+    assert.equal(mixedDraft.json().status, 'invalid')
+    const mixedPublish = { ...JSON.parse(fractional.publish), proposal: mixed }
+    assert.equal((await presentationOperator.settings('validate', JSON.stringify(mixed))).statusCode, 403)
+    assert.equal((await presentationOperator.settings('publish', JSON.stringify(mixedPublish))).statusCode, 403)
+    assert.equal((await api.settings('publish', JSON.stringify(mixedPublish))).json().status, 'invalid_request')
+    mixed.changes[1].section = 'unrecognized'
+    assert.equal((await api.settings('validate', JSON.stringify(mixed))).json().status, 'invalid_request')
+    assert.equal((await api.settings('publish', JSON.stringify(mixedPublish))).json().status, 'invalid_request')
+    assert.deepEqual(await snapshotDurable(), beforeFraction, 'authorization and validation failures commit nothing')
+
     const near = await command('"checkoutStatusPolling":{"initialMs":999.999999999999999999,"maxDelayMs":30000,"maxDurationMs":130000}')
     const stable = await snapshotDurable()
-    assert.equal((await api.settings('validate', near.proposal)).statusCode, 400,
-      'governance draft rejects a near-integer before it rounds')
+    const nearDraft = await api.settings('validate', near.proposal)
+    assert.equal(nearDraft.statusCode, 400, 'governance draft rejects a near-integer before it rounds')
+    assert.equal(nearDraft.json().status, 'invalid')
+    assert.ok(nearDraft.json().findings.some(({ path }: { path: string }) => path === 'commerce.checkoutStatusPolling.initialMs'))
     assert.equal((await api.settings('publish', near.publish)).statusCode, 400,
       'governance publish rejects a near-integer before it rounds')
     assert.deepEqual(await snapshotDurable(), stable, 'the invalid settings change commits nothing')
@@ -641,6 +691,14 @@ test('the staged 0019 publication guard validates polling and rejects both defer
       assert.equal(published.statusCode, 200, `publish accepts ${pollingJson}: ${published.body}`)
       assert.equal((await activePublication()).id, published.json().targetId)
       assert.deepEqual((await activeCommerce()).checkoutStatusPolling, request.rounded)
+      if (pollingJson === valid[0]) {
+        const durable = await snapshotDurable()
+        const inexactReplay = request.publish.replace('"initialMs":1000.0', '"initialMs":999.999999999999999999')
+        assert.notEqual(inexactReplay, request.publish)
+        assert.equal((await api.settings('publish', inexactReplay)).statusCode, 400,
+          'an inexact request cannot replay the exact command receipt')
+        assert.deepEqual(await snapshotDurable(), durable)
+      }
       const http = await api.read()
       assert.equal(http.statusCode, 200)
       assert.ok(http.view.success && http.view.data.status === 'selected')

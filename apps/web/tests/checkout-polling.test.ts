@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createCheckoutPolling } from '../src/checkout-polling.ts'
+import { createCheckoutPolling, createCheckoutPollingVisit } from '../src/checkout-polling.ts'
+import { checkoutVisitFor, createCheckoutVisit, restoreCheckoutVisit } from '../src/checkout-visit.ts'
 import type { CheckoutStatus, CheckoutStatusPolling } from '@resume-studio/api-contract/commerce'
 
 // P1-1 (checkpoint #255 independent review): the deterministic regression matrix for the
@@ -385,4 +386,164 @@ test('a forward expiry observation survives a later clock rollback and manual re
   controller.schedule(1, pending)
   clock.advance(1000)
   assert.deepEqual(reads, [], 'an already observed quote expiry cannot be undone by a manual refresh')
+})
+
+// Checkpoint 12.3.1 P1 remediation: a same-session authentication revalidation
+// recreates the screen and polling controller. The session-owned visit must retain
+// the original deadlines, backoff and terminal automatic-polling stop state without
+// inheriting across a session or account change.
+
+test('same-session controller recreation resumes the original schedule without renewing deadlines', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const fired: number[] = []
+  const generation = { value: 1 }
+  const controller = createCheckoutPolling(
+    (gen) => fired.push(gen),
+    (gen) => gen === generation.value,
+    clock,
+    visit,
+  )
+  const bounded: CheckoutStatusPolling = { initialMs: 1000, maxDelayMs: 2000, maxDurationMs: 3000 }
+  controller.schedule(1, view({ polling: bounded }))
+  clock.advance(900)
+  // Authentication revalidation unmounts/cancels the controller and recreates it
+  // over the same session-owned visit.
+  controller.cancel()
+  generation.value = 2
+  const recreated = createCheckoutPolling(
+    (gen) => fired.push(gen),
+    (gen) => gen === generation.value,
+    clock,
+    visit,
+  )
+  const record = { kind: 'view' as const, view: view({ polling: bounded }) }
+  assert.equal(visit.stopped, false)
+  const restored = restoreCheckoutVisit(recreated, 2, {
+    sessionId: 'sess-a', accountId: 'acct-a', polling: visit, state: record,
+  })
+  assert.equal(restored, 'resume')
+  assert.equal(clock.pendingCount(), 1, 'the recreated controller leaves one live timer')
+  assert.equal(recreated.active(), true)
+  // The timer remains due at the original +1000ms time, not +1900ms after remount.
+  clock.advance(100)
+  assert.deepEqual(fired, [2], 'the original automatic schedule is preserved across revalidation')
+  // A fresh response for the same visit may only tighten or retain the deadline,
+  // never renew the original 3000ms visit budget.
+  recreated.schedule(2, view({ polling: { ...polling, maxDurationMs: 30000 } }))
+  clock.advance(2100)
+  assert.deepEqual(fired, [2], 'revalidation does not renew the visit deadline')
+  assert.equal(recreated.active(), false)
+  assert.equal(clock.pendingCount(), 0)
+})
+
+test('same-session revalidation cannot discard the original monotonic quote deadline after rollback', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const fired: number[] = []
+  const controller = createCheckoutPolling((gen) => fired.push(gen), () => true, clock, visit)
+  const quote = view({ expiresAtMs: 2000 })
+  controller.schedule(1, quote)
+  // The monotonic deadline passed while the wall clock moved backwards.
+  clock.nowMs = 2100
+  clock.wallOffsetMs = -5000
+  controller.cancel()
+  const recreated = createCheckoutPolling((gen) => fired.push(gen), () => true, clock, visit)
+  assert.equal(restoreCheckoutVisit(recreated, 2, {
+    sessionId: 'sess-a', accountId: 'acct-a', polling: visit,
+    state: { kind: 'view', view: quote },
+  }), 'resume')
+  clock.advance(0)
+  clock.advance(10000)
+  assert.deepEqual(fired, [], 'wall-clock rollback and revalidation cannot extend the monotonic quote deadline')
+  assert.equal(recreated.active(), false)
+  assert.equal(clock.pendingCount(), 0)
+})
+
+test('a terminal automatic-polling stop is preserved across same-session revalidation', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const fired: number[] = []
+  const controller = createCheckoutPolling((gen) => fired.push(gen), () => true, clock, visit)
+  const terminal = terminalView()
+  controller.schedule(1, terminal)
+  assert.equal(controller.active(), false)
+  assert.equal(visit.stopped, true)
+  controller.cancel()
+  const recreated = createCheckoutPolling((gen) => fired.push(gen), () => true, clock, visit)
+  const restored = restoreCheckoutVisit(recreated, 2, {
+    sessionId: 'sess-a', accountId: 'acct-a', polling: visit,
+    state: { kind: 'view', view: terminal },
+  })
+  assert.equal(restored, 'resume', 'a retained terminal view must not trigger an automatic load')
+  assert.equal(recreated.active(), false)
+  assert.equal(clock.pendingCount(), 0)
+  clock.advance(60000)
+  assert.deepEqual(fired, [], 'revalidation does not restart polling after a terminal response')
+})
+
+test('an expired same quote manual refresh cannot be rearmed after revalidation', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const fired: number[] = []
+  const quote = view({ expiresAtMs: 1500 })
+  const controller = createCheckoutPolling((gen) => fired.push(gen), () => true, clock, visit)
+  controller.schedule(1, quote)
+  clock.advance(1000)
+  controller.schedule(1, quote)
+  clock.advance(1000)
+  assert.equal(controller.active(), false)
+  controller.cancel()
+  const recreated = createCheckoutPolling((gen) => fired.push(gen), () => true, clock, visit)
+  restoreCheckoutVisit(recreated, 2, {
+    sessionId: 'sess-a', accountId: 'acct-a', polling: visit,
+    state: { kind: 'view', view: quote },
+  })
+  // A manual refresh after automatic polling stopped observes the same quote again.
+  const manual = recreated.beginRead(2, 'manual')!
+  assert.ok(recreated.finishRead(manual))
+  recreated.schedule(2, quote)
+  assert.equal(recreated.active(), false, 'manual refresh cannot rearm an expired same quote')
+  assert.equal(clock.pendingCount(), 0)
+  clock.advance(10000)
+  assert.deepEqual(fired, [1], 'no automatic read follows the stopped expired quote')
+})
+
+test('a genuinely new quote replaces its own deadline within the original visit', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const fired: number[] = []
+  const controller = createCheckoutPolling((gen) => fired.push(gen), () => true, clock, visit)
+  controller.schedule(1, view({ expiresAtMs: 1500 }))
+  clock.advance(1000)
+  controller.schedule(1, view({ expiresAtMs: 1500 }))
+  clock.advance(1000)
+  assert.equal(controller.active(), false)
+  const fresh = view({ expiresAtMs: 100000, polling: { initialMs: 500, maxDelayMs: 1000, maxDurationMs: 5000 } })
+  const manual = controller.beginRead(1, 'manual')!
+  assert.ok(controller.finishRead(manual))
+  controller.schedule(1, fresh)
+  assert.equal(controller.active(), true, 'a genuinely new quote establishes new deadlines')
+  clock.advance(500)
+  assert.deepEqual(fired, [1, 1], 'the new quote schedules its own automatic read')
+})
+
+test('session or account replacement creates a fresh visit with no inherited polling state', () => {
+  const original = createCheckoutVisit('sess-a', 'acct-a')
+  original.state = { kind: 'view', view: terminalView() }
+  original.polling = createCheckoutPollingVisit()
+  original.polling.stopped = true
+  original.polling.stopAt = 123
+  original.polling.startedAt = 1
+  assert.equal(checkoutVisitFor(original, 'sess-a', 'acct-a'), original,
+    'same session and account retain the bounded visit')
+  const replacedSession = checkoutVisitFor(original, 'sess-b', 'acct-a')
+  assert.notEqual(replacedSession, original)
+  assert.equal(replacedSession.state, undefined)
+  assert.equal(replacedSession.polling.stopped, false)
+  assert.equal(replacedSession.polling.stopAt, Infinity)
+  const replacedAccount = checkoutVisitFor(original, 'sess-a', 'acct-b')
+  assert.notEqual(replacedAccount, original)
+  assert.equal(replacedAccount.state, undefined)
+  assert.equal(replacedAccount.polling.stopAt, Infinity)
 })

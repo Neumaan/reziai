@@ -18,10 +18,28 @@ const hostClock: PollingClock = {
 
 type ReadKind = 'automatic' | 'manual'
 
+// The visit state is owned by the verified session, not by a mounted screen or
+// controller. Controller recreation during same-session authentication
+// revalidation therefore preserves the original monotonic deadlines, quote
+// bounds, backoff and terminal automatic-polling stop state.
+export type CheckoutPollingVisit = {
+  startedAt?: number
+  stopAt: number
+  quote?: { expiresAt: number; stopAt: number }
+  nextDelayMs?: number
+  dueAt?: number
+  stopped: boolean
+}
+
+export function createCheckoutPollingVisit(): CheckoutPollingVisit {
+  return { stopAt: Infinity, stopped: false }
+}
+
 export type CheckoutPollingController = {
   active(): boolean
   stop(): void
   cancel(): void
+  resume(generation: number): boolean
   schedule(generation: number, view: CheckoutStatus): void
   beginRead(generation: number, kind: ReadKind): AbortSignal | undefined
   finishRead(signal: AbortSignal): boolean
@@ -31,15 +49,11 @@ export function createCheckoutPolling(
   onFire: (generation: number) => void,
   isLive: (generation: number) => boolean = () => true,
   clock: PollingClock = hostClock,
+  visit: CheckoutPollingVisit = createCheckoutPollingVisit(),
 ): CheckoutPollingController {
-  // A controller lasts for one visit. Stopping its schedule discards the current
-  // backoff but must not reset the original visit budget or a tighter deadline.
-  let startedAt: number | undefined
-  let stopAt = Infinity
-  let quote: { expiresAt: number; stopAt: number } | undefined
-  let nextDelayMs: number | undefined
   let timer: PollingTimer | undefined
   let request: AbortController | undefined
+  let paused = false
 
   function clearTimer() {
     if (timer !== undefined) clock.clearTimer(timer)
@@ -48,11 +62,15 @@ export function createCheckoutPolling(
 
   function stop() {
     clearTimer()
-    nextDelayMs = undefined
+    visit.nextDelayMs = undefined
+    visit.dueAt = undefined
+    visit.stopped = true
   }
 
   function cancel() {
-    stop()
+    clearTimer()
+    paused = true
+    if (visit.quote) observeQuote(visit.quote.expiresAt)
     request?.abort()
   }
 
@@ -61,6 +79,7 @@ export function createCheckoutPolling(
     // A manual request takes over the pending schedule and any older request.
     // The automatic path cannot preempt a request already being served.
     clearTimer()
+    visit.dueAt = undefined
     request?.abort()
     request = new AbortController()
     return request.signal
@@ -72,58 +91,85 @@ export function createCheckoutPolling(
     return true
   }
 
-  function schedule(generation: number, view: CheckoutStatus) {
-    if (!isLive(generation)) return
-    if (view.status !== 'selected' || view.selection !== 'unresolved' || !view.polling) {
-      stop()
-      return
-    }
+  function observeQuote(expiresAt: number) {
     const elapsed = clock.elapsed()
-    const expiresAt = Date.parse(view.expiresAt)
-    startedAt ??= elapsed
-    stopAt = Math.min(stopAt, startedAt + view.polling.maxDurationMs)
-    const observedQuoteStopAt = elapsed + (expiresAt - clock.now())
-    // A fresh response for the same quote can tighten its elapsed-time bound.
-    // Manual refresh and visibility cancellation do not discard that bound.
-    const quoteStopAt = quote?.expiresAt === expiresAt
-      ? Math.min(quote.stopAt, observedQuoteStopAt)
-      : observedQuoteStopAt
-    quote = { expiresAt, stopAt: quoteStopAt }
-    const remaining = Math.min(stopAt, quoteStopAt) - elapsed
-    if (remaining <= 0) {
+    const wallRemaining = expiresAt - clock.now()
+    const observed = elapsed + wallRemaining
+    const stopAt = visit.quote?.expiresAt === expiresAt
+      ? Math.min(visit.quote.stopAt, observed)
+      : observed
+    visit.quote = { expiresAt, stopAt }
+    return { elapsed, quoteStopAt: stopAt }
+  }
+
+  function arm(generation: number) {
+    const dueAt = visit.dueAt
+    const quote = visit.quote
+    if (!isLive(generation) || visit.stopped || dueAt === undefined || !quote) return false
+    const { expiresAt } = quote
+    const { elapsed, quoteStopAt } = observeQuote(expiresAt)
+    const cutoff = Math.min(visit.stopAt, quoteStopAt)
+    if (elapsed >= cutoff) {
       stop()
-      return
+      return false
     }
 
-    const delay = Math.min(nextDelayMs ?? view.polling.initialMs, view.polling.maxDelayMs)
-    nextDelayMs = Math.min(delay * 2, view.polling.maxDelayMs)
     clearTimer()
+    paused = false
     const handle = clock.setTimer(() => {
       if (timer !== handle) return
       clock.clearTimer(handle)
       timer = undefined
-      // The timer can run late. An expiry wake only stops the schedule, even if
-      // wall time moved back since it was armed.
-      if (!isLive(generation)) {
-        stop()
-        return
-      }
+      visit.dueAt = undefined
+      if (!isLive(generation)) return
+      // A delayed callback must satisfy the original monotonic bounds as well as
+      // the current wall clock. Observing a shorter quote bound is irreversible.
       const firedAt = clock.elapsed()
       const wallExpired = clock.now() >= expiresAt
-      if (wallExpired) quote = { expiresAt, stopAt: Math.min(quoteStopAt, firedAt) }
-      if (wallExpired || firedAt >= quoteStopAt || firedAt >= stopAt || delay >= remaining) {
+      if (wallExpired) visit.quote = { expiresAt, stopAt: Math.min(quoteStopAt, firedAt) }
+      if (wallExpired || firedAt >= quoteStopAt || firedAt >= visit.stopAt || dueAt >= cutoff) {
         stop()
         return
       }
       if (!request) onFire(generation)
-    }, Math.min(delay, remaining))
+    }, Math.max(0, Math.min(dueAt, cutoff) - elapsed))
     timer = handle
+    return true
+  }
+
+  function schedule(generation: number, view: CheckoutStatus) {
+    if (!isLive(generation)) return
+    if (view.status !== 'selected' || view.selection !== 'unresolved') {
+      stop()
+      return
+    }
+    const expiresAt = Date.parse(view.expiresAt)
+    if (visit.quote && visit.quote.expiresAt !== expiresAt) visit.nextDelayMs = undefined
+    const { elapsed } = observeQuote(expiresAt)
+    const polling = view.polling
+    if (!polling) {
+      stop()
+      return
+    }
+    visit.startedAt ??= elapsed
+    visit.stopAt = Math.min(visit.stopAt, visit.startedAt + polling.maxDurationMs)
+    visit.stopped = false
+    const delay = Math.min(visit.nextDelayMs ?? polling.initialMs, polling.maxDelayMs)
+    visit.nextDelayMs = Math.min(delay * 2, polling.maxDelayMs)
+    visit.dueAt = elapsed + delay
+    arm(generation)
+  }
+
+  function resume(generation: number) {
+    if (visit.quote) observeQuote(visit.quote.expiresAt)
+    return arm(generation)
   }
 
   return {
-    active: () => nextDelayMs !== undefined,
+    active: () => !paused && !visit.stopped && visit.nextDelayMs !== undefined,
     stop,
     cancel,
+    resume,
     schedule,
     beginRead,
     finishRead,
