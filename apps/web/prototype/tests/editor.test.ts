@@ -24,6 +24,9 @@ async function loadEditorModule() {
   const server = await vite.createServer({
     root: require.resolve('../package.json').replace(/package\.json$/, ''),
     server: { middlewareMode: true },
+    // SSR module loading never needs browser dependency pre-bundling; skipping
+    // the discovery scan avoids racing the scan against server teardown.
+    optimizeDeps: { noDiscovery: true },
     logLevel: 'error',
   })
   try {
