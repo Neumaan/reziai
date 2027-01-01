@@ -257,7 +257,7 @@ function startStaticServers() {
     },
   }
   const checkoutStatusScenario = { name: 'pending_preparing', reads: 0, holdNextResponse: null,
-    expiry: Date.now() + 10 * 60_000, maxDurationMs: 300_000, maxDelayMs: 2000,
+    expiry: Date.now() + 10 * 60_000, maxDurationMs: 300_000, maxDelayMs: 2000, initialMs: 1000,
     inFlight: 0, maxInFlight: 0 }
   const sessionScenario = { holdNextResponse: null }
 
@@ -266,6 +266,7 @@ function startStaticServers() {
     checkoutStatusScenario.reads = 0
     checkoutStatusScenario.inFlight = 0
     checkoutStatusScenario.maxInFlight = 0
+    checkoutStatusScenario.initialMs = 1000
   }
 
   function resetEligibilityScenario(name) {
@@ -350,7 +351,7 @@ function startStaticServers() {
         purchasedTerms: checkoutTerms,
         pendingCheckout: true,
         effectivePassForSelectedCheckout: false,
-        polling: { initialMs: 1000, maxDelayMs: checkoutStatusScenario.maxDelayMs, maxDurationMs: checkoutStatusScenario.maxDurationMs },
+        polling: { initialMs: checkoutStatusScenario.initialMs, maxDelayMs: checkoutStatusScenario.maxDelayMs, maxDurationMs: checkoutStatusScenario.maxDurationMs },
       }
       const held = checkoutStatusScenario.holdNextResponse
       checkoutStatusScenario.holdNextResponse = null
@@ -1373,13 +1374,61 @@ async function verifyCheckoutLiveness(browser, servers) {
     assert.ok(scenario.reads >= 3, 'the replacement visit reads on its own schedule')
     assert.ok(scenario.maxInFlight <= 1, `concurrent checkout GETs on the replacement visit: ${scenario.maxInFlight}`)
 
-    console.log(`PASS checkout liveness: hidden auth 0→visible initial read, single-flight flips, revalidation recovery 1 timer, interrupted automatic recovers within budget, marker consistent, replacement isolated (${scenario.reads} GETs)`)
+    // P2 (follow-up): natural polling cutoff — the visit budget expiring with no
+    // response in flight — ends the continuation with zero timers and zero in-flight
+    // requests. The rendered polling marker must follow (manual), not keep claiming
+    // automatic rechecks from the last response's render.
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.initialMs = 1000
+    scenario.maxDelayMs = 1000
+    scenario.maxDurationMs = 3000
+    scenario.expiry = Date.now() + 60_000
+    const loaded6 = browser.once('Page.loadEventFired')
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await loaded6
+    await waitForHeading(browser, 'Current checkout', label)
+    await sleep(4500)
+    const cutoffReads = scenario.reads
+    await assertStableCount(cutoffReads, 2000)
+    assert.equal(await pendingTimers(), 0, 'no pending recheck timer after natural cutoff')
+    assert.equal(await pollingMode(), 'manual', 'natural cutoff renders the manual polling status')
+
+    // P1 (follow-up): rapid visibility restoration BEFORE the canceled initial GET
+    // settles must re-acquire the eligible initial read. The hidden→visible pair is
+    // dispatched in one task, so the aborted fetch's settlement cannot run between
+    // the two handlers — the exact stranding ordering.
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.maxDurationMs = 300_000
+    scenario.maxDelayMs = 2000
+    scenario.expiry = Date.now() + 60_000
+    const loaded5 = browser.once('Page.loadEventFired')
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await loaded5
+    const firstHold = Promise.withResolvers()
+    scenario.holdNextResponse = firstHold.promise
+    await waitForCount(1, 4000)
+    const secondHold = Promise.withResolvers()
+    scenario.holdNextResponse = secondHold.promise
+    await browser.evalJs(`
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+      document.dispatchEvent(new Event('visibilitychange'))
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+      document.dispatchEvent(new Event('visibilitychange')); true`)
+    firstHold.resolve()
+    await waitForCount(2, 4000)
+    secondHold.resolve()
+    await waitForHeading(browser, 'Current checkout', label)
+    await waitForCount(3, 5000)
+    assert.equal(await pendingTimers(), 1, 'exactly one recheck timer after rapid restoration')
+
+    console.log(`PASS checkout liveness: hidden auth 0→visible initial read, single-flight flips, revalidation recovery 1 timer, interrupted automatic recovers within budget, marker consistent, replacement isolated, rapid restoration re-acquires (${scenario.reads} GETs)`)
   } finally {
     servers.sessionScenario.holdNextResponse = null
     servers.checkoutStatusScenario.holdNextResponse = null
     scenario.expiry = Date.now() + 10 * 60_000
     scenario.maxDurationMs = 300_000
     scenario.maxDelayMs = 2000
+    scenario.initialMs = 1000
     await browser.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: clock.identifier })
   }
 }
@@ -1944,6 +1993,10 @@ async function run() {
       console.log(`PASS ${label} automatic_reads>=2 manual_recheck=state_change polling_stops=no_checkout`)
     }
     await verifyCheckoutRevalidation(browser, servers)
+    // The checkout liveness scenarios are part of the required browser verification
+    // (hosted CI runs this default path), not an optional local-only mode; the
+    // --checkout-liveness flag still runs them standalone for focused reproduction.
+    await verifyCheckoutLiveness(browser, servers)
   } finally {
     await browser?.close()
     await marketing?.close()
