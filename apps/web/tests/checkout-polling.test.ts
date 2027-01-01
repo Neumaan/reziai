@@ -367,3 +367,22 @@ test('a manual refresh after visibility loss cannot move the same quote deadline
   assert.deepEqual(reads, [], 'a manual response does not extend the original monotonic quote deadline')
   assert.equal(clock.pendingCount(), 0)
 })
+
+test('a forward expiry observation survives a later clock rollback and manual refresh', () => {
+  const clock = new FakeClock()
+  const reads: number[] = []
+  const controller = createCheckoutPolling(() => reads.push(clock.elapsed()), undefined, clock)
+  const pending = view({ expiresAtMs: 5000 })
+  controller.schedule(1, pending)
+  clock.wallOffsetMs = 4000
+  clock.advance(1000)
+  assert.deepEqual(reads, [], 'the observed wall-clock expiry stops automatic polling')
+  assert.equal(clock.pendingCount(), 0)
+
+  clock.wallOffsetMs = 0
+  const manual = controller.beginRead(1, 'manual')!
+  assert.ok(controller.finishRead(manual))
+  controller.schedule(1, pending)
+  clock.advance(1000)
+  assert.deepEqual(reads, [], 'an already observed quote expiry cannot be undone by a manual refresh')
+})

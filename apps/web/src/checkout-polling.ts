@@ -104,9 +104,14 @@ export function createCheckoutPolling(
       timer = undefined
       // The timer can run late. An expiry wake only stops the schedule, even if
       // wall time moved back since it was armed.
+      if (!isLive(generation)) {
+        stop()
+        return
+      }
       const firedAt = clock.elapsed()
-      if (!isLive(generation) || clock.now() >= expiresAt || firedAt >= quoteStopAt ||
-          firedAt >= stopAt || delay >= remaining) {
+      const wallExpired = clock.now() >= expiresAt
+      if (wallExpired) quote = { expiresAt, stopAt: Math.min(quoteStopAt, firedAt) }
+      if (wallExpired || firedAt >= quoteStopAt || firedAt >= stopAt || delay >= remaining) {
         stop()
         return
       }

@@ -53,7 +53,7 @@ export function registerGovernanceRoutes(app: FastifyInstance, auth: AuthDepende
   // settings routes also need the original spelling for exact numeric validation.
   const defaultJson = app.getDefaultJsonParser('error', 'error')
   app.removeContentTypeParser('application/json')
-  app.addContentTypeParser('application/json', { parseAs: 'string' }, (request, source, done) =>
+  app.addContentTypeParser<string>('application/json', { parseAs: 'string' }, (request, source, done) =>
     defaultJson(request, source, (error, value) => {
       if (error) return done(error)
       const path = request.routeOptions.url
