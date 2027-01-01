@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { identityDraftValuesSchema, storedIdentityPolicySchema } from './auth-policy.ts'
 import { capabilityIds, capabilityRegistry } from './capabilities.ts'
 import type { CapabilityId, PolicySection } from './capabilities.ts'
-import { commerceDraftSchema, commercePolicySchema, commerceTransitionSchema, sameCommercePolicyContent, versionCommercePolicy } from './commerce-route.ts'
+import { checkoutStatusPollingSchema, commerceDraftSchema, commercePolicySchema, commerceTransitionSchema, sameCommercePolicyContent, versionCommercePolicy } from './commerce-route.ts'
 import {
   canonicalMarketCode, eligibilityDraftValuesSchema, eligibilityPolicySchema, sameEligibilityMarketContent,
   sameEligibilityPolicyContent, versionEligibilityPolicy,
@@ -180,13 +180,54 @@ function unchanged<T extends { version: string }>(base: T | undefined, candidate
   return base !== undefined && canonicalJson(base) === canonicalJson({ ...candidate, version: base.version })
 }
 
+function exactIntegerToken(value: number, source: string | undefined) {
+  if (!Number.isSafeInteger(value) || source === undefined) return false
+  // JSON.parse has already matched the token to the JSON number grammar.
+  // Compare the decimal scale to the trailing zeroes without expanding the exponent.
+  const match = /^-?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(source)
+  if (!match) return false
+  const [, whole, fraction = '', exponent = '0'] = match
+  const digits = whole + fraction
+  let end = digits.length
+  while (end > 0 && digits[end - 1] === '0') end--
+  return end === 0 || Number(exponent) >= fraction.length - (digits.length - end)
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
+}
+
+// The bounded draft/publish ingress uses the original JSON token. The native
+// parser keeps the established decoded-key and last-duplicate-wins semantics.
+// The same polling schema still owns the field ranges and cross-field checks.
+export function parseSettingsJson(json: string, form: 'draft' | 'publish'): unknown {
+  const inexact = new WeakSet<object>()
+  const decoded: unknown = JSON.parse(json, function (this: object, key: string, value: unknown,
+    context?: { source?: string }) {
+    if (Object.hasOwn(checkoutStatusPollingSchema.shape, key) && typeof value === 'number' &&
+        !exactIntegerToken(value, context?.source)) inexact.add(this)
+    return value
+  })
+  const proposal = record(form === 'publish' ? record(decoded)?.proposal : decoded)
+  if (Array.isArray(proposal?.changes)) {
+    for (const candidate of proposal.changes) {
+      const change = record(candidate)
+      const polling = record(record(change?.values)?.checkoutStatusPolling)
+      if (change?.section === 'commerce' && polling && inexact.has(polling)) {
+        throw new SyntaxError('Expected an exact integral polling number')
+      }
+    }
+  }
+  return decoded
+}
+
 function parseDraft(json: string) {
   if (typeof json !== 'string') return { error: 'invalid_type' as const }
   if (json.length > operatorRequestBytes || encoder.encode(json).byteLength > operatorRequestBytes) {
     return { error: 'unsafe_bound' as const }
   }
   try {
-    return { proposal: proposalSchema.safeParse(JSON.parse(json)) }
+    return { proposal: proposalSchema.safeParse(parseSettingsJson(json, 'draft')) }
   } catch {
     return { error: 'invalid_type' as const }
   }

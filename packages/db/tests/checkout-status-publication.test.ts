@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { sql } from 'drizzle-orm'
 import { checkoutStatusFixture } from '../../../apps/api/tests/checkout-status-fixture.ts'
 import { createIdentityStore } from '../src/identity.ts'
-import { verificationRuntimeContext } from '@resume-studio/config/runtime'
+import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { deployment as testDeployment, fixtureBindings } from '../../auth/tests/fixtures.ts'
 import { installBillingWorld, type BillingPerson } from './commerce-billing-fixture.ts'
 
@@ -556,6 +556,108 @@ test('the staged 0019 publication guard validates polling and rejects both defer
     assert.equal(expired.status, 'selected')
     assert.equal(expired.selection, 'unresolved')
     assert.equal(expired.polling, null, 'an expired pending quote remains readable without automatic polling')
+  })
+
+  await t.test('governance HTTP checks the original polling numbers before validating or publishing', async (subtest) => {
+    const api = checkoutStatusFixture(world.store, createIdentityStore(world.connect('identity')), buyer.identity.subject, {
+      governance, subject: govActor.identity.subject,
+    })
+    subtest.after(() => api.close())
+
+    async function command(pollingJson: string) {
+      const active = await activePublication()
+      const previous = await activeCommerce()
+      const fields = {
+        activeSellerProfileId: previous.activeSellerProfileId,
+        routes: previous.routes,
+        providerOperations: previous.providerOperations,
+        offers: { schemaVersion: 1, offers: (previous.offers as { offers: unknown[] }).offers },
+      }
+      const valuesJson = `${JSON.stringify(fields).slice(0, -1)},${pollingJson}}`
+      const expectedActivePublication = { kind: 'published', publication: { id: active.id, version: active.version } }
+      const reason = 'Check polling JSON numbers at the governance gateway'
+      const proposal = `{"schemaVersion":1,"reason":${JSON.stringify(reason)},"expectedActivePublication":${JSON.stringify(expectedActivePublication)},` +
+        `"changes":[{"section":"commerce","values":${valuesJson}}]}`
+      // Bind the fixture approval to the candidate the old lossy gateway would
+      // publish. Otherwise a missing approval could hide a parsing regression.
+      const rounded = JSON.parse(valuesJson).checkoutStatusPolling
+      const successor = JSON.parse(await settingsText())
+      successor.commerce = { ...previous, checkoutStatusPolling: rounded }
+      const approvalId = await approveSuccessor(JSON.stringify(successor), reason)
+      const publish = `{"requestId":${JSON.stringify(randomUUID())},"proposal":${proposal},` +
+        `"commerceTransition":{"approvalId":${JSON.stringify(approvalId)},"reconciliations":{}}}`
+      return { proposal, publish, rounded }
+    }
+
+    const near = await command('"checkoutStatusPolling":{"initialMs":999.999999999999999999,"maxDelayMs":30000,"maxDurationMs":130000}')
+    const stable = await snapshotDurable()
+    assert.equal((await api.settings('validate', near.proposal)).statusCode, 400,
+      'governance draft rejects a near-integer before it rounds')
+    assert.equal((await api.settings('publish', near.publish)).statusCode, 400,
+      'governance publish rejects a near-integer before it rounds')
+    assert.deepEqual(await snapshotDurable(), stable, 'the invalid settings change commits nothing')
+
+    const invalid = [
+      ['fraction above max that rounds down', '"checkoutStatusPolling":{"initialMs":30000.000000000000000001,"maxDelayMs":30000,"maxDurationMs":130000}'],
+      ['escaped effective field with a fractional exponent', String.raw`"checkoutStatusPolling":{"initial\u004ds":999999999999999999999e-18,"maxDelayMs":30000,"maxDurationMs":130000}`],
+      ['invalid last duplicate', String.raw`"checkoutStatusPolling":{"initialMs":1000,"initial\u004ds":999.999999999999999999,"maxDelayMs":30000,"maxDurationMs":130000}`],
+      ['invalid last escaped slice', String.raw`"checkoutStatusPolling":{"initialMs":1000,"maxDelayMs":30000,"maxDurationMs":130000},"checkoutStatus\u0050olling":{"initialMs":999.999999999999999999,"maxDelayMs":30000,"maxDurationMs":130000}`],
+      ['large exponent', `"checkoutStatusPolling":{"initialMs":1e${'9'.repeat(2048)},"maxDelayMs":30000,"maxDurationMs":130000}`],
+      ['underflow', '"checkoutStatusPolling":{"initialMs":1e-99999,"maxDelayMs":30000,"maxDurationMs":130000}'],
+      ['fraction', '"checkoutStatusPolling":{"initialMs":1000.5,"maxDelayMs":30000,"maxDurationMs":130000}'],
+      ['out of range', '"checkoutStatusPolling":{"initialMs":1000,"maxDelayMs":30000,"maxDurationMs":300001}'],
+      ['delay below initial', '"checkoutStatusPolling":{"initialMs":2000,"maxDelayMs":1000,"maxDurationMs":130000}'],
+      ['duration below initial', '"checkoutStatusPolling":{"initialMs":2000,"maxDelayMs":30000,"maxDurationMs":1000}'],
+      ['numeric string', '"checkoutStatusPolling":{"initialMs":"1000","maxDelayMs":30000,"maxDurationMs":130000}'],
+      ['null policy', '"checkoutStatusPolling":null'],
+    ] as const
+    for (const [label, pollingJson] of invalid) {
+      const request = await command(pollingJson)
+      const before = await snapshotDurable()
+      assert.equal((await api.settings('validate', request.proposal)).statusCode, 400, `draft rejects ${label}`)
+      assert.equal((await api.settings('publish', request.publish)).statusCode, 400, `publish rejects ${label}`)
+      assert.deepEqual(await snapshotDurable(), before, `${label} advances no durable state`)
+    }
+
+    assert.equal((await api.settings('validate', near.proposal.slice(0, -1))).statusCode, 400, 'malformed JSON rejects')
+    assert.equal((await api.settings('publish', near.publish + ' '.repeat(64 * 1024))).statusCode, 400, 'body limit still applies')
+    const poison = near.publish.replace('"requestId"', '"constructor":{"prototype":{"polluted":true}},"requestId"')
+    assert.equal((await api.settings('publish', poison)).statusCode, 400, 'secure JSON handling remains active')
+
+    const valid = [
+      '"checkoutStatusPolling":{"initialMs":1000.0,"maxDelayMs":1e+00003,"maxDurationMs":1000.00}',
+      String.raw`"checkoutStatus\u0050olling":{"initial\u004ds":100000e-2,"maxDelayMs":30e3,"maxDurationMs":130000}`,
+      String.raw`"checkoutStatusPolling":{"initialMs":999.999999999999999999,"initial\u004ds":3e4,"maxDelayMs":30000.000,"maxDurationMs":300000}`,
+      String.raw`"checkoutStatusPolling":{"initialMs":1000.5},"checkoutStatus\u0050olling":{"initialMs":2000,"maxDelayMs":30000,"maxDurationMs":130000}`,
+    ]
+    for (const pollingJson of valid) {
+      const request = await command(pollingJson)
+      const before = await snapshotDurable()
+      assert.equal((await api.settings('validate', request.proposal)).statusCode, 200, `draft accepts ${pollingJson}`)
+      assert.deepEqual(await snapshotDurable(), before, 'draft validation performs no durable write')
+      const published = await api.settings('publish', request.publish)
+      assert.equal(published.statusCode, 200, `publish accepts ${pollingJson}: ${published.body}`)
+      assert.equal((await activePublication()).id, published.json().targetId)
+      assert.deepEqual((await activeCommerce()).checkoutStatusPolling, request.rounded)
+      const http = await api.read()
+      assert.equal(http.statusCode, 200)
+      assert.ok(http.view.success && http.view.data.status === 'selected')
+      assert.deepEqual(http.view.data.polling, request.rounded, 'the restricted status path reads the published numbers')
+    }
+
+    const current = await activePublication()
+    const proposal = {
+      schemaVersion: 1, reason: 'Publish an unrelated presentation change',
+      expectedActivePublication: { kind: 'published', publication: { id: current.id, version: current.version } },
+      changes: [{ section: 'presentation', values: {
+        ...verificationRuntimeFixture('test').policies.presentation!.brand, '--rs-brand-highlight': '#FFDE93',
+      } }],
+    }
+    const retainedPolling = (await activeCommerce()).checkoutStatusPolling
+    assert.equal((await api.settings('validate', JSON.stringify(proposal))).statusCode, 200)
+    const unrelated = await api.settings('publish', JSON.stringify({ requestId: randomUUID(), proposal }))
+    assert.equal(unrelated.statusCode, 200, unrelated.body)
+    assert.deepEqual((await activeCommerce()).checkoutStatusPolling, retainedPolling)
   })
 
   await t.test('a completed polling publication projects through the reader and replays stay receipts', async () => {

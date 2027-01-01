@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { governanceAudit, governanceContract, governanceStatus, operatorReceipt, settingsHistory } from '@resume-studio/api-contract/governance'
+import { parseSettingsJson } from '@resume-studio/config/draft'
 import { operatorRequestBytes } from '@resume-studio/config/governance'
 import { GovernanceError } from '@resume-studio/db/governance'
 import type { createGovernance } from '@resume-studio/db/governance'
@@ -7,6 +8,16 @@ import { authenticatedHandler } from './auth.ts'
 import type { AuthDependencies } from './auth.ts'
 
 type Modules = ReturnType<typeof createGovernance>
+class SettingsJsonBody {
+  readonly source: string
+  readonly value: unknown
+
+  constructor(source: string, value: unknown) {
+    this.source = source
+    this.value = value
+  }
+}
+
 const errors = { invalid_request: 400, access_denied: 403, not_found: 404, conflict: 409, unavailable: 503 } as const
 
 export function registerGovernanceRoutes(app: FastifyInstance, auth: AuthDependencies, governance: Modules) {
@@ -35,24 +46,44 @@ export function registerGovernanceRoutes(app: FastifyInstance, auth: AuthDepende
     reply.header('content-security-policy', "frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
     done()
   })
-  const { grant, revoke, transfer, history, validate } = governanceContract
+  const { grant, revoke, transfer, history, validate, publish } = governanceContract
+  const validatePath = validate['~orpc'].route.path!
+  const publishPath = publish['~orpc'].route.path!
+  // Keep Fastify's secure JSON decode and per-route body limit. Only the two
+  // settings routes also need the original spelling for exact numeric validation.
+  const defaultJson = app.getDefaultJsonParser('error', 'error')
+  app.removeContentTypeParser('application/json')
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (request, source, done) =>
+    defaultJson(request, source, (error, value) => {
+      if (error) return done(error)
+      const path = request.routeOptions.url
+      done(null, path === validatePath || path === publishPath ? new SettingsJsonBody(source, value) : value)
+    }))
   app.post(grant['~orpc'].route.path!, post, wrap(async (request, reply, actor) =>
     reply.send(await governance.grant(actor, request.body))))
   app.post(revoke['~orpc'].route.path!, post, wrap(async (request, reply, actor) =>
     reply.send(await governance.revoke(actor, request.body))))
   app.post(transfer['~orpc'].route.path!, post, wrap(async (request, reply, actor) =>
     reply.send(await governance.transfer(actor, request.body))))
-  app.post(validate['~orpc'].route.path!, post, wrap(async (request, reply, actor) => {
-    const result = await governance.validateSettings(actor, JSON.stringify(request.body))
+  app.post(validatePath, post, wrap(async (request, reply, actor) => {
+    if (!(request.body instanceof SettingsJsonBody)) throw new GovernanceError('invalid_request')
+    const result = await governance.validateSettings(actor, request.body.source)
     const statuses = { valid: 200, invalid: 400, stale: 409, unavailable: 503 }
     return reply.code(statuses[result.status]).send(result)
   }))
   app.get(history['~orpc'].route.path!, { exposeHeadRoute: false }, wrap(async (_request, reply, actor) =>
     reply.send(governanceAudit.parse(await auditProjection(governance, actor)))))
   if (governance.readPublishedRuntime) {
-    const { publish, rollback, settingsHistory: publicationHistory, publishGovernance, approveCommerce } = governanceContract
-    app.post(publish['~orpc'].route.path!, post, wrap(async (request, reply, actor) =>
-      reply.send(operatorReceipt.parse(await governance.publishSettings(actor, request.body)))))
+    const { rollback, settingsHistory: publicationHistory, publishGovernance, approveCommerce } = governanceContract
+    app.post(publishPath, post, wrap(async (request, reply, actor) => {
+      if (!(request.body instanceof SettingsJsonBody)) throw new GovernanceError('invalid_request')
+      try {
+        parseSettingsJson(request.body.source, 'publish')
+      } catch {
+        throw new GovernanceError('invalid_request')
+      }
+      return reply.send(operatorReceipt.parse(await governance.publishSettings(actor, request.body.value)))
+    }))
     app.post(rollback['~orpc'].route.path!, post, wrap(async (request, reply, actor) =>
       reply.send(operatorReceipt.parse(await governance.rollbackSettings(actor, request.body)))))
     app.post(publicationHistory['~orpc'].route.path!, post, wrap(async (request, reply, actor) =>

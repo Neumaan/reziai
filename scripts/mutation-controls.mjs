@@ -86,6 +86,20 @@ const controls = [
     assertion: 'a published exact-integral polling value must survive the restricted status read',
   },
   {
+    name: 'Polling ingress draft rounds JSON before validation',
+    file: 'packages/config/src/draft.ts',
+    tests: ['tests/checkout-status-publication.test.ts'],
+    edits: [["proposalSchema.safeParse(parseSettingsJson(json, 'draft'))", 'proposalSchema.safeParse(JSON.parse(json))']],
+    assertion: 'governance draft rejects a near-integer before it rounds',
+  },
+  {
+    name: 'Polling ingress publish accepts a rounded JSON token',
+    file: 'apps/api/src/governance.ts',
+    tests: ['tests/checkout-status-publication.test.ts'],
+    edits: [["        parseSettingsJson(request.body.source, 'publish')", '        JSON.parse(request.body.source)']],
+    assertion: 'governance publish rejects a near-integer before it rounds',
+  },
+  {
     // V22 (Topic 12.3 §3.4/§3.6, checkpoint #255): removing only the 0019
     // key-presence rejection lets a changed-commerce publish carrying either
     // deferred 0020-only key commit. The changed-commerce acceptance's first
