@@ -305,11 +305,69 @@ test('the read-only checkout-status reader serves the ownership-bound account pr
       `${instantLit} - interval '2 hours'`,
       `${instantLit} - interval '2 hours' + interval '720 hours'`)
 
-    // The extracted predicate answers for the exact crafted instants: the closed start
-    // is included, the open end is excluded, and every instant is judged by the SAME
-    // captured value. Two separate clock evaluations (the counterfactual in
-    // scripts/mutation-controls.mjs) would answer from the live clock instead and
-    // disagree with every crafted instant outside the wall-clock present.
+    // Use the advancing SQL clock fixture pattern from the billing migration tests.
+    // The first evaluation is inside the grant by one microsecond and the second
+    // is outside by one microsecond. Both calls go through the actual restricted
+    // reader. No wall-clock drift is involved in the distinction.
+    const base = `${instantLit} + interval '718 hours' - interval '1 microsecond'`
+    const readerSignature = 'commerce_access.read_checkout_status(public.governance_environment,text,text,text,uuid)'
+    const coverageSignature = 'commerce_access.checkout_pass_covered_at(public.governance_environment,uuid,uuid,timestamptz)'
+    const definition = async (signature: string) => (await world.admin.db.execute<{ body: string }>(sql`
+      select pg_get_functiondef(${signature}::regprocedure) as body`)).rows[0].body
+    const reader = await definition(readerSignature)
+    const coverage = await definition(coverageSignature)
+    const clockCall = 'commerce_fixture.checkout_status_test_clock()'
+    const installClock = (body: string) => {
+      const withClock = body.replaceAll('clock_timestamp()', clockCall)
+      assert.equal(withClock.replaceAll(clockCall, 'clock_timestamp()'), body)
+      return sql.raw(withClock)
+    }
+    await world.admin.db.transaction(async (tx) => {
+      await tx.execute(sql`
+        create function commerce_fixture.checkout_status_test_clock() returns timestamptz
+        language plpgsql volatile set search_path = pg_catalog, pg_temp as $clock$
+        declare
+          calls integer := current_setting('commerce_fixture.checkout_status_clock_calls')::integer;
+          first_at timestamptz := current_setting('commerce_fixture.checkout_status_clock_base')::timestamptz;
+        begin
+          perform set_config('commerce_fixture.checkout_status_clock_calls', (calls + 1)::text, true);
+          return first_at + calls * interval '2 microseconds';
+        end
+        $clock$`)
+      await tx.execute(sql`revoke all on function commerce_fixture.checkout_status_test_clock() from public`)
+      await tx.execute(installClock(coverage))
+    })
+    try {
+      const equivalent = reader.replace('read_at := clock_timestamp();', 'SELECT clock_timestamp() INTO read_at;')
+      assert.notEqual(equivalent, reader, 'the single-clock positive control changes the capture form')
+      for (const body of [reader, equivalent]) {
+        await world.admin.db.execute(installClock(body))
+        const result = await commerceDb.transaction(async (tx) => {
+          await tx.execute(sql`select
+            set_config('commerce_fixture.checkout_status_clock_base', (${sql.raw(base)})::text, true),
+            set_config('commerce_fixture.checkout_status_clock_calls', '0', true)`)
+          const { rows: [row] } = await tx.execute<StatusRow>(sql`
+            select * from commerce_access.read_checkout_status(
+              'test', ${world.deploymentId}, ${buyer.identity.issuer}, ${buyer.identity.subject}, ${buyer.account.id}::uuid)`)
+          const { rows: [{ calls }] } = await tx.execute<{ calls: number }>(sql`
+            select current_setting('commerce_fixture.checkout_status_clock_calls')::integer as calls`)
+          return { row, calls }
+        })
+        assert.equal(result.row.outcome, 'selected')
+        assert.equal(result.row.effective_pass_for_selected, true,
+          'the restricted reader uses the first instant even if a second evaluation would cross the end')
+        assert.equal(result.calls, 1, 'the restricted reader samples the coverage clock exactly once')
+      }
+    } finally {
+      await world.admin.db.transaction(async (tx) => {
+        await tx.execute(sql.raw(reader))
+        await tx.execute(sql.raw(coverage))
+        await tx.execute(sql`drop function commerce_fixture.checkout_status_test_clock()`)
+      })
+    }
+
+    // The extracted predicate answers for the exact supplied instants. These cases
+    // prove the interval bounds, independently of how the reader captures its clock.
     const coveredAt = async (delta: string) => {
       const { rows: [{ covered }] } = await world.admin.db.execute<{ covered: boolean }>(sql`
         select commerce_access.checkout_pass_covered_at('test', ${buyer.account.id}::uuid, ${checkoutId}::uuid,
@@ -340,6 +398,8 @@ test('the read-only checkout-status reader serves the ownership-bound account pr
       assert.equal(startView.effectivePassForSelectedCheckout, true,
         'the reader includes a window that starts exactly at the fixture instant')
     }
+
+
   })
 
   await t.test('V19: the shipped expiry writer establishes the S7 buyer proof and preserves S2 on null-reference uncertainty', async () => {

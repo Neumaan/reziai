@@ -36,7 +36,7 @@ const controls = [
     ['stale generation may replace the current timer',
       '    if (!isLive(generation)) return\n    if (view.status',
       '    if (view.status',
-      'a stale response does not disturb the live schedule'],
+      'a stale response cannot recreate a cancelled schedule'],
   ].map(([name, before, after, assertion]) => ({
     name: `P1-1 ${name}`,
     file: 'apps/web/src/checkout-polling.ts',
@@ -45,21 +45,16 @@ const controls = [
     assertion,
   })),
   {
-    // P1-2 (checkpoint #255 independent review): reverting the shared read instant to
-    // two separate clock evaluations makes the coverage answer depend on the live
-    // wall clock at each comparison instead of the single authoritative captured
-    // instant. The exact-boundary regression detects it deterministically: crafted
-    // instants outside the wall-clock present (the exact end boundary, before the
-    // window) then answer from the live clock and disagree with the crafted truth —
-    // the inconsistent result two separate clocks produce.
+    // The lower bound keeps the authoritative captured instant. Only the upper
+    // bound samples the same advancing fixture clock a second time.
     name: 'P1-2 pass coverage uses separate clock instants',
     file: migration19,
     tests: ['tests/checkout-status-reader.test.ts'],
     edits: [[
       "      AND g.starts_at <= read_at AND read_at < g.ends_at\n",
-      "      AND g.starts_at <= clock_timestamp() AND clock_timestamp() < g.ends_at\n",
+      "      AND g.starts_at <= read_at AND clock_timestamp() < g.ends_at\n",
     ]],
-    assertion: 'coverage at the exact end boundary is false',
+    assertion: 'the restricted reader uses the first instant even if a second evaluation would cross the end',
   },
   {
     // V22 (Topic 12.3 §3.4/§3.6, checkpoint #255): removing only the 0019
