@@ -46,6 +46,7 @@ export async function startCommerceBaselineApi(bindings: unknown, transport: typ
       issuer: historicalStore.issuer,
       readPublicRoutes: historicalStore.readPublicRoutes,
       readPassStatus: historicalStore.readPassStatus,
+      readCheckoutStatus: historicalStore.readCheckoutStatus,
       async checkReadiness() {
         const { rows } = await commercePool.db.execute<{ allowed: boolean }>(sql`
           select pg_has_role(current_user, 'resume_commerce_runtime', 'USAGE')
