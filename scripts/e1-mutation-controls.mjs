@@ -52,12 +52,12 @@ function restore(file) {
 }
 
 const protoTest = (testFile, namePattern, env = {}) => ({
-  command: { args: [...nodeFlags, '--test', '--test-name-pattern', namePattern, `tests/${testFile}`] },
+  command: { args: ['node', ...nodeFlags, '--test', '--test-name-pattern', namePattern, `tests/${testFile}`] },
   cwd: prototypeDir,
   env,
 })
 const configTest = (namePattern) => ({
-  command: { args: [...nodeFlags, '--test', '--test-name-pattern', namePattern, 'tests/editor-policy.test.ts'] },
+  command: { args: ['node', ...nodeFlags, '--test', '--test-name-pattern', namePattern, 'tests/editor-policy.test.ts'] },
   cwd: configDir,
   env: {},
 })
