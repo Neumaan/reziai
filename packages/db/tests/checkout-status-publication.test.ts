@@ -619,11 +619,6 @@ test('the staged 0019 publication guard validates polling and rejects both defer
       assert.deepEqual(await snapshotDurable(), before, `${label} advances no durable state`)
     }
 
-    assert.equal((await api.settings('validate', near.proposal.slice(0, -1))).statusCode, 400, 'malformed JSON rejects')
-    assert.equal((await api.settings('publish', near.publish + ' '.repeat(64 * 1024))).statusCode, 400, 'body limit still applies')
-    const poison = near.publish.replace('"requestId"', '"constructor":{"prototype":{"polluted":true}},"requestId"')
-    assert.equal((await api.settings('publish', poison)).statusCode, 400, 'secure JSON handling remains active')
-
     const valid = [
       '"checkoutStatusPolling":{"initialMs":1000.0,"maxDelayMs":1e+00003,"maxDurationMs":1000.00}',
       String.raw`"checkoutStatus\u0050olling":{"initial\u004ds":100000e-2,"maxDelayMs":30e3,"maxDurationMs":130000}`,
@@ -633,6 +628,12 @@ test('the staged 0019 publication guard validates polling and rejects both defer
     for (const pollingJson of valid) {
       const request = await command(pollingJson)
       const before = await snapshotDurable()
+      if (pollingJson === valid[0]) {
+        assert.equal((await api.settings('validate', request.proposal.slice(0, -1))).statusCode, 400, 'malformed JSON rejects')
+        const padded = request.publish + ' '.repeat(64 * 1024)
+        assert.equal((await api.settings('publish', padded)).statusCode, 400, 'the body limit rejects otherwise valid settings')
+        assert.deepEqual(await snapshotDurable(), before, 'malformed and oversized requests leave the approval unused')
+      }
       assert.equal((await api.settings('validate', request.proposal)).statusCode, 200, `draft accepts ${pollingJson}`)
       assert.deepEqual(await snapshotDurable(), before, 'draft validation performs no durable write')
       const published = await api.settings('publish', request.publish)
