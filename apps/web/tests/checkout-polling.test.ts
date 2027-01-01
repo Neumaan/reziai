@@ -711,3 +711,116 @@ test('repeated revalidation around an interrupted read stays single-continuation
   clock.advance(2000)
   assert.deepEqual(fired, [1, 3], 'exactly one read recovers the interrupted continuation')
 })
+
+// P1 (follow-up): rapid visibility restoration before the canceled initial GET
+// settles must re-acquire the eligible initial read. The synchronous hide→show pair
+// below mirrors the browser ordering where the aborted fetch's settlement cannot run
+// between the two handlers — an aborted-but-unsettled request is not a live request.
+test('a rapid restore before the canceled initial read settles re-acquires it', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const fired: number[] = []
+  const controller = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+  const record = { sessionId: 'sess-a', accountId: 'acct-a', polling: visit }
+  assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load')
+  // The initial GET is in flight when the page hides: the request is aborted but
+  // has not settled (the fetch rejection is still queued behind this task).
+  const canceled = controller.beginRead(1, 'automatic')!
+  assert.equal(restoreCheckoutVisit(controller, 1, record, false), 'suspend')
+  // Rapid restoration in the same task, before the canceled GET settles.
+  assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load')
+  const reacquired = controller.beginRead(1, 'automatic')
+  assert.ok(reacquired, 'a rapid restore re-acquires the initial read before the canceled one settles')
+  assert.equal(controller.active(), true, 'the re-acquired initial read is a live continuation')
+  // The canceled GET settles afterwards: it cannot release or disturb the re-acquired
+  // request, and its settlement restarts nothing on its own.
+  assert.equal(controller.finishRead(canceled), false, 'a canceled settlement cannot release the re-acquired read')
+  // Repeated rapid flips around the re-acquired read stay single-flight.
+  assert.equal(restoreCheckoutVisit(controller, 1, record, false), 'suspend')
+  assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load')
+  const again = controller.beginRead(1, 'automatic')
+  assert.ok(again, 'repeated rapid restoration keeps re-acquiring single-flight')
+  assert.equal(controller.finishRead(reacquired!), false, 'only the newest request is releasable')
+  assert.ok(controller.finishRead(again!))
+  // The recovered visit settles into exactly one scheduled continuation.
+  controller.schedule(1, view({ polling }))
+  const withView = { ...record, state: { kind: 'view' as const, view: view({ polling }) } }
+  assert.equal(restoreCheckoutVisit(controller, 1, withView, true), 'resume')
+  clock.advance(1000)
+  assert.deepEqual(fired, [1], 'the recovered visit schedules exactly one continuation')
+})
+
+// P1 (follow-up): the other ordering — the canceled initial read settles BEFORE the
+// page becomes visible again — must leave the visit equally eligible.
+test('a canceled initial read that settles before restoration stays eligible', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const fired: number[] = []
+  const controller = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, visit)
+  const record = { sessionId: 'sess-a', accountId: 'acct-a', polling: visit }
+  assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load')
+  const canceled = controller.beginRead(1, 'automatic')!
+  assert.equal(restoreCheckoutVisit(controller, 1, record, false), 'suspend')
+  // The aborted GET's settlement runs while the page is still hidden.
+  assert.ok(controller.finishRead(canceled), 'the canceled read settles first')
+  assert.equal(controller.active(), false)
+  assert.equal(restoreCheckoutVisit(controller, 1, record, true), 'load')
+  const fresh = controller.beginRead(1, 'automatic')
+  assert.ok(fresh, 'the visit stays eligible after an early-settling cancellation')
+  assert.equal(controller.active(), true)
+  controller.finishRead(fresh!)
+  controller.schedule(1, view({ polling }))
+  clock.advance(1000)
+  assert.deepEqual(fired, [1], 'the re-acquired read schedules its continuation')
+})
+
+// P1 (follow-up): session replacement during an unsettled cancellation — the
+// replacement visit performs its own unblocked initial read, and the old
+// controller's late settlement cannot touch it.
+test('session replacement during a canceled read isolates the new visit', () => {
+  const clock = new FakeClock()
+  const fired: number[] = []
+  const oldVisit = createCheckoutVisit('sess-a', 'acct-a')
+  const old = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, oldVisit.polling)
+  assert.equal(restoreCheckoutVisit(old, 1, oldVisit, true), 'load')
+  const canceled = old.beginRead(1, 'automatic')!
+  assert.equal(restoreCheckoutVisit(old, 1, oldVisit, false), 'suspend')
+  // The session is replaced while the cancellation is still unsettled.
+  const replacement = checkoutVisitFor(oldVisit, 'sess-b', 'acct-a')
+  assert.notEqual(replacement, oldVisit)
+  const fresh = createCheckoutPolling((gen) => fired.push(gen), undefined, clock, replacement.polling)
+  assert.equal(restoreCheckoutVisit(fresh, 2, replacement, true), 'load')
+  const initial = fresh.beginRead(2, 'automatic')
+  assert.ok(initial, 'the replacement visit performs its own unblocked initial read')
+  // The old settlement releases only the old controller's request slot.
+  assert.ok(old.finishRead(canceled), 'the old settlement releases only the old request')
+  assert.equal(fresh.active(), true)
+  fresh.finishRead(initial!)
+  fresh.schedule(2, view({ polling }))
+  clock.advance(1000)
+  assert.deepEqual(fired, [2], 'only the replacement visit reads')
+})
+
+// P2 (follow-up): natural cutoff — the visit budget expiring with no response in
+// flight — must propagate to the renderer: no other event re-renders the polling
+// marker, and the notification fires exactly once, without unrelated renders.
+test('natural cutoff propagates the continuation change to the renderer', () => {
+  const clock = new FakeClock()
+  const visit = createCheckoutPollingVisit()
+  const notified: number[] = []
+  const bounded: CheckoutStatusPolling = { initialMs: 1000, maxDelayMs: 4000, maxDurationMs: 5000 }
+  const controller = createCheckoutPolling(() => {}, undefined, clock, visit,
+    () => notified.push(clock.elapsed()))
+  controller.schedule(1, view({ polling: bounded }))
+  clock.advance(1000)
+  controller.schedule(1, view({ polling: bounded }))
+  clock.advance(2000)
+  controller.schedule(1, view({ polling: bounded }))
+  // The third timer is capped by the 5000ms visit budget: it fires at exactly the
+  // cutoff and stops the schedule with no read and no response settling.
+  clock.advance(4000)
+  assert.equal(notified.length, 1, 'natural cutoff notifies the renderer exactly once without unrelated renders')
+  assert.equal(notified[0], 5000, 'natural cutoff propagates the continuation change to the renderer')
+  assert.equal(controller.active(), false)
+  assert.equal(clock.pendingCount(), 0)
+})

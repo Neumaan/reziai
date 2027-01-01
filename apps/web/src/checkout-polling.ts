@@ -18,10 +18,34 @@ const hostClock: PollingClock = {
 
 type ReadKind = 'automatic' | 'manual'
 
-// The visit state is owned by the verified session, not by a mounted screen or
-// controller. Controller recreation during same-session authentication
-// revalidation therefore preserves the original monotonic deadlines, quote
-// bounds, backoff and terminal automatic-polling stop state.
+// The authoritative continuation model for one checkout visit (§3.6). The visit is
+// owned by the verified session, never by a mounted screen or controller; the
+// controller owns exactly one continuation, which is live only while a recheck
+// timer is armed or an automatic read is in flight. Transitions:
+//
+//   mount (visible)      idle → serving   (the eligible initial read, single-flight)
+//                         suspended → scheduled (resume within the ORIGINAL deadlines)
+//   mount/hidden, hide   any → suspended (cancel: timer cleared, in-flight aborted,
+//                         deadlines retained; a response settling while hidden
+//                         discards the schedule outright — stop)
+//   visible again        suspended → scheduled (within the original deadlines)
+//   timer fires          scheduled → serving (onFire) — or stopped at the natural
+//                         cutoff (budget/quote/armed-deadline), which must notify the
+//                         renderer because no response settles to re-render it
+//   read settles         serving → scheduled (response re-arms, deadlines only
+//                         tighten) or stopped (terminal/failure) — the state commit
+//                         re-renders; a settlement of an aborted or replaced signal
+//         releases nothing (signal identity is the only releaser's proof)
+//   manual recheck       any → serving (manual): takes over the pending timer and
+//                         any older request; never renews either deadline
+//   revalidation         cancel-only suspension; the recreated controller resumes
+//                         from the retained backoff cursor within the deadlines
+//   replace session/     fresh idle visit; a stale generation or signal can never
+//   account/generation   restart a request on the new visit
+//
+// Invariants: one continuation at most; manual reads have priority; deadlines are
+// monotonic (startedAt+maxDuration only tightens, quote bounds are irreversible);
+// terminal stops never restart; the reported status is the live continuation only.
 export type CheckoutPollingVisit = {
   startedAt?: number
   stopAt: number
@@ -50,6 +74,7 @@ export function createCheckoutPolling(
   isLive: (generation: number) => boolean = () => true,
   clock: PollingClock = hostClock,
   visit: CheckoutPollingVisit = createCheckoutPollingVisit(),
+  onContinuationChange?: () => void,
 ): CheckoutPollingController {
   let timer: PollingTimer | undefined
   let request: AbortController | undefined
@@ -76,7 +101,12 @@ export function createCheckoutPolling(
   }
 
   function beginRead(generation: number, kind: ReadKind) {
-    if (!isLive(generation) || (kind === 'automatic' && request)) return
+    if (!isLive(generation)) return
+    // An aborted-but-unsettled request is not a live request: rapid visibility
+    // restoration must be able to re-acquire the eligible initial read before the
+    // canceled GET settles, or the visit is stranded in loading with no read at all.
+    const serving = request !== undefined && !request.signal.aborted
+    if (kind === 'automatic' && serving) return
     // A manual request takes over the pending schedule and any older request.
     // The automatic path cannot preempt a request already being served.
     clearTimer()
@@ -84,6 +114,9 @@ export function createCheckoutPolling(
     request?.abort()
     request = new AbortController()
     readKind = kind
+    // Acquiring a read serves the visit: the controller is not suspended while a
+    // read it owns is in flight (an automatic read is a live continuation).
+    paused = false
     return request.signal
   }
 
@@ -124,7 +157,12 @@ export function createCheckoutPolling(
       clock.clearTimer(handle)
       timer = undefined
       visit.dueAt = undefined
-      if (!isLive(generation)) return
+      if (!isLive(generation)) {
+        // The generation is gone: the continuation ends with it, and no response
+        // will settle to re-render — the renderer must be told it ended.
+        onContinuationChange?.()
+        return
+      }
       // A delayed callback must satisfy the original monotonic bounds as well as
       // the current wall clock. Observing a shorter quote bound is irreversible.
       const firedAt = clock.elapsed()
@@ -132,9 +170,13 @@ export function createCheckoutPolling(
       if (wallExpired) visit.quote = { expiresAt, stopAt: Math.min(quoteStopAt, firedAt) }
       if (wallExpired || firedAt >= quoteStopAt || firedAt >= visit.stopAt || dueAt >= cutoff) {
         stop()
+        // Natural cutoff ends the continuation with no response settling and no
+        // visibility event: without notifying the renderer the polling marker keeps
+        // claiming active rechecks with no timer and no in-flight read.
+        onContinuationChange?.()
         return
       }
-      if (!request) onFire(generation)
+      if (!request || request.signal.aborted) onFire(generation)
     }, Math.max(0, Math.min(dueAt, cutoff) - elapsed))
     timer = handle
     return true

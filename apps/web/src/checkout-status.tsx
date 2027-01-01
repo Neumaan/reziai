@@ -230,6 +230,10 @@ export function CheckoutStatusScreen({
       (liveGen) => generation.current === liveGen,
       undefined,
       record.polling,
+      // P2: a natural cutoff (or a generation-ended timer) ends the continuation
+      // with no response settling and no visibility event — notify React so the
+      // rendered polling status re-reads the live continuation.
+      () => setPollingRevision((value) => value + 1),
     )
     pollingRef.current = polling
     // P1: mount and every visibility restoration run the same reconcile decision, so
