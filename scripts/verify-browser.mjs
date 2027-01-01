@@ -256,7 +256,7 @@ function startStaticServers() {
       ],
     },
   }
-  const checkoutStatusScenario = { name: 'pending_preparing', reads: 0 }
+  const checkoutStatusScenario = { name: 'pending_preparing', reads: 0, holdNextResponse: null }
 
   function resetCheckoutStatusScenario(name) {
     checkoutStatusScenario.name = name
@@ -331,11 +331,7 @@ function startStaticServers() {
     }
     if (url.pathname === '/api/commerce/checkout-status' && req.method === 'GET') {
       checkoutStatusScenario.reads++
-      if (checkoutStatusScenario.name === 'no_checkout') {
-        sendJson(res, 200, { status: 'no_checkout' })
-        return
-      }
-      sendJson(res, 200, {
+      const payload = checkoutStatusScenario.name === 'no_checkout' ? { status: 'no_checkout' } : {
         status: 'selected',
         selection: 'unresolved',
         state: checkoutStatusScenario.name === 'awaiting' ? 'pending_awaiting_confirmation' : 'pending_preparing',
@@ -347,7 +343,14 @@ function startStaticServers() {
         pendingCheckout: true,
         effectivePassForSelectedCheckout: false,
         polling: { initialMs: 1000, maxDelayMs: 2000, maxDurationMs: 300_000 },
-      })
+      }
+      const held = checkoutStatusScenario.holdNextResponse
+      checkoutStatusScenario.holdNextResponse = null
+      const reply = () => {
+        if (!res.destroyed) sendJson(res, 200, payload)
+      }
+      if (held) void held.then(reply)
+      else reply()
       return
     }
     if (url.pathname === '/api/auth/session' && req.method === 'GET') {
@@ -1588,10 +1591,21 @@ async function run() {
       // §3.6: the automatic recheck fires (initialMs 1000, doubling capped at 2000).
       await new Promise((done) => setTimeout(done, 1700))
       assert.ok(servers.checkoutStatusScenario.reads >= 2, `${label} automatic recheck reads`)
-      // A manual recheck transitions the server-side projection (the S3 state).
+      // Hold the next manual response beyond the pending automatic timeout.
+      // The manual GET must stay in flight without another scheduled read.
       servers.resetCheckoutStatusScenario('awaiting')
-      await clickWhenReady(browser, 'recheck status button',
-        `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Recheck status')`, label)
+      const manualResponse = Promise.withResolvers()
+      servers.checkoutStatusScenario.holdNextResponse = manualResponse.promise
+      try {
+        await clickWhenReady(browser, 'recheck status button',
+          `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Recheck status')`, label)
+        await waitForEval(browser, 'manual recheck in flight',
+          `[...document.querySelectorAll('button')].some((b) => b.disabled && b.textContent?.trim() === 'Checking…')`, label)
+        await new Promise((done) => setTimeout(done, 2200))
+        assert.equal(servers.checkoutStatusScenario.reads, 1, `${label} an automatic GET must not preempt the held manual read`)
+      } finally {
+        manualResponse.resolve()
+      }
       await waitForBodyText(browser, 'Pending — awaiting confirmation', label)
       assert.ok(servers.checkoutStatusScenario.reads >= 1, `${label} manual recheck read`)
       // P1-1: after the manual recheck's response replaced the pending automatic

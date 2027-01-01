@@ -5,10 +5,10 @@ import { routes } from '@resume-studio/config/routes'
 import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { deployment, fixtureBindings, providerSession, sessionToken } from '../../../packages/auth/tests/fixtures.ts'
 import type { AuthDependencies } from '../src/auth.ts'
-import type { CommerceStoreApi } from '../src/commerce.ts'
+import type { CommerceStore } from '@resume-studio/db/commerce'
 import { createApi } from '../src/app.ts'
 
-export function checkoutStatusFixture(commerce: CommerceStoreApi, store: AuthDependencies['store'], subject: string) {
+export function checkoutStatusFixture(commerce: CommerceStore, store: AuthDependencies['store'], subject: string) {
   const { app } = createApi(fixtureBindings, async () => {}, {
     deployment,
     clerk: createClerkVerifier(deployment, async () => Response.json(providerSession({ user_id: subject }))),
