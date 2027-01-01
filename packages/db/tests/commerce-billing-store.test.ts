@@ -1257,10 +1257,10 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
   // 15. The reconciliation reads stay internal and scoped.
   await t.test('the ledger comparison read serves the internal reconciliation surface', async () => {
     const { rows: [bounds] } = await admin.db.execute<{
-      first_received_at: Date | null
-      last_received_at: Date | null
+      first_received_at: string | null
+      last_received_at: string | null
     }>(sql`
-      select min(received_at) as first_received_at, max(received_at) as last_received_at
+      select min(received_at)::text as first_received_at, max(received_at)::text as last_received_at
       from (
         select e.received_at
         from public.webhook_events e
@@ -1272,10 +1272,14 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
         where o.environment = 'test'
       ) fixture_evidence
     `)
-    assert.ok(bounds?.first_received_at instanceof Date)
-    assert.ok(bounds.last_received_at instanceof Date)
+    assert.equal(typeof bounds?.first_received_at, 'string')
+    assert.equal(typeof bounds?.last_received_at, 'string')
+    const firstReceivedAt = new Date(bounds.first_received_at!)
+    const lastReceivedAt = new Date(bounds.last_received_at!)
+    assert.equal(Number.isFinite(firstReceivedAt.getTime()), true)
+    assert.equal(Number.isFinite(lastReceivedAt.getTime()), true)
 
-    const comparison = await store.readLedgerComparison(context(), bounds.first_received_at)
+    const comparison = await store.readLedgerComparison(context(), firstReceivedAt)
     assert.ok(Array.isArray(comparison))
     const captureRow = comparison.find((row) => row.providerEventId === `cap-${settleCheckout}`)
     assert.ok(captureRow)
@@ -1302,7 +1306,7 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
     assert.equal(equality.rows.length, 1, 'since equal to received_at includes the persisted event')
 
     // A bound one millisecond past the latest persisted timestamp excludes every fixture row.
-    const none = await store.readLedgerComparison(context(), new Date(bounds.last_received_at.getTime() + 1))
+    const none = await store.readLedgerComparison(context(), new Date(lastReceivedAt.getTime() + 1))
     assert.equal(none.length, 0)
     await assert.rejects(() => store.readLedgerComparison(context(), new Date('invalid')),
       hasStatus('invalid_request'))
