@@ -79,3 +79,37 @@ test('browser entry points only import allowlisted public config and exclude ser
     }
   }
 })
+
+// The production scan above deliberately excludes the editor prototype (it is
+// not part of the production browser bundle), so the prototype gets its own
+// scoped boundary: it may consume the shared typed config contract through the
+// editor-policy submodule only, and must not reach server-only packages, the
+// production application, the worker or deployment internals. This closes the
+// prototype's exclusion from the production import scan without weakening the
+// production checks (RS-009 E1 remediation).
+test('the editor prototype stays inside its scoped boundary: editor-policy config only, no server or production app internals', () => {
+  const allowedPrototypeConfigSubmodules = new Set(['editor-policy'])
+  for (const file of sourceFiles('apps/web/prototype/src')) {
+    const content = readFileSync(file, 'utf8')
+    assert.doesNotMatch(
+      content,
+      /@resume-studio\/(?:auth|db|rate-limit|api-contract)|@clerk\/backend|cloudflare:workers/,
+      `${file}: the prototype must not import server-only packages`,
+    )
+    assert.doesNotMatch(
+      content,
+      /(?:\.\.\/)+src\/|apps\/web\/src|\.\.\/\.\.\/worker/,
+      `${file}: the prototype must not import the production application or worker`,
+    )
+    for (const match of content.matchAll(/@resume-studio\/config\/([A-Za-z0-9_-]+)/g)) {
+      assert.ok(allowedPrototypeConfigSubmodules.has(match[1]), `${file}: disallowed config submodule @resume-studio/config/${match[1]}`)
+    }
+    for (const match of content.matchAll(/packages\/config\/(?:src\/)?([A-Za-z0-9_-]+)/g)) {
+      assert.ok(allowedPrototypeConfigSubmodules.has(match[1]), `${file}: disallowed config path packages/config/${match[1]}`)
+    }
+  }
+  // The production side of the boundary keeps excluding the prototype.
+  for (const file of sourceFiles('apps/web/src')) {
+    assert.doesNotMatch(readFileSync(file, 'utf8'), /(?:\.\.\/)+.*\bprototype\b/, `${file}: production must not import the prototype`)
+  }
+})

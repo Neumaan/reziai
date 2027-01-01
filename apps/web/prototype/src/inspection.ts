@@ -1,8 +1,9 @@
-import { hasContent, sectionLabels, type Resume } from './document'
+import type { EffectiveRenderSettings } from '@resume-studio/config/editor-policy'
+import { hasContent, sectionLabels, type Resume } from './document.ts'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 
-export function inspectReadingOrder(text: string, resume: Resume) {
-  const expected = resume.metadata.sectionOrder.filter((section) => hasContent(resume, section))
+export function inspectReadingOrder(text: string, resume: Resume, settings: EffectiveRenderSettings) {
+  const expected = settings.sectionOrder.filter((section) => hasContent(resume, section))
   const lines = text.split('\n').map((line) => line.trim().toUpperCase())
   const detected = expected.map((section) => ({ name: sectionLabels[section], position: lines.indexOf(sectionLabels[section].toUpperCase()) }))
   const missing = detected.filter(({ position }) => position === -1).map(({ name }) => name)

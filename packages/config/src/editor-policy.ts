@@ -12,6 +12,24 @@ import { componentVersion } from './versions.ts'
 // RS-003 ("Keep technical defaults in the typed schema or validated V1.0
 // seed"; "Test fixtures can supply validated policies to exercise consumers
 // before production publication").
+//
+// Validation boundaries owned by this contract (RS-009 E1 remediation):
+//   1. Stored candidate preferences (`SavedRenderSettings`): the candidate's
+//      own saved layout choices, preserved verbatim in draft storage. They are
+//      never schema-validated here; malformed, missing, null, unsupported or
+//      out-of-bounds values are recovered field-by-field by
+//      `resolveEffectiveRenderSettings` and never silently rewritten.
+//   2. Validated editor policy (`editorPolicySchema`): the trusted boundary
+//      every consumed policy must pass, including cross-field geometry for
+//      every supported paper-size and margin combination and a bounded
+//      adaptive-fit ladder.
+//   3. Renderer-safe effective settings (`EffectiveRenderSettings`): complete,
+//      validated inputs produced only by `resolveEffectiveRenderSettings` and
+//      transformed only by `applyFitScale`. Rendering may consume nothing else.
+//   4. Versioned rendering evidence (`renderInputsSchema`): the render-input
+//      record for one rendering execution; it must equal the effective inputs
+//      that produced the emitted bytes (`renderInputsFor`), never a normalized
+//      approximation of them.
 
 // Code-registered V1.0 editor capabilities. The schema references only these
 // identifiers; deferred or unknown editor capabilities are rejected.
@@ -26,6 +44,24 @@ export type EditorSectionId = (typeof editorSectionIds)[number]
 
 export const editorPolicyVersion = 'editor-policy.1'
 export const editorRenderInputsSchemaVersion = 1
+
+// Physical paper dimensions in PDF points. These are the renderer-geometry
+// facts behind cross-field policy validation: the registered margins must
+// leave a positive usable area on every supported paper size. A4 is the ISO
+// 210 mm x 297 mm sheet (595.28 x 841.89 pt); US Letter is 8.5 in x 11 in
+// (612 x 792 pt).
+export const editorPaperDimensions = {
+  A4: { width: 595.28, height: 841.89 },
+  LETTER: { width: 612, height: 792 },
+} as const satisfies Record<EditorPaperSizeId, { width: number; height: number }>
+
+// Technical safety limit for adaptive one-page fitting: the maximum number of
+// scale rungs a validated policy may ask the renderer to attempt for a single
+// preview or export. This is not commercial policy — it bounds renderer work
+// per rendering attempt. The qualified ladder uses 6 rungs; the limit leaves
+// room for finer-grained ladders while capping one adaptive-fit attempt at 32
+// PDF generations.
+export const maxFitScaleRungs = 32
 
 function unique<T>(values: readonly T[]): boolean {
   return new Set(values).size === values.length
@@ -58,7 +94,7 @@ const boundedControlSchema = z.strictObject({
 })
 export type BoundedControl = z.output<typeof boundedControlSchema>
 
-const scaleLadderSchema = z.array(z.number().finite().positive().max(1)).min(1).superRefine((ladder, ctx) => {
+const scaleLadderSchema = z.array(z.number().finite().positive().max(1)).min(1).max(maxFitScaleRungs).superRefine((ladder, ctx) => {
   if (ladder[0] !== 1) {
     ctx.addIssue({ code: 'custom', path: [0], message: 'Fit scale ladder must start at the unmodified 1.0 scale' })
   }
@@ -146,26 +182,66 @@ export const editorPolicySchema = z.strictObject({
   if (!isPermutation(defaults.sectionOrder, policy.sections.ids)) {
     ctx.addIssue({ code: 'custom', path: ['newDraftDefaults', 'sectionOrder'], message: 'New-draft section order must cover the section registry' })
   }
+  // Cross-field geometry: every supported paper-size and margin combination
+  // must keep a positive usable rendering area. The worst case is the margin
+  // control's maximum, because restored and explicit values are clamped into
+  // [min, max] before rendering; a policy whose maximum margins do not fit a
+  // registered sheet would let effective settings collapse the page to a
+  // zero-or-negative content area.
+  for (const paperSize of policy.catalog.paperSizes) {
+    const dimensions = editorPaperDimensions[paperSize]
+    const usableWidth = dimensions.width - 2 * policy.typography.margins.max
+    const usableHeight = dimensions.height - 2 * policy.typography.margins.max
+    if (usableWidth <= 0 || usableHeight <= 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['typography', 'margins', 'max'],
+        message: `Margin maximum ${policy.typography.margins.max}pt leaves a non-positive usable area on ${paperSize} (${usableWidth}pt x ${usableHeight}pt); every registered paper size must keep positive usable dimensions`,
+      })
+    }
+  }
 })
 export type EditorPolicy = z.output<typeof editorPolicySchema>
 
-// The stored candidate choices for one resume document. The field names match
-// the existing stored-draft shape (including `pageSize`) so already-saved
-// drafts remain schema-compatible without migration.
+// The stored candidate choices for one resume document, exactly as saved:
+// a plain object with the render-settings field names whose values may be
+// missing, malformed, unregistered, out-of-bounds or from an older policy, or
+// `null` when nothing was saved. The field names match the existing
+// stored-draft shape (including `pageSize`) so already-saved drafts remain
+// compatible without migration. These values are recoverable input, never
+// renderer input: only `resolveEffectiveRenderSettings` decides what reaches
+// the renderer, and nothing in this contract rewrites them in storage.
+export type SavedRenderSettings = Partial<Record<RenderSettingsField, unknown>> | null
+
+// Renderer-safe effective render settings. Nominal-typed so only
+// `resolveEffectiveRenderSettings` (recovery against a validated policy) and
+// `applyFitScale` (policy-floored scaling of already-effective settings) can
+// produce them; unvalidated stored preferences are not assignable.
+declare const effectiveRenderSettingsBrand: unique symbol
+export type EffectiveRenderSettings = RenderSettings & { readonly [effectiveRenderSettingsBrand]: true }
+
+// Complete, validated settings values. The schema is the renderer-safety
+// layer: identifiers must be registered, typography must be finite and
+// positive, and the section order must be a complete, unique permutation of
+// the V1.0 registry so no candidate content can be silently dropped by a
+// duplicated or incomplete order.
+const positiveFiniteNumber = z.number().finite().positive()
 export const renderSettingsSchema = z.strictObject({
   template: z.enum(editorTemplateIds),
   font: z.enum(editorFontFamilies),
-  fontSize: z.number().finite(),
-  margins: z.number().finite(),
-  spacing: z.number().finite(),
+  fontSize: positiveFiniteNumber,
+  margins: positiveFiniteNumber,
+  spacing: positiveFiniteNumber,
   pageSize: z.enum(editorPaperSizeIds),
-  sectionOrder: z.array(z.enum(editorSectionIds)).min(1),
+  sectionOrder: z.array(z.enum(editorSectionIds)).refine((order) => isPermutation(order, editorSectionIds),
+    'Effective section order must be a complete, unique permutation of the registered V1.0 sections'),
 })
 export type RenderSettings = z.output<typeof renderSettingsSchema>
 
 // Versioned render inputs shared by the browser preview and, where applicable,
 // backend delivery (RS-009: "Use the same versioned render inputs in browser
-// preview and backend delivery where applicable").
+// preview and backend delivery where applicable"). The record must be the
+// authoritative input of the emitted artifact, not a normalized approximation.
 export const renderInputsSchema = z.strictObject({
   schemaVersion: z.literal(editorRenderInputsSchemaVersion),
   policyVersion: componentVersion,
@@ -178,6 +254,11 @@ export type RenderSettingsField = (typeof renderSettingsFields)[number]
 export const renderSettingsAdjustmentReasons = ['unregistered', 'out-of-bounds', 'malformed'] as const
 export type RenderSettingsAdjustmentReason = (typeof renderSettingsAdjustmentReasons)[number]
 
+// Recoverable metadata validation findings: what was adjusted while producing
+// effective settings from the candidate's saved preferences, and why. The
+// findings never modify the saved preferences or historical snapshots; they
+// exist so recovery is observable and testable (surfacing them in the editor
+// UI is future RS-008/RS-009 work).
 export const renderSettingsAdjustmentSchema = z.strictObject({
   field: z.enum(renderSettingsFields),
   reason: z.enum(renderSettingsAdjustmentReasons),
@@ -186,7 +267,10 @@ export const renderSettingsAdjustmentSchema = z.strictObject({
 })
 export type RenderSettingsAdjustment = z.output<typeof renderSettingsAdjustmentSchema>
 
-export type NormalizedRenderSettings = { settings: RenderSettings; adjustments: readonly RenderSettingsAdjustment[] }
+export type EffectiveRenderSettingsResolution = {
+  settings: EffectiveRenderSettings
+  adjustments: readonly RenderSettingsAdjustment[]
+}
 
 function describeValue(value: unknown): string {
   if (typeof value === 'string') return value
@@ -216,7 +300,7 @@ function boundedNumber(value: unknown, control: BoundedControl, field: RenderSet
   return { value }
 }
 
-function normalizedOrder(value: unknown, policy: EditorPolicy): { value: EditorSectionId[]; adjustment?: RenderSettingsAdjustment } {
+function recoveredOrder(value: unknown, policy: EditorPolicy): { value: EditorSectionId[]; adjustment?: RenderSettingsAdjustment } {
   const isValid = Array.isArray(value) && value.every((id) => typeof id === 'string') && isPermutation(value as string[], policy.sections.ids)
   if (isValid) return { value: [...(value as EditorSectionId[])] }
   return {
@@ -226,55 +310,142 @@ function normalizedOrder(value: unknown, policy: EditorPolicy): { value: EditorS
 }
 
 /**
- * Deterministically reconcile restored render settings with the effective
- * editor policy. Candidate content is never modified: an unregistered or
+ * Resolve the renderer-safe effective render settings for one rendering
+ * attempt from the candidate's saved layout preferences. Content is never
+ * modified and the saved preferences are never rewritten: an unregistered or
  * malformed value falls back to the policy's new-draft default for that field,
  * numeric values are clamped into the registered bounds, and an invalid
- * section order resets to the registered default order. Valid input is
- * returned unchanged with zero adjustments, and the result is always a fixed
- * point (normalizing twice yields the same settings).
+ * section order resets to the registered default order — a complete, unique
+ * permutation, so no candidate content can be silently dropped. Each applied
+ * fallback is reported as a recoverable adjustment. Valid input is returned
+ * unchanged with zero adjustments, and the result is always a fixed point
+ * (resolving twice yields the same settings).
  */
-export function normalizeRenderSettings(input: unknown, policy: EditorPolicy): NormalizedRenderSettings {
+export function resolveEffectiveRenderSettings(input: SavedRenderSettings | unknown, policy: EditorPolicy): EffectiveRenderSettingsResolution {
   const source = (typeof input === 'object' && input !== null && !Array.isArray(input)) ? input as Record<string, unknown> : {}
   const adjustments: RenderSettingsAdjustment[] = []
   const collect = <T>(result: { value: T; adjustment?: RenderSettingsAdjustment }): T => {
     if (result.adjustment) adjustments.push(result.adjustment)
     return result.value
   }
-  const settings: RenderSettings = {
+  const settings = {
     template: collect(catalogChoice(source.template, policy.catalog.templates, policy.newDraftDefaults.template, 'template')),
     font: collect(catalogChoice(source.font, policy.catalog.fonts, policy.newDraftDefaults.font, 'font')),
     pageSize: collect(catalogChoice(source.pageSize, policy.catalog.paperSizes, policy.newDraftDefaults.pageSize, 'pageSize')),
     fontSize: collect(boundedNumber(source.fontSize, policy.typography.fontSize, 'fontSize')),
     margins: collect(boundedNumber(source.margins, policy.typography.margins, 'margins')),
     spacing: collect(boundedNumber(source.spacing, policy.typography.spacing, 'spacing')),
-    sectionOrder: collect(normalizedOrder(source.sectionOrder, policy)),
-  }
+    sectionOrder: collect(recoveredOrder(source.sectionOrder, policy)),
+  } as EffectiveRenderSettings
+  // Invariant: effective render inputs are renderer-safe by construction.
+  // The parse is the static safety layer; the assertive check below adds the
+  // policy-relative bounds, catalog membership, section completeness and
+  // geometry that a static schema cannot know.
+  renderSettingsSchema.parse(settings)
+  assertRendererSafeSettings(settings, policy)
   return { settings, adjustments }
 }
 
 /**
- * The versioned render inputs for one rendering execution. The settings are
- * normalized against the given policy so a rendered artifact always records
- * the effective, validated inputs and the policy version that produced them.
+ * Assert that effective settings are safe to render under the given validated
+ * policy: identifiers registered in the policy catalog, typography within the
+ * policy's control bounds, a complete unique section order over the policy's
+ * registry, and a positive usable area for the settings' paper size and
+ * margins. Throws `RangeError` on violation; a validated policy plus
+ * `resolveEffectiveRenderSettings` can never produce a violation, so a throw
+ * indicates a programming error rather than a recoverable draft.
  */
-export function renderInputsFor(settings: unknown, policy: EditorPolicy): RenderInputs {
-  return {
-    schemaVersion: editorRenderInputsSchemaVersion,
-    policyVersion: policy.version,
-    settings: normalizeRenderSettings(settings, policy).settings,
+export function assertRendererSafeSettings(settings: EffectiveRenderSettings, policy: EditorPolicy): void {
+  const violations: string[] = []
+  if (!policy.catalog.templates.includes(settings.template)) violations.push(`template ${settings.template} is not in the policy catalog`)
+  if (!policy.catalog.fonts.includes(settings.font)) violations.push(`font ${settings.font} is not in the policy catalog`)
+  if (!policy.catalog.paperSizes.includes(settings.pageSize)) violations.push(`pageSize ${settings.pageSize} is not in the policy catalog`)
+  for (const [key, control] of [['fontSize', policy.typography.fontSize], ['margins', policy.typography.margins], ['spacing', policy.typography.spacing]] as const) {
+    const value = settings[key]
+    if (!(typeof value === 'number' && Number.isFinite(value) && value >= control.min && value <= control.max)) {
+      violations.push(`${key} ${String(value)} lies outside the control bounds [${control.min}, ${control.max}]`)
+    }
+  }
+  if (!isPermutation(settings.sectionOrder, policy.sections.ids)) {
+    violations.push('sectionOrder is not a complete, unique permutation of the policy section registry')
+  }
+  const dimensions = editorPaperDimensions[settings.pageSize]
+  if (dimensions) {
+    const usableWidth = dimensions.width - 2 * settings.margins
+    const usableHeight = dimensions.height - 2 * settings.margins
+    if (usableWidth <= 0 || usableHeight <= 0) {
+      violations.push(`margins ${settings.margins}pt leave a non-positive usable area (${usableWidth}pt x ${usableHeight}pt) on ${settings.pageSize}`)
+    }
+  }
+  if (violations.length > 0) {
+    throw new RangeError(`Unsafe effective render settings: ${violations.join('; ')}`)
   }
 }
 
 /**
- * The code-registered V1.0 editor policy. These values reproduce the qualified
- * prototype behavior exactly (templates, fonts, paper sizes, control bounds,
- * defaults and one-page fit floors) and are the single authoritative source
- * consumed by the editor controls, the browser preview and future shared
- * document rendering. editorPolicySchema validates this instance in the
- * package tests; runtime publication replaces the consumed instance, not the
- * contract, in a later reviewed checkpoint.
+ * One-page fitting floors and scaling are policy values; this is the
+ * deterministic arithmetic applied to already-effective settings. The result
+ * stays within the policy's validated control bounds because the fit floors
+ * are schema-bound to those bounds, so the fitted settings remain
+ * renderer-safe without re-resolution.
  */
+export function applyFitScale(settings: EffectiveRenderSettings, scale: number, policy: EditorPolicy): EffectiveRenderSettings {
+  if (scale === 1) return settings
+  if (!(typeof scale === 'number' && Number.isFinite(scale) && scale > 0 && scale <= 1)) {
+    throw new RangeError(`Fit scale must be a finite value in (0, 1], received ${String(scale)}`)
+  }
+  const fitted = {
+    ...settings,
+    fontSize: Math.min(settings.fontSize,
+      Math.max(policy.onePageFit.minimumFontSize, Math.round(settings.fontSize * scale * 10) / 10)),
+    margins: Math.min(settings.margins,
+      Math.max(policy.onePageFit.minimumMargins, Math.round(settings.margins * scale))),
+    spacing: Math.min(settings.spacing,
+      Math.max(policy.onePageFit.minimumSpacing, settings.spacing * scale)),
+  } as EffectiveRenderSettings
+  assertRendererSafeSettings(fitted, policy)
+  return fitted
+}
+
+/**
+ * The versioned render-input record for one rendering execution. The settings
+ * must be the authoritative effective inputs of the emitted artifact — the
+ * exact settings passed to the selected generation attempt. The record is
+ * validated, not normalized: unsafe settings throw instead of being silently
+ * corrected, because a record that disagrees with the generated bytes is a
+ * correctness defect (recorded render-input evidence, RS-009; authoritative
+ * backend export validation remains RS-017).
+ */
+export function renderInputsFor(settings: EffectiveRenderSettings, policy: EditorPolicy): RenderInputs {
+  // The record boundary validates rather than normalizes: settings outside
+  // the policy bounds, a duplicated or incomplete section order, or unsafe
+  // geometry throw instead of being silently corrected, because a record that
+  // disagrees with the generated bytes is a correctness defect.
+  assertRendererSafeSettings(settings, policy)
+  return renderInputsSchema.parse({
+    schemaVersion: editorRenderInputsSchemaVersion,
+    policyVersion: policy.version,
+    settings,
+  })
+}
+
+/**
+ * Validate a policy at the trusted boundary where rendering consumes it. A
+ * policy that reaches the renderer must pass the full schema, including
+ * cross-field geometry for every registered paper size and the bounded fit
+ * ladder; consumption of an unvalidated policy object is a programming error.
+ */
+export function parseEditorPolicy(policy: unknown): EditorPolicy {
+  return editorPolicySchema.parse(policy)
+}
+
+// The code-registered V1.0 editor policy. These values reproduce the qualified
+// prototype behavior exactly (templates, fonts, paper sizes, control bounds,
+// defaults and one-page fit floors) and are the single authoritative source
+// consumed by the editor controls, the browser preview and future shared
+// document rendering. The schema validates this instance at the trusted
+// consumption boundary below; runtime publication replaces the consumed
+// instance, not the contract, in a later reviewed checkpoint.
 export const defaultEditorPolicy: EditorPolicy = {
   schemaVersion: 1,
   version: editorPolicyVersion,
@@ -309,3 +480,12 @@ export const defaultEditorPolicy: EditorPolicy = {
     sectionOrder: [...editorSectionIds],
   },
 }
+
+/**
+ * The validated policy instance the prototype consumes: the code-registered
+ * policy after `parseEditorPolicy`. Every prototype consumer (editor controls,
+ * restore recovery, preview and export rendering) reads this instance so a
+ * schema-invalid policy fails loudly at the consumption boundary instead of
+ * rendering with unsafe values.
+ */
+export const activeEditorPolicy: EditorPolicy = parseEditorPolicy(defaultEditorPolicy)

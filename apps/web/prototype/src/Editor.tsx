@@ -1,8 +1,8 @@
 import { useRef, useState, type ReactNode } from 'react'
 import { BriefcaseBusiness, ChevronDown, ChevronUp, FileBadge, Folder, GraduationCap, GripVertical, Plus, SlidersHorizontal, Trash2, Type, UserRound, Wrench } from 'lucide-react'
-import { defaultEditorPolicy, type EditorFontFamily, type EditorPaperSizeId, type EditorTemplateId } from '@resume-studio/config/editor-policy'
-import { createBullet, createEntry, designControlsFor, reorder, sectionLabels, type Entry, type EntrySection, type Resume, type Section } from './document'
-import type { useResumeHistory } from './history'
+import { activeEditorPolicy, type EditorFontFamily, type EditorPaperSizeId, type EditorTemplateId, type EffectiveRenderSettings, type RenderSettingsField } from '@resume-studio/config/editor-policy'
+import { createBullet, createEntry, designControlsFor, reorder, sectionLabels, type Entry, type EntrySection, type Resume, type Section } from './document.ts'
+import type { useResumeHistory } from './history.ts'
 
 type Update = ReturnType<typeof useResumeHistory>['update']
 const sectionIcons = { summary: Type, experience: BriefcaseBusiness, education: GraduationCap, projects: Folder, skills: Wrench, certifications: FileBadge }
@@ -101,11 +101,13 @@ function SectionHeader({ icon, label, summary, open, onClick, handle, children }
 const templateLabels: Record<EditorTemplateId, string> = { classic: 'Classic', modern: 'Modern' }
 const paperLabels: Record<EditorPaperSizeId, string> = { LETTER: 'US Letter', A4: 'A4' }
 
-function Design({ resume, update }: { resume: Resume; update: Update }) {
-  const settings = resume.metadata
-  const controls = designControlsFor(defaultEditorPolicy)
-  const set = <K extends keyof Resume['metadata']>(name: K, value: Resume['metadata'][K]) =>
-    update((current) => ({ ...current, metadata: { ...current.metadata, [name]: value } }), `design:${name}`)
+export function Design({ resume, update, settings }: { resume: Resume; update: Update; settings: EffectiveRenderSettings }) {
+  const controls = designControlsFor(activeEditorPolicy)
+  // The controls display the effective settings (policy fallbacks applied) but
+  // write explicit candidate choices into the saved preferences; an automatic
+  // fallback never rewrites what the candidate saved.
+  const set = (name: RenderSettingsField, value: unknown) =>
+    update((current) => ({ ...current, metadata: { ...(current.metadata ?? {}), [name]: value } }), `design:${name}`)
   return <div className="design-options">
     <h2>Template</h2>
     <div className="template-options">{controls.templates.map((template) =>
@@ -138,14 +140,14 @@ function Design({ resume, update }: { resume: Resume; update: Update }) {
   </div>
 }
 
-export function Editor({ resume, update }: { resume: Resume; update: Update }) {
+export function Editor({ resume, update, settings }: { resume: Resume; update: Update; settings: EffectiveRenderSettings }) {
   const [tab, setTab] = useState<'content' | 'design'>('content')
   const [expanded, setExpanded] = useState<string[]>(['experience'])
   const [dropTarget, setDropTarget] = useState<Section>()
   const dragging = useRef<Section>(undefined)
   const toggle = (section: string) => setExpanded((current) => current.includes(section) ? current.filter((item) => item !== section) : [...current, section])
   const pushSection = (from: number, to: number) => update((current) => from === to ? current : ({
-    ...current, metadata: { ...current.metadata, sectionOrder: reorder(current.metadata.sectionOrder, from, to) },
+    ...current, metadata: { ...(current.metadata ?? {}), sectionOrder: reorder(settings.sectionOrder, from, to) },
   }))
   const endDrag = () => { dragging.current = undefined; setDropTarget(undefined) }
 
@@ -155,7 +157,7 @@ export function Editor({ resume, update }: { resume: Resume; update: Update }) {
       <button className={tab === 'design' ? 'active' : ''} aria-pressed={tab === 'design'} onClick={() => setTab('design')}><SlidersHorizontal size={15} /> Design</button>
     </div>
     <div className="editor-scroll">
-      {tab === 'design' ? <Design resume={resume} update={update} /> : <div className="sections">
+      {tab === 'design' ? <Design resume={resume} update={update} settings={settings} /> : <div className="sections">
         <div className="section-card basics-card">
           <SectionHeader icon={<UserRound size={16} />} label="Personal details" summary={resume.basics.name} open={expanded.includes('contact')} onClick={() => toggle('contact')} />
           {expanded.includes('contact') && <div className="section-body fields">
@@ -168,7 +170,7 @@ export function Editor({ resume, update }: { resume: Resume; update: Update }) {
           </div>}
         </div>
         <div className="section-list-heading"><h2>Resume sections</h2></div>
-        {resume.metadata.sectionOrder.map((section, index, order) => {
+        {settings.sectionOrder.map((section, index, order) => {
           const Icon = sectionIcons[section]
           const open = expanded.includes(section)
           const count = section === 'summary' ? 0 : resume[section].length

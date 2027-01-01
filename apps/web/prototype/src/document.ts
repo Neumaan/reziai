@@ -1,6 +1,7 @@
 import {
-  defaultEditorPolicy, editorSectionIds, type EditorFontFamily, type EditorPaperSizeId,
-  type EditorPolicy, type EditorSectionId, type EditorTemplateId, type RenderSettings,
+  activeEditorPolicy, editorSectionIds, type EditorFontFamily, type EditorPaperSizeId,
+  type EditorPolicy, type EditorSectionId, type EditorTemplateId, type EffectiveRenderSettings,
+  type RenderSettings, type SavedRenderSettings,
 } from '@resume-studio/config/editor-policy'
 
 export type Section = EditorSectionId
@@ -15,7 +16,10 @@ export type Entry = {
   bullets: Bullet[]
   evidence?: Bullet[]
 }
-export type Resume = {
+// The candidate's document content. Content validation is independent of the
+// saved layout preferences (`metadata`), so a malformed, missing or null
+// preference object can never cause valid content to be discarded.
+export type ResumeContent = {
   id: string
   title: string
   basics: { name: string; email: string; headline: string; phone: string; location: string; website: string }
@@ -25,8 +29,12 @@ export type Resume = {
   projects: Entry[]
   certifications: Entry[]
   skills: string[]
-  metadata: RenderSettings
 }
+// The full stored document: content plus the candidate's saved layout
+// preferences, preserved verbatim (they may be missing, malformed, unregistered
+// or out-of-bounds; rendering always resolves them through
+// `resolveEffectiveRenderSettings`, never `metadata` directly).
+export type Resume = ResumeContent & { metadata: SavedRenderSettings }
 
 // The resume section registry is owned by the shared editor policy contract
 // (RS-009); the editor, preview and restore path consume it from there.
@@ -49,16 +57,21 @@ export const createEntry = (): Entry => ({
 
 // New-draft defaults come from the shared typed editor policy contract
 // (RS-009 through RS-003); the editor never defines a second policy source.
-export const defaultSettings: RenderSettings = {
-  template: defaultEditorPolicy.newDraftDefaults.template,
-  font: defaultEditorPolicy.newDraftDefaults.font,
-  fontSize: defaultEditorPolicy.newDraftDefaults.fontSize,
-  margins: defaultEditorPolicy.newDraftDefaults.margins,
-  spacing: defaultEditorPolicy.newDraftDefaults.spacing,
-  pageSize: defaultEditorPolicy.newDraftDefaults.pageSize,
-  sectionOrder: [...defaultEditorPolicy.sections.defaultOrder],
+// Every configured `newDraftDefaults` field — including `sectionOrder` —
+// reaches ordinary new-draft creation through this function.
+export function defaultSettingsFor(policy: EditorPolicy): RenderSettings {
+  return {
+    template: policy.newDraftDefaults.template,
+    font: policy.newDraftDefaults.font,
+    fontSize: policy.newDraftDefaults.fontSize,
+    margins: policy.newDraftDefaults.margins,
+    spacing: policy.newDraftDefaults.spacing,
+    pageSize: policy.newDraftDefaults.pageSize,
+    sectionOrder: [...policy.newDraftDefaults.sectionOrder],
+  }
 }
-export function emptyResume(): Resume {
+export const defaultSettings: RenderSettings = defaultSettingsFor(activeEditorPolicy)
+export function emptyResume(policy: EditorPolicy = activeEditorPolicy): Resume {
   return {
     id: createId(),
     title: 'Untitled resume',
@@ -69,13 +82,13 @@ export function emptyResume(): Resume {
     projects: [],
     skills: [],
     certifications: [],
-    metadata: { ...defaultSettings, sectionOrder: [...defaultEditorPolicy.sections.defaultOrder] },
+    metadata: defaultSettingsFor(policy),
   }
 }
 
-export function sampleResume(): Resume {
+export function sampleResume(policy: EditorPolicy = activeEditorPolicy): Resume {
   return {
-    ...emptyResume(),
+    ...emptyResume(policy),
     title: 'Alex Morgan — Product Designer',
     basics: {
       name: 'Alex Morgan',
@@ -116,7 +129,7 @@ export function sampleResume(): Resume {
   }
 }
 
-export function hasContent(resume: Resume, section: Section): boolean {
+export function hasContent(resume: ResumeContent, section: Section): boolean {
   if (section === 'summary') return Boolean(resume.summary.trim())
   if (section === 'skills') return resume.skills.some((skill) => skill.trim())
   return resume[section].some(hasEntryContent)
@@ -179,28 +192,12 @@ export function designControlsFor(policy: EditorPolicy): DesignControls {
   }
 }
 
-// One-page fitting condenses the layout without dropping content. The floors
-// and the attempted scale ladder are policy values; the arithmetic is the
-// renderer's deterministic implementation.
-export function fittedResume(resume: Resume, scale: number, policy: EditorPolicy): Resume {
-  if (scale === 1) return resume
-  return {
-    ...resume,
-    metadata: {
-      ...resume.metadata,
-      fontSize: Math.min(resume.metadata.fontSize,
-        Math.max(policy.onePageFit.minimumFontSize, Math.round(resume.metadata.fontSize * scale * 10) / 10)),
-      margins: Math.min(resume.metadata.margins,
-        Math.max(policy.onePageFit.minimumMargins, Math.round(resume.metadata.margins * scale))),
-      spacing: Math.min(resume.metadata.spacing,
-        Math.max(policy.onePageFit.minimumSpacing, resume.metadata.spacing * scale)),
-    },
-  }
-}
-
-export function resumeText(resume: Resume): string {
+// Plain-text export renders through the effective settings, never the saved
+// preferences directly: the effective section order is a complete, unique
+// permutation, so every section with content appears exactly once.
+export function resumeText(resume: ResumeContent, settings: EffectiveRenderSettings): string {
   const groups = [[resume.basics.name, resume.basics.headline, contactItems(resume.basics).map(({ text }) => text).join(' | ')].filter(Boolean).join('\n')]
-  for (const section of resume.metadata.sectionOrder) {
+  for (const section of settings.sectionOrder) {
     if (!hasContent(resume, section)) continue
     const content = section === 'summary' ? resume.summary.trim()
       : section === 'skills' ? resume.skills.filter((skill) => skill.trim()).join(', ')

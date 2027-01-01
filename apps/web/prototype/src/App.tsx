@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDownToLine, Check, ChevronDown, CircleHelp, CloudOff, FileJson, FileText, History, LoaderCircle, Plus, Redo2, ScanText, Sparkles, Undo2, X } from 'lucide-react'
-import { applyProposal, canUseAI, createBulletReviewer, prepareReview, writingSuggestions, type Proposal } from './assistant'
-import { createBullet, emptyResume, resumeText, type Resume } from './document'
+import { activeEditorPolicy, resolveEffectiveRenderSettings } from '@resume-studio/config/editor-policy'
+import { applyProposal, canUseAI, createBulletReviewer, prepareReview, writingSuggestions, type Proposal } from './assistant.ts'
+import { createBullet, emptyResume, resumeText, type Resume } from './document.ts'
 import { Editor } from './Editor'
-import { useResumeHistory } from './history'
+import { useResumeHistory } from './history.ts'
 import { Preview, usePreview } from './Preview'
-import { matchPosting } from './matching'
+import { matchPosting } from './matching.ts'
 
 type HistoryState = ReturnType<typeof useResumeHistory>
 type Format = 'pdf' | 'docx' | 'txt' | 'json'
@@ -243,6 +244,10 @@ export function App() {
   const [message, notify] = useState('')
   const exportMenu = useRef<HTMLDivElement>(null)
   const preview = usePreview(resume, fit)
+  // The effective render settings are resolved once per saved-preferences state
+  // and consumed by the design controls, the preview and every export path;
+  // the saved preferences themselves are only ever changed by explicit edits.
+  const effective = useMemo(() => resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy), [resume.metadata])
 
   useEffect(() => {
     if (!message) return
@@ -278,27 +283,27 @@ export function App() {
     setExporting(true)
     try {
       if (format === 'docx' && !fit) {
-        const { renderDocx } = await import('./exports')
-        saveFile(await renderDocx(resume), resume.title, format)
+        const { renderDocx } = await import('./exports.ts')
+        saveFile(await renderDocx(resume, effective.settings), resume.title, format)
       } else if (format === 'pdf' || format === 'docx') {
         let result = preview.current
         let ownsDocument = false
         if (!result) {
-          const { renderResume } = await import('./pdf')
+          const { renderResume } = await import('./pdf.tsx')
           result = await renderResume(resume, fit)
           ownsDocument = true
         }
         try {
           if (format === 'pdf') saveFile(result.blob, resume.title, format)
           else {
-            const { renderDocx } = await import('./exports')
-            saveFile(await renderDocx(result.resume), resume.title, format)
+            const { renderDocx } = await import('./exports.ts')
+            saveFile(await renderDocx(result.resume, result.settings), resume.title, format)
           }
         } finally {
           if (ownsDocument) await result.pdf.loadingTask.destroy()
         }
       } else {
-        const text = format === 'json' ? JSON.stringify(resume, null, 2) : resumeText(resume)
+        const text = format === 'json' ? JSON.stringify(resume, null, 2) : resumeText(resume, effective.settings)
         saveFile(new Blob([text], { type: format === 'json' ? 'application/json' : 'text/plain;charset=utf-8' }), resume.title, format)
       }
       notify(`${format.toUpperCase()} downloaded.`)
@@ -353,8 +358,8 @@ export function App() {
         <button key={key} className={mobile === key ? 'active' : ''} aria-pressed={mobile === key} onClick={() => setMobile(key)}><Icon size={16} />{label}</button>)}
     </nav>
     <div className={`workspace show-${mobile}`}>
-      <Editor resume={resume} update={update} />
-      <Preview {...preview} fit={fit} setFit={setFit} pageSize={resume.metadata.pageSize} />
+      <Editor resume={resume} update={update} settings={effective.settings} />
+      <Preview {...preview} fit={fit} setFit={setFit} pageSize={effective.settings.pageSize} />
       <Assistant key={resume.id} resume={resume} update={update} notify={notify} fit={fit} setFit={setFit} />
     </div>
     {historyOpen && <HistoryDialog store={store} onClose={() => setHistoryOpen(false)} notify={notify} />}

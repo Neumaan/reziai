@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { Expand, FileText, LoaderCircle, Minus, Plus, ScanText } from 'lucide-react'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
-import type { Resume } from './document'
-import type { RenderedResume } from './pdf'
-import { extractPdfText, inspectReadingOrder } from './inspection'
+import type { EditorPaperSizeId } from '@resume-studio/config/editor-policy'
+import type { Resume } from './document.ts'
+import type { RenderedResume } from './pdf.tsx'
+import { extractPdfText, inspectReadingOrder } from './inspection.ts'
 
 export function usePreview(resume: Resume, fit: boolean) {
   const [state, setState] = useState<{ source: Resume; fit: boolean; rendered?: RenderedResume; error?: string } | null>(null)
@@ -75,7 +76,7 @@ function PDFPage({ document, number, width }: { document: PDFDocumentProxy; numb
 }
 
 export function Preview({ rendered, pending, error, fit, setFit, pageSize }:
-  ReturnType<typeof usePreview> & { fit: boolean; setFit: (value: boolean) => void; pageSize: Resume['metadata']['pageSize'] }) {
+  ReturnType<typeof usePreview> & { fit: boolean; setFit: (value: boolean) => void; pageSize: EditorPaperSizeId }) {
   const viewport = useRef<HTMLDivElement>(null)
   const [available, setAvailable] = useState(640)
   const [zoom, setZoom] = useState(100)
@@ -102,7 +103,7 @@ export function Preview({ rendered, pending, error, fit, setFit, pageSize }:
   const count = rendered?.pdf.numPages
   const fitStatus = fit && !pending && count && (count > 1 ? 'More than one page at minimum size' : rendered.fitScale < 1 ? 'Layout condensed' : 'Fits on one page')
   const extracted = extraction?.document === rendered?.pdf ? extraction : undefined
-  const readingOrder = rendered && extracted?.text ? inspectReadingOrder(extracted.text, rendered.resume) : undefined
+  const readingOrder = rendered && extracted?.text ? inspectReadingOrder(extracted.text, rendered.resume, rendered.settings) : undefined
   return <section className="preview-panel" aria-label="Document preview">
     <div className="preview-toolbar">
       <div className="preview-title"><FileText size={16} /> <strong>Preview</strong><span className="preview-size">{pageSize === 'LETTER' ? 'US Letter' : 'A4'}</span></div>

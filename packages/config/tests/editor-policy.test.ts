@@ -1,18 +1,25 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  activeEditorPolicy,
+  applyFitScale,
+  assertRendererSafeSettings,
   defaultEditorPolicy,
   editorFontFamilies,
+  editorPaperDimensions,
   editorPaperSizeIds,
   editorPolicySchema,
   editorPolicyVersion,
   editorSectionIds,
   editorTemplateIds,
-  normalizeRenderSettings,
+  maxFitScaleRungs,
+  parseEditorPolicy,
   renderInputsFor,
   renderInputsSchema,
   renderSettingsSchema,
+  resolveEffectiveRenderSettings,
   type EditorPolicy,
+  type EffectiveRenderSettings,
   type RenderSettings,
 } from '../src/editor-policy.ts'
 
@@ -40,6 +47,10 @@ const validSettings: RenderSettings = {
   spacing: 1.1,
   pageSize: 'A4',
   sectionOrder: [...editorSectionIds].reverse(),
+}
+
+function effectiveOf(input: unknown, policy: EditorPolicy = defaultEditorPolicy): EffectiveRenderSettings {
+  return resolveEffectiveRenderSettings(input, policy).settings
 }
 
 test('the code-registered V1.0 editor policy satisfies its own schema and matches the qualified prototype behavior', () => {
@@ -74,6 +85,15 @@ test('the code-registered V1.0 editor policy satisfies its own schema and matche
   })
 })
 
+test('the consumed policy instance is the code-registered policy validated at the trusted boundary', () => {
+  assert.deepEqual(activeEditorPolicy, defaultEditorPolicy)
+  assert.equal(editorPolicySchema.safeParse(activeEditorPolicy).success, true)
+  // parseEditorPolicy rejects unsafe policies loudly instead of letting them
+  // reach rendering.
+  assert.throws(() => parseEditorPolicy(validPolicyFixture([{ path: ['typography', 'margins', 'max'], value: 460 }])), /\bmax\b|margins|geometry|usable/i)
+  assert.throws(() => parseEditorPolicy({ ...defaultEditorPolicy, schemaVersion: 2 }), /schemaVersion/)
+})
+
 test('the editor policy schema rejects unknown keys, duplicates and empty catalogs', () => {
   assert.equal(editorPolicySchema.safeParse(validPolicyFixture([{ path: ['surprise'], value: true }])).success, false)
   assert.equal(editorPolicySchema.safeParse(validPolicyFixture([{ path: ['catalog', 'templates'], value: ['classic', 'classic'] }])).success, false)
@@ -84,26 +104,80 @@ test('the editor policy schema rejects unknown keys, duplicates and empty catalo
 })
 
 test('control and fit cross-field rules reject contradictory policies', () => {
-  const cases: { path: string[]; value: unknown }[] = [
+  const cases: { path: string[]; value: unknown }[][] = [
     [{ path: ['typography', 'fontSize'], value: { min: 15, max: 15, step: 0.5, default: 15 } }],
     [{ path: ['typography', 'margins'], value: { min: 24, max: 72, step: 1, default: 80 } }],
     [{ path: ['typography', 'spacing'], value: { min: 1.45, max: 0.75, step: 0.05, default: 1 } }],
     [{ path: ['typography', 'fontSize'], value: { min: 8.5, max: 15, step: 10, default: 11 } }],
+    [{ path: ['typography', 'fontSize'], value: { min: -10, max: 15, step: 0.5, default: 11 } }],
     [{ path: ['onePageFit', 'minimumFontSize'], value: 8 }],
     [{ path: ['onePageFit', 'minimumFontSize'], value: 16 }],
     [{ path: ['onePageFit', 'scaleLadder'], value: [1, 1, 0.8] }],
     [{ path: ['onePageFit', 'scaleLadder'], value: [0.9, 0.8] }],
     [{ path: ['onePageFit', 'scaleLadder'], value: [1, 0.94, 1.2] }],
     [{ path: ['onePageFit', 'scaleLadder'], value: [] }],
+    [{ path: ['onePageFit', 'scaleLadder'], value: [1, Number.NaN] }],
     [{ path: ['sections', 'defaultOrder'], value: [...editorSectionIds].slice(0, 5) }],
     [{ path: ['catalog', 'templates'], value: ['classic'] }, { path: ['newDraftDefaults', 'template'], value: 'modern' }],
     [{ path: ['newDraftDefaults', 'fontSize'], value: 20 }],
+    [{ path: ['newDraftDefaults', 'fontSize'], value: Number.POSITIVE_INFINITY }],
     [{ path: ['newDraftDefaults', 'sectionOrder'], value: [...editorSectionIds, 'summary'] }],
   ]
   for (const overrides of cases) {
     assert.equal(editorPolicySchema.safeParse(validPolicyFixture(overrides)).success, false,
       `expected rejection for ${JSON.stringify(overrides)}`)
   }
+})
+
+test('policy geometry validation keeps positive usable dimensions for every registered paper size', () => {
+  // The independent-review case: 460pt margins on US Letter is rejected.
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['typography', 'margins'], value: { min: 24, max: 460, step: 1, default: 47 } },
+  ])).success, false, 'a 460pt margin maximum must be rejected (non-positive usable width on Letter)')
+  // Exact accepted boundary on Letter (Letter-only catalog): usable width 612 - 2*305.99 > 0.
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['catalog', 'paperSizes'], value: ['LETTER'] },
+    { path: ['typography', 'margins'], value: { min: 24, max: 305.99, step: 1, default: 47 } },
+  ])).success, true)
+  // Just past the boundary: 612 - 2*306.01 < 0 is rejected.
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['catalog', 'paperSizes'], value: ['LETTER'] },
+    { path: ['typography', 'margins'], value: { min: 24, max: 306.01, step: 1, default: 47 } },
+  ])).success, false)
+  // Every registered paper size is validated: the same margins that fit US
+  // Letter are rejected when the catalog also contains the narrower A4 sheet,
+  // and an A4-only catalog rejects margins Letter would accept.
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['typography', 'margins'], value: { min: 24, max: 300, step: 1, default: 47 } },
+  ])).success, false, 'A4 in the catalog must also keep positive usable width (595.28 - 600 < 0)')
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['catalog', 'paperSizes'], value: ['LETTER'] },
+    { path: ['typography', 'margins'], value: { min: 24, max: 300, step: 1, default: 47 } },
+  ])).success, true)
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['catalog', 'paperSizes'], value: ['A4'] },
+    { path: ['typography', 'margins'], value: { min: 24, max: 300, step: 1, default: 47 } },
+  ])).success, false)
+  // Usable height is validated as well (tall margins on Letter).
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['catalog', 'paperSizes'], value: ['LETTER'] },
+    { path: ['typography', 'margins'], value: { min: 24, max: 400, step: 1, default: 47 } },
+  ])).success, false)
+})
+
+test('adaptive-fit work is bounded: the ladder length must stay within the technical safety limit', () => {
+  const ladderOf = (length: number) => [1, ...Array.from({ length: length - 1 }, (_, index) => Number((1 - (index + 1) * 0.9 / length).toFixed(6)))]
+  // The independent-review case: a 2,000-attempt ladder is rejected.
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['onePageFit', 'scaleLadder'], value: ladderOf(2000) },
+  ])).success, false, 'a 2,000-rung fit ladder must be rejected as excessive fitting work')
+  assert.equal(maxFitScaleRungs, 32)
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['onePageFit', 'scaleLadder'], value: ladderOf(maxFitScaleRungs) },
+  ])).success, true, 'exactly the safety limit is accepted')
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['onePageFit', 'scaleLadder'], value: ladderOf(maxFitScaleRungs + 1) },
+  ])).success, false, 'one rung beyond the safety limit is rejected')
 })
 
 test('a policy may qualify a subset of the registered catalog and tighten bounds', () => {
@@ -117,26 +191,38 @@ test('a policy may qualify a subset of the registered catalog and tighten bounds
   assert.deepEqual(narrowed.catalog.templates, ['modern'])
 })
 
-test('render settings require registered identifiers and finite numbers', () => {
+test('renderer-safe settings require registered identifiers, finite positive numbers and a complete unique section order', () => {
   assert.equal(renderSettingsSchema.safeParse(validSettings).success, true)
   for (const [field, value] of [
     ['template', 'elegant'], ['font', 'Georgia'], ['pageSize', 'LEGAL'],
-    ['fontSize', Number.POSITIVE_INFINITY], ['margins', '40'], ['spacing', null],
-    ['sectionOrder', []], ['surprise', 1],
+    // Negative and non-finite typography must never be accepted (independent
+    // review: the versioned render schema accepted negative typography).
+    ['fontSize', -5], ['margins', -20], ['spacing', -0.5],
+    ['fontSize', 0], ['margins', Number.NaN], ['spacing', Number.POSITIVE_INFINITY],
+    ['fontSize', Number.NEGATIVE_INFINITY],
+    // Duplicate and incomplete section orders must never be accepted.
+    ['sectionOrder', [...editorSectionIds, 'summary']],
+    ['sectionOrder', ['summary', 'summary']],
+    ['sectionOrder', editorSectionIds.slice(1)],
+    ['sectionOrder', editorSectionIds.slice(0, 5)],
+    ['sectionOrder', []],
+    ['margins', '40'], ['spacing', null], ['surprise', 1],
   ] as const) {
     const candidate = { ...validSettings, [field]: value }
     assert.equal(renderSettingsSchema.safeParse(candidate).success, false, `expected rejection: ${field}=${String(value)}`)
   }
+  // Exact boundary values are accepted.
+  assert.equal(renderSettingsSchema.safeParse({ ...validSettings, fontSize: 8.5, margins: 72, spacing: 0.75 }).success, true)
 })
 
-test('normalization preserves valid settings exactly and reports zero adjustments', () => {
-  const { settings, adjustments } = normalizeRenderSettings(validSettings, defaultEditorPolicy)
+test('resolution preserves valid settings exactly and reports zero adjustments', () => {
+  const { settings, adjustments } = resolveEffectiveRenderSettings(validSettings, defaultEditorPolicy)
   assert.deepEqual(settings, validSettings)
   assert.deepEqual(adjustments, [])
 })
 
-test('normalization clamps out-of-bounds values and replaces malformed values with defaults', () => {
-  const { settings, adjustments } = normalizeRenderSettings({
+test('resolution clamps out-of-bounds values and replaces malformed values with defaults', () => {
+  const { settings, adjustments } = resolveEffectiveRenderSettings({
     template: 'modern',
     font: 'Lora',
     fontSize: 16,
@@ -155,8 +241,8 @@ test('normalization clamps out-of-bounds values and replaces malformed values wi
   ])
 })
 
-test('normalization resets unregistered identifiers and invalid section order to policy defaults', () => {
-  const { settings, adjustments } = normalizeRenderSettings({
+test('resolution resets unregistered identifiers and invalid section orders to policy defaults', () => {
+  const { settings, adjustments } = resolveEffectiveRenderSettings({
     template: 'elegant',
     font: 42,
     fontSize: 11,
@@ -177,30 +263,36 @@ test('normalization resets unregistered identifiers and invalid section order to
   ])
 })
 
-test('normalization survives entirely malformed input without throwing', () => {
+test('resolution survives entirely malformed saved preferences without throwing and records every recovery', () => {
   for (const candidate of [null, undefined, 7, 'classic', [], [{ template: 'classic' }]]) {
-    const { settings, adjustments } = normalizeRenderSettings(candidate, defaultEditorPolicy)
+    const { settings, adjustments } = resolveEffectiveRenderSettings(candidate, defaultEditorPolicy)
     assert.equal(settings.template, defaultEditorPolicy.newDraftDefaults.template)
     assert.equal(settings.font, defaultEditorPolicy.newDraftDefaults.font)
     assert.equal(settings.pageSize, defaultEditorPolicy.newDraftDefaults.pageSize)
-    assert.ok(adjustments.length > 0)
+    assert.deepEqual(settings.sectionOrder, [...defaultEditorPolicy.sections.defaultOrder])
+    // Null or missing metadata still yields one recoverable finding per field.
+    assert.equal(adjustments.length, renderSettingsFieldsLength())
   }
 })
 
-test('normalization is a deterministic fixed point and stays idempotent', () => {
+function renderSettingsFieldsLength(): number {
+  return 7
+}
+
+test('resolution is a deterministic fixed point and stays idempotent', () => {
   const stored = {
     template: 'elegant', font: 'Lora', fontSize: 99, margins: 0, spacing: 0.5,
     pageSize: 'A4', sectionOrder: ['skills'],
   }
-  const first = normalizeRenderSettings(stored, defaultEditorPolicy)
-  const second = normalizeRenderSettings(first.settings, defaultEditorPolicy)
+  const first = resolveEffectiveRenderSettings(stored, defaultEditorPolicy)
+  const second = resolveEffectiveRenderSettings(first.settings, defaultEditorPolicy)
   assert.deepEqual(second.settings, first.settings)
   assert.deepEqual(second.adjustments, [])
-  assert.deepEqual(JSON.stringify(normalizeRenderSettings(stored, defaultEditorPolicy).settings),
-    JSON.stringify(normalizeRenderSettings(structuredClone(stored), defaultEditorPolicy).settings))
+  assert.deepEqual(JSON.stringify(resolveEffectiveRenderSettings(stored, defaultEditorPolicy).settings),
+    JSON.stringify(resolveEffectiveRenderSettings(structuredClone(stored), defaultEditorPolicy).settings))
 })
 
-test('normalization follows a changed policy, proving consumers read the contract instead of hardcoded values', () => {
+test('resolution follows a changed policy, proving consumers read the contract instead of hardcoded values', () => {
   const tightened = policyWith((policy) => {
     policy.catalog.templates = ['modern']
     policy.typography.fontSize = { min: 9, max: 13, step: 0.5, default: 10 }
@@ -216,7 +308,7 @@ test('normalization follows a changed policy, proving consumers read the contrac
     template: 'classic', font: 'Lato', fontSize: 14, margins: 47, spacing: 1,
     pageSize: 'LETTER', sectionOrder: ['skills'],
   }
-  const { settings, adjustments } = normalizeRenderSettings(stored, tightened)
+  const { settings, adjustments } = resolveEffectiveRenderSettings(stored, tightened)
   assert.equal(settings.template, 'modern')
   assert.equal(settings.fontSize, 13)
   assert.equal(settings.margins, 47)
@@ -224,24 +316,101 @@ test('normalization follows a changed policy, proving consumers read the contrac
   assert.deepEqual(adjustments.map(({ field }) => field), ['template', 'fontSize', 'sectionOrder'])
   // The same stored draft under the default policy clamps differently and
   // resets the malformed order to the registry's default order.
-  const underDefault = normalizeRenderSettings(stored, defaultEditorPolicy)
+  const underDefault = resolveEffectiveRenderSettings(stored, defaultEditorPolicy)
   assert.equal(underDefault.settings.template, 'classic')
   assert.equal(underDefault.settings.fontSize, 14)
   assert.deepEqual(underDefault.settings.sectionOrder, [...editorSectionIds])
   // A valid custom order survives either policy unchanged.
   const customOrder = [...editorSectionIds].reverse()
-  assert.deepEqual(normalizeRenderSettings({ ...stored, sectionOrder: customOrder }, defaultEditorPolicy).settings.sectionOrder, customOrder)
+  assert.deepEqual(resolveEffectiveRenderSettings({ ...stored, sectionOrder: customOrder }, defaultEditorPolicy).settings.sectionOrder, customOrder)
 })
 
-test('render inputs carry the effective policy version and validated settings', () => {
-  const inputs = renderInputsFor(validSettings, defaultEditorPolicy)
+test('policy relaxation restores eligible original preferences because saved values are never rewritten', () => {
+  const stored = { ...validSettings, fontSize: 20 }
+  const tightened = policyWith((policy) => {
+    policy.typography.fontSize = { min: 9, max: 15, step: 0.5, default: 11 }
+  })
+  const underTightened = resolveEffectiveRenderSettings(stored, tightened)
+  assert.equal(underTightened.settings.fontSize, 15)
+  assert.ok(underTightened.adjustments.some(({ field, reason }) => field === 'fontSize' && reason === 'out-of-bounds'))
+  // The same unmodified saved preferences under a relaxed policy resolve back
+  // to the candidate's original choice with no adjustment.
+  const relaxed = policyWith((policy) => {
+    policy.typography.fontSize = { min: 8.5, max: 25, step: 0.5, default: 11 }
+  })
+  const underRelaxed = resolveEffectiveRenderSettings(stored, relaxed)
+  assert.equal(underRelaxed.settings.fontSize, 20)
+  assert.deepEqual(underRelaxed.adjustments, [])
+})
+
+test('assertRendererSafeSettings rejects unsafe values instead of letting them reach a renderer', () => {
+  const policy = defaultEditorPolicy
+  const asEffective = (settings: RenderSettings) => settings as unknown as EffectiveRenderSettings
+  assert.doesNotThrow(() => assertRendererSafeSettings(effectiveOf(validSettings), policy))
+  assert.throws(() => assertRendererSafeSettings(asEffective({ ...validSettings, fontSize: 99 }), policy), /fontSize/)
+  assert.throws(() => assertRendererSafeSettings(asEffective({ ...validSettings, margins: -1 }), policy), /margins/)
+  assert.throws(() => assertRendererSafeSettings(asEffective({ ...validSettings, template: 'elegant' }), policy), /template/)
+  assert.throws(() => assertRendererSafeSettings(asEffective({ ...validSettings, font: 'Comic Sans' }), policy), /font/)
+  assert.throws(() => assertRendererSafeSettings(asEffective({ ...validSettings, pageSize: 'FOLIO' }), policy), /pageSize/)
+  assert.throws(() => assertRendererSafeSettings(asEffective({ ...validSettings, sectionOrder: ['summary', 'summary'] }), policy), /sectionOrder/)
+  assert.throws(() => assertRendererSafeSettings(asEffective({ ...validSettings, sectionOrder: editorSectionIds.slice(1) }), policy), /sectionOrder/)
+  assert.throws(() => assertRendererSafeSettings(asEffective({ ...validSettings, margins: 460, pageSize: 'LETTER' }), policy), /usable area/)
+})
+
+test('applyFitScale reproduces the policy floors and never leaves the validated control bounds', () => {
+  const base = effectiveOf(validSettings)
+  const squeezed = applyFitScale(base, 0.68, defaultEditorPolicy)
+  assert.equal(squeezed.fontSize, Math.min(base.fontSize,
+    Math.max(defaultEditorPolicy.onePageFit.minimumFontSize, Math.round(base.fontSize * 0.68 * 10) / 10)))
+  assert.equal(squeezed.margins, Math.min(base.margins,
+    Math.max(defaultEditorPolicy.onePageFit.minimumMargins, Math.round(base.margins * 0.68))))
+  assert.ok(squeezed.spacing >= defaultEditorPolicy.onePageFit.minimumSpacing)
+  assert.ok(squeezed.fontSize <= defaultEditorPolicy.typography.fontSize.max)
+  assert.ok(squeezed.margins <= defaultEditorPolicy.typography.margins.max)
+  assert.ok(squeezed.spacing <= defaultEditorPolicy.typography.spacing.max)
+  // Section selection, template, font and paper size are untouched by fitting.
+  assert.equal(squeezed.sectionOrder, base.sectionOrder)
+  assert.equal(squeezed.template, base.template)
+  assert.equal(applyFitScale(base, 1, defaultEditorPolicy), base)
+  assert.throws(() => applyFitScale(base, 1.2, defaultEditorPolicy), RangeError)
+  assert.throws(() => applyFitScale(base, 0, defaultEditorPolicy), RangeError)
+  assert.throws(() => applyFitScale(base, Number.NaN, defaultEditorPolicy), RangeError)
+  // A changed fit floor changes the fitted result: the renderer reads the contract.
+  const raised = policyWith((policy) => {
+    policy.onePageFit.minimumFontSize = 12
+    policy.onePageFit.minimumMargins = 40
+  })
+  const raisedFit = applyFitScale(base, 0.68, raised)
+  assert.ok(raisedFit.fontSize >= 12)
+  assert.ok(raisedFit.margins >= 40)
+})
+
+test('render inputs carry the effective policy version and the exact authoritative settings', () => {
+  const effective = effectiveOf(validSettings)
+  const inputs = renderInputsFor(effective, defaultEditorPolicy)
   assert.equal(renderInputsSchema.safeParse(inputs).success, true)
   assert.equal(inputs.policyVersion, editorPolicyVersion)
   assert.equal(inputs.schemaVersion, 1)
   assert.deepEqual(inputs.settings, validSettings)
-  const normalized = renderInputsFor({ template: 'elegant', font: 'Lora', fontSize: 99, margins: 40, spacing: 1, pageSize: 'A4', sectionOrder: [...editorSectionIds] }, defaultEditorPolicy)
-  assert.equal(normalized.settings.template, 'classic')
-  assert.equal(normalized.settings.fontSize, 15)
-  assert.equal(renderInputsSchema.safeParse(normalized).success, true)
-  assert.equal(renderInputsSchema.safeParse({ ...inputs, surprise: true }).success, false)
+  // The record is derived from the authoritative effective settings, not
+  // normalized after the fact: fitted settings are recorded as fitted.
+  const fitted = applyFitScale(effective, 0.75, defaultEditorPolicy)
+  const fittedInputs = renderInputsFor(fitted, defaultEditorPolicy)
+  assert.equal(fittedInputs.settings.fontSize, fitted.fontSize)
+  assert.equal(fittedInputs.settings.margins, fitted.margins)
+  assert.equal(fittedInputs.settings.spacing, fitted.spacing)
+  assert.equal(renderInputsSchema.safeParse({ ...fittedInputs, surprise: true }).success, false)
+})
+
+test('render inputs never silently normalize unsafe settings: the record throws instead of disagreeing with the bytes', () => {
+  const asEffective = (settings: RenderSettings) => settings as unknown as EffectiveRenderSettings
+  // Out-of-policy-bound values fail the policy-relative record boundary.
+  assert.throws(() => renderInputsFor(asEffective({ ...validSettings, fontSize: 20 }), defaultEditorPolicy), RangeError,
+    'out-of-policy-bound font size must fail loudly, not be clamped into the record')
+  assert.throws(() => renderInputsFor(asEffective({ ...validSettings, sectionOrder: [...editorSectionIds].slice(0, 4) }), defaultEditorPolicy), RangeError,
+    'an incomplete order must fail the policy boundary, not be replaced with the default order')
+  assert.throws(() => renderInputsFor(asEffective({ ...validSettings, margins: 460 }), defaultEditorPolicy), RangeError)
+  // Schema-level violations fail the versioned evidence schema itself.
+  assert.throws(() => renderInputsFor(asEffective({ ...validSettings, margins: -5 }), defaultEditorPolicy))
+  assert.throws(() => renderInputsFor(asEffective({ ...validSettings, sectionOrder: ['summary', 'summary'] }), defaultEditorPolicy))
 })

@@ -1,13 +1,17 @@
 import { AlignmentType, Document, ExternalHyperlink, HeadingLevel, Packer, Paragraph, TextRun } from 'docx'
-import { contactItems, hasContent, hasEntryContent, safeLink, sectionLabels, type Resume } from './document'
+import type { EffectiveRenderSettings } from '@resume-studio/config/editor-policy'
+import { contactItems, hasContent, hasEntryContent, safeLink, sectionLabels, type Resume } from './document.ts'
 
-export async function renderDocx(resume: Resume): Promise<Blob> {
-  const { basics, metadata } = resume
-  const size = Math.round(metadata.fontSize * 2)
-  const line = Math.round(276 * metadata.spacing)
-  const font = metadata.font
-  const accent = metadata.template === 'modern' ? '2556C8' : '202634'
-  const alignment = metadata.template === 'classic' ? AlignmentType.CENTER : AlignmentType.LEFT
+// The Word export consumes the same renderer-safe effective settings as the
+// PDF preview and plain-text export; the saved preferences never reach the
+// generator directly.
+export async function renderDocx(resume: Resume, settings: EffectiveRenderSettings): Promise<Blob> {
+  const { basics } = resume
+  const size = Math.round(settings.fontSize * 2)
+  const line = Math.round(276 * settings.spacing)
+  const font = settings.font
+  const accent = settings.template === 'modern' ? '2556C8' : '202634'
+  const alignment = settings.template === 'classic' ? AlignmentType.CENTER : AlignmentType.LEFT
   const paragraphs: Paragraph[] = []
   if (basics.name.trim()) paragraphs.push(new Paragraph({ alignment, children: [new TextRun({ text: basics.name, size: Math.round(size * 2.35), bold: true, color: accent })] }))
   if (basics.headline.trim()) paragraphs.push(new Paragraph({ alignment, children: [new TextRun({ text: basics.headline, bold: true })] }))
@@ -17,10 +21,10 @@ export async function renderDocx(resume: Resume): Promise<Blob> {
   ])
   if (contact.length) paragraphs.push(new Paragraph({ alignment, spacing: { after: 130 }, children: contact }))
 
-  for (const section of metadata.sectionOrder) {
+  for (const section of settings.sectionOrder) {
     if (!hasContent(resume, section)) continue
     paragraphs.push(new Paragraph({
-      heading: HeadingLevel.HEADING_1, keepNext: true, spacing: { before: Math.round(155 * metadata.spacing), after: 55 },
+      heading: HeadingLevel.HEADING_1, keepNext: true, spacing: { before: Math.round(155 * settings.spacing), after: 55 },
       children: [new TextRun({ text: sectionLabels[section].toUpperCase(), size, bold: true, color: accent, font })],
     }))
     if (section === 'summary') {
@@ -50,8 +54,8 @@ export async function renderDocx(resume: Resume): Promise<Blob> {
     }
   }
 
-  const margin = Math.round(metadata.margins * 20)
-  const dimensions = metadata.pageSize === 'A4' ? { width: 11906, height: 16838 } : { width: 12240, height: 15840 }
+  const margin = Math.round(settings.margins * 20)
+  const dimensions = settings.pageSize === 'A4' ? { width: 11906, height: 16838 } : { width: 12240, height: 15840 }
   return Packer.toBlob(new Document({
     title: resume.title,
     creator: basics.name,
