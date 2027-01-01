@@ -149,8 +149,9 @@ const controls = [
   return { resume, settings, blob: output.blob, pdf: output.pdf, fitScale, inputs }`,
       replace: `  const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   // mutation 6: generate bytes from the raw saved preferences while recording
-  // the resolved inputs — the reviewed P1-2 defect.
-  const blob = await pdf(<ResumePDF resume={resume} settings={resume.metadata as never} />).toBlob()
+  // the resolved inputs — the reviewed P1-2 defect. The null-tolerant fallback
+  // mirrors what the pre-remediation renderer accepted.
+  const blob = await pdf(<ResumePDF resume={resume} settings={(resume.metadata ?? {}) as never} />).toBlob()
   const document = await getDocument({ data: await blob.arrayBuffer() }).promise
   return { resume, settings: base, blob, pdf: document, fitScale: 1, inputs: renderInputsFor(base, activeEditorPolicy) }`,
     }]),
