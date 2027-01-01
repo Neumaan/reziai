@@ -28,7 +28,7 @@ async function verifySchemaInvariants(databaseUrl: string) {
     const { rows: migRows } = await conn.db.execute<{ count: number }>(
       sql`select count(*)::int as count from drizzle.__drizzle_migrations`,
     )
-    assert.equal(migRows[0].count, 19)
+    assert.equal(migRows[0].count, 20)
 
     const { rows: idxRows } = await conn.db.execute<{ indexname: string }>(sql`
       select indexname from pg_indexes
