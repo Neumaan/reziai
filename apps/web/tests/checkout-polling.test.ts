@@ -13,10 +13,13 @@ class FakeClock {
   private seq = 0
   private timers = new Map<number, { handler: () => void, fireAt: number }>()
   nowMs = 0
+  wallOffsetMs = 0
 
   now() {
-    return this.nowMs
+    return this.nowMs + this.wallOffsetMs
   }
+
+  elapsed = () => this.nowMs
 
   setTimer = (handler: () => void, delayMs: number): number => {
     const id = ++this.seq
@@ -44,7 +47,7 @@ class FakeClock {
       if (!due) break
       const timer = this.timers.get(due.id)!
       this.timers.delete(due.id)
-      this.nowMs = due.fireAt
+      this.nowMs = Math.max(this.nowMs, due.fireAt)
       timer.handler()
     }
     this.nowMs = target
@@ -155,10 +158,11 @@ test('a stale response cannot recreate a cancelled schedule nor disturb the live
   clock.advance(60000)
   assert.deepEqual(fired, [], 'a cancelled schedule never fires')
 
-  // A live schedule is not disturbed by a stale-generation response arriving after it.
-  controller.schedule(2, view())
+  // A fresh visit has its own budget and old responses cannot affect it.
+  const nextVisit = createCheckoutPolling((gen) => fired.push(gen), (gen) => gen === generation, clock)
+  nextVisit.schedule(2, view())
   assert.equal(clock.pendingCount(), 1)
-  controller.schedule(1, view())
+  nextVisit.schedule(1, terminalView())
   assert.equal(clock.pendingCount(), 1, 'a stale response does not disturb the live schedule')
   clock.advance(1000)
   assert.deepEqual(fired, [2], 'only the live generation fires')
@@ -180,11 +184,12 @@ test('terminal responses and unmount stop the schedule with no further reads', (
   clock.advance(60000)
   assert.deepEqual(fired, [], 'no read fires after terminal responses')
 
-  // Unmount stops the schedule mid-visit: the pending timer is cancelled.
-  controller.schedule(1, view())
+  // Unmount stops the schedule mid-visit: the new visit's pending timer is cancelled.
+  const nextVisit = createCheckoutPolling((gen) => fired.push(gen), undefined, clock)
+  nextVisit.schedule(1, view())
   assert.equal(clock.pendingCount(), 1)
-  controller.stop()
-  assert.ok(!controller.active())
+  nextVisit.cancel()
+  assert.ok(!nextVisit.active())
   clock.advance(60000)
   assert.deepEqual(fired, [], 'unmount leaves no pending timer and no read')
 })
@@ -222,4 +227,89 @@ test('visit budget, delay cap and stop deadlines keep the approved limits', () =
   expiredController.schedule(1, view({ polling: bounded, expiresAtMs: -1 }))
   assert.ok(!expiredController.active(), 'a closed quote window stops the schedule immediately')
   expired.advance(60000)
+})
+
+test('a quote that expires while a timer is pending stops the automatic read', () => {
+  const clock = new FakeClock()
+  const fired: number[] = []
+  const controller = createCheckoutPolling(() => fired.push(clock.now()), undefined, clock)
+  controller.schedule(1, view({ expiresAtMs: 500 }))
+  clock.advance(500)
+  assert.deepEqual(fired, [], 'an expiry wake does not initiate a read')
+  assert.equal(clock.pendingCount(), 0)
+
+  // The original timer fit the quote when armed. A wall-clock advance places
+  // its actual execution exactly at quote expiry while the visit is still live.
+  controller.schedule(1, view({ expiresAtMs: 2500 }))
+  clock.wallOffsetMs = 1000
+  clock.advance(1000)
+  assert.deepEqual(fired, [], 'a pending timer must not read at or after quote expiry')
+  assert.equal(clock.pendingCount(), 0)
+})
+
+test('a manual response cannot renew the exhausted budget on the same visit', () => {
+  const clock = new FakeClock()
+  const fired: number[] = []
+  const controller = createCheckoutPolling(() => fired.push(clock.now()), undefined, clock)
+  const short = { ...polling, maxDurationMs: 1500 }
+  controller.schedule(1, view({ polling: short }))
+  // This timeout was due at 1000 ms, but the browser ran it at the exact deadline.
+  clock.nowMs = 1500
+  clock.advance(0)
+  assert.deepEqual(fired, [], 'automatic reads stop at exact visit deadline equality')
+  assert.equal(clock.pendingCount(), 0)
+  clock.advance(200)
+  controller.schedule(1, view())
+  clock.advance(5500)
+  assert.deepEqual(fired, [], 'a manual response cannot renew an already exhausted visit')
+  assert.equal(clock.pendingCount(), 0)
+})
+
+test('manual reads have priority over a pending or in-flight automatic read', () => {
+  const clock = new FakeClock()
+  const fired: number[] = []
+  const controller = createCheckoutPolling((gen) => fired.push(gen), undefined, clock)
+  controller.schedule(1, view())
+  clock.advance(999)
+  const manual = controller.beginRead(1, 'manual')!
+  assert.ok(manual)
+  assert.equal(controller.beginRead(1, 'automatic'), undefined,
+    'an automatic read must not start while a manual GET is in flight')
+  clock.advance(1001)
+  assert.deepEqual(fired, [], 'a pending automatic timer must yield to a slow manual GET')
+  assert.equal(manual.aborted, false)
+  assert.ok(controller.finishRead(manual))
+  controller.schedule(1, view())
+  assert.equal(clock.pendingCount(), 1)
+
+  const automatic = controller.beginRead(1, 'automatic')!
+  assert.ok(automatic)
+  const latestManual = controller.beginRead(1, 'manual')!
+  assert.equal(automatic.aborted, true)
+  assert.equal(controller.finishRead(automatic), false, 'a stale completion does not release the current GET')
+  assert.equal(controller.beginRead(1, 'automatic'), undefined)
+  controller.cancel()
+  assert.equal(latestManual.aborted, true)
+  assert.equal(clock.pendingCount(), 0)
+})
+
+test('a tighter visit deadline survives a missing policy and repeated manual reads', () => {
+  const clock = new FakeClock()
+  const fired: number[] = []
+  const controller = createCheckoutPolling(() => fired.push(clock.now()), undefined, clock)
+  controller.schedule(1, view())
+  clock.advance(100)
+  controller.schedule(1, view({ polling: { ...polling, maxDurationMs: 3000 } }))
+  controller.schedule(1, view({ polling: null }))
+  assert.equal(clock.pendingCount(), 0)
+  clock.advance(1900)
+  for (let index = 0; index < 3; index++) {
+    const manual = controller.beginRead(1, 'manual')!
+    assert.ok(manual)
+    assert.ok(controller.finishRead(manual))
+    controller.schedule(1, view())
+    assert.equal(clock.pendingCount(), 1)
+  }
+  clock.advance(5000)
+  assert.deepEqual(fired, [], 'a restored policy may not extend a tighter visit deadline')
 })

@@ -135,55 +135,55 @@ export function CheckoutStatusScreen({
   // while an automatic recheck is pending replaces that timer instead of duplicating it,
   // and a stale response can never recreate a cancelled schedule.
   const generation = useRef(0)
-  const controllerRef = useRef<AbortController | null>(null)
   const pollingRef = useRef<CheckoutPollingController | null>(null)
 
   function stopPolling() {
     pollingRef.current?.stop()
   }
 
-  async function load(gen: number): Promise<LoadState['kind'] | undefined> {
-    controllerRef.current?.abort()
-    const controller = new AbortController()
-    controllerRef.current = controller
+  async function load(gen: number, kind: 'automatic' | 'manual') {
+    const polling = pollingRef.current
+    const signal = polling?.beginRead(gen, kind)
+    if (!polling || !signal) return
+    if (kind === 'manual') setRefreshing(true)
     try {
       const response = await fetch(routes.apiCheckoutStatus, {
         credentials: 'same-origin',
         cache: 'no-store',
-        signal: controller.signal,
+        signal,
       })
-      if (controller.signal.aborted || generation.current !== gen) return
+      if (signal.aborted || generation.current !== gen) return
       if (response.status === 401 || response.status === 403) {
         stopPolling()
         setState({ kind: 'signed_out' })
-        return 'signed_out'
+        return
       }
       if (response.status === 429) {
         stopPolling()
         setState({ kind: 'rate_limited', retryAfterSeconds: validRetryAfter(response.headers.get('retry-after')) })
-        return 'rate_limited'
+        return
       }
       if (!response.ok) {
         stopPolling()
         setState({ kind: response.status === 503 ? 'unavailable' : 'error' })
-        return response.status === 503 ? 'unavailable' : 'error'
+        return
       }
       const parsed = checkoutStatus.safeParse(await response.json())
-      if (controller.signal.aborted || generation.current !== gen) return
+      if (signal.aborted || generation.current !== gen) return
       if (!parsed.success) {
         stopPolling()
         setState({ kind: 'error' })
-        return 'error'
+        return
       }
       const view = parsed.data
       setState({ kind: 'view', view })
-      pollingRef.current?.schedule(gen, view)
-      return 'view'
+      if (document.visibilityState !== 'hidden') polling.schedule(gen, view)
     } catch {
-      if (controller.signal.aborted || generation.current !== gen) return
+      if (signal.aborted || generation.current !== gen) return
       stopPolling()
       setState({ kind: 'error' })
-      return 'error'
+    } finally {
+      if (polling.finishRead(signal) && kind === 'manual' && generation.current === gen) setRefreshing(false)
     }
   }
 
@@ -194,35 +194,33 @@ export function CheckoutStatusScreen({
   // schedule without impairing the manual recheck.
 
   function manualRecheck() {
-    setRefreshing(true)
-    void load(generation.current).finally(() => setRefreshing(false))
+    void load(generation.current, 'manual')
   }
 
   useEffect(() => {
     generation.current += 1
     const gen = generation.current
     setState({ kind: 'loading' })
+    setRefreshing(false)
     // The bounded recheck schedule for this visit: at most one live timer, replaced
     // (never duplicated) on overlapping responses, and stale responses (an old
     // generation, or an arrival after navigation/unmount) cannot recreate it.
     pollingRef.current = createCheckoutPolling(
       (fireGen) => {
-        if (generation.current === fireGen) void load(fireGen)
+        if (document.visibilityState !== 'hidden') void load(fireGen, 'automatic')
       },
       (liveGen) => generation.current === liveGen,
     )
-    void load(gen)
+    void load(gen, 'automatic')
     // Navigation and visibility loss stop the automatic recheck (§3.6): the timer and
     // any in-flight read are cancelled, and no last-good schedule is retained.
     function onHide() {
       if (document.visibilityState === 'hidden') {
-        stopPolling()
-        controllerRef.current?.abort()
+        pollingRef.current?.cancel()
       }
     }
     function onPageHide() {
-      stopPolling()
-      controllerRef.current?.abort()
+      pollingRef.current?.cancel()
     }
     document.addEventListener('visibilitychange', onHide)
     window.addEventListener('pagehide', onPageHide)
@@ -230,9 +228,8 @@ export function CheckoutStatusScreen({
       document.removeEventListener('visibilitychange', onHide)
       window.removeEventListener('pagehide', onPageHide)
       generation.current += 1
-      stopPolling()
+      pollingRef.current?.cancel()
       pollingRef.current = null
-      controllerRef.current?.abort()
     }
     // Re-evaluate the authoritative status whenever the authenticated session changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps

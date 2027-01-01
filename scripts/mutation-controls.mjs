@@ -15,21 +15,35 @@ const migration17 = 'packages/db/migrations/0017_provider_ingress.sql'
 const migration18 = 'packages/db/migrations/0018_dodo_comparison_session.sql'
 const migration19 = 'packages/db/migrations/0019_checkout_status.sql'
 const controls = [
-  {
-    // P1-1 (checkpoint #255 independent review): removing the pending-timer
-    // replacement lets a manual-recheck response ADD a second live timer while the
-    // automatic recheck is still pending, duplicating every subsequent scheduled
-    // read. The deterministic scheduler regression detects the duplicate immediately
-    // (one live timer must remain, and the replaced timer must never fire).
-    name: 'P1-1 duplicate polling timer replacement removed',
+  ...[
+    ['duplicate polling timer replacement removed',
+      '    clearTimer()\n    const handle = clock.setTimer(() => {',
+      '    const handle = clock.setTimer(() => {',
+      'manual recheck while an automatic timeout is pending must leave exactly one live timer'],
+    ['quote expiry omitted at timer fire',
+      ' || clock.now() >= expiresAt', '',
+      'a pending timer must not read at or after quote expiry'],
+    ['visit deadline omitted at timer fire',
+      ' || clock.elapsed() >= stopAt', '',
+      'automatic reads stop at exact visit deadline equality'],
+    ['stop resets the original visit budget',
+      '    nextDelayMs = undefined\n  }',
+      '    nextDelayMs = undefined\n    startedAt = undefined\n    stopAt = Infinity\n  }',
+      'a manual response cannot renew an already exhausted visit'],
+    ['automatic request may preempt a manual GET',
+      " || (kind === 'automatic' && request)", '',
+      'an automatic read must not start while a manual GET is in flight'],
+    ['stale generation may replace the current timer',
+      '    if (!isLive(generation)) return\n    if (view.status',
+      '    if (view.status',
+      'a stale response does not disturb the live schedule'],
+  ].map(([name, before, after, assertion]) => ({
+    name: `P1-1 ${name}`,
     file: 'apps/web/src/checkout-polling.ts',
     tests: ['../../apps/web/tests/checkout-polling.test.ts'],
-    edits: [[
-      "    if (current.timer != null) clock.clearTimer(current.timer)\n    current.timer = null\n",
-      '',
-    ]],
-    assertion: 'manual recheck while an automatic timeout is pending must leave exactly one live timer',
-  },
+    edits: [[before, after]],
+    assertion,
+  })),
   {
     // P1-2 (checkpoint #255 independent review): reverting the shared read instant to
     // two separate clock evaluations makes the coverage answer depend on the live
