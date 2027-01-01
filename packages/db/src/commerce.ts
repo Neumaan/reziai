@@ -809,8 +809,9 @@ export function createCommerceStore(db: Database, deployment: {
             'commerce_access.effective_pass(public.governance_environment, text, text, text, uuid)', 'EXECUTE')
           and has_function_privilege(current_user,
             'commerce_access.read_pass_status(public.governance_environment, text, text, text, uuid)', 'EXECUTE')
-          and has_function_privilege(current_user,
-            'commerce_access.read_checkout_status(public.governance_environment, text, text, text, uuid)', 'EXECUTE')
+          and (to_regprocedure('commerce_access.read_checkout_status(public.governance_environment, text, text, text, uuid)') is null
+            or has_function_privilege(current_user,
+              'commerce_access.read_checkout_status(public.governance_environment, text, text, text, uuid)', 'EXECUTE'))
           and has_function_privilege(current_user,
             'commerce_access.activate_pass(public.governance_environment, uuid)', 'EXECUTE')
           and has_function_privilege(current_user,
@@ -823,8 +824,9 @@ export function createCommerceStore(db: Database, deployment: {
             'commerce_access.activation_settlement(public.governance_environment, uuid)', 'EXECUTE')
           and not has_function_privilege(current_user,
             'commerce_access.activation_controls_allow(public.governance_environment, uuid)', 'EXECUTE')
-          and not has_function_privilege(current_user,
-            'commerce_access.checkout_status_polling_valid(jsonb)', 'EXECUTE') as restricted
+          and (to_regprocedure('commerce_access.checkout_status_polling_valid(jsonb)') is null
+            or not has_function_privilege(current_user,
+              'commerce_access.checkout_status_polling_valid(jsonb)', 'EXECUTE')) as restricted
       `)
       if (rows[0]?.restricted !== true) throw new Error('Commerce database role unavailable or overprivileged')
       // Topic 6.6 §3.1 requires every billing entry point on the sixth pool.
