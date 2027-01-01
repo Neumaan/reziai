@@ -369,6 +369,19 @@ test('account checkout-status read projects the closed S1–S7 buyer vocabulary 
   const polling = (await read()).json()
   assert.deepEqual(polling.polling, { initialMs: 1000, maxDelayMs: 30000, maxDurationMs: 120000 })
 
+  // §3.6 cross-field ordering at the API boundary: a malformed polling combination
+  // (initial above the delay cap) is rejected by the contract parse and fails closed
+  // with the typed denial — none of the malformed projection's fields leak.
+  view = selected({ polling: { initialMs: 30000, maxDelayMs: 1000, maxDurationMs: 120000 } })
+  const crossField = await read()
+  assert.equal(crossField.statusCode, 503)
+  assert.deepEqual(Object.keys(crossField.json()), ['status', 'trace'])
+  assert.equal((crossField.json() as { status: string }).status, 'commerce_unavailable')
+  view = selected({ polling: { initialMs: 2000, maxDelayMs: 30000, maxDurationMs: 1000 } })
+  const crossFieldDuration = await read()
+  assert.equal(crossFieldDuration.statusCode, 503)
+  assert.equal((crossFieldDuration.json() as { status: string }).status, 'commerce_unavailable')
+
   // Cross-account isolation: a different authenticated account resolves its own read.
   const other = await read(tokenB)
   assert.equal(other.statusCode, 200)

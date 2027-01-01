@@ -1094,6 +1094,27 @@ async function run() {
     await browser.send('Runtime.enable')
     await browser.send('Log.enable')
     await installClerkInterception(browser)
+    // #255 P1-1: instrument window.setTimeout/clearTimeout so the checkout-status
+    // section can observe the polling schedule's live timers. Only recheck-scale
+    // delays (>= 900ms) are tracked; short incidental timers are ignored, and a
+    // cleared or naturally fired handle leaves the set when it is cleared.
+    await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+      (() => {
+        const pending = new Set()
+        const origSet = window.setTimeout, origClear = window.clearTimeout
+        window.setTimeout = function (handler, delay, ...rest) {
+          const id = origSet.call(window, handler, delay, ...rest)
+          if (typeof delay === 'number' && delay >= 900) pending.add(id)
+          return id
+        }
+        window.clearTimeout = function (id, ...rest) {
+          origClear.call(window, id, ...rest)
+          pending.delete(id)
+          return undefined
+        }
+        window.__pendingPollingTimers = () => pending.size
+      })()
+    ` })
     browser.on('Runtime.consoleAPICalled', (params) => {
       if (params.type === 'error') consoleErrors.push(JSON.stringify(params.args))
     })
@@ -1573,6 +1594,18 @@ async function run() {
         `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Recheck status')`, label)
       await waitForBodyText(browser, 'Pending — awaiting confirmation', label)
       assert.ok(servers.checkoutStatusScenario.reads >= 1, `${label} manual recheck read`)
+      // P1-1: after the manual recheck's response replaced the pending automatic
+      // timer, exactly one live recheck-scale timer remains (never a duplicate), and
+      // over the following window the schedule reads at its own cadence with no
+      // duplicated reads (the fixture polling is 1000ms initial / 2000ms cap).
+      await new Promise((done) => setTimeout(done, 400))
+      const pendingTimers = await browser.evalJs('window.__pendingPollingTimers()')
+      assert.ok(pendingTimers <= 1, `${label} duplicate polling timers after manual recheck: ${pendingTimers}`)
+      const readsAtManual = servers.checkoutStatusScenario.reads
+      await new Promise((done) => setTimeout(done, 5000))
+      const readsInWindow = servers.checkoutStatusScenario.reads - readsAtManual
+      assert.ok(readsInWindow >= 1 && readsInWindow <= 3,
+        `${label} duplicate scheduled reads after manual recheck: ${readsInWindow} reads in 5s`)
       // A no_checkout response renders the no-checkout branch and stops the schedule.
       servers.resetCheckoutStatusScenario('no_checkout')
       await clickWhenReady(browser, 'recheck status button',

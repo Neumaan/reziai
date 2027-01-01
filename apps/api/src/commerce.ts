@@ -79,7 +79,10 @@ function projectCheckoutBuyerState(view: Extract<AccountCheckoutStatusView, { st
 // publication identifier.
 function projectCheckoutStatus(view: AccountCheckoutStatusView): CheckoutStatus {
   if (view.status === 'no_checkout') return { status: 'no_checkout' as const }
-  return checkoutStatus.parse({
+  // A response that fails the contract (including the §3.6 cross-field polling
+  // ordering enforced by the schema) fails closed with the typed denial — no
+  // internal field of the malformed projection is exposed.
+  const parsed = checkoutStatus.safeParse({
     status: 'selected' as const,
     selection: view.selection,
     state: projectCheckoutBuyerState(view),
@@ -92,6 +95,8 @@ function projectCheckoutStatus(view: AccountCheckoutStatusView): CheckoutStatus 
     effectivePassForSelectedCheckout: view.effectivePassForSelectedCheckout,
     ...(view.polling ? { polling: view.polling } : {}),
   })
+  if (!parsed.success) throw new CommerceError('commerce_unavailable')
+  return parsed.data
 }
 
 // The verified account's coverage and pending state are read together on the commerce pool.
