@@ -29,7 +29,7 @@ const browserBin = process.env.BROWSER_BIN
 const nodeFlags = ['--experimental-strip-types', '--disable-warning=ExperimentalWarning']
 
 function run(command, cwd, env = {}) {
-  return spawnSync(command.args, { cwd, env: { ...process.env, ...env }, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  return spawnSync(command.args[0], command.args.slice(1), { cwd, env: { ...process.env, ...env }, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
 }
 
 function gitStatus() {
