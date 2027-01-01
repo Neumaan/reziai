@@ -137,15 +137,15 @@ export type QualityCheckOptions = {
  */
 export function assessCoverage(
   blocks: readonly ContentBlock[],
-  languagePolicy: Readonly<{ minBlockTokens: number; englishMinRatio: number; inconclusiveBand: readonly [number, number] }>,
+  languagePolicy: Readonly<{ minBlockTokens: number; englishMinRatio: number; inconclusiveBand: readonly [number, number]; incidentalNonLatinMax: number }>,
 ): LanguageCoverage {
   const uncoveredBlocks: Array<{ page: number; line: number; language: string; confidence: number }> = []
   for (const block of blocks) {
     if (block.kind === 'skill-list' || block.kind === 'entry-header') continue
     const verdict = assessBlockLanguage(
       block.text,
-      { minTokens: languagePolicy.minBlockTokens, englishMinRatio: languagePolicy.englishMinRatio, inconclusiveBand: languagePolicy.inconclusiveBand },
-      (normalized) => findSkillMentions(normalized).length > 0 || normalized.length < 3,
+      languagePolicy,
+      (normalized) => findSkillMentions(normalized).length > 0,
     )
     if (verdict.verdict !== 'supported') {
       uncoveredBlocks.push({ page: block.page, line: block.line, language: verdict.language, confidence: verdict.confidence })

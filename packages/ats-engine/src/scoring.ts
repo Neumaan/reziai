@@ -4,35 +4,41 @@
  * Approved invariants implemented here:
  * - Technical readability and basic resume quality are scored independently
  *   out of 100; the overall score exists only when both are available and
- *   uses the approved starting blend 0.70 × readability + 0.30 × quality.
+ *   uses the approved experimental blend (0.70 × readability + 0.30 ×
+ *   quality — policy evidence, not a frozen production decision).
  * - The job-match score is a separate dimension and contributes no weight
  *   to the overall assessment.
- * - Deductions trace to measured findings; each underlying defect is
- *   counted once (overlapping findings on the same evidence deduplicate).
- * - Inapplicable checks and coverage limitations produce no deduction.
+ * - Deductions trace to measured findings; each underlying defect is counted
+ *   once. Deduplication never collapses distinct essential-field findings
+ *   (name, email and phone losses stay separate).
  * - Withholding beats guessing: unavailable scores are withheld with a
  *   reason; a withheld dimension never silently becomes 0.
+ * - Every AVAILABLE score is finite and within 0–100 (asserted, never
+ *   silently clamped into validity — invalid profiles are rejected upstream
+ *   by profile.ts).
+ * - Zero assessable requirements or zero assessable weight withholds the
+ *   match score instead of producing NaN or an invented default.
  * - Reproducibility: same input + same effective version bundle → identical
  *   output (pure functions, no clocks, no randomness).
- *
- * The profile weights below are DEVELOPMENT defaults for engine tuning on
- * development fixtures. Freezing final weights is a product-owner decision
- * gated on the independent 60-case validation protocol; the engine treats
- * the profile as data so validation can pin exact versions.
  */
 
 import type {
-  DimensionScore, EvidenceStrength, Finding, MatchStatus, Requirement, RequirementMatch, ScoringProfile,
+  DimensionScore, Finding, Requirement, RequirementMatch, ScoringProfile,
 } from './types.ts'
 import { severityRank } from './findings.ts'
 
-/** Deduplicate overlapping findings: same code + same evidence location. */
+/**
+ * Deduplicate overlapping findings: same code + same evidence location + same
+ * target locator. The locator participates in the key so that separate
+ * essential-field losses (name, email, phone) never collapse into one.
+ */
 export function deduplicateFindings(findings: readonly Finding[]): Finding[] {
   const seen = new Set<string>()
   const result: Finding[] = []
   for (const finding of findings) {
     const evidenceKey = finding.evidence.map((ref) => 'page' in ref ? `l${ref.page}:${ref.line}` : 'start' in ref ? `s${ref.start}` : ref.kind === 'evidence' ? `e${ref.evidenceId}` : `r${ref.requirementId}`).join('|')
-    const key = `${finding.code}#${evidenceKey}`
+    const locatorKey = finding.target?.locator ?? ''
+    const key = `${finding.code}#${locatorKey}#${evidenceKey}`
     if (seen.has(key)) continue
     seen.add(key)
     result.push(finding)
@@ -46,6 +52,14 @@ export function orderFindings(findings: readonly Finding[]): Finding[] {
     severityRank(left.severity) - severityRank(right.severity) || left.code.localeCompare(right.code, 'en'))
 }
 
+/** Assert a computed score is finite and within 0–100; return it rounded. */
+function boundedScore(value: number): number {
+  if (!Number.isFinite(value)) {
+    throw new Error(`computed score is not finite: ${value}`)
+  }
+  return Math.max(0, Math.min(100, Math.round(value)))
+}
+
 /** Score one document dimension from its findings. Pure. */
 export function scoreDimension(dimension: 'readability' | 'quality', findings: readonly Finding[]): number {
   let total = 0
@@ -55,13 +69,13 @@ export function scoreDimension(dimension: 'readability' | 'quality', findings: r
     // so no future check can reintroduce a coverage penalty.
     total += Math.max(0, finding.points)
   }
-  return Math.max(0, Math.min(100, Math.round(100 - total)))
+  return boundedScore(100 - total)
 }
 
-/** Approved overall blend (development starting weights from the profile). */
+/** Approved experimental overall blend (development weights from the profile). */
 export function overallScore(readability: number, quality: number, weights: Readonly<{ readabilityWeight: number; qualityWeight: number }>): number {
   const blended = weights.readabilityWeight * readability + weights.qualityWeight * quality
-  return Math.max(0, Math.min(100, Math.round(blended)))
+  return boundedScore(blended)
 }
 
 export type MatchScoreInputs = {
@@ -75,34 +89,47 @@ export type MatchScoreInputs = {
  *
  * coverage = Σ requirementWeight × statusCredit × strengthFactor / Σ requirementWeight
  *
+ * - Only ASSESSABLE requirements participate (boilerplate and unclassifiable
+ *   segments are presented but never scored).
  * - Each requirement is counted exactly once regardless of how often the
- *   keyword appears (approved repeated-keyword rule).
+ *   keyword appears (approved repeated-keyword rule; duplicates are merged
+ *   upstream by canonical identity).
  * - Mandatory requirements weigh more than preferred ones; unlabeled
- *   requirements carry the profile's default weight.
+ *   requirements carry the default weight.
  * - Evidence strength discounts listed/mentioned-only evidence so a dense
  *   skills line cannot outrank demonstrated experience (stuffing resistance).
- * - Withheld when no assessable requirements exist.
+ * - No assessable requirements, or zero assessable weight, withholds the
+ *   score — never NaN, never an invented default.
  */
 export function scoreMatch(inputs: MatchScoreInputs): DimensionScore {
   const { requirements, matches, weights } = inputs
-  if (requirements.length === 0) {
+  const assessable = requirements.filter((requirement) => requirement.assessable)
+  if (assessable.length === 0) {
     return { dimension: 'match', available: false, withheldReason: 'unassessable-input', deductions: [] }
   }
   const byRequirement = new Map(matches.map((match) => [match.requirementId, match]))
-  let earned = 0
   let total = 0
-  for (const requirement of requirements) {
+  for (const requirement of assessable) {
     const weight = requirement.kind === 'mandatory' ? weights.mandatoryWeight
       : requirement.kind === 'preferred' ? weights.preferredWeight
       : weights.unlabeledWeight
     total += weight
+  }
+  if (total <= 0) {
+    return { dimension: 'match', available: false, withheldReason: 'unassessable-input', deductions: [] }
+  }
+  let earned = 0
+  for (const requirement of assessable) {
+    const weight = requirement.kind === 'mandatory' ? weights.mandatoryWeight
+      : requirement.kind === 'preferred' ? weights.preferredWeight
+      : weights.unlabeledWeight
     const match = byRequirement.get(requirement.id)
     if (!match || match.status === 'missing') continue
     const statusCredit: number = weights.statusCredit[match.status]
     const strength = match.evidenceStrength ? weights.strengthFactor[match.evidenceStrength] : 1
     earned += weight * statusCredit * strength
   }
-  const score = Math.round((earned / total) * 100)
+  const score = boundedScore((earned / total) * 100)
   const findings: Finding[] = []
   for (const match of matches) {
     if (match.status === 'missing') {
@@ -170,5 +197,3 @@ export function stuffingFinding(
   }
   return undefined
 }
-
-export type { MatchStatus, EvidenceStrength }

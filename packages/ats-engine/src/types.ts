@@ -3,7 +3,7 @@
  *
  * Layers (per REZI-ARCHITECTURE "Deterministic ATS engine" and RS-007/012/014):
  *   A. Document readability — `readability.ts` over `ExtractedDocument`.
- *   B. Resume structure and writing quality — `quality.ts` over `EvidenceUnit`s.
+ *   B. Resume structure and writing quality — `quality.ts` over content blocks.
  *   C. Job requirement extraction — `requirements.ts` over posting text.
  *   D. Evidence-based requirement matching — `matching.ts`.
  *   E. Versioned deterministic scoring — `scoring.ts` driven by `ScoringProfile`.
@@ -12,6 +12,23 @@
  * The engine is a pure library: no I/O, no environment reads, no clocks, no
  * randomness. Every emitted score is a pure function of (input, profile).
  */
+
+// ---------------------------------------------------------------------------
+// Provenance tiers (RS-011 semantics; see matching.ts for how they gate status)
+// ---------------------------------------------------------------------------
+
+/**
+ * Where a piece of evidence comes from and how much authority it carries:
+ * - `mention`: the term appears (e.g. a skills-list line) — never confirms.
+ * - `claim`: the resume states it in contextual content (bullets) — the
+ *   normal demonstration tier for matching purposes.
+ * - `attested-fact`: the candidate explicitly attested the fact (RS-011);
+ *   candidate attestation is NOT independent verification and rationale text
+ *   must say "candidate-attested".
+ * - `verified-fact`: independently verified (e.g. a future GitHub-confirmed
+ *   evidence path) — the only tier that may be called "verified".
+ */
+export type Provenance = 'mention' | 'claim' | 'attested-fact' | 'verified-fact'
 
 // ---------------------------------------------------------------------------
 // Layer A input — what an extraction adapter (PDF.js / DOCX reader) produces.
@@ -31,7 +48,11 @@ export type ExtractedItem = {
   readonly page: number
 }
 
-/** Adapter-level extraction metadata used by readability checks. */
+/**
+ * Adapter-level extraction metadata. ALL counts here are advisory:
+ * the engine always enforces bounds and emptiness against the actual
+ * `items` collection, never against these reported numbers.
+ */
 export type ExtractionMetadata = {
   readonly format: 'pdf' | 'docx' | 'text'
   readonly pageCount: number
@@ -66,7 +87,7 @@ export type ExtractedLine = {
   readonly x: number
 }
 
-/** Document-level essential fields the engine tracks for loss detection. */
+/** Document-level essential fields the engine tracks for preservation. */
 export type EssentialField =
   | 'name'
   | 'email'
@@ -78,12 +99,28 @@ export type EssentialField =
   | 'skills'
 
 /**
- * What the caller knows about the candidate's intended document. The public
- * checker supplies no expectation (assess the file as-is); the paid actual-file
- * assessment supplies the synced draft's essential fields so essential-field
- * loss can be detected (RS-014 score withholding rule).
+ * Authoritative verdict for one expected essential field, supplied by the
+ * validated export pipeline (RS-017) or, in isolated tests, by the fixture.
+ *
+ * `preserved`    — the exact expected value survived the export.
+ * `lost`         — the field disappeared from the actual file.
+ * `replaced`     — a field-shaped value exists but differs from the expected
+ *                  value (replacement is still a preservation failure).
+ * `unknown`      — preservation could not be established authoritatively.
+ *
+ * The engine NEVER infers authoritative preservation from the presence of a
+ * field-shaped string in the extraction; a missing verdict is `unknown`.
  */
-export type ExpectedFields = Partial<Record<EssentialField, string>>
+export type FieldValidationVerdict = 'preserved' | 'lost' | 'replaced' | 'unknown'
+
+/** One expected essential field with its authoritative validation verdict. */
+export type ExpectedFieldEntry = {
+  readonly value: string
+  readonly verdict?: FieldValidationVerdict
+}
+
+/** Expected essential fields for export preservation detection (RS-014). */
+export type ExpectedFields = Partial<Record<EssentialField, ExpectedFieldEntry>>
 
 // ---------------------------------------------------------------------------
 // Layer B input — structured evidence units (built by the editor adapter).
@@ -110,6 +147,11 @@ export type EvidenceUnit = {
   readonly entryId?: string
   /** Date range attached to the entry, when parsed. */
   readonly dates?: DateRange
+  /**
+   * Provenance tier (RS-011). Defaults to `claim` for contextual content and
+   * `mention` for skills-list entries; explicit facts should state theirs.
+   */
+  readonly provenance?: Provenance
 }
 
 /** Parsed date range (start optional for open-ended roles like "2022 – Present"). */
@@ -154,6 +196,12 @@ export type Requirement = {
   readonly educationLevel?: string
   /** The extractor could not confidently classify this segment. */
   readonly ambiguous: boolean
+  /**
+   * True when the requirement carries assessable evidence signal (skills,
+   * duration, education, eligibility or a responsibility clause). Boilerplate
+   * and unclassifiable segments are presented but never scored.
+   */
+  readonly assessable: boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -193,6 +241,8 @@ export type WithheldReason =
   | 'unassessable-input'
   | 'empty-input'
   | 'unsupported-format'
+  | 'evidence-oversized'
+  | 'posting-oversized'
 
 export type FindingSeverity = 'export-blocker' | 'high' | 'medium' | 'low'
 
@@ -247,9 +297,24 @@ export type LanguageCoverage = {
   readonly uncoveredBlocks: readonly { readonly page: number; readonly line: number; readonly language: string; readonly confidence: number }[]
 }
 
+/** Effective engine provenance reported with every assessment. */
+export type EngineProvenance = {
+  readonly name: string
+  readonly engine: string
+  readonly detector: string
+  readonly tokenizer: string
+  readonly taxonomy: string
+  readonly profile: Readonly<{
+    readonly id: string
+    readonly version: string
+    readonly audience: 'public' | 'paid'
+    readonly experimental: boolean
+  }>
+}
+
 /** Full document assessment (Layers A + B + E + F). */
 export type DocumentAssessment = {
-  readonly engine: Readonly<{ name: string; engine: string; detector: string; taxonomy: string; rubric: string; profile: string }>
+  readonly engine: EngineProvenance
   readonly readability: DimensionScore
   readonly quality: DimensionScore
   /** Overall = 0.70·readability + 0.30·quality when both are available. */
@@ -261,7 +326,7 @@ export type DocumentAssessment = {
 
 /** Full job-match assessment (Layers C + D + E + F). */
 export type MatchAssessment = {
-  readonly engine: Readonly<{ name: string; engine: string; taxonomy: string; rubric: string; profile: string }>
+  readonly engine: EngineProvenance
   readonly requirements: readonly Requirement[]
   readonly matches: readonly RequirementMatch[]
   readonly match: DimensionScore
@@ -272,12 +337,23 @@ export type MatchAssessment = {
 // Layer E input — versioned scoring profile (policy, not code).
 // ---------------------------------------------------------------------------
 
+/** Quality-threshold policy carried by the profile (single source, no fallbacks). */
+export type ProfileQuality = {
+  readonly weights: Readonly<Record<string, number>>
+  readonly maxBulletWords: number
+  readonly minQuantifiedRatio: number
+  readonly repeatedWordRatio: number
+  readonly nearDuplicateThreshold: number
+}
+
 /**
  * Versioned scoring configuration. Final weights, thresholds and the frozen
  * rubric are product-owner decisions gated on the independent validation
  * protocol (60-case locked set, ≥90% ranking agreement, zero unfair
  * deductions). The development profile below is for engine development and
- * tuning fixtures only and is marked experimental.
+ * tuning fixtures only and is marked experimental. Profiles are validated by
+ * `packages/ats-engine/src/profile.ts` before any assessment runs; invalid
+ * profiles are rejected, never silently clamped.
  */
 export type ScoringProfile = {
   readonly id: string
@@ -291,14 +367,16 @@ export type ScoringProfile = {
     readonly maxPages: number
     readonly maxPostingChars: number
     readonly maxEvidenceUnits: number
+    readonly maxRequirements: number
   }>
   readonly readability: Readonly<Record<string, number>>
-  readonly quality: Readonly<Record<string, number>>
+  readonly quality: ProfileQuality
   readonly language: Readonly<{
     readonly scoringTarget: 'en'
     readonly minBlockTokens: number
     readonly englishMinRatio: number
     readonly inconclusiveBand: readonly [number, number]
+    readonly incidentalNonLatinMax: number
   }>
   readonly match: Readonly<{
     readonly mandatoryWeight: number

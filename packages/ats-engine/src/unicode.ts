@@ -9,9 +9,12 @@
  * - Script classification uses the Unicode script property ranges needed by
  *   the approved V1.0 multilingual export matrix (Extended Latin, Greek,
  *   Cyrillic, Arabic, Hebrew, Devanagari, Bengali, Thai, Han, Kana, Hangul).
- * - Tokenization prefers Intl.Segmenter when available (UAX #29 word
- *   boundaries) and falls back to a conservative regex so results are stable
- *   across Node and Worker runtimes.
+ * - Tokenization is a SINGLE fixed regular-expression implementation
+ *   (UAX #29-style boundaries) used identically in every execution
+ *   environment. Intl.Segmenter is deliberately NOT used: environments that
+ *   ship it and environments that do not must never produce different
+ *   scores under the same reported provenance (TOKENIZER_VERSION pins the
+ *   qualified implementation; versioned in version.ts).
  */
 
 /** Unicode script families the engine distinguishes. */
@@ -34,8 +37,8 @@ export type ScriptFamily =
   | 'other'
 
 const SCRIPT_RANGES: ReadonlyArray<readonly [number, number, ScriptFamily]> = [
-  // Latin: basic + Latin-1 supplement letters + Extended-A/B + fullwidth forms are
-  // normalized by NFKC first, so raw ranges suffice for classification.
+  // Latin: basic + Latin-1 supplement letters + Extended-A/B (fullwidth forms
+  // are folded by NFKC before matching; raw ranges suffice for classification).
   [0x41, 0x5a, 'latin'], [0x61, 0x7a, 'latin'], [0xc0, 0x24f, 'latin'], [0x1e00, 0x1eff, 'latin'],
   [0x2c60, 0x2c7f, 'latin'], [0xa720, 0xa7ff, 'latin'],
   [0x370, 0x3ff, 'greek'], [0x1f00, 0x1fff, 'greek'],
@@ -49,6 +52,11 @@ const SCRIPT_RANGES: ReadonlyArray<readonly [number, number, ScriptFamily]> = [
   [0x3040, 0x30ff, 'kana'],
   [0x1100, 0x11ff, 'hangul'], [0x3130, 0x318f, 'hangul'], [0xac00, 0xd7af, 'hangul'],
 ]
+
+/** Non-Latin script families used for substantive-language detection. */
+export const NON_LATIN_FAMILIES: ReadonlySet<ScriptFamily> = new Set([
+  'greek', 'cyrillic', 'arabic', 'hebrew', 'devanagari', 'bengali', 'thai', 'han', 'kana', 'hangul',
+])
 
 export function classifyChar(char: string): ScriptFamily {
   const code = char.codePointAt(0) ?? 0
@@ -85,43 +93,19 @@ export function scriptProfile(text: string): ScriptProfile {
   return { letters, scripts }
 }
 
-const SEGMENTER_LOCALES = ['en']
-let segmenter: Intl.Segmenter | undefined
-let segmenterProbed = false
-
-function getSegmenter(): Intl.Segmenter | undefined {
-  if (!segmenterProbed) {
-    segmenterProbed = true
-    try {
-      segmenter = new Intl.Segmenter(SEGMENTER_LOCALES[0], { granularity: 'word' })
-    } catch {
-      segmenter = undefined
-    }
-  }
-  return segmenter
-}
-
 export type Token = { readonly text: string; readonly isWordLike: boolean }
 
+const WORD_PATTERN = /[\p{L}\p{N}][\p{L}\p{N}'’-]*|\S+/gu
+
 /**
- * Deterministic word tokenization. Uses Intl.Segmenter (UAX #29) when present,
- * otherwise a Unicode-word fallback. Whitespace-only tokens are dropped.
+ * Deterministic word tokenization — the single qualified implementation
+ * (see TOKENIZER_VERSION). Whitespace-only tokens are dropped.
  */
 export function tokenize(text: string): Token[] {
-  const segmenterInstance = getSegmenter()
-  if (segmenterInstance) {
-    const tokens: Token[] = []
-    for (const segment of segmenterInstance.segment(text)) {
-      const value = segment.segment
-      if (!value.trim()) continue
-      tokens.push({ text: value, isWordLike: Boolean(segment.isWordLike) })
-    }
-    return tokens
-  }
   const tokens: Token[] = []
-  const pattern = /[\p{L}\p{N}][\p{L}\p{N}''-]*|\S+/gu
-  for (const match of text.matchAll(pattern)) {
+  for (const match of text.matchAll(WORD_PATTERN)) {
     const value = match[0]
+    if (!value.trim()) continue
     tokens.push({ text: value, isWordLike: /^[\p{L}\p{N}]/u.test(value) })
   }
   return tokens

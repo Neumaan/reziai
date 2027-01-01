@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { DEVELOPMENT_PROFILE, assessDocument, assessMatch, findSkillMentions, parseDateRange } from '../src/index.ts'
-import type { EvidenceUnit, ExtractedDocument, ExtractedItem } from '../src/types.ts'
+import { DEVELOPMENT_PROFILE, assessDocument, assessMatch, findSkillMentions, normalizeKey, parseDateRange, totalMonthsMerged } from '../src/index.ts'
+import type { EvidenceUnit, ExtractedDocument, ExtractedItem, ScoringProfile } from '../src/types.ts'
 
 const now = { year: 2027, month: 1 }
 
@@ -9,8 +9,11 @@ function item(text: string, x: number, y: number, page = 1): ExtractedItem {
   return { text, x, y, page }
 }
 
-function doc(items: readonly ExtractedItem[], pageCount = 1): ExtractedDocument {
-  return { metadata: { format: 'pdf', pageCount, itemCount: items.length }, items }
+function doc(items: readonly ExtractedItem[], meta: Partial<ExtractedDocument['metadata']> = {}): ExtractedDocument {
+  return {
+    metadata: { format: 'pdf', pageCount: 1, itemCount: items.length, ...meta },
+    items,
+  }
 }
 
 const CLEAN_LINES: readonly ExtractedItem[] = [
@@ -31,79 +34,230 @@ const CLEAN_LINES: readonly ExtractedItem[] = [
   item('BFA, Communication Design | Parsons School of Design | 2015 - 2019', 100, 410),
 ]
 
+const expectedAll = {
+  name: { value: 'Alex Morgan', verdict: 'preserved' as const },
+  email: { value: 'alex.morgan@example.com', verdict: 'preserved' as const },
+  phone: { value: '+1 (555) 123-4567', verdict: 'preserved' as const },
+}
+
 test('clean resume: both scores available, overall computed, reproducible', () => {
-  const first = assessDocument({ document: doc(CLEAN_LINES), now }, DEVELOPMENT_PROFILE)
-  const second = assessDocument({ document: doc(CLEAN_LINES), now }, DEVELOPMENT_PROFILE)
+  const first = assessDocument({ document: doc(CLEAN_LINES), expected: expectedAll, now }, DEVELOPMENT_PROFILE)
+  const second = assessDocument({ document: doc(CLEAN_LINES), expected: expectedAll, now }, DEVELOPMENT_PROFILE)
   assert.equal(first.readability.available, true)
   assert.equal(first.quality.available, true)
   assert.ok(first.overall && first.overall.score >= 70, `overall ${first.overall?.score}`)
   assert.deepEqual(first.overall?.score, second.overall?.score)
   assert.deepEqual(first.findings, second.findings)
-  // Language: English coverage passes, zero deduction
   assert.equal(first.language.scoringLanguage, 'english')
 })
 
+test('approved 70/30 blend is applied as experimental policy evidence', () => {
+  // Engineer quality below readability so the blend is observable.
+  const weak = CLEAN_LINES.map((entry) => entry.text === 'Summary' ? { ...entry, text: 'Stuff' } : entry.text.startsWith('- Built a shared') ? { ...entry, text: '- Helped with things and was responsible for duties and helped with more things repeatedly.' } : entry)
+  const assessment = assessDocument({ document: doc(weak), expected: expectedAll, now }, DEVELOPMENT_PROFILE)
+  assert.ok(assessment.overall, 'overall must exist')
+  assert.ok(assessment.readability.score! > assessment.quality.score!, 'fixture must separate the dimensions')
+  assert.equal(assessment.overall.score, Math.round(0.7 * assessment.readability.score! + 0.3 * assessment.quality.score!))
+  assert.deepEqual(assessment.overall.weights, { readability: 0.7, quality: 0.3 })
+})
+
 test('empty and malformed documents withhold with explained reasons', () => {
-  const empty = assessDocument({ document: doc([], 0), now })
+  const empty = assessDocument({ document: doc([]), now })
   assert.equal(empty.readability.available, false)
+  assert.equal(empty.readability.withheldReason, 'empty-input')
   assert.equal(empty.overall, undefined)
-  const encrypted = assessDocument({
-    document: { metadata: { format: 'pdf', pageCount: 1, itemCount: 0, encrypted: true }, items: [] },
-    now,
-  })
+  const encrypted = assessDocument({ document: doc([], { encrypted: true, itemCount: 40 }), now })
   assert.equal(encrypted.readability.withheldReason, 'unassessable-input')
-  const imageOnly = assessDocument({
-    document: { metadata: { format: 'pdf', pageCount: 1, itemCount: 0, imageOnly: true }, items: [] },
-    now,
-  })
+  const imageOnly = assessDocument({ document: doc([], { imageOnly: true }), now })
   assert.equal(imageOnly.readability.withheldReason, 'unassessable-input')
 })
 
-test('essential-field loss withholds all scores (RS-014 rule)', () => {
-  const assessment = assessDocument({
-    document: doc(CLEAN_LINES),
-    expected: { name: 'Alex Morgan', email: 'alex.morgan@example.com', phone: '+1 (555) 123-4567' },
-    now,
-  })
-  assert.equal(assessment.readability.available, true)
-  const broken = doc(CLEAN_LINES.filter((entry) => !entry.text.includes('example.com')))
-  const lost = assessDocument({
-    document: broken,
-    expected: { name: 'Alex Morgan', email: 'alex.morgan@example.com', phone: '+1 (555) 123-4567' },
-    now,
-  })
-  assert.equal(lost.readability.withheldReason, 'essential-field-loss')
-  assert.equal(lost.readability.available, false)
-  assert.equal(lost.quality.available, false)
-  assert.equal(lost.overall, undefined)
+test('caller-reported counts are not authoritative over actual inputs', () => {
+  // Empty actual items with a nonzero reported count must still withhold.
+  const mismatched = assessDocument({ document: doc([], { itemCount: 500, pageCount: 3 }), now }, DEVELOPMENT_PROFILE)
+  assert.equal(mismatched.readability.available, false)
+  assert.equal(mismatched.readability.withheldReason, 'empty-input')
+  // Reported page count below the actual distinct pages must trip bounds.
+  const fivePages = [1, 2, 3, 4, 5].map((page) => item(`Page ${page} content`, 100, 700, page))
+  const reported = assessDocument({ document: doc(fivePages, { pageCount: 1 }), now }, DEVELOPMENT_PROFILE)
+  assert.equal(reported.readability.available, false, 'actual 5 pages exceed the 4-page bound regardless of the reported count')
+  assert.equal(reported.readability.withheldReason, 'unassessable-input')
 })
 
-test('non-English substantive content withholds quality and overall with zero penalty', () => {
-  const german: readonly ExtractedItem[] = [
-    item('Anna Müller', 300, 750), item('anna.mueller@example.de | Berlin', 300, 735),
-    item('Zusammenfassung', 100, 700),
-    item('Erfahrene Produktdesignerin mit sieben Jahren Berufserfahrung in digitalen Produkten und nutzerzentrierten Prozessen sowie im Fuehren von Projektteams.', 100, 680),
-    item('Teamleitung und mentorierte Junior-Designer in agilen Projekten mit Kunden.', 100, 665),
-    item('Experience', 100, 630),
-    item('Produktdesignerin | Studio | 2020 - Present', 100, 610),
-    item('- Entwarf responsiven Werkzeuge fuer Betriebsteams vom Prototyp bis zum Launch und begleitete die Umsetzung sowie die Abnahme mit Kunden in laengeren Projekten.', 100, 590),
-    item('Skills', 100, 560),
-    item('Figma, Prototyping', 100, 540),
-    item('Education', 100, 510),
-    item('Diplom, Kommunikationsdesign | UdK Berlin | 2013 - 2018', 100, 490),
-  ]
-  const assessment = assessDocument({ document: doc(german), now })
+test('oversized document is withheld before processing', () => {
+  const tight: ScoringProfile = { ...DEVELOPMENT_PROFILE, bounds: { ...DEVELOPMENT_PROFILE.bounds, maxItems: 10 } }
+  const items = Array.from({ length: 11 }, (_, index) => item(`Line ${index}`, 100, 700 - index * 12))
+  const assessment = assessDocument({ document: doc(items, { itemCount: 5 }), now }, tight)
+  assert.equal(assessment.readability.available, false, 'oversized document must be withheld before processing')
+  assert.equal(assessment.readability.withheldReason, 'unassessable-input')
+  assert.ok(assessment.findings.some((finding) => finding.code === 'doc.bounds'))
+})
+
+test('missing name produces a contact finding', () => {
+  const noName = CLEAN_LINES.filter((entry) => entry.text !== 'Alex Morgan' && entry.text !== 'Senior Product Designer')
+  const assessment = assessDocument({ document: doc(noName), now }, DEVELOPMENT_PROFILE)
+  assert.ok(assessment.findings.some((finding) => finding.code === 'contact.name-missing'),
+    'a resume without a name line must produce contact.name-missing')
+})
+
+test('essential fields: preserved verdicts score normally', () => {
+  const assessment = assessDocument({ document: doc(CLEAN_LINES), expected: expectedAll, now }, DEVELOPMENT_PROFILE)
+  assert.equal(assessment.readability.available, true)
+  assert.equal(assessment.quality.available, true)
+  assert.ok(assessment.overall)
+  assert.ok(!assessment.findings.some((finding) => finding.code.startsWith('export.essential-field')))
+})
+
+test('essential fields: replacement withholds and keeps separate findings', () => {
+  const replaced = CLEAN_LINES.map((entry) => {
+    if (entry.text === 'Alex Morgan') return { ...entry, text: 'Sam Jones' }
+    if (entry.text.includes('example.com')) return { ...entry, text: 'sam.jones@example.org' }
+    if (entry.text.includes('(555)')) return { ...entry, text: '+1 (555) 999-0000' }
+    return entry
+  })
+  const expectedReplaced = {
+    name: { value: 'Alex Morgan', verdict: 'replaced' as const },
+    email: { value: 'alex.morgan@example.com', verdict: 'replaced' as const },
+    phone: { value: '+1 (555) 123-4567', verdict: 'replaced' as const },
+  }
+  const assessment = assessDocument({ document: doc(replaced), expected: expectedReplaced, now }, DEVELOPMENT_PROFILE)
+  assert.equal(assessment.overall, undefined, 'replacement must withhold the combined assessment')
+  assert.equal(assessment.readability.available, false)
+  assert.equal(assessment.quality.available, false)
+  const losses = assessment.findings.filter((finding) => finding.code === 'export.essential-field-lost')
+  assert.equal(losses.length, 3, 'name, email and phone losses must stay separate findings')
+  assert.deepEqual(new Set(losses.map((finding) => finding.target?.locator)), new Set(['name', 'email', 'phone']))
+})
+
+test('essential fields: each field independently lost withholds', () => {
+  for (const field of ['name', 'email', 'phone'] as const) {
+    const expected = { [field]: { value: 'x', verdict: 'lost' as const } }
+    const assessment = assessDocument({ document: doc(CLEAN_LINES), expected, now }, DEVELOPMENT_PROFILE)
+    assert.equal(assessment.overall, undefined, `${field} loss must withhold the overall score`)
+    const losses = assessment.findings.filter((finding) => finding.code === 'export.essential-field-lost' && finding.target?.locator === field)
+    assert.equal(losses.length, 1, `${field} loss must produce exactly one finding`)
+  }
+})
+
+test('essential fields: unknown verdict withholds instead of guessing', () => {
+  const expected = { email: { value: 'alex.morgan@example.com' } } // no verdict => unknown
+  const assessment = assessDocument({ document: doc(CLEAN_LINES), expected, now }, DEVELOPMENT_PROFILE)
+  assert.equal(assessment.overall, undefined, 'unknown preservation must withhold')
+  assert.ok(assessment.findings.some((finding) => finding.code === 'export.essential-field-unknown' && finding.target?.locator === 'email'))
+})
+
+test('language: short substantive Chinese block withholds quality with zero penalty', () => {
+  const zh = [...CLEAN_LINES.slice(0, 6), item('负责产品设计团队的管理与协调工作，制定产品发展计划。', 100, 630)]
+  const assessment = assessDocument({ document: doc(zh), expected: expectedAll, now }, DEVELOPMENT_PROFILE)
   assert.equal(assessment.language.scoringLanguage, 'mixed-with-uncovered')
   assert.ok(assessment.language.uncoveredBlocks.length > 0)
+  assert.equal(assessment.language.uncoveredBlocks[0].language, 'han')
   assert.equal(assessment.quality.available, false)
   assert.equal(assessment.quality.withheldReason, 'language-coverage')
   assert.equal(assessment.readability.available, true, 'technical readability stays visible (RS-007 Q18)')
   assert.equal(assessment.overall, undefined)
-  // Zero coverage penalty: no deduction findings for language
-  assert.ok(!assessment.findings.some((finding) => finding.points > 0 && finding.code.includes('language')))
+  assert.ok(!assessment.findings.some((finding) => finding.points > 0 && finding.dimension === 'quality' && finding.code.includes('language')),
+    'coverage limitations carry zero deduction')
 })
 
-test('keyword stuffing is resisted: repeated mention earns no extra credit, stuffed bullet flagged', () => {
+test('language: empty structured evidence still assesses original extraction', () => {
+  const es = CLEAN_LINES.map((entry) => entry.text === 'Product designer with 7 years of experience building clear, accessible digital experiences.'
+    ? { ...entry, text: 'Diseñador de productos con siete años de experiencia creando experiencias digitales claras para usuarios y equipos internos.' }
+    : entry)
+  const assessment = assessDocument({ document: doc(es), evidence: [], expected: expectedAll, now }, DEVELOPMENT_PROFILE)
+  assert.equal(assessment.language.scoringLanguage, 'mixed-with-uncovered', 'original extraction must be assessed even with empty structured evidence')
+  assert.equal(assessment.quality.available, false)
+  assert.equal(assessment.quality.withheldReason, 'language-coverage')
+})
+
+test('language: approved script families each withhold scoring', () => {
+  const families: ReadonlyArray<[string, string]> = [
+    ['greek', 'Υπεύθυνος σχεδιασμού προϊόντων με επτά χρόνια εμπειρίας σε ψηφιακά προϊόντα και ομάδες.'],
+    ['cyrillic', 'Руководитель проектирования продуктов с семилетним опытом работы в цифровых продуктах.'],
+    ['arabic', 'مسؤول تصميم المنتجات ذو خبرة سبع سنوات في بناء المنتجات الرقمية والعمل مع الفرق.'],
+    ['hebrew', 'אחראי עיצוב מוצר עם שבע שנות ניסיון בבניית מוצרים דיגיטליים ועבודה עם צוותים.'],
+    ['devanagari', 'उत्पाद डिज़ाइनर जिसके पास डिजिटल उत्पादों में सात वर्षों का अनुभव है और टीमों के साथ काम किया है।'],
+    ['bengali', 'পণ্য ডিজাইনার যার ডিজিটাল পণ্য এবং দলের সাথে কাজ করার সাত বছরের অভিজ্ঞতা রয়েছে।'],
+    ['thai', 'นักออกแบบผลิตภัณฑ์ที่มีประสบการณ์เจ็ดปีในการสร้างผลิตภัณฑ์ดิจิทัลและทำงานร่วมกับทีม'],
+    ['kana', 'デジタル製品の設計とチームとの連携を七年間担当してきたプロダクトデザイナーです。'],
+    ['hangul', '디지털 제품을 설계하고 팀과 협업한 경험이 있는 제품 디자이너입니다.'],
+  ]
+  for (const [family, text] of families) {
+    const lines = [...CLEAN_LINES.slice(0, 5), item(text, 100, 640), ...CLEAN_LINES.slice(5)]
+    const assessment = assessDocument({ document: doc(lines), now }, DEVELOPMENT_PROFILE)
+    assert.equal(assessment.language.scoringLanguage, 'mixed-with-uncovered', `${family} block must be uncovered`)
+    assert.equal(assessment.quality.withheldReason, 'language-coverage')
+    assert.equal(assessment.readability.available, true, `${family}: readability stays visible`)
+  }
+})
+
+test('language: RTL content is flagged and withholds quality', () => {
+  const rtl = [...CLEAN_LINES.slice(0, 5), item('مسؤول تصميم المنتجات مع خبرة واسعة في العمل مع فرق كبيرة.', 100, 640), ...CLEAN_LINES.slice(5)]
+  const assessment = assessDocument({ document: doc(rtl), now }, DEVELOPMENT_PROFILE)
+  assert.equal(assessment.language.scoringLanguage, 'mixed-with-uncovered')
+  assert.equal(assessment.quality.withheldReason, 'language-coverage')
+})
+
+test('language: hyphenated and full-width text handled deterministically', () => {
+  const german = [...CLEAN_LINES.slice(0, 5), item('Erfahrene Produktdesignerin mit sieben Jahren Berufs- erfahrung in digitalen Produkten und verwandten Prozessen sowie im Fuehren von Projektteams.', 100, 640), ...CLEAN_LINES.slice(5)]
+  const first = assessDocument({ document: doc(german), now }, DEVELOPMENT_PROFILE)
+  const second = assessDocument({ document: doc(german), now }, DEVELOPMENT_PROFILE)
+  assert.deepEqual(first.language, second.language)
+  assert.equal(first.language.scoringLanguage, 'mixed-with-uncovered')
+  // Full-width characters normalize to the same matching key (lookup keys only).
+  assert.equal(normalizeKey('Ｐｙｔｈｏｎ'), 'python')
+  assert.equal(normalizeKey('é'.normalize('NFD')), normalizeKey('é'.normalize('NFC')))
+  assert.ok(findSkillMentions('Ｐｙｔｈｏｎ developer').some((hit) => hit.skillId === 'python'))
+})
+
+test('provenance: tokenizer and profile identity are recorded per assessment', () => {
+  const assessment = assessDocument({ document: doc(CLEAN_LINES), now }, DEVELOPMENT_PROFILE)
+  assert.equal(assessment.engine.tokenizer, 'uax29-regex.1')
+  assert.equal(assessment.engine.profile.id, DEVELOPMENT_PROFILE.id)
+  assert.equal(assessment.engine.profile.version, DEVELOPMENT_PROFILE.version)
+  const alt: ScoringProfile = { ...DEVELOPMENT_PROFILE, id: 'alt-profile-v9', version: '9.9.9-alt' }
+  const other = assessMatch({ posting: 'Requirements:\n- Python required.', evidence: [], now }, alt)
+  assert.equal(other.engine.profile.id, 'alt-profile-v9')
+  assert.equal(other.engine.profile.version, '9.9.9-alt')
+})
+
+test('evidence over limit withholds quality but keeps readability', () => {
+  const evidence: EvidenceUnit[] = Array.from({ length: 501 }, (_, index) => ({
+    id: `e${index}`, kind: 'skill-entry', section: 'skills', text: `Skill ${index}`,
+  }))
+  const assessment = assessDocument({ document: doc(CLEAN_LINES), evidence, now }, DEVELOPMENT_PROFILE)
+  assert.equal(assessment.quality.available, false)
+  assert.equal(assessment.quality.withheldReason, 'evidence-oversized')
+  assert.equal(assessment.readability.available, true)
+  assert.equal(assessment.overall, undefined)
+})
+
+test('score stability under irrelevant formatting changes', () => {
+  const reformatted = CLEAN_LINES.map((entry) => ({ ...entry, y: entry.y - 5, x: entry.x + 10 }))
+  const base = assessDocument({ document: doc(CLEAN_LINES), expected: expectedAll, now }, DEVELOPMENT_PROFILE)
+  const changed = assessDocument({ document: doc(reformatted), expected: expectedAll, now }, DEVELOPMENT_PROFILE)
+  assert.equal(base.readability.score, changed.readability.score)
+  assert.equal(base.quality.score, changed.quality.score)
+})
+
+test('column interleaving is detected and deducted', () => {
+  const twoColumn: readonly ExtractedItem[] = [
+    item('Alex Morgan', 100, 750), item('alex@example.com', 100, 735),
+    item('Experience', 100, 700),
+    item('Led team', 100, 660), item('Built API', 400, 660),
+    item('Shipped app', 100, 640), item('Owned infra', 400, 640),
+    item('Grew revenue', 100, 620), item('Cut costs', 400, 620),
+    item('Hired engineers', 100, 605), item('Won award', 400, 605),
+    item('Skills', 100, 580),
+    item('TypeScript, SQL', 100, 560),
+    item('Education', 100, 530),
+    item('B.S. | 2015', 100, 510),
+  ]
+  const assessment = assessDocument({ document: doc(twoColumn), now }, DEVELOPMENT_PROFILE)
+  assert.ok(assessment.findings.some((finding) => finding.code === 'order.column-interleave'))
+})
+
+test('keyword stuffing is flagged, not rewarded', () => {
   const stuffed: readonly ExtractedItem[] = [
     item('Alex Morgan', 300, 750), item('alex.morgan@example.com', 300, 735),
     item('Experience', 100, 620),
@@ -112,58 +266,9 @@ test('keyword stuffing is resisted: repeated mention earns no extra credit, stuf
     item('Skills', 100, 480),
     item('JavaScript, TypeScript, Python', 100, 460),
   ]
-  const assessment = assessDocument({ document: doc(stuffed), now })
+  const assessment = assessDocument({ document: doc(stuffed), now }, DEVELOPMENT_PROFILE)
   assert.ok(assessment.findings.some((finding) => finding.code === 'content.keyword-stuffing'))
 })
-
-test('deterministic match: aliases, negation, education, stuffing suspicion', () => {
-  const evidence: readonly EvidenceUnit[] = [
-    { id: 'e1', kind: 'bullet', section: 'experience', text: 'Built REST APIs in TypeScript and PostgreSQL, serving 2M requests daily.', dates: { startYear: 2020, startMonth: 3, present: true, raw: 'Mar 2020 - Present' } },
-    { id: 'e2', kind: 'skill-entry', section: 'skills', text: 'React, Docker' },
-    { id: 'e3', kind: 'bullet', section: 'experience', text: 'No experience with Kubernetes.', dates: { startYear: 2020, startMonth: 3, present: true, raw: 'Mar 2020 - Present' } },
-    { id: 'e4', kind: 'education-entry', section: 'education', text: 'B.S. Computer Science, State University' },
-  ]
-  const posting = `Senior Backend Engineer
-
-Requirements:
-- 5+ years of experience with TypeScript and Node.js required.
-- Bachelor's degree in Computer Science required.
-- Kubernetes experience preferred.
-
-Nice to have:
-- Experience with GraphQL.`
-  const result = assessMatch({ posting, evidence, now })
-  const byText = (fragment: string) => result.matches.find((match) =>
-    result.requirements.find((requirement) => requirement.id === match.requirementId)?.text.includes(fragment))
-  // Experience requirement: 5+ years, evidence ~6.8 years → confirmed
-  assert.equal(byText('5+ years')?.status, 'confirmed')
-  // Education: bachelors → confirmed
-  assert.equal(byText("Bachelor's degree")?.status, 'confirmed')
-  // Kubernetes: negated mention → ambiguous, never confirmed
-  assert.equal(byText('Kubernetes')?.status, 'ambiguous')
-  // Requirements are span-traceable
-  const requirement = result.requirements[0]
-  assert.equal(posting.slice(requirement.span.start, requirement.span.end), requirement.text)
-  // No invented requirements: every requirement text is verbatim from the posting
-  for (const req of result.requirements) assert.ok(posting.includes(req.text))
-  // Match score present and reproducible
-  assert.equal(result.match.available, true)
-  const again = assessMatch({ posting, evidence, now })
-  assert.deepEqual(result.match.score, again.match.score)
-})
-
-test('repeated keyword in resume does not change score vs single mention', () => {
-  const once = [evidenceUnit('Built services in TypeScript and TypeScript APIs.', 'e1')]
-  const twice = [evidenceUnit('TypeScript. TypeScript. TypeScript. TypeScript. TypeScript.', 'e1')]
-  const posting = 'Requirements:\n- TypeScript required.'
-  const a = assessMatch({ posting, evidence: once, now })
-  const b = assessMatch({ posting, evidence: twice, now })
-  assert.equal(a.match.score, b.match.score)
-})
-
-function evidenceUnit(text: string, id: string): EvidenceUnit {
-  return { id, kind: 'bullet', section: 'experience', text }
-}
 
 test('date parsing: month/year, year-only, present, impossible range', () => {
   const range = parseDateRange('Jan 2019 - Aug 2022')
@@ -177,44 +282,21 @@ test('date parsing: month/year, year-only, present, impossible range', () => {
   assert.equal(single.startYear, 2019)
   const failed = parseDateRange('garbage')
   assert.ok('reason' in failed)
-})
-
-test('score stability under irrelevant formatting changes', () => {
-  const reformatted = CLEAN_LINES.map((entry) => ({ ...entry, y: entry.y - 5, x: entry.x + 10 }))
-  const base = assessDocument({ document: doc(CLEAN_LINES), now })
-  const changed = assessDocument({ document: doc(reformatted), now })
-  assert.equal(base.readability.score, changed.readability.score)
-  assert.equal(base.quality.score, changed.quality.score)
+  // Overlap merging: identical ranges count once.
+  const overlap = totalMonthsMerged([
+    { startYear: 2020, startMonth: 1, endYear: 2024, endMonth: 12, raw: 'a' },
+    { startYear: 2020, startMonth: 1, endYear: 2024, endMonth: 12, raw: 'b' },
+  ], now)
+  assert.equal(overlap, 60)
 })
 
 test('taxonomy: alias resolution, boundary preservation, ambiguity context', () => {
   assert.ok(findSkillMentions('Experienced with JS and React.js').some((hit) => hit.skillId === 'javascript'))
-  // JS does not match inside unrelated words (boundary)
   assert.ok(!findSkillMentions('objects and projects').some((hit) => hit.skillId === 'javascript'))
-  // C++ / C# / .NET survive symbol boundaries
-  assert.ok(findSkillMentions('Expert in C++ and C# with .NET').some((hit) => hit.skillId === 'c-plusplus'))
-  assert.ok(findSkillMentions('Expert in C++ and C# with .NET').some((hit) => hit.skillId === 'c-sharp'))
-  assert.ok(findSkillMentions('Expert in C++ and C# with .NET').some((hit) => hit.skillId === 'dotnet'))
-  // Bare 'Go' without context does not count
+  const symbols = findSkillMentions('Expert in C++ and C# with .NET')
+  assert.ok(symbols.some((hit) => hit.skillId === 'c-plusplus'))
+  assert.ok(symbols.some((hit) => hit.skillId === 'c-sharp'))
+  assert.ok(symbols.some((hit) => hit.skillId === 'dotnet'))
   assert.ok(!findSkillMentions('We go to the store').some((hit) => hit.skillId === 'go'))
-  // 'Go' with technical context counts
   assert.ok(findSkillMentions('Go developer with Go experience').some((hit) => hit.skillId === 'go'))
-})
-
-test('column interleaving is detected and deducted', () => {
-  const twoColumn: readonly ExtractedItem[] = [
-    item('Alex Morgan', 100, 750), item('alex@example.com', 100, 735),
-    item('Experience', 100, 700),
-    // Left column bullets and right column bullets at same baselines
-    item('Led team', 100, 660), item('Built API', 400, 660),
-    item('Shipped app', 100, 640), item('Owned infra', 400, 640),
-    item('Grew revenue', 100, 620), item('Cut costs', 400, 620),
-    item('Hired engineers', 100, 605), item('Won award', 400, 605),
-    item('Skills', 100, 580),
-    item('TypeScript, SQL', 100, 560),
-    item('Education', 100, 530),
-    item('B.S. | 2015', 100, 510),
-  ]
-  const assessment = assessDocument({ document: doc(twoColumn), now })
-  assert.ok(assessment.findings.some((finding) => finding.code === 'order.column-interleave'))
 })

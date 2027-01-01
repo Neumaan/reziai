@@ -87,3 +87,35 @@ export function checkChronology(ranges: readonly DateRange[], now: { year: numbe
   if (formats.size > 1) issues.push({ kind: 'inconsistent-formats' })
   return issues
 }
+
+/**
+ * Total covered months across date ranges with OVERLAPS MERGED (independent
+ * review finding: overlapping employment periods, concurrent roles and
+ * multiple bullets describing the same period must each count once).
+ * Adjacent months still count individually; only true overlaps collapse.
+ * Present-ending open ranges are capped at the supplied `now`.
+ */
+export function totalMonthsMerged(ranges: readonly DateRange[], now: { year: number; month: number }): number {
+  const intervals = ranges
+    .filter((range) => range.startYear !== undefined)
+    .map((range) => {
+      const start = range.startYear! * 12 + (range.startMonth ?? 1)
+      const end = range.present
+        ? now.year * 12 + now.month
+        : range.endYear !== undefined ? range.endYear * 12 + (range.endMonth ?? 12) : start
+      return { start, end: Math.max(start, end) }
+    })
+    .sort((left, right) => left.start - right.start)
+  let total = 0
+  let current: { start: number; end: number } | undefined
+  for (const interval of intervals) {
+    if (!current || interval.start > current.end + 1) {
+      if (current) total += current.end - current.start + 1
+      current = { ...interval }
+    } else if (interval.end > current.end) {
+      current.end = interval.end
+    }
+  }
+  if (current) total += current.end - current.start + 1
+  return total
+}

@@ -97,7 +97,6 @@ function lineRef(line: ExtractedLine): { kind: 'line'; page: number; line: numbe
 export function checkReadability(
   document: ExtractedDocument,
   weights: Readonly<Record<string, number>>,
-  bounds: Readonly<{ maxItems: number; maxPages: number }>,
   inapplicableSections: ReadonlySet<string> = new Set(),
 ): ReadabilityCheckResult {
   const findings: Finding[] = []
@@ -112,18 +111,11 @@ export function checkReadability(
       withheld: 'unassessable-input',
     }
   }
-  if (metadata.imageOnly || metadata.itemCount === 0) {
+  if (metadata.imageOnly || document.items.length === 0) {
     return {
       findings: [finding('doc.no-text', 'export-blocker', 0, 'No selectable text was found. The file may be image-only; text extraction and scoring cannot run.', [], undefined, undefined)],
       contact: detectContact(lines), sections: detectSections(lines), lines,
       withheld: metadata.imageOnly ? 'unassessable-input' : 'empty-input',
-    }
-  }
-  if (metadata.pageCount > bounds.maxPages || metadata.itemCount > bounds.maxItems) {
-    return {
-      findings: [finding('doc.bounds', 'high', 0, `The document exceeds the supported bounds (${metadata.pageCount} pages / ${metadata.itemCount} items).`, [])],
-      contact: detectContact(lines), sections: detectSections(lines), lines,
-      withheld: 'unassessable-input',
     }
   }
 

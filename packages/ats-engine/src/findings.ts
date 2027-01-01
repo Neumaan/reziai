@@ -22,6 +22,7 @@ export const FINDING_CATALOG: readonly FindingCatalogEntry[] = [
   { code: 'doc.encrypted', title: 'Encrypted document', severity: 'export-blocker', dimension: 'readability', meaning: 'The document cannot be read at all; no assessment can run.' },
   { code: 'doc.no-text', title: 'No selectable text', severity: 'export-blocker', dimension: 'readability', meaning: 'The document has no extractable text (image-only or empty); scoring and parsing cannot run.' },
   { code: 'doc.bounds', title: 'Document exceeds supported bounds', severity: 'high', dimension: 'readability', meaning: 'The document exceeds the configured page or item limits for this profile.' },
+  { code: 'posting.bounds', title: 'Posting exceeds supported bounds', severity: 'high', dimension: 'match', meaning: 'The posting exceeds the configured size or requirement limits for this profile.' },
   { code: 'contact.email-missing', title: 'Email not found', severity: 'high', dimension: 'readability', meaning: 'No email address was detected in the header area.' },
   { code: 'contact.phone-missing', title: 'Phone not found', severity: 'medium', dimension: 'readability', meaning: 'No phone number was detected in the header area.' },
   { code: 'contact.name-missing', title: 'Name not found', severity: 'high', dimension: 'readability', meaning: 'No candidate name was detected at the top of the document.' },

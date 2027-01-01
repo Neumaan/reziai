@@ -10,25 +10,31 @@
  *   phrases are exempt.
  * - Candidate language hints cannot change the score.
  *
- * Method (deterministic, offline, versioned as `script-heuristic.1`):
- * 1. Script classification per block via Unicode ranges (non-Latin scripts
- *    other than incidental amounts → not English).
+ * Method (deterministic, offline, versioned as `script-heuristic.2`):
+ * 1. Script classification first: a block whose non-Latin letters exceed the
+ *    configured incidental maximum is substantive non-English content and is
+ *    NEVER exempted by the short-block rule (independent review finding:
+ *    short substantive Chinese blocks must not be classified as English).
+ *    1–3 non-Latin letters are treated as incidental (names, identifiers).
  * 2. For Latin blocks: common-English word coverage ratio over word-like
  *    tokens, after removing exempt tokens (taxonomy hits, obvious proper
  *    nouns/acronyms, numbers).
  * 3. Confidence is the ratio itself; a band around the threshold is
  *    "inconclusive" (withhold, zero penalty).
+ *
+ * Tokenization uses the single fixed regex tokenizer (unicode.ts), so
+ * verdicts are identical across execution environments under the same
+ * reported tokenizer version.
  */
 
-import { classifyChar, normalizeKey, scriptProfile, tokenize, type ScriptFamily } from './unicode.ts'
+import { classifyChar, normalizeKey, NON_LATIN_FAMILIES, scriptProfile, tokenize } from './unicode.ts'
 
 export type LanguageVerdict = {
   /** 'en' when confidently English; else a script family label or 'unknown'. */
   readonly language: string
-  /** 0–1 deterministic confidence = coverage ratio for Latin text, 1 for pure non-Latin scripts. */
+  /** 0–1 deterministic confidence = coverage ratio for Latin text, script share for non-Latin scripts. */
   readonly confidence: number
   readonly verdict: 'supported' | 'unsupported' | 'inconclusive'
-  readonly exemptTokens: readonly string[]
 }
 
 /**
@@ -43,7 +49,7 @@ const ENGLISH_MARKERS = new Set([
   'led', 'lead', 'leading', 'managed', 'managing', 'built', 'build', 'building', 'designed',
   'design', 'developed', 'developing', 'develop', 'experience', 'experienced', 'years', 'year',
   'skills', 'skill', 'proficient', 'including', 'included', 'include', 'includes', 'across',
-  'using', 'used', 'use', 'used', 'new', 'more', 'most', 'other', 'others', 'where', 'when',
+  'using', 'used', 'use', 'new', 'more', 'most', 'other', 'others', 'where', 'when',
   'while', 'who', 'what', 'which', 'how', 'all', 'any', 'each', 'than', 'then', 'them', 'its',
   'about', 'into', 'over', 'under', 'after', 'before', 'during', 'within', 'without', 'between',
   'senior', 'junior', 'engineer', 'engineering', 'manager', 'management', 'project', 'projects',
@@ -58,20 +64,24 @@ const ENGLISH_MARKERS = new Set([
   'also', 'but', 'not', 'no', 'nor', 'so', 'if', 'because', 'however', 'through', 'throughout',
 ])
 
-const LATIN_FAMILY: ScriptFamily = 'latin'
-
 /** Is this token exempt from language coverage (RS-007 Q18 exemptions)? */
 function isExemptToken(token: string, exemptChecker: (normalized: string) => boolean): boolean {
   const normalized = normalizeKey(token)
   if (!normalized) return true
   if (/^\d+([.,:/-]\d+)*$/.test(normalized)) return true
   // Acronyms and capitalized proper/company names: no lowercase letters at all
-  // (e.g. "AWS", "GmbH") or an initial-capital single word is treated as a
-  // candidate proper noun. The caller also passes taxonomy/technical hits.
+  // (e.g. "AWS", "GmbH", CJK names). The caller also passes taxonomy/technical hits.
   if (/^[^\p{Ll}]+$/u.test(normalized)) return true
   if (exemptChecker(normalized)) return true
   return false
 }
+
+export type LanguagePolicy = Readonly<{
+  minBlockTokens: number
+  englishMinRatio: number
+  inconclusiveBand: readonly [number, number]
+  incidentalNonLatinMax: number
+}>
 
 /**
  * Assess one text block. `exemptChecker` receives normalized tokens and
@@ -80,23 +90,28 @@ function isExemptToken(token: string, exemptChecker: (normalized: string) => boo
  */
 export function assessBlockLanguage(
   text: string,
-  options: { readonly minTokens: number; readonly englishMinRatio: number; readonly inconclusiveBand: readonly [number, number] },
+  options: LanguagePolicy,
   exemptChecker: (normalized: string) => boolean = () => false,
 ): LanguageVerdict {
+  // 1. Script check FIRST: substantive non-Latin content is never exempted by
+  //    the short-block rule (independent review finding).
+  const profile = scriptProfile(text)
+  let nonLatinLetters = 0
+  let topFamily = 'other'
+  let topCount = 0
+  for (const [family, count] of profile.scripts) {
+    if (NON_LATIN_FAMILIES.has(family)) {
+      nonLatinLetters += count
+      if (count > topCount) { topCount = count; topFamily = family }
+    }
+  }
+  if (nonLatinLetters > options.incidentalNonLatinMax) {
+    return { language: topFamily, confidence: nonLatinLetters / (profile.letters || 1), verdict: 'unsupported' }
+  }
   const tokens = tokenize(normalizeKey(text)).filter((token) => token.isWordLike)
   const meaningful = tokens.filter((token) => !isExemptToken(token.text, exemptChecker))
-  if (meaningful.length < options.minTokens) {
-    return { language: 'en', confidence: 1, verdict: 'supported', exemptTokens: [] }
-  }
-  const profile = scriptProfile(text)
-  const nonLatin = [...profile.scripts.entries()].filter(([family]) => family !== LATIN_FAMILY && family !== 'whitespace' && family !== 'punctuation' && family !== 'symbols' && family !== 'digits' && family !== 'other')
-  if (nonLatin.length > 0) {
-    const total = profile.letters || 1
-    const nonLatinLetters = nonLatin.reduce((sum, [, count]) => sum + count, 0)
-    if (nonLatinLetters / total > 0.1) {
-      const [family] = nonLatin.sort((left, right) => right[1] - left[1])[0]
-      return { language: family, confidence: nonLatinLetters / total, verdict: 'unsupported', exemptTokens: [] }
-    }
+  if (meaningful.length < options.minBlockTokens) {
+    return { language: 'en', confidence: 1, verdict: 'supported' }
   }
   let englishHits = 0
   for (const token of meaningful) {
@@ -104,30 +119,20 @@ export function assessBlockLanguage(
   }
   const ratio = englishHits / meaningful.length
   if (ratio >= options.englishMinRatio) {
-    return { language: 'en', confidence: ratio, verdict: 'supported', exemptTokens: [] }
+    return { language: 'en', confidence: ratio, verdict: 'supported' }
   }
   if (ratio >= options.inconclusiveBand[0]) {
-    return { language: 'unknown', confidence: ratio, verdict: 'inconclusive', exemptTokens: [] }
+    return { language: 'unknown', confidence: ratio, verdict: 'inconclusive' }
   }
   // Confidently not English but Latin script (Spanish/French/German/...).
-  return { language: 'latin-non-english', confidence: 1 - ratio, verdict: 'unsupported', exemptTokens: [] }
+  return { language: 'latin-non-english', confidence: 1 - ratio, verdict: 'unsupported' }
 }
 
-/** True when a character suggests Arabic-script shaping concerns (RTL). */
+/** True when a character suggests Arabic/Hebrew script (RTL) concerns. */
 export function hasRtlText(text: string): boolean {
   for (const char of text) {
     const family = classifyChar(char)
     if (family === 'arabic' || family === 'hebrew') return true
   }
   return false
-}
-
-/**
- * Map a block verdict to a scoring-coverage entry. Substantive blocks are
- * decided per the policy; incidental fragments stay supported.
- */
-export type BlockCoverage = {
-  readonly language: string
-  readonly confidence: number
-  readonly covered: boolean
 }
