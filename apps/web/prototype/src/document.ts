@@ -1,7 +1,7 @@
 import {
   activeEditorPolicy, editorSectionIds, type EditorFontFamily, type EditorPaperSizeId,
   type EditorPolicy, type EditorSectionId, type EditorTemplateId, type EffectiveRenderSettings,
-  type RenderSettings, type SavedRenderSettings,
+  type RenderSettings, type RenderSettingsField, type SavedRenderSettings,
 } from '@resume-studio/config/editor-policy'
 
 export type Section = EditorSectionId
@@ -31,10 +31,13 @@ export type ResumeContent = {
   skills: string[]
 }
 // The full stored document: content plus the candidate's saved layout
-// preferences, preserved verbatim (they may be missing, malformed, unregistered
-// or out-of-bounds; rendering always resolves them through
-// `resolveEffectiveRenderSettings`, never `metadata` directly).
-export type Resume = ResumeContent & { metadata: SavedRenderSettings }
+// preferences, preserved verbatim as an opaque value (they may be missing,
+// null, scalar, array, malformed, unregistered or out-of-bounds; rendering
+// always resolves them through `resolveEffectiveRenderSettings`, never
+// `metadata` directly). Nothing in the storage lifecycle rewrites them:
+// missing stays missing, null stays null, and every other original value
+// survives restoration and autosave exactly as stored.
+export type Resume = ResumeContent & { metadata: unknown }
 
 // The resume section registry is owned by the shared editor policy contract
 // (RS-009); the editor, preview and restore path consume it from there.
@@ -179,6 +182,19 @@ export type DesignControls = {
   fontSize: { min: number; max: number; step: number }
   margins: { min: number; max: number; step: number }
   spacing: { min: number; max: number; step: number }
+}
+
+/**
+ * The saved preferences after ONE explicit design change: an object base
+ * keeps every unrelated saved field verbatim (including invalid ones); a
+ * non-object base starts a fresh preferences object — an explicit candidate
+ * action is the only authorized replacement for unusable stored preferences.
+ */
+export function withSavedPreference(metadata: unknown, name: RenderSettingsField, value: unknown): SavedRenderSettings {
+  const base = typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata)
+    ? { ...(metadata as Record<string, unknown>) }
+    : {}
+  return { ...base, [name]: value }
 }
 
 export function designControlsFor(policy: EditorPolicy): DesignControls {

@@ -248,6 +248,7 @@ export function App() {
   // and consumed by the design controls, the preview and every export path;
   // the saved preferences themselves are only ever changed by explicit edits.
   const effective = useMemo(() => resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy), [resume.metadata])
+  const blocked = store.persistence?.mode === 'blocked' ? store.persistence : undefined
 
   useEffect(() => {
     if (!message) return
@@ -324,7 +325,7 @@ export function App() {
             update((current) => ({ ...current, title }), 'title')
           }} />
         <small className={store.saveFailed ? 'save-error' : ''} role="status">
-          {store.cleared ? 'No local draft stored' : store.saveFailed ? <><CloudOff size={12} /> Local save unavailable</> : <><Check size={12} /> Saved on this device</>}
+          {store.cleared ? 'No local draft stored' : blocked ? 'Local storage needs attention' : store.saveFailed ? <><CloudOff size={12} /> Local save unavailable</> : <><Check size={12} /> Saved on this device</>}
         </small>
       </div>
       <div className="header-actions">
@@ -351,6 +352,24 @@ export function App() {
         </div>
       </div>
     </header>
+    {blocked && <div className="storage-banner" role="alert">
+      <CloudOff size={16} />
+      <div className="storage-banner-text">
+        {blocked.reason === 'unrecoverable'
+          ? <>The saved draft in this browser could not be read. The original data is preserved for recovery, and nothing has been changed.</>
+          : <>This browser blocked access to its local storage. Your saved draft is untouched, and nothing has been changed.</>}
+      </div>
+      <div className="storage-banner-actions">
+        <button className="button" onClick={() => store.retryStorageRead()}>Try again</button>
+        {blocked.reason === 'unrecoverable' && <button className="button" onClick={() => {
+          store.replaceUnrecoverableData()
+          notify('Started a new resume. The previous data stays preserved for recovery.')
+        }}>Start a new resume</button>}
+        <button className="button danger-button" onClick={() => {
+          if (store.deleteLocalData()) notify('Local resume data deleted.')
+        }}>Delete local data</button>
+      </div>
+    </div>}
     <nav className="mobile-tabs" aria-label="Workspace panels">
       {([
         ['edit', 'Edit', FileText], ['preview', 'Preview', ScanText], ['assistant', 'Assistant', Sparkles],

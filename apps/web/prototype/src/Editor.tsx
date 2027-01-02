@@ -1,7 +1,7 @@
 import { useRef, useState, type ReactNode } from 'react'
 import { BriefcaseBusiness, ChevronDown, ChevronUp, FileBadge, Folder, GraduationCap, GripVertical, Plus, SlidersHorizontal, Trash2, Type, UserRound, Wrench } from 'lucide-react'
 import { activeEditorPolicy, type EditorFontFamily, type EditorPaperSizeId, type EditorTemplateId, type EffectiveRenderSettings, type RenderSettingsField } from '@resume-studio/config/editor-policy'
-import { createBullet, createEntry, designControlsFor, reorder, sectionLabels, type Entry, type EntrySection, type Resume, type Section } from './document.ts'
+import { createBullet, createEntry, designControlsFor, reorder, sectionLabels, withSavedPreference, type Entry, type EntrySection, type Resume, type Section } from './document.ts'
 import type { useResumeHistory } from './history.ts'
 
 type Update = ReturnType<typeof useResumeHistory>['update']
@@ -105,9 +105,13 @@ export function Design({ resume, update, settings }: { resume: Resume; update: U
   const controls = designControlsFor(activeEditorPolicy)
   // The controls display the effective settings (policy fallbacks applied) but
   // write explicit candidate choices into the saved preferences; an automatic
-  // fallback never rewrites what the candidate saved.
+  // fallback never rewrites what the candidate saved. A no-op action —
+  // re-selecting the value already in effect — writes nothing, so a recovered
+  // fallback can never be persisted as if it were a candidate choice.
   const set = (name: RenderSettingsField, value: unknown) =>
-    update((current) => ({ ...current, metadata: { ...(current.metadata ?? {}), [name]: value } }), `design:${name}`)
+    update((current) => (settings as Record<string, unknown>)[name] === value
+      ? current
+      : { ...current, metadata: withSavedPreference(current.metadata, name, value) }, `design:${name}`)
   return <div className="design-options">
     <h2>Template</h2>
     <div className="template-options">{controls.templates.map((template) =>
@@ -146,9 +150,17 @@ export function Editor({ resume, update, settings }: { resume: Resume; update: U
   const [dropTarget, setDropTarget] = useState<Section>()
   const dragging = useRef<Section>(undefined)
   const toggle = (section: string) => setExpanded((current) => current.includes(section) ? current.filter((item) => item !== section) : [...current, section])
-  const pushSection = (from: number, to: number) => update((current) => from === to ? current : ({
-    ...current, metadata: { ...(current.metadata ?? {}), sectionOrder: reorder(settings.sectionOrder, from, to) },
-  }))
+  // A reorder is a real design change only when it moves a section inside the
+  // order; boundary moves (Alt+Up on the first section, drops past the ends)
+  // are no-ops that must not persist the recovered order as a saved choice.
+  const pushSection = (from: number, to: number) => update((current) => {
+    const order = settings.sectionOrder
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from === to
+      || from < 0 || to < 0 || from >= order.length || to >= order.length) return current
+    return {
+      ...current, metadata: withSavedPreference(current.metadata, 'sectionOrder', reorder(order, from, to)),
+    }
+  })
   const endDrag = () => { dragging.current = undefined; setDropTarget(undefined) }
 
   return <section className="editor-panel" aria-label="Resume editor">
