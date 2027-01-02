@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { createServer, type ViteDevServer } from 'vite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -173,7 +173,18 @@ test('prototype browser regressions through the real application', async (t) => 
     return
   }
   const root = new URL('..', import.meta.url).pathname
-  const vite: ViteDevServer = await createServer({ root, server: { host: '127.0.0.1', port: 4519, strictPort: true }, logLevel: 'error' })
+  // The dev server also allows the REAL path of the linked workspace
+  // dependencies so the suite works from disposable worktrees (and any linked
+  // checkout) whose node_modules resolves outside the served root.
+  const realDependenciesRoot = (() => {
+    for (const candidate of [join(root, '..', '..', '..', 'node_modules'), join(root, 'node_modules')]) {
+      try {
+        return realpathSync(candidate)
+      } catch { /* try the next candidate */ }
+    }
+    return root
+  })()
+  const vite: ViteDevServer = await createServer({ root, server: { host: '127.0.0.1', port: 4519, strictPort: true, fs: { allow: [root, realDependenciesRoot] } }, logLevel: 'error' })
   let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
   try {
     await vite.listen()

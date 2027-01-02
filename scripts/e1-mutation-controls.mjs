@@ -55,17 +55,14 @@ function worktreeList() {
 function createWorktree() {
   const dir = mkdtempSync(join(tmpdir(), 'reziai-mutation-'))
   execFileSync('git', ['worktree', 'add', '--detach', dir, 'HEAD'], { cwd: repo, encoding: 'utf8' })
-  // The workspace's installed dependencies are shared read-only through the
-  // package-level node_modules symlinks; the mutated sources live in the
-  // worktree itself.
-  for (const packagePath of ['', prototypeDir, configDir]) {
-    const source = join(repo, packagePath, 'node_modules')
-    const target = join(dir, packagePath, 'node_modules')
-    try {
-      execFileSync('ln', ['-s', source, target], { encoding: 'utf8' })
-    } catch {
-      // The root node_modules link target may already exist in the checkout.
-    }
+  // The worktree installs its own dependencies from the local pnpm store
+  // (frozen lockfile, hardlinks from the warm store — a full install in
+  // roughly ten seconds), so the mutated sources AND their dependency tree
+  // are fully isolated and disposable.
+  const install = spawnSync('corepack', ['pnpm', 'install', '--frozen-lockfile', '--prefer-offline'], { cwd: dir, encoding: 'utf8' })
+  if (install.status !== 0) {
+    removeWorktree(dir)
+    throw new Error(`worktree dependency installation failed:\n${install.stdout}\n${install.stderr}`)
   }
   return dir
 }
