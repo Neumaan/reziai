@@ -3,8 +3,12 @@ import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { foundationPresentation } from '@resume-studio/config/presentation'
 import { isAuthApiPath, routes } from '@resume-studio/config/routes'
+import { authIngress } from '../src/auth.ts'
 import { authContract } from '../src/auth-routes.ts'
-import { checkoutStatus, checkoutStatusPolling, commerceContract, passStatus, passStatusError, publicOffersView } from '../src/commerce.ts'
+import {
+  checkoutAdmissionRequest, checkoutDispatchRequest, checkoutQuoteQuery, checkoutStatus, checkoutStatusPolling,
+  commerceContract, passStatus, passStatusError, publicOffersView,
+} from '../src/commerce.ts'
 import { eligibilityContract, eligibilityError } from '../src/eligibility.ts'
 import { gatewayRouteList, gatewayRoutes, matchGatewayRoute } from '../src/gateway.ts'
 import { governanceContract, validateSettingsResult } from '../src/governance.ts'
@@ -22,6 +26,9 @@ test('R-4 gatewayRouteList covers every isAuthApiPath route uniquely with matchi
     routes.policy,
     routes.apiPassStatus,
     routes.apiCheckoutStatus,
+    routes.apiCheckoutQuote,
+    routes.apiCheckoutAdmission,
+    routes.apiCheckoutDispatch,
     routes.policyAcceptance,
   ]
   assert.deepEqual(gatewayRouteList.map((r) => r.path), expectedPaths)
@@ -48,6 +55,15 @@ test('R-4 gatewayRouteList covers every isAuthApiPath route uniquely with matchi
   assert.equal(matchGatewayRoute(routes.apiPassStatus)?.successSchema, passStatus)
   assert.equal(matchGatewayRoute(routes.apiCheckoutStatus)?.method, 'GET')
   assert.equal(matchGatewayRoute(routes.apiCheckoutStatus)?.successSchema, checkoutStatus)
+  // Topic 12.3 §§1.2–1.3 (checkpoint 12.3.2): the checkout quote/admission/dispatch
+  // entry points join the authenticated gateway path — the quote as a closed GET query,
+  // the two writes with the explicit commerce action, body limit and input contract.
+  assert.equal(matchGatewayRoute(routes.apiCheckoutQuote)?.method, 'GET')
+  assert.equal(matchGatewayRoute(routes.apiCheckoutQuote)?.query, checkoutQuoteQuery)
+  assert.equal(matchGatewayRoute(routes.apiCheckoutAdmission)?.action, authIngress.commerce)
+  assert.equal(matchGatewayRoute(routes.apiCheckoutAdmission)?.input, checkoutAdmissionRequest)
+  assert.equal(matchGatewayRoute(routes.apiCheckoutDispatch)?.action, authIngress.commerce)
+  assert.equal(matchGatewayRoute(routes.apiCheckoutDispatch)?.input, checkoutDispatchRequest)
   assert.equal(matchGatewayRoute(routes.apiPublicOffers), undefined)
   assert.equal(matchGatewayRoute(routes.apiPublicCommerce), undefined)
   assert.equal(isAuthApiPath(routes.apiPublicOffers), false)

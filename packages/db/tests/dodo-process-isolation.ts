@@ -1,6 +1,7 @@
 // Run only inside an isolated disposable Linux guest with a local SCRAM cluster.
 // The fixture launcher is the only privileged process. Never use host accounts.
 import { checkDistinctServices } from '../src/dodo-service-identity.ts'
+import { verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { test } from 'node:test'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -34,14 +35,18 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   const world = await installBillingWorld(t, 'dodproc', { providerPolicy: true, withoutCredentials: true })
   const buyer = await world.newBuyer('isolated')
   const checkoutId = await world.admit(buyer)
-  const { rows: [row] } = await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() + interval '2 hours'
-    where id = ${checkoutId} returning request_id`)
+  // Topic 12.3 §3.3 (checkpoint 12.3.2): both quote pins are frozen at admission,
+  // so the dispatch windows come from the published 60-minute fixture policy and
+  // no expiry is mutated afterwards; the later refusals are the dispatch-state
+  // boundaries (prepare refuses any row past not_dispatched).
+  const { rows: [row] } = await world.admin.db.execute<{ request_id: string }>(sql`
+    select request_id::text as request_id from public.checkouts where id = ${checkoutId}`)
   await world.admin.db.execute(sql`insert into commerce_access.provider_webhook_keysets
     (environment,merchant_account_id,generation,current_slot_ref) values ('test',${world.merchantId},1,'fixture.current')`)
   const uncertainBuyer = await world.newBuyer('uncertain')
   const uncertainId = await world.admit(uncertainBuyer)
-  const { rows: [uncertainRow] } = await world.admin.db.execute(sql`update public.checkouts
-    set expires_at = clock_timestamp() + interval '2 hours' where id = ${uncertainId} returning request_id`)
+  const { rows: [uncertainRow] } = await world.admin.db.execute<{ request_id: string }>(sql`
+    select request_id::text as request_id from public.checkouts where id = ${uncertainId}`)
   const { verifierUrl, commerceUrl, context } = await world.isolatedServices()
   const endpoint = new URL(commerceUrl)
   const verifierIdentity = new URL(verifierUrl)
@@ -70,8 +75,14 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   const product = { businessRef: world.businessRef, merchantAccountId: world.merchantId, routeVersionId: world.routeVersionId,
     catalogPriceId: world.price.id, providerProductRef: 'fixture_price_1', currency: 'CAD', amountMinor: '1000',
     fixedOneTimeCharge: true, discounts: false, addedTax: false, adaptivePricing: false, addOns: false }
-  const admission = { checkoutId, checkoutRequestId: row.request_id, merchantAccountId: world.merchantId }
-  const uncertainAdmission = { checkoutId: uncertainId, checkoutRequestId: uncertainRow.request_id, merchantAccountId: world.merchantId }
+  const admission = { checkoutId, checkoutRequestId: row.request_id }
+  const uncertainAdmission = { checkoutId: uncertainId, checkoutRequestId: uncertainRow.request_id }
+  const identityPolicyVersion = verificationRuntimeFixture('test').policies.identity!.policy.version
+  const sessionExpiresAtMs = Date.now() + 10 * 60_000
+  const dispatchCommand = (target: { checkoutId: string; checkoutRequestId: string }, operation = 'dispatch') => ({
+    operation, admission: target, uncertainId, actor: { identity: buyer.identity, accountId: buyer.account.id },
+    identityPolicyVersion, sessionExpiresAtMs,
+  })
   function launch(role: 'verifier' | 'commerce' | 'unrelated') {
     const verifier = role === 'verifier'
     const unrelated = role === 'unrelated'
@@ -134,11 +145,11 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   const commerce = launch('commerce')
   await commerce.receive('ready')
   async function dispatch(expected: string, target = admission) {
-    commerce.send({ operation: 'dispatch', admission: target, uncertainId })
+    commerce.send(dispatchCommand(target))
     await commerce.receive(expected, { exposed: expected === 'verified_session' })
   }
   async function reconcile(expected: string) {
-    commerce.send({ operation: 'reconcile', admission, uncertainId })
+    commerce.send(dispatchCommand(admission, 'reconcile'))
     await commerce.receive(expected, { uncertain: 'access_denied' })
   }
   await dispatch('verified_session')
@@ -160,7 +171,6 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   // against a genuinely distinct restarted process, so recovery can depend
   // only on persisted state — never on in-memory tracking, cached
   // credentials or the original process identity.
-  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute' where id = ${checkoutId}`)
   await reconcile('recorded')
   const receipts = async () => (await world.admin.db.execute<{ id: string }>(sql`
     select id from public.webhook_events order by id`)).rows
@@ -177,11 +187,9 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   await reconcile('duplicate')
   assert.deepEqual(await receipts(), recorded, 'the restarted verifier keeps the original receipt identity')
   await dispatch('checkout_unavailable', uncertainAdmission)
-  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
-    where id = ${uncertainId}`)
   await dispatch('checkout_unavailable', uncertainAdmission)
   assert.deepEqual(await readUncertain(), uncertain,
-    'the restarted verifier preserves the expired reference-less obligation without replay or exposure')
+    'the restarted verifier preserves the reference-less uncertain obligation without replay or exposure')
   const body = JSON.stringify({ type: 'payment.succeeded', timestamp: version, business_id: world.businessRef,
     data: { ...payment, payload_type: 'Payment' } })
   const timestamp = Math.floor(Date.now() / 1000)

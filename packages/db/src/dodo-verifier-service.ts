@@ -8,8 +8,8 @@ import {
   createDodoPrivateServer, type PrivateSocketBinding, type PrivateOperation, type PrivateRequest, type PrivateResponse,
 } from './dodo-private-invocation.ts'
 import {
-  type VerifierCommands, readVerifierInvocationTarget, readVerifierScope, recordVerifierEvidence,
-  verifierSigningCandidates, type VerifierScope,
+  type VerifierCommands, computeVerifierScopeDigest, readVerifierInvocationTarget, readVerifierScope,
+  recordVerifierDispatchRequest, recordVerifierEvidence, verifierSigningCandidates, type VerifierScope,
 } from './dodo-verifier.ts'
 
 // Topic 7.8 §§3.3–3.5: the verifier service composition. It owns the private
@@ -246,9 +246,14 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
     if (!plan || plan.planDigest !== request.planDigest || plan.invocationId !== request.invocationId) {
       return refuse(request, 'invalid_request')
     }
-    // The caller has committed dispatch_started_uncertain; the verifier
-    // independently reads the committed state and rechecks the plan, the
-    // fresh quote time, the originating merchant and the current limits.
+    // Topic 12.3 §5.2 (checkpoint 12.3.2, approved D8): the continuation runs
+    // in three isolated short-lived commands after the caller's committed
+    // start — the committed-state read that derives the start instant and
+    // rechecks the held plan, the one-use dispatch-evidence write under the
+    // canonical §5.2 lock order, and the final locked checkout_send
+    // authorization whose last validation statement linearizes database
+    // authority — followed by the single provider send. Every failure between
+    // them supplies zero send permits and retains uncertainty.
     let target: Awaited<ReturnType<typeof readVerifierInvocationTarget>>
     let scope: VerifierScope
     try {
@@ -294,12 +299,83 @@ export function createDodoVerifierService(options: DodoVerifierServiceOptions) {
         request.signal?.aborted || Date.now() + scope.providerOperations.providerAttemptMs + plan.ttlMinutes * 60_000 >
         Date.parse(plan.quoteExpiresAtUtc)) return refuse(request, 'dispatch_uncertain')
 
+    // Stage: the one-use dispatch-evidence record (§5.2). The closed 18-key
+    // payload is built only from the held validated plan, the committed start
+    // instant and the versioned digest of the validated complete scope. The
+    // SQL writer recomputes the authoritative projection under the canonical
+    // lock order and fail-closes on any divergence. The pinned deadline is
+    // the original wire integer — the same value the start SQL pinned — never
+    // the clipped execution cap.
+    const scopeDigest = computeVerifierScopeDigest(scope)
+    if (!scopeDigest || !Number.isSafeInteger(request.originalDeadlineMs)) {
+      return refuse(request, 'invalid_request')
+    }
+    let evidence: Awaited<ReturnType<typeof recordVerifierDispatchRequest>>
+    try {
+      evidence = await commands.run(request, db => recordVerifierDispatchRequest(db, request.localId, {
+        invocationId: request.invocationId,
+        startAtUtc: target.dispatchUpdatedAtUtc!,
+        planDigest: plan.planDigest,
+        sendByUtc: plan.sendByUtc,
+        deadlineMs: request.originalDeadlineMs!,
+        publicationId: scope.publicationId,
+        bindingGeneration: plan.bindingGeneration,
+        scopeVersion: 1,
+        scopeDigest,
+        encodingVersion: 1,
+        providerOrigin: options.providerOrigin,
+        method: 'POST',
+        path: '/checkouts',
+        idempotencyKey: `checkout:${plan.checkoutId}`,
+        providerProductRef: plan.providerProductRef,
+        ttlMinutes: plan.ttlMinutes,
+        returnUrlBase: options.returnUrlBase,
+        providerRequestDigest: plan.providerRequestDigest,
+      }))
+    } catch {
+      return refuse(request, 'dispatch_uncertain')
+    }
+    // The §5.2 boundary table: only 'recorded' supplies the single send
+    // permit. An existing record is never a substitute permit for a later
+    // attempt, and an expired window supplies none.
+    if (evidence.outcome === 'invalid_request') return refuse(request, 'invalid_request')
+    if (evidence.outcome === 'access_denied') return refuse(request, 'access_denied')
+    if (evidence.outcome === 'binding_changed') return refuse(request, 'binding_conflict')
+    if (evidence.outcome === 'expired' || evidence.outcome === 'already_recorded') {
+      return refuse(request, 'dispatch_uncertain')
+    }
+
+    // Stage: the final locked authorization (§5.2). The VOLATILE checkout_send
+    // branch recomputes the complete projection with a post-wait clock sample,
+    // compares its digest with the immutable scope digest of the committed
+    // evidence row and rechecks every start/evidence pin; the returned target
+    // must still match the held plan before the send.
+    let authorized: Awaited<ReturnType<typeof readVerifierInvocationTarget>>
+    try {
+      authorized = await commands.run(request,
+        db => readVerifierInvocationTarget(db, 'checkout_send', request.localId))
+    } catch {
+      return refuse(request, 'dispatch_uncertain')
+    }
+    if (!authorized || authorized.providerCheckoutRef !== null || authorized.providerTransactionRef !== null ||
+        authorized.checkoutRequestId !== plan.checkoutRequestId ||
+        authorized.merchantAccountId !== plan.merchantAccountId ||
+        authorized.routeVersionId !== plan.routeVersionId || authorized.catalogPriceId !== plan.catalogPriceId ||
+        authorized.amountMinor !== plan.amountMinor || authorized.currency !== plan.currency ||
+        authorized.providerProductRef !== plan.providerProductRef ||
+        authorized.quoteExpiresAtUtc !== plan.quoteExpiresAtUtc ||
+        authorized.bindingGeneration !== plan.bindingGeneration ||
+        authorized.publicationId !== scope.publicationId) {
+      return refuse(request, 'binding_conflict')
+    }
+
     // Provider I/O holds no database connection, lease or lock. The retry
     // contract uses the exact same origin, method, path and encoded body
     // with the plan's idempotency key.
     const body = checkoutRequestBody(plan, { returnUrlBase: options.returnUrlBase })
     const key = `checkout:${plan.checkoutId}`
-    if (sha256(canonicalArray([options.providerOrigin, 'POST', '/checkouts', body, key])) !== plan.providerRequestDigest) {
+    if (sha256(canonicalArray([options.providerOrigin, 'POST', '/checkouts', body, key])) !== plan.providerRequestDigest ||
+        request.signal?.aborted) {
       return refuse(request, 'dispatch_uncertain')
     }
     const earliestExpiry = Date.now() + plan.ttlMinutes * 60_000

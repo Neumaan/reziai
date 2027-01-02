@@ -26,6 +26,7 @@ import {
   accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
 } from '../src/schema.ts'
 import { settings } from './settings.ts'
+import { seedUncertainDispatch } from './commerce-billing-fixture.ts'
 
 // Checkpoint 6.6.2 acceptance (Topic 6.6 §5 + approved §3.1 amendment): the sixth-pool
 // billing store, typed contracts, billing lease worker, readiness and F-02 parity —
@@ -267,6 +268,7 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
   const commercePolicy = commercePolicySchema.parse({
     schemaVersion: 1, environment: 'test', version: 'commerce.c66s', activeSellerProfileId: supplier.id,
     routes: [parsedRoute], offers: { schemaVersion: 1, version: 'offers.c66s', offers: [offer] },
+    checkout: { quoteWindowMinutes: 60 },
   })
   const { rows: designationRows } = await admin.db.execute<{ version: number }>(sql`
     select version from release_owner_designations where environment = 'test'
@@ -287,6 +289,7 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
       expectedActivePublication: { kind: 'published' as const, publication: { id: pubRows[0].id, version: pubRows[0].version } },
       changes: [{ section: 'commerce', values: {
         activeSellerProfileId: commercePolicy.activeSellerProfileId, routes: commercePolicy.routes,
+        checkout: { quoteWindowMinutes: 60 },
         offers: { schemaVersion: 1, offers: commercePolicy.offers!.offers },
       } }],
     },
@@ -369,19 +372,47 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
   async function admit(person: { account: { id: string }; identity: typeof buyer.identity }) {
     const checkout = await store.admitCheckout({ ...context(), accountId: person.account.id, identity: person.identity }, context(), {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: price.id,
-      requestId: randomUUID(), merchantAccountId: merchant.id, quotedAmountMinor: Number(price.amount_minor),
-      quotedCurrency: 'CAD', quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
+      requestId: randomUUID(), quotedAmountMinor: Number(price.amount_minor),
+      quotedCurrency: 'CAD',
     })
     return checkout.checkoutId
   }
 
+  // Topic 12.3 §3.3 (checkpoint 12.3.2): expires_at is frozen at admission, so a
+  // controlled expiry window is an owner insert with the buyer's acceptance pins
+  // (the billing_seed_dispatch trigger seeds the dispatch row).
+  async function insertExpiredCheckout(person: { account: { id: string }; identity: typeof buyer.identity },
+    expiresAt: Date) {
+    const { rows: [pins] } = await admin.db.execute<{
+      acceptance_id: string, publication_id: string, catalog_id: string, contractual_version: string,
+      material_version: string, bundle_digest: string, document_versions: unknown, notice_version: string | null
+    }>(sql`
+      select e.id as acceptance_id, e.publication_id, e.catalog_id, e.contractual_version,
+        e.material_version, e.bundle_digest_sha256 as bundle_digest, e.document_versions,
+        e.notice_document_version as notice_version
+      from public.policy_acceptance_events e
+      where e.account_id = ${person.account.id} and e.publication_id is not null
+      order by e.occurred_at desc limit 1`)
+    const id = randomUUID()
+    await admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('resume_studio.commerce_checkout_insert', 'on', true)`)
+      await tx.execute(sql`insert into public.checkouts (id, account_id, catalog_price_id, route_version_id,
+          request_id, merchant_account_id, provider_checkout_ref, state, quoted_amount_minor, quoted_currency,
+          created_at, expires_at, updated_at, acceptance_id, policy_publication_id, accepted_contractual_version,
+          accepted_material_version, accepted_bundle_digest, accepted_document_versions, accepted_notice_version,
+          catalog_id)
+        values (${id}, ${person.account.id}, ${price.id}, ${routeVersionId}, ${randomUUID()},
+          ${merchant.id}, null, 'pending', ${price.amount_minor}, 'CAD',
+          clock_timestamp(), ${expiresAt}, clock_timestamp(), ${pins.acceptance_id},
+          ${pins.publication_id}, ${pins.contractual_version}, ${pins.material_version}, ${pins.bundle_digest},
+          ${JSON.stringify(pins.document_versions)}::jsonb, ${pins.notice_version}, ${pins.catalog_id})`)
+    })
+    return id
+  }
+
   const dispatchRef = (checkoutId: string) => `c66s-${checkoutId}`
   async function dispatch(checkoutId: string) {
-    const uncertain = await store.recordDispatchTransition(context(), {
-      checkoutId, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null,
-    })
-    assert.equal(uncertain.status, 'recorded')
-    assert.equal(uncertain.dispatchState, 'dispatch_started_uncertain')
+    await seedUncertainDispatch(admin.db, 'test', deploymentId, checkoutId)
     const done = await store.recordDispatchTransition(context(), {
       checkoutId, targetState: 'dispatched', providerCheckoutRef: dispatchRef(checkoutId),
     })
@@ -1237,14 +1268,16 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
     assert.equal(mismatch.status, 'checkout_unresolved')
 
     // The committed not_dispatched evidence permits unfulfilled only after expiry.
+    // Topic 12.3 §3.3 (checkpoint 12.3.2): the quote window is frozen at
+    // admission, so the premature denial runs against a live row and the
+    // expired resolution against an owner-inserted row with a passed window.
     const expireBuyer = await newBuyer('expire')
-    const expireCheckout = await admit(expireBuyer)
+    const liveCheckout = await admit(expireBuyer)
     const premature = await store.recordDispatchTransition(context(), {
-      checkoutId: expireCheckout, targetState: 'not_dispatched', providerCheckoutRef: null,
+      checkoutId: liveCheckout, targetState: 'not_dispatched', providerCheckoutRef: null,
     })
     assert.equal(premature.status, 'checkout_unresolved')
-    await admin.db.execute(sql`update public.checkouts
-      set expires_at = clock_timestamp() - interval '1 second' where id = ${expireCheckout}`)
+    const expireCheckout = await insertExpiredCheckout(expireBuyer, new Date(Date.now() - 1_000))
     const unfulfilled = await store.recordDispatchTransition(context(), {
       checkoutId: expireCheckout, targetState: 'not_dispatched', providerCheckoutRef: null,
     })

@@ -20,7 +20,11 @@ export async function checkDodoVerifierReadiness(db: VerifierConnection, scope: 
     with permitted(signature) as (values
       ('commerce_access.read_dodo_verifier_candidates()'),
       ('commerce_access.read_dodo_invocation_target(text,uuid)'),
-      ('commerce_access.record_dodo_evidence(uuid,uuid,jsonb)')
+      ('commerce_access.record_dodo_evidence(uuid,uuid,jsonb)'),
+      -- Topic 12.3 §5.2 (checkpoint 12.3.2): the one-use dispatch request writer
+      -- is the verifier's sole additional grant; the renamed guarded prior
+      -- branches stay owner-private behind the SECURITY DEFINER dispatcher.
+      ('commerce_access.record_dodo_dispatch_request(uuid,jsonb)')
     )
     select current_user = session_user
       and has_schema_privilege(session_user,'commerce_access','USAGE')

@@ -72,11 +72,36 @@ export const checkoutStatusPollingSchema = z.strictObject({
 })
 export type CheckoutStatusPolling = z.output<typeof checkoutStatusPollingSchema>
 
+// Topic 12.3 §3.1/§3.4 (checkpoint 12.3.2): the optional typed quote-window slice of
+// the commerce section. Closed object with the approved 20-1,440 minute bound (§3.2
+// derives the operational floor from the shipped Topic 7.8 preflight mathematics;
+// the proposed fixture value is 60 minutes). The published shape is validated in
+// SQL with exact numeric truncation equality by migration 0020
+// (commerce_access.valid_checkout_policy); 0019 rejected the key by presence.
+export const checkoutQuotePolicySchema = z.strictObject({
+  quoteWindowMinutes: z.int().min(20).max(1440),
+})
+export type CheckoutQuotePolicy = z.output<typeof checkoutQuotePolicySchema>
+
+// Topic 12.3 §3.6 (checkpoint 12.3.2): the optional typed expiry-sweep slice
+// consumed only by the commerce runtime. Closed object of the typed cadence
+// (10,000-60,000 integral milliseconds) and batch size (1-25). Validated in SQL by
+// migration 0020 (commerce_access.checkout_expiry_sweep_valid); 0019 rejected the
+// key by presence. The 10-second minimum, 60-second maximum, one-pass-per-process
+// and 25-row ceiling are code-enforced safety limits no publication can raise.
+export const checkoutExpirySweepSchema = z.strictObject({
+  intervalMs: z.int().min(10000).max(60000),
+  batchSize: z.int().min(1).max(25),
+})
+export type CheckoutExpirySweep = z.output<typeof checkoutExpirySweepSchema>
+
 const commerceFields = z.strictObject({
   activeSellerProfileId: z.uuid(),
   routes: z.array(commerceRouteSchema).min(1).max(64),
   providerOperations: providerOperationsSchema.optional(),
   checkoutStatusPolling: checkoutStatusPollingSchema.optional(),
+  checkout: checkoutQuotePolicySchema.optional(),
+  checkoutExpirySweep: checkoutExpirySweepSchema.optional(),
 })
 
 function checkRoutes(policy: z.output<typeof commerceFields>, ctx: z.RefinementCtx) {

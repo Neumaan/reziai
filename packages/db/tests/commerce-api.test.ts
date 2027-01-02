@@ -17,7 +17,7 @@ import { privacyPolicyFixture, privacyQualificationFixture } from '../../config/
 import { forwardAuth } from '../../../apps/marketing/src/auth-gateway.ts'
 import { createConfiguredApiServer } from '../../../apps/api/src/runtime-server.ts'
 import { connectDatabase } from '../src/client.ts'
-import { createCommerceStore } from '../src/commerce.ts'
+import { commerceAdmissionErrorMap, CommerceError, createCommerceStore } from '../src/commerce.ts'
 import { createGovernanceAuthorityConnection, createPublicationGovernance } from '../src/governance.ts'
 import { bindGovernanceLogins } from './governance-command-fixture.ts'
 import { bootstrapCommerceDevelopment } from './commerce-development-fixture.ts'
@@ -193,6 +193,9 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
   const commercePolicyFor = (version: string, amountMinor: number) => commercePolicySchema.parse({
     schemaVersion: 1, environment: 'test', version, activeSellerProfileId: supplier.id,
     routes: [route],
+    // Topic 12.3 §3.2 (checkpoint 12.3.2): the published quote policy travels
+    // with the offer projection so the approval digest matches the candidate.
+    checkout: { quoteWindowMinutes: 60 },
     offers: { schemaVersion: 1, version, offers: [offerFor(amountMinor)] },
   })
   let publishedCommerce: ReturnType<typeof commercePolicyFor> | undefined
@@ -290,6 +293,7 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
         expectedActivePublication: { kind: 'published', publication: { id: publicationId, version: rows[0].version } },
         changes: [{ section: 'commerce', values: {
           activeSellerProfileId: next.activeSellerProfileId, routes: next.routes,
+          checkout: { quoteWindowMinutes: 60 },
           offers: { schemaVersion: 1, offers: next.offers!.offers },
         } }],
       },
@@ -367,6 +371,35 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
   await attest(other)
   await accept(other)
 
+  // This fixture's world stays at the 0013 baseline until the 6.6.1 upgrade subtest, so
+  // its admissions drive the prior 16-argument contract (caller-supplied merchant and
+  // expiry) through the restricted commerce login — the same typed-denial surfacing the
+  // historical store performed before checkpoint 12.3.2 replaced the ABI. The replacement
+  // server-derived admission is exercised on the fully migrated world by
+  // commerce-store-entrypoints.test.ts.
+  async function legacyAdmit(person: { account: { id: string }, identity: typeof buyer.identity }, quote: {
+    priceId: string, amountMinor: number, currency?: string, merchantAccountId?: string, expiresAt?: Date
+  }) {
+    const { rows: [row] } = await commerceDb.execute<{
+      outcome: string, checkout_id: string | null, account_id: string | null, expires_at: string | null
+    }>(sql`
+      select * from commerce_access.admit_checkout(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${person.identity.subject},
+        ${syntheticMarketA}, 'pass.synthetic', ${person.account.id}::uuid,
+        ${quote.priceId}::uuid, ${randomUUID()}::uuid, ${quote.merchantAccountId ?? merchant.id}::uuid,
+        ${quote.amountMinor}::bigint, ${quote.currency ?? 'CAD'},
+        ${quote.expiresAt ?? sql`clock_timestamp() + interval '10 minutes'`})
+    `)
+    const denial = row?.outcome != null ? commerceAdmissionErrorMap[row.outcome] : undefined
+    if (denial) throw new CommerceError(denial)
+    if (row?.outcome !== 'admitted' || !row.checkout_id || row.account_id !== person.account.id || !row.expires_at) {
+      throw new CommerceError('commerce_unavailable')
+    }
+    return { status: 'admitted' as const, checkoutId: row.checkout_id, expiresAt: new Date(row.expires_at) }
+  }
+
   async function frozenPriceId() {
     const { rows } = await admin.db.execute<{ id: string, amount_minor: string }>(sql`
       select cp.id, cp.amount_minor::text as amount_minor
@@ -396,15 +429,43 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     assert.equal((await fetch(`${origin}${routes.apiPassStatus}?market=SYNTH-AA`, { headers: buyerHeaders })).status, 400)
   })
 
+  // Topic 12.3 §3.3 (checkpoint 12.3.2): the quote window is server-derived from the
+  // published policy and frozen with its publication pin, so the short-window fixture
+  // row is inserted directly by the owner with the buyer's acceptance pins (the
+  // insert-guard GUC discipline); the expiry boundary stays controlled. The store's
+  // server-derived window is exercised in commerce-store-entrypoints.test.ts.
   const { rows: [{ expires_at: expiresAt }] } = await admin.db.execute<{ expires_at: string }>(sql`
     select clock_timestamp() + interval '2 seconds' as expires_at
   `)
   const quoteExpiry = new Date(expiresAt)
-  const admitted = await store.admitCheckout(actor(buyer), context(), {
-    market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: frozen.id,
-    requestId: randomUUID(), merchantAccountId: merchant.id,
-    quotedAmountMinor: Number(frozen.amount_minor), quotedCurrency: 'CAD', quotedExpiresAt: quoteExpiry,
-  })
+  const admitted = await (async () => {
+    const { rows: [pins] } = await admin.db.execute<{
+      acceptance_id: string, publication_id: string, catalog_id: string, contractual_version: string,
+      material_version: string, bundle_digest: string, document_versions: unknown, notice_version: string | null
+    }>(sql`
+      select e.id as acceptance_id, e.publication_id, e.catalog_id, e.contractual_version,
+        e.material_version, e.bundle_digest_sha256 as bundle_digest, e.document_versions,
+        e.notice_document_version as notice_version
+      from public.policy_acceptance_events e
+      where e.account_id = ${buyer.account.id} and e.publication_id is not null
+      order by e.occurred_at desc limit 1
+    `)
+    const id = randomUUID()
+    await admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('resume_studio.commerce_checkout_insert', 'on', true)`)
+      await tx.execute(sql`insert into public.checkouts (id, account_id, catalog_price_id, route_version_id,
+          request_id, merchant_account_id, provider_checkout_ref, state, quoted_amount_minor, quoted_currency,
+          created_at, expires_at, updated_at, acceptance_id, policy_publication_id, accepted_contractual_version,
+          accepted_material_version, accepted_bundle_digest, accepted_document_versions, accepted_notice_version,
+          catalog_id)
+        values (${id}, ${buyer.account.id}, ${frozen.id}, ${routeVersionId}, ${randomUUID()},
+          ${merchant.id}, null, 'pending', ${frozen.amount_minor}, 'CAD',
+          clock_timestamp(), ${quoteExpiry}, clock_timestamp(), ${pins.acceptance_id},
+          ${pins.publication_id}, ${pins.contractual_version}, ${pins.material_version}, ${pins.bundle_digest},
+          ${JSON.stringify(pins.document_versions)}::jsonb, ${pins.notice_version}, ${pins.catalog_id})`)
+    })
+    return { status: 'admitted' as const, checkoutId: id }
+  })()
   assert.equal(admitted.status, 'admitted')
 
   await t.test('pass-status endpoint: unresolved checkout survives quote expiry and is account-isolated', async () => {
@@ -418,12 +479,7 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
       (error: unknown) => error instanceof Error && (error as { status?: string }).status === 'pending_checkout',
     )
     await assert.rejects(
-      store.admitCheckout(actor(buyer), context(), {
-        market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: frozen.id,
-        requestId: randomUUID(), merchantAccountId: merchant.id,
-        quotedAmountMinor: Number(frozen.amount_minor), quotedCurrency: 'CAD',
-        quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
-      }),
+      legacyAdmit(buyer, { priceId: frozen.id, amountMinor: Number(frozen.amount_minor) }),
       (error: unknown) => error instanceof Error && (error as { status?: string }).status === 'pending_checkout',
     )
   })
@@ -467,6 +523,8 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
         `)
         assert.equal(grant.outcome, 'granted')
         activatedGrant = grant.grant_id
+        // The pre-0014 baseline has no checkout resolution guard yet; the 6.6.1
+        // upgrade subtest below proves the migrated world enforces it.
         await tx.execute(sql`update public.checkouts set state = 'succeeded' where id = ${admitted.checkoutId}`)
       })
       assert.ok(inFlight)
@@ -638,12 +696,7 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     // `other` has a fresh admission; a fixture-owner grant whose 30-day window ends shortly
     // after now exercises the half-open [starts_at, ends_at) boundary through real HTTP.
     const current = await frozenPriceId()
-    const otherAdmission = await store.admitCheckout(actor(other), context(), {
-      market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: current.id,
-      requestId: randomUUID(), merchantAccountId: merchant.id,
-      quotedAmountMinor: Number(current.amount_minor), quotedCurrency: 'CAD',
-      quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
-    })
+    const otherAdmission = await legacyAdmit(other, { priceId: current.id, amountMinor: Number(current.amount_minor) })
     const otherPayment = await commitCommerceWitnessPayment(admin.db, merchant.id, otherAdmission.checkoutId,
       other.account, Number(current.amount_minor), `txn-c14a-b-${suffix}`)
     const boundaryGrant = randomUUID()
@@ -687,6 +740,8 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     assert.deepEqual(await foreignPending.json(), { status: 'access_denied' })
     await admin.db.transaction(async (tx) => {
       await tx.execute(sql`select id from public.accounts where id = ${other.account.id} for update`)
+      // The pre-0014 baseline has no checkout resolution guard yet; the 6.6.1
+      // upgrade subtest below proves the migrated world enforces it.
       await tx.execute(sql`update public.checkouts set state = 'failed' where account_id = ${other.account.id} and state = 'pending'`)
     })
     await assertPassView(otherHeaders, { status: 'no_effective_pass', pendingCheckout: false })
@@ -696,9 +751,13 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
   })
 
   await t.test('6.6.1 upgrades populated 0013 ledgers and exercises real billing SQL under restricted logins', async (subtest) => {
+    // The fixture admits both before the upgrade (0013 baseline: legacy 16-argument
+    // contract) and after it (migrated world: the replacement server-derived ABI).
+    let migrationUpgraded = false
     await verifyBillingMigration(subtest, {
       owner: admin.db, commerce: commerceDb, governance: governanceDb,
-      ownerSettings: { ...settings, connectionUrl: roleUrl(migrationOwner) }, merchantId: merchant.id,
+      ownerSettings: { ...settings, connectionUrl: roleUrl(migrationOwner) },
+      merchantId: merchant.id, deploymentId,
       admit: async () => {
         const [account] = await admin.db.insert(accounts).values({}).returning()
         const identity = { ...buyer.identity, subject: `billing_test_${randomUUID()}` }
@@ -707,14 +766,19 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
         const price = await frozenPriceId()
         await attest(person)
         await accept(person)
-        const checkout = await store.admitCheckout(actor(person), context(), {
-          market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: price.id,
-          requestId: randomUUID(), merchantAccountId: merchant.id, quotedAmountMinor: Number(price.amount_minor),
-          quotedCurrency: 'CAD', quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
-        })
+        const checkout = migrationUpgraded
+          ? await store.admitCheckout(actor(person), context(), {
+              market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: price.id,
+              requestId: randomUUID(), quotedAmountMinor: Number(price.amount_minor),
+              quotedCurrency: 'CAD',
+            })
+          : await legacyAdmit(person, { priceId: price.id, amountMinor: Number(price.amount_minor) })
         return { id: checkout.checkoutId, account: account.id, amount: Number(price.amount_minor) }
       },
-      afterUpgrade: () => provisionDodoBinding(admin.db, deploymentId, merchant.id),
+      afterUpgrade: async () => {
+        await provisionDodoBinding(admin.db, deploymentId, merchant.id)
+        migrationUpgraded = true
+      },
       prepareForUpgrade: async () => {
         const view = await (await passRead(buyerHeaders)).json()
         assert.equal(view.status, 'effective')
@@ -743,5 +807,74 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
       { headers: buyerHeaders })).json()
     assert.equal(passAfterRouteRevocation.status, 'effective')
     assert.equal(passAfterRouteRevocation.purchasedTerms.refundTermsRef, terms.version)
+  })
+
+  await t.test('the runtime owns the bounded expiry pass and resolves an abandoned checkout at startup', async () => {
+    // Topic 12.3 §2.7 acceptance: the real runtime composition starts the pass after the
+    // sixth-pool readiness check with no verifier configured. The abandoned expired
+    // admissible checkout is seeded before startup, so the runtime's own startup pass —
+    // not a buyer or provider call — resolves it and releases the account-wide block
+    // (observed through the ownership-bound pass-status projection, which stays live
+    // after the route revocation above).
+    const [account] = await admin.db.insert(accounts).values({}).returning()
+    const identity = { ...buyer.identity, subject: `user_c14a_sweep_${randomUUID()}` }
+    await admin.db.insert(authIdentities).values({ ...identity, accountId: account.id })
+    const person = { account, identity }
+    const price = await frozenPriceId()
+    await attest(person)
+    await accept(person)
+    const { rows: [pins] } = await admin.db.execute<{
+      acceptance_id: string, publication_id: string, catalog_id: string, contractual_version: string,
+      material_version: string, bundle_digest: string, document_versions: unknown, notice_version: string | null
+    }>(sql`
+      select e.id as acceptance_id, e.publication_id, e.catalog_id, e.contractual_version,
+        e.material_version, e.bundle_digest_sha256 as bundle_digest, e.document_versions,
+        e.notice_document_version as notice_version
+      from public.policy_acceptance_events e
+      where e.account_id = ${person.account.id} and e.publication_id is not null
+      order by e.occurred_at desc limit 1
+    `)
+    const abandoned = randomUUID()
+    await admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('resume_studio.commerce_checkout_insert', 'on', true)`)
+      await tx.execute(sql`insert into public.checkouts (id, account_id, catalog_price_id, route_version_id,
+          request_id, merchant_account_id, provider_checkout_ref, state, quoted_amount_minor, quoted_currency,
+          created_at, expires_at, updated_at, acceptance_id, policy_publication_id, accepted_contractual_version,
+          accepted_material_version, accepted_bundle_digest, accepted_document_versions, accepted_notice_version,
+          catalog_id)
+        values (${abandoned}, ${person.account.id}, ${price.id}, ${routeVersionId}, ${randomUUID()},
+          ${merchant.id}, null, 'pending', ${price.amount_minor}, 'CAD',
+          clock_timestamp(), clock_timestamp() - interval '1 second', clock_timestamp(), ${pins.acceptance_id},
+          ${pins.publication_id}, ${pins.contractual_version}, ${pins.material_version}, ${pins.bundle_digest},
+          ${JSON.stringify(pins.document_versions)}::jsonb, ${pins.notice_version}, ${pins.catalog_id})`)
+    })
+    // The account-wide admission block is live before the runtime starts.
+    assert.deepEqual(await store.readPassStatus(actor(person), context()),
+      { status: 'no_effective_pass', pendingCheckout: true })
+    const sweepServer = await createConfiguredApiServer({ ...serverBindings, COMMERCE_CREDENTIALS_JSON: undefined }, {
+      ...serverOptions, listen: true, host: '127.0.0.1', port: 0,
+    })
+    closers.push(sweepServer.close)
+    assert.equal((await fetch(`http://127.0.0.1:${(sweepServer.app.server.address() as AddressInfo).port}/readyz`)).status, 200)
+    const deadline = Date.now() + 15_000
+    let resolved: { state: string } | undefined
+    while (Date.now() < deadline) {
+      const { rows: [row] } = await admin.db.execute<{ state: string }>(sql`
+        select state from public.checkouts where id = ${abandoned}`)
+      resolved = row
+      if (row?.state === 'unfulfilled') break
+      await delay(100)
+    }
+    assert.equal(resolved?.state, 'unfulfilled')
+    const { rows: [dispatch] } = await admin.db.execute<{ dispatch_state: string; provider_checkout_ref: string | null }>(sql`
+      select dispatch_state, provider_checkout_ref from public.checkout_dispatch_state where checkout_id = ${abandoned}`)
+    assert.deepEqual(dispatch, { dispatch_state: 'not_dispatched', provider_checkout_ref: null })
+    assert.deepEqual((await admin.db.execute<{ payments: number; grants: number }>(sql`
+      select (select count(*)::int from public.payments p where p.checkout_id = ${abandoned}) as payments,
+        (select count(*)::int from public.access_grants g where g.account_id = ${person.account.id}) as grants`)).rows[0],
+    { payments: 0, grants: 0 })
+    // The guarded expiry transition alone released the account-wide admission block.
+    assert.deepEqual(await store.readPassStatus(actor(person), context()),
+      { status: 'no_effective_pass', pendingCheckout: false })
   })
 })

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
+import { deployment } from '../../auth/tests/fixtures.ts'
 import { test } from 'node:test'
 import { sql } from 'drizzle-orm'
-import { CommerceError as CommerceErrorClass, ProtectedDomainError, type CommerceStore } from '../src/commerce.ts'
+import { CommerceError, ProtectedDomainError, type CommerceStore } from '../src/commerce.ts'
 import { createBillingReconciliation, type BillingReconciliationTarget } from '../src/billing-reconciliation.ts'
 import { backendPid, holdBillingTransaction, untilDatabase, waitForBlocker } from './commerce-billing-locks.ts'
 import { syntheticMarketA } from '../../config/tests/eligibility-fixture.ts'
@@ -15,7 +17,7 @@ import { installBillingWorld, type BillingPerson, type BillingTx } from './comme
 // lock before #7 commerce writes and the existing commit-buffered outcomes.
 
 const hasStatus = (status: string) => (error: unknown) =>
-  error instanceof CommerceErrorClass && error.status === status
+  error instanceof CommerceError && error.status === status
 
 const attempt = async <T>(promise: Promise<T>): Promise<{ value?: T; error?: unknown }> =>
   promise.then((value) => ({ value }), (error: unknown) => ({ error }))
@@ -246,9 +248,8 @@ test('the deterministic billing race matrix holds invariants under observed lock
       assert.equal(work.webhookEventId, receiptId)
       const admit = () => admission.store.admitCheckout(actor(buyer), context(), {
         market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: world.price.id,
-        requestId: randomUUID(), merchantAccountId: world.merchantId,
+        requestId: randomUUID(),
         quotedAmountMinor: Number(world.price.amount_minor), quotedCurrency: 'CAD',
-        quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
       })
       if (admissionFirst) {
         const holder = await holdBillingTransaction(observe, (tx) =>
@@ -554,20 +555,46 @@ test('the deterministic billing race matrix holds invariants under observed lock
     const first = world.createCommerceStore(1)
     const second = world.createCommerceStore(1)
     const secondPid = await backendPid(second.db)
+    const policyVersion = verificationRuntimeFixture('test').policies.identity!.policy.version
+    // The start binds the deployment's actual identity-provider numbers; the
+    // fixture deployment leaves the provider activity unqualified.
+    const identityDeployment = verificationRuntimeContext(deployment).identityDeployment!
+    // Topic 12.3 §§2.3/5.1 (checkpoint 12.3.2, approved D8): the generic start branch
+    // is removed, so the dispatch side of the race is the real authorized start
+    // (start_checkout_dispatch mode 'start') and the expiry side keeps the shipped
+    // not_dispatched transition. Both commit orders serialize through the same #2/#7
+    // account and evidence locks.
     for (const dispatchFirst of [true, false]) {
       const buyer = await world.newBuyer(dispatchFirst ? 'dispatch-first' : 'expiry-first')
-      const checkout = await world.admit(buyer)
-      const window = dispatchFirst ? '2 seconds' : '-1 second'
-      await observe.execute(sql`update public.checkouts set expires_at = clock_timestamp() + ${window}::interval
-        where id = ${checkout}`)
-      const firstTarget = dispatchFirst ? 'dispatch_started_uncertain' : 'not_dispatched'
+      // The controlled expiry window is fixed at insert: both quote pins are frozen
+      // after admission (§3.3), so the short-window row is the owner-side seed.
+      const checkout = await world.insertCheckout(buyer, {
+        expiresAt: new Date(Date.now() + (dispatchFirst ? 2_000 : -1_000)),
+      })
+      const { rows: [requestRow] } = await world.admin.db.execute<{ request_id: string }>(sql`
+        select request_id::text as request_id from public.checkouts where id = ${checkout}`)
+      const startArgs = (invocationId: string) => sql`
+        select * from commerce_access.start_checkout_dispatch(
+          'test'::public.governance_environment, ${world.deploymentId}, ${world.store.issuer},
+          ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+          ${identityDeployment.providerTokenLifetimeMs}::bigint, ${buyer.identity.subject},
+          ${buyer.account.id}::uuid, ${checkout}::uuid, ${requestRow.request_id}::uuid,
+          ${invocationId}::uuid, ${createHash('sha256').update(`race:${checkout}`).digest('hex')},
+          ${policyVersion}, ${Date.now() + 10 * 60_000}::bigint, ${Date.now() + 10_000}::bigint,
+          clock_timestamp() + interval '5 minutes', 'start', ${world.merchantId}::uuid, null, null)
+      `
       const holder = await holdBillingTransaction(first.db, async (tx) => {
+        if (dispatchFirst) {
+          const { rows: [row] } = await tx.execute<{ outcome: string; dispatch_state: string | null }>(startArgs(randomUUID()))
+          return row
+        }
         const { rows: [row] } = await tx.execute<{ outcome: string }>(sql`
-          select * from commerce_access.record_dispatch_transition('test', ${checkout}, ${firstTarget}, null)
+          select * from commerce_access.record_dispatch_transition('test', ${checkout}, 'not_dispatched', null)
         `)
         return row
       })
-      let waiting: ReturnType<typeof attempt<Awaited<ReturnType<CommerceStore['recordDispatchTransition']>>>> | undefined
+      type WaitingResult = Awaited<ReturnType<CommerceStore['recordDispatchTransition']>> | Awaited<ReturnType<CommerceStore['startCheckoutDispatch']>>
+      let waiting: ReturnType<typeof attempt<WaitingResult>> | undefined
       try {
         assert.equal(holder.result.outcome, dispatchFirst ? 'recorded' : 'unfulfilled')
         await untilDatabase(async () => {
@@ -575,18 +602,38 @@ test('the deterministic billing race matrix holds invariants under observed lock
             select expires_at <= clock_timestamp() as expired from public.checkouts where id = ${checkout}`)
           return row.expired
         }, 'Expected the checkout quote window to expire')
-        waiting = attempt(second.store.recordDispatchTransition(context(), {
-          checkoutId: checkout, targetState: dispatchFirst ? 'not_dispatched' : 'dispatch_started_uncertain',
-          providerCheckoutRef: null,
-        }))
+        const waitingAttempt: Promise<WaitingResult> = dispatchFirst
+          ? second.store.recordDispatchTransition(context(), {
+            checkoutId: checkout, targetState: 'not_dispatched', providerCheckoutRef: null,
+          })
+          : second.store.startCheckoutDispatch({ identity: buyer.identity, accountId: buyer.account.id }, context(), {
+            checkoutId: checkout, checkoutRequestId: requestRow.request_id, invocationId: randomUUID(),
+            operation: 'start', identityPolicyVersion: policyVersion,
+            sessionExpiresAtMs: Date.now() + 10 * 60_000, deadlineMs: Date.now() + 10_000,
+            planDigest: createHash('sha256').update(`race:${checkout}:second`).digest('hex'),
+            sendByUtc: new Date(Date.now() + 5 * 60_000).toISOString(),
+            expectedMerchantAccountId: world.merchantId,
+          })
+        waiting = attempt(waitingAttempt)
         await waitForBlocker(observe, secondPid, holder.pid)
       } finally {
         await holder.release()
         await waiting
       }
-      assert.deepEqual((await waiting)?.value, dispatchFirst
-        ? { status: 'provider_unavailable', dispatchState: 'dispatch_started_uncertain' }
-        : { status: 'checkout_unresolved', dispatchState: 'not_dispatched' })
+      const settled = await waiting
+      if (dispatchFirst) {
+        // The start won: the sweep cannot release the committed uncertainty.
+        assert.deepEqual(settled?.value, { status: 'provider_unavailable', dispatchState: 'dispatch_started_uncertain' })
+      } else {
+        // The expiry won: a start cannot reopen the unfulfilled checkout (the typed
+        // checkout_unavailable denial throws from the store and commits zero start
+        // transitions).
+        assert.ok(settled?.error instanceof CommerceError && settled.error.status === 'checkout_unavailable',
+          `expected the typed start denial, received ${JSON.stringify(settled?.value ?? settled?.error)}`)
+        const { rows: [phase] } = await world.admin.db.execute<{ dispatch_state: string }>(sql`
+          select dispatch_state from public.checkout_dispatch_state where checkout_id = ${checkout}`)
+        assert.equal(phase.dispatch_state, 'not_dispatched')
+      }
       assert.deepEqual(await world.storedCounts(checkout, buyer.account.id), {
         state: dispatchFirst ? 'pending' : 'unfulfilled', payments: 0, grants: 0, ledger: 0,
       })
@@ -812,6 +859,99 @@ test('the deterministic billing race matrix holds invariants under observed lock
       assert.equal((await world.receiptRow(receiptId)).processing_state, 'processed')
       assert.deepEqual(await world.storedCounts(checkout, buyer.account.id),
         { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
+    }
+  })
+
+  // Topic 12.3 §1.2 (checkpoint 12.3.2, V20): authorization precedes receipt or
+  // conflict. The #2 account lock orders a concurrent identity revocation against an
+  // admission: the revoked identity denies with the zero-field access_denied after
+  // the wait - never a receipt and never the conflict a mismatched tuple would
+  // otherwise produce. The winner's tuple is permanent under both concurrent
+  // request-id orders, and the authorized waiter receives the typed conflict.
+  await t.test('V20: authorization precedes receipt or conflict under both commit orders', async () => {
+    const revokedBuyer = await world.newBuyer('v20revoked')
+    await world.attest(revokedBuyer)
+    await world.accept(revokedBuyer)
+    const revokedQuote = await world.resolve(revokedBuyer)
+    const tuple = {
+      market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: revokedQuote.priceId,
+      quotedAmountMinor: revokedQuote.amountMinor, quotedCurrency: revokedQuote.currency,
+    }
+
+    // (1) The revocation commits first under #2: the waiter's post-wait identity
+    // recheck denies access_denied before any tuple comparison - never the
+    // conflict its mismatched replay of an existing row would otherwise produce,
+    // and never a receipt.
+    const committedRequestId = randomUUID()
+    await world.store.admitCheckout(actor(revokedBuyer), context(), { ...tuple, requestId: committedRequestId })
+    const revoker = await holdBillingTransaction(world.admin.db, async (tx) => {
+      await tx.execute(sql`select id from public.accounts where id = ${revokedBuyer.account.id} for update`)
+      await tx.execute(sql`update public.auth_identities set revoked_at = clock_timestamp()
+        where account_id = ${revokedBuyer.account.id}`)
+    })
+    const waiter = world.createCommerceStore(1)
+    const waiterPid = await backendPid(waiter.db)
+    const deniedAttempt = attempt(waiter.store.admitCheckout(actor(revokedBuyer), context(), {
+      ...tuple, requestId: committedRequestId, quotedAmountMinor: tuple.quotedAmountMinor + 1,
+    }))
+    await waitForBlocker(observe, waiterPid, revoker.pid)
+    await revoker.release()
+    const denied = await deniedAttempt
+    assert.ok(denied.error instanceof CommerceError && denied.error.status === 'access_denied',
+      'the revoked identity denies with the zero-field access_denied after the wait')
+    assert.equal((await world.admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.checkouts where account_id = ${revokedBuyer.account.id}`)).rows[0].count, 1,
+      'the conflicting replay of a revoked identity commits zero rows')
+
+    // (2) The admission commits first: the receipt stands, and the terminal
+    // revocation turns the exact replay into the same zero-field access_denied -
+    // never the frozen receipt, never the conflict.
+    const survivor = await world.newBuyer('v20survivor')
+    await world.attest(survivor)
+    await world.accept(survivor)
+    const survivorQuote = await world.resolve(survivor)
+    const survivorTuple = {
+      market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: survivorQuote.priceId,
+      quotedAmountMinor: survivorQuote.amountMinor, quotedCurrency: survivorQuote.currency,
+    }
+    const survivorRequestId = randomUUID()
+    const receipt = await world.store.admitCheckout(actor(survivor), context(), {
+      ...survivorTuple, requestId: survivorRequestId,
+    })
+    await world.admin.db.execute(sql`update public.auth_identities set revoked_at = clock_timestamp()
+      where account_id = ${survivor.account.id}`)
+    await assert.rejects(world.store.admitCheckout(actor(survivor), context(), {
+      ...survivorTuple, requestId: survivorRequestId,
+    }), hasStatus('access_denied'))
+    await assert.rejects(world.store.admitCheckout(actor(survivor), context(), {
+      ...survivorTuple, requestId: survivorRequestId, quotedAmountMinor: survivorTuple.quotedAmountMinor + 1,
+    }), hasStatus('access_denied'))
+    assert.equal((await world.admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.checkouts where account_id = ${survivor.account.id}`)).rows[0].count, 1,
+      'exactly the original receipt row survives')
+
+    // (3) Concurrent different request ids under both commit orders: the #2 winner
+    // admits; the account-wide pending block denies the waiter with the typed
+    // pending_checkout regardless of which request wins the lock.
+    for (const order of [0, 1]) {
+      const racer = await world.newBuyer(`v20racer${order}`)
+      await world.attest(racer)
+      await world.accept(racer)
+      const racerQuote = await world.resolve(racer)
+      const racers = [world.createCommerceStore(1), world.createCommerceStore(1)]
+      const requests = [randomUUID(), randomUUID()]
+      const fired = requests.map((requestId, index) =>
+        attempt(racers[(index + order) % 2].store.admitCheckout(actor(racer), context(), {
+          market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: racerQuote.priceId,
+          requestId, quotedAmountMinor: racerQuote.amountMinor, quotedCurrency: racerQuote.currency,
+        })))
+      const results = [await fired[0], await fired[1]]
+      const outcomes = results.map((result) =>
+        result.error instanceof CommerceError ? result.error.status : result.value?.status)
+      assert.deepEqual([...outcomes].sort(), ['admitted', 'pending_checkout'],
+        `one receipt and one account-wide block, received ${JSON.stringify(outcomes)}`)
+      assert.equal((await world.admin.db.execute<{ count: number }>(sql`
+        select count(*)::int as count from public.checkouts where account_id = ${racer.account.id}`)).rows[0].count, 1)
     }
   })
 })

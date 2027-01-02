@@ -1,7 +1,7 @@
 import { readDatabaseDeployment, readVerifierSocketDirectory } from '@resume-studio/config/deployment'
 import { createBillingReconciliation } from './billing-reconciliation.ts'
 import { connectDatabase } from './client.ts'
-import { createCommerceStore } from './commerce.ts'
+import { createCheckoutDispatchSeam, createCommerceStore } from './commerce.ts'
 import { createBillingReconciliationPrivateClient, createDodoPrivateClient } from './dodo-private-invocation.ts'
 import { checkServiceIdentity, type DodoServiceBinding } from './dodo-service-identity.ts'
 
@@ -19,10 +19,13 @@ export async function startDodoCommerce(binding: DodoServiceBinding, databaseUrl
     const { environment, readBillingObligations, readLedgerComparison, settleVerifiedEvent } = store
     const driver = createBillingReconciliation({ environment, readBillingObligations, readLedgerComparison, settleVerifiedEvent },
       undefined, createBillingReconciliationPrivateClient(client))
-    type Checkout = Parameters<typeof client.checkoutSession>
     return { driver, close: pool.close,
-      checkout: (admission: Checkout[0], budget: Checkout[2], expose: Checkout[3]) =>
-        client.checkoutSession(admission, store, budget, expose) }
+      // Topic 12.3 §5.3 (checkpoint 12.3.2): the caller supplies the verified actor
+      // and the request-scoped session context; the seam adapter fixes the modes.
+      checkout: (admission: Parameters<typeof client.checkoutSession>[0],
+        actor: Parameters<typeof createCheckoutDispatchSeam>[1],
+        session: Parameters<typeof client.checkoutSession>[2]) =>
+        client.checkoutSession(admission, createCheckoutDispatchSeam(store, actor), session) }
   } catch {
     await pool.close()
     throw new Error('Commerce startup unavailable')

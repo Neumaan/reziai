@@ -147,16 +147,40 @@ export async function commitCommerceWitnessPayment(db: Database, merchantId: str
   validForMs = 3_600_000, values = { taxMinor: 0, totalMinor: amountMinor }) {
   return db.transaction(async (tx) => {
     await tx.execute(sql`select id from public.accounts where id = ${account.id} for update`)
-    const { rows: paymentRows } = await tx.execute<{ id: string }>(sql`
-      insert into public.payments (checkout_id, account_id, merchant_account_id, provider_transaction_ref, currency,
-        subtotal_minor, tax_minor, total_minor, refund_minor, status, provider_updated_at, settled_at)
-      values (${checkoutId}, ${account.id}, ${merchantId}, ${txnRef}, 'CAD',
-        ${amountMinor}, ${values.taxMinor}, ${values.totalMinor}, 0, 'fixture-verified', now(), now())
-      returning id
-    `)
-    const paymentId = paymentRows[0].id
-    await recordCommerceSettlementWitness(tx, paymentId, txnRef, validForMs)
-    return paymentId
+    // The seedLegacyPayment discipline (checkpoint 12.3.2): the full-chain
+    // payment guards drop inside this owner transaction and are restored
+    // exactly as shipped; the witness authority is the fixture's replaced
+    // activation_settlement reader, not the billing evidence fence. Partial
+    // migration states carry neither guard, so each is dropped only when
+    // present and restored only when dropped.
+    const { rows: guards } = await tx.execute<{ status_state: boolean; state_guard: boolean; evidence: boolean }>(sql`
+      select exists (select from pg_constraint where conrelid = 'public.payments'::regclass
+          and conname = 'payments_status_state') as status_state,
+        exists (select from pg_trigger where tgrelid = 'public.payments'::regclass
+          and tgname = 'billing_payment_state_guard') as state_guard,
+        exists (select from pg_trigger where tgrelid = 'public.payments'::regclass
+          and tgname = 'billing_payment_evidence') as evidence`)
+    const guard = guards[0]
+    if (guard.status_state) await tx.execute(sql`alter table public.payments drop constraint payments_status_state`)
+    if (guard.state_guard) await tx.execute(sql`alter table public.payments disable trigger billing_payment_state_guard`)
+    if (guard.evidence) await tx.execute(sql`alter table public.payments disable trigger billing_payment_evidence`)
+    try {
+      const { rows: paymentRows } = await tx.execute<{ id: string }>(sql`
+        insert into public.payments (checkout_id, account_id, merchant_account_id, provider_transaction_ref, currency,
+          subtotal_minor, tax_minor, total_minor, refund_minor, status, provider_updated_at, settled_at)
+        values (${checkoutId}, ${account.id}, ${merchantId}, ${txnRef}, 'CAD',
+          ${amountMinor}, ${values.taxMinor}, ${values.totalMinor}, 0, 'fixture-verified', now(), now())
+        returning id
+      `)
+      const paymentId = paymentRows[0].id
+      await recordCommerceSettlementWitness(tx, paymentId, txnRef, validForMs)
+      return paymentId
+    } finally {
+      if (guard.state_guard) await tx.execute(sql`alter table public.payments enable trigger billing_payment_state_guard`)
+      if (guard.evidence) await tx.execute(sql`alter table public.payments enable trigger billing_payment_evidence`)
+      if (guard.status_state) await tx.execute(sql`alter table public.payments add constraint payments_status_state
+        check (status in ('settled','requires_resolution','disputed','refunded')) not valid`)
+    }
   })
 }
 

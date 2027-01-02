@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { VerifierCredentials } from '@resume-studio/config/commerce-deployment'
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres'
 import { createGovernanceAuthorityConnection } from './governance-connection.ts'
@@ -160,6 +161,60 @@ export type VerifierEvidenceReceipt = {
   observationId: string | null
 }
 
+// Topic 12.3 §5.2 (checkpoint 12.3.2, approved D8): the versioned complete-scope
+// digest. Scope version 1 hashes the compact UTF-8 JSON array
+// [version, environment, deploymentId, publicationId, settingsSchemaVersion,
+// operations, candidates] with the fixed provider-operations order as canonical
+// decimal strings and each candidate (sorted by lowercase merchant UUID) as
+// [merchantAccountId, providerMerchantRef, apiCredentialRef, webhookSecretRef,
+// bindingGeneration, keyGeneration, currentSlotRef, previousSlotRef,
+// previousValidUntil] - generations as exact unsigned decimal strings, JSON nulls
+// for an absent previous slot/cutoff and the same six-fraction UTC text as
+// read_dodo_verifier_candidates. Byte-identical to the SQL producer
+// commerce_access.dodo_checkout_scope (sha256 over the compact canonical JSON).
+const scopeOperationsOrder: ReadonlyArray<keyof ProviderOperations> = Object.freeze([
+  'ingressSourcePerMinute', 'ingressDeploymentPerMinute', 'ingressConcurrent', 'ingressDeadlineMs',
+  'providerDeadlineMs', 'providerConnectMs', 'providerAttemptMs', 'providerAttempts',
+  'providerStartsPerSecond', 'providerStartsPerMinute', 'providerConcurrent',
+] as const)
+
+export function computeVerifierScopeDigest(scope: VerifierScope): string | undefined {
+  if (scope.candidates.length < 1 || scope.candidates.length > 8) return undefined
+  const candidates = [...scope.candidates]
+    .sort((left, right) => left.merchantAccountId < right.merchantAccountId ? -1
+      : Number(left.merchantAccountId > right.merchantAccountId))
+    .map((candidate) => [
+      candidate.merchantAccountId, candidate.providerMerchantRef, candidate.apiCredentialRef,
+      candidate.webhookSecretRef, candidate.bindingGeneration, candidate.keyGeneration,
+      candidate.currentSlotRef, candidate.previousSlotRef, candidate.previousValidUntil,
+    ])
+  const operations = scopeOperationsOrder.map((key) => String(scope.providerOperations[key]))
+  const digestInput = ['1', scope.candidates[0].environment, scope.candidates[0].deploymentId,
+    scope.publicationId, String(scope.candidates[0].settingsSchemaVersion), operations, candidates]
+  return createHash('sha256').update(JSON.stringify(digestInput), 'utf8').digest('hex')
+}
+
+// Topic 12.3 §5.2: the sole verifier writer for the one-use dispatch request
+// evidence. The closed outcome set is
+// recorded | invalid_request | access_denied | binding_changed | expired |
+// already_recorded; every non-recorded outcome supplies zero send permits.
+export type VerifierDispatchRequestReceipt = {
+  outcome: 'recorded' | 'invalid_request' | 'access_denied' | 'binding_changed' | 'expired' | 'already_recorded'
+}
+
+export async function recordVerifierDispatchRequest(db: VerifierConnection, checkoutId: string,
+  request: Record<string, unknown>): Promise<VerifierDispatchRequestReceipt> {
+  const { rows } = await db.execute<VerifierDispatchRequestReceipt>(sql`
+    select outcome from commerce_access.record_dodo_dispatch_request(
+      ${checkoutId}::uuid, ${JSON.stringify(request)}::jsonb)`)
+  const receipt = rows[0]
+  if (!receipt || !['recorded', 'invalid_request', 'access_denied', 'binding_changed', 'expired',
+    'already_recorded'].includes(receipt.outcome)) {
+    throw new Error('Provider dispatch request receipt unavailable')
+  }
+  return receipt
+}
+
 export async function recordVerifierEvidence(db: VerifierConnection, merchantAccountId: string,
   expectedPublicationId: string, evidence: unknown): Promise<VerifierEvidenceReceipt> {
   const { rows: [receipt] } = await db.execute<VerifierEvidenceReceipt>(sql`
@@ -179,7 +234,7 @@ export async function recordVerifierEvidence(db: VerifierConnection, merchantAcc
 }
 
 export type VerifierInvocationTarget = {
-  kind: 'checkout_prepare' | 'checkout_create' | 'reconcile_checkout' | 'reconcile_receipt' | 'reconcile_observation'
+  kind: 'checkout_prepare' | 'checkout_create' | 'checkout_send' | 'reconcile_checkout' | 'reconcile_receipt' | 'reconcile_observation'
   merchantAccountId: string
   providerCheckoutRef: string | null
   providerTransactionRef: string | null

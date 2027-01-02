@@ -141,6 +141,13 @@
       "when": 1798660427189,
       "tag": "0019_checkout_status",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1798869745605,
+      "tag": "0020_checkout_admission_dispatch",
+      "breakpoints": true
     }
   ]
 }

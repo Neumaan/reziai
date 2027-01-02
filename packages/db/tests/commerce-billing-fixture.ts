@@ -46,8 +46,12 @@ export type BillingWorld = {
   suffix: string
   deploymentId: string
   logins: Record<string, string>
+  /** The disposable fixture's role URL builder (fixture-runtime passwords). */
+  roleUrl: (login: string) => string
   admin: { db: Database; close: () => Promise<unknown> }
   observer: Database
+  /** The disposable fixture's cleanup stack: composed servers close through it (FIFO with the fixture teardown). */
+  closers: Array<() => Promise<unknown>>
   store: CommerceStore
   ownerStore: CommerceStore
   workerStore: CommerceStore
@@ -80,6 +84,9 @@ export type BillingWorld = {
   attest(person: BillingPerson): Promise<void>
   accept(person: BillingPerson): Promise<void>
   admit(person: BillingPerson): Promise<string>
+  publishQuoteWindow(quoteWindowMinutes: number): Promise<unknown>
+  insertCheckout(person: BillingPerson, options: { expiresAt: Date; state?: 'pending' | 'resolved' | 'unfulfilled' }): Promise<string>
+  seedUncertain(checkoutId: string): Promise<void>
   dispatchRef(checkoutId: string): string
   dispatch(checkoutId: string): Promise<void>
   ingressCapture(eventId: string, checkoutId: string, occurredMinute?: number, override?: Record<string, string>, merchantId?: string, txnRef?: string): ReturnType<CommerceStore['recordVerifiedEvent']>
@@ -106,6 +113,51 @@ export type BillingWorld = {
   atMinute(minutes: number): string
   digestHex(value: string): string
   recordedEventId(receipt: { status: string; eventId: string | null }): string
+}
+
+// Topic 12.3 §5.1/§5.4 (checkpoint 12.3.2, approved D8): the owner-side seed of a
+// committed authorized-start row. The generic start branch is removed from
+// record_dispatch_transition, so a fixture that needs an uncertain checkout seeds
+// the complete start tuple directly - the guard accepts the complete shape on the
+// not_dispatched -> dispatch_started_uncertain transition and is equality-only
+// afterwards. The tuple is fixture provenance: it qualifies the row for no
+// authority beyond the shipped 6.6 state machine.
+export async function seedUncertainDispatch(db: { execute: (query: never) => Promise<{ rows: unknown[] }> },
+  environment: 'test' | 'development', deploymentId: string, checkoutId: string) {
+  const { rows: [start] } = await db.execute(sql`
+    select i.id as identity_id, p.id as publication_id,
+      (select s.settings->'identity'->'policy'->>'version' from public.settings_versions s
+        where s.environment = p.environment and s.id = p.settings_id) as policy_version,
+      (select e.id from public.policy_acceptance_events e
+        join public.checkouts c on c.account_id = e.account_id
+        where c.id = ${checkoutId} and e.publication_id = p.id
+        order by e.occurred_at desc limit 1) as acceptance_id
+    from public.active_config_publications a
+    join public.config_publications p on p.environment = a.environment and p.id = a.publication_id
+    join public.auth_identities i on i.account_id = (select account_id from public.checkouts where id = ${checkoutId})
+      and i.provider = 'clerk' and i.revoked_at is null
+    where a.environment = ${environment} limit 1
+  ` as never) as { rows: {
+    identity_id: string, publication_id: string, policy_version: string, acceptance_id: string
+  }[] }
+  if (!start?.identity_id || !start.publication_id || !start.policy_version || !start.acceptance_id) {
+    throw new Error('Uncertain dispatch seed provenance unavailable')
+  }
+  const sessionExpiresAtMs = Date.now() + 10 * 60_000
+  const { rows: [seeded] } = await db.execute(sql`
+    update public.checkout_dispatch_state set dispatch_state = 'dispatch_started_uncertain',
+      start_invocation_id = ${randomUUID()}::uuid, start_at = clock_timestamp(),
+      plan_digest = ${createHash('sha256').update(`seed:${checkoutId}`).digest('hex')},
+      actor_identity_id = ${start.identity_id}, bound_deployment = ${deploymentId},
+      start_publication_id = ${start.publication_id}, identity_policy_version = ${start.policy_version},
+      acceptance_evidence_id = ${start.acceptance_id},
+      session_expires_at_ms = ${sessionExpiresAtMs}::bigint,
+      deadline_ms = ${sessionExpiresAtMs - 60_000}::bigint,
+      send_by = clock_timestamp() + interval '5 minutes', updated_at = clock_timestamp()
+    where checkout_id = ${checkoutId} and dispatch_state = 'not_dispatched'
+    returning checkout_id
+  ` as never) as { rows: { checkout_id: string }[] }
+  if (!seeded?.checkout_id) throw new Error('Uncertain dispatch seed failed')
 }
 
 export async function installBillingWorld(t: TestContext, prefix: string, options: { providerPolicy?: boolean; beforeProviderIngress?: boolean; withoutCredentials?: boolean; scopedGovernance?: boolean } = {}): Promise<BillingWorld> {
@@ -329,6 +381,10 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
     schemaVersion: 1, environment: 'test', version: `commerce.${prefix}`, activeSellerProfileId: supplier.id,
     routes: [parsedRoute], offers: { schemaVersion: 1, version: `offers.${prefix}`, offers: [offer] },
     ...(options.providerPolicy ? { providerOperations: providerOperationCeilings } : {}),
+    // Topic 12.3 §§3.1/3.6 (checkpoint 12.3.2): the approved fixture settings - the
+    // 60-minute quote window and the 60-second/25-row expiry sweep cadence.
+    checkout: { quoteWindowMinutes: 60 },
+    checkoutExpirySweep: { intervalMs: 60_000, batchSize: 25 },
   })
   const { rows: designationRows } = await admin.db.execute<{ version: number }>(sql`
     select version from release_owner_designations where environment = 'test'
@@ -350,6 +406,8 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
       changes: [{ section: 'commerce', values: {
         activeSellerProfileId: commercePolicy.activeSellerProfileId, routes: commercePolicy.routes,
         ...(commercePolicy.providerOperations ? { providerOperations: commercePolicy.providerOperations } : {}),
+        checkout: commercePolicy.checkout,
+        checkoutExpirySweep: commercePolicy.checkoutExpirySweep,
         offers: { schemaVersion: 1, offers: commercePolicy.offers!.offers },
       } }],
     },
@@ -441,26 +499,124 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
   const actor = (person: BillingPerson = buyer) => ({ ...context(), accountId: person.account.id, identity: person.identity })
 
   async function admit(person: { account: { id: string }; identity: BillingPerson['identity'] }) {
+    if (options.beforeProviderIngress) {
+      // The 0016-state fixture predates checkpoint 12.3.2's replacement
+      // admission ABI: the historical test drives the prior 16-argument
+      // contract with the caller-supplied merchant and expiry directly.
+      const { rows: [legacy] } = await commerceDb.execute<{ checkout_id: string }>(sql`
+        select checkout_id from commerce_access.admit_checkout(
+          'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+          ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+          ${identityDeployment.providerTokenLifetimeMs}::bigint, ${person.identity.subject},
+          ${syntheticMarketA}, 'pass.synthetic', ${person.account.id}::uuid,
+          ${price.id}::uuid, ${randomUUID()}::uuid, ${merchant.id}::uuid,
+          ${Number(price.amount_minor)}::bigint, 'CAD', clock_timestamp() + interval '60 minutes')
+      `)
+      assertEqual(typeof legacy?.checkout_id === 'string' && legacy.checkout_id.length > 0, true)
+      return legacy.checkout_id
+    }
     const checkout = await store.admitCheckout({ ...context(), accountId: person.account.id, identity: person.identity }, context(), {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: price.id,
-      requestId: randomUUID(), merchantAccountId: merchant.id, quotedAmountMinor: Number(price.amount_minor),
-      quotedCurrency: 'CAD', quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
+      requestId: randomUUID(), quotedAmountMinor: Number(price.amount_minor), quotedCurrency: 'CAD',
     })
     return checkout.checkoutId
   }
 
-  const dispatchRef = (checkoutId: string) => `${prefix}-${checkoutId}`
-  async function dispatch(checkoutId: string) {
-    const uncertain = await store.recordDispatchTransition(context(), {
-      checkoutId, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null,
+  // Topic 12.3 §3.3 (checkpoint 12.3.2): both quote pins are immutable after
+  // admission, so a fixture that needs a controlled expiry window republishes the
+  // commerce checkout slice instead of mutating the frozen row. The change consumes
+  // the standard commerce publication approval.
+  async function publishQuoteWindow(quoteWindowMinutes: number) {
+    const active = await currentPublication()
+    const { rows: [stored] } = await admin.db.execute<{ commerce: unknown }>(sql`
+      select s.settings->'commerce' as commerce from public.config_publications p
+      join public.settings_versions s on s.environment = p.environment and s.id = p.settings_id
+      where p.environment = 'test' and p.id = ${active.id}
+    `)
+    const previous = commercePolicySchema.parse(stored.commerce)
+    const next = commercePolicySchema.parse({ ...previous, checkout: { quoteWindowMinutes },
+      version: `commerce.${prefix}.window.${quoteWindowMinutes}` })
+    const approval = await governance.approveCommerce(govActor(), {
+      requestId: randomUUID(), expectedPublicationId: active.id, expectedDesignation: 1,
+      purpose: 'commerce-transition', targetEvidenceDigest: commerceTransitionDigest(previous, next, {}),
+      reason: `Approve ${prefix} quote window ${quoteWindowMinutes}`,
     })
-    assertEqual(uncertain.status, 'recorded')
-    assertEqual(uncertain.dispatchState, 'dispatch_started_uncertain')
+    return governance.publishSettings(govActor(), {
+      requestId: randomUUID(),
+      proposal: {
+        schemaVersion: 1, reason: `Publish ${prefix} quote window ${quoteWindowMinutes}`,
+        expectedActivePublication: { kind: 'published' as const, publication: { id: active.id, version: active.version } },
+        changes: [{ section: 'commerce', values: {
+          activeSellerProfileId: next.activeSellerProfileId, routes: next.routes,
+          ...(next.providerOperations ? { providerOperations: next.providerOperations } : {}),
+          ...(next.checkoutStatusPolling ? { checkoutStatusPolling: next.checkoutStatusPolling } : {}),
+          checkout: next.checkout,
+          ...(next.checkoutExpirySweep ? { checkoutExpirySweep: next.checkoutExpirySweep } : {}),
+          offers: { schemaVersion: 1, offers: next.offers!.offers },
+        } }],
+      },
+      commerceTransition: { approvalId: approval.targetId, reconciliations: {} },
+    })
+  }
+
+  // A direct owner-side checkout insert with a controlled expiry - the fixture
+  // counterpart of an admission under a different published window. The insert
+  // guard's GUC discipline matches the checkout-status fixture; the quote pins are
+  // set once at insert (NULL provenance keeps the legacy pre-0020 shape).
+  async function insertCheckout(person: { account: { id: string }; identity: BillingPerson['identity'] },
+    options: { expiresAt: Date; state?: 'pending' | 'resolved' | 'unfulfilled' }) {
+    const { rows: [pins] } = await admin.db.execute<{
+      acceptance_id: string, publication_id: string, catalog_id: string, contractual_version: string,
+      material_version: string, bundle_digest: string, document_versions: unknown, notice_version: string | null
+    }>(sql`
+      select e.id as acceptance_id, e.publication_id, e.catalog_id, e.contractual_version,
+        e.material_version, e.bundle_digest_sha256 as bundle_digest, e.document_versions,
+        e.notice_document_version as notice_version
+      from public.policy_acceptance_events e
+      where e.account_id = ${person.account.id} and e.publication_id is not null
+      order by e.occurred_at desc limit 1
+    `)
+    const id = randomUUID()
+    await admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('resume_studio.commerce_checkout_insert', 'on', true)`)
+      await tx.execute(sql`insert into public.checkouts (id, account_id, catalog_price_id, route_version_id,
+          request_id, merchant_account_id, provider_checkout_ref, state, quoted_amount_minor, quoted_currency,
+          created_at, expires_at, updated_at, acceptance_id, policy_publication_id, accepted_contractual_version,
+          accepted_material_version, accepted_bundle_digest, accepted_document_versions, accepted_notice_version,
+          catalog_id)
+        values (${id}, ${person.account.id}, ${price.id}, ${routeVersionId}, ${randomUUID()},
+          ${merchant.id}, null, ${options.state ?? 'pending'}, ${price.amount_minor}, 'CAD',
+          clock_timestamp(), ${options.expiresAt}, clock_timestamp(), ${pins.acceptance_id},
+          ${pins.publication_id}, ${pins.contractual_version}, ${pins.material_version}, ${pins.bundle_digest},
+          ${JSON.stringify(pins.document_versions)}::jsonb, ${pins.notice_version}, ${pins.catalog_id})`)
+    })
+    return id
+  }
+
+  const dispatchRef = (checkoutId: string) => `${prefix}-${checkoutId}`
+  // The D8 world: the generic start branch is gone, so the owner-side seed of an
+  // uncertain/dispatched checkout carries the complete authorized-start tuple
+  // directly (seedUncertainDispatch), then the shipped reference transition runs.
+  async function dispatch(checkoutId: string) {
+    if (options.beforeProviderIngress) {
+      // The 0016-state fixture predates the pinned start tuple: the generic
+      // start branch of record_dispatch_transition still exists there and is
+      // the historical path this test exercises.
+      const seeded = await store.recordDispatchTransition(context(), {
+        checkoutId, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null,
+      } as never)
+      assertEqual(seeded.status, 'recorded')
+    } else {
+      await seedUncertainDispatch(admin.db, 'test', deploymentId, checkoutId)
+    }
     const done = await store.recordDispatchTransition(context(), {
       checkoutId, targetState: 'dispatched', providerCheckoutRef: dispatchRef(checkoutId),
     })
     assertEqual(done.status, 'recorded')
     assertEqual(done.dispatchState, 'dispatched')
+  }
+  async function seedUncertain(checkoutId: string) {
+    return seedUncertainDispatch(admin.db, 'test', deploymentId, checkoutId)
   }
 
   const digestHex = (value: string) => createHash('sha256').update(value).digest('hex')
@@ -627,6 +783,8 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
         changes: [{ section: 'commerce', values: {
           activeSellerProfileId: next.activeSellerProfileId, routes: next.routes,
           ...(next.providerOperations ? { providerOperations: next.providerOperations } : {}),
+          ...(next.checkout ? { checkout: next.checkout } : {}),
+          ...(next.checkoutExpirySweep ? { checkoutExpirySweep: next.checkoutExpirySweep } : {}),
           offers: { schemaVersion: 1, offers: next.offers!.offers },
         } }],
       },
@@ -669,6 +827,8 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
         changes: [{ section: 'commerce', values: {
           activeSellerProfileId: next.activeSellerProfileId, routes: next.routes,
           ...(next.providerOperations ? { providerOperations: next.providerOperations } : {}),
+          ...(next.checkout ? { checkout: next.checkout } : {}),
+          ...(next.checkoutExpirySweep ? { checkoutExpirySweep: next.checkoutExpirySweep } : {}),
           offers: { schemaVersion: 1, offers: next.offers!.offers },
         } }],
       },
@@ -764,7 +924,7 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
       return { verifierUrl: await verifierUrl(), commerceUrl: roleUrl(logins.commerce),
         context: { issuer: storeBinding.issuer, runtimeContext: storeBinding.runtimeContext } }
     },
-    suffix, deploymentId, logins, openVerifier, verifierUrl, upgradeProviderIngress, businessRef: merchant.providerMerchantRef,
+    suffix, deploymentId, logins, roleUrl, closers, openVerifier, verifierUrl, upgradeProviderIngress, businessRef: merchant.providerMerchantRef,
     admin: { db: admin.db, close: admin.close },
     // #245: the read-only system-view observer. The disposable cluster's own
     // superuser pool (already used for fixture role provisioning) is the only
@@ -783,6 +943,7 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
     governanceDb, governanceActor: govActor, policyDb, eligibilityDb,
     price,
     newMerchant, newBuyer, attest, accept, admit, dispatch, dispatchRef,
+    publishQuoteWindow, insertCheckout, seedUncertain,
     ingressCapture, ingressKind, claim, lookup, queueRow, receiptRow, paymentRow, storedCounts,
     withQueueGuard, expireLease, makeAvailable, setQueueAttempts, setPause, setAccountControl,
     actor, resolve, currentPublication, publishCommercePrice, publishCommerceWithRoutes, publishPresentationChange, rollbackPublication,

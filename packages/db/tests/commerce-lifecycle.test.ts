@@ -16,7 +16,7 @@ import {
 import type { CommercePolicy } from '@resume-studio/config/commerce-route'
 import { bindGovernanceLogins } from './governance-command-fixture.ts'
 import { connectDatabase } from '../src/client.ts'
-import { createCommerceStore, CommerceError } from '../src/commerce.ts'
+import { commerceAdmissionErrorMap, CommerceError, createCommerceStore } from '../src/commerce.ts'
 import { createGovernanceAuthorityConnection, createPublicationGovernance, GovernanceError } from '../src/governance.ts'
 import { commitCommerceWitnessPayment, installCommerceSettlementFixture } from './commerce-settlement-fixture.ts'
 import { commerceDisposableFixture } from './commerce-disposable-fixture.ts'
@@ -225,6 +225,10 @@ test('the pass lifecycle runs end-to-end through the store with pinned terms and
     commercePolicySchema.parse({
       schemaVersion: 1, environment: 'test', version: 'commerce.c15e', activeSellerProfileId: supplier.id,
       routes: [parsedRoute],
+      // Topic 12.3 §3.2 (checkpoint 12.3.2): the candidate carries the same checkout quote
+      // policy the publish below writes, so the commerce transition approval digest and the
+      // published section stay identical.
+      checkout: { quoteWindowMinutes: 60 },
       offers: { schemaVersion: 1, version: 'offers.c15e', offers: [offerFor(amountMinor, termsVersion)] },
     })
   // The material legal change publishes refund terms v2, so every commerce publication
@@ -252,6 +256,7 @@ test('the pass lifecycle runs end-to-end through the store with pinned terms and
         expectedActivePublication: { kind: 'published', publication: { id: active.id, version: active.version } },
         changes: [{ section: 'commerce', values: {
           activeSellerProfileId: next.activeSellerProfileId, routes: next.routes,
+          checkout: { quoteWindowMinutes: 60 },
           ...(next.offers ? { offers: { schemaVersion: 1, offers: next.offers.offers } } : {}),
         } }],
       },
@@ -348,12 +353,29 @@ test('the pass lifecycle runs end-to-end through the store with pinned terms and
     return store.resolveCatalogPrice(actor(who), context(), { market: syntheticMarketA, sku: 'pass.synthetic', currency: 'CAD' })
   }
   async function admit(who: typeof buyer, quote: { priceId: string; merchantAccountId: string; amountMinor: number; currency: string }) {
-    return store.admitCheckout(actor(who), context(), {
-      market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: quote.priceId,
-      requestId: randomUUID(), merchantAccountId: quote.merchantAccountId,
-      quotedAmountMinor: quote.amountMinor, quotedCurrency: quote.currency,
-      quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
-    })
+    // This journey stays on the 0013 baseline, so admissions drive the prior
+    // 16-argument contract (caller-supplied merchant and expiry) through the
+    // restricted commerce login — the same typed-denial surfacing the historical
+    // store performed before checkpoint 12.3.2 replaced the ABI. The replacement
+    // server-derived admission is exercised on the fully migrated world by
+    // commerce-store-entrypoints.test.ts.
+    const { rows: [row] } = await commerceDb.execute<{
+      outcome: string, checkout_id: string | null, account_id: string | null, expires_at: string | null
+    }>(sql`
+      select * from commerce_access.admit_checkout(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${who.identity.subject},
+        ${syntheticMarketA}, 'pass.synthetic', ${who.account.id}::uuid,
+        ${quote.priceId}::uuid, ${randomUUID()}::uuid, ${quote.merchantAccountId}::uuid,
+        ${quote.amountMinor}::bigint, ${quote.currency}, clock_timestamp() + interval '10 minutes')
+    `)
+    const denial = row?.outcome != null ? commerceAdmissionErrorMap[row.outcome] : undefined
+    if (denial) throw new CommerceError(denial)
+    if (row?.outcome !== 'admitted' || !row.checkout_id || row.account_id !== who.account.id || !row.expires_at) {
+      throw new CommerceError('commerce_unavailable')
+    }
+    return { status: 'admitted' as const, checkoutId: row.checkout_id, accountId: row.account_id, expiresAt: new Date(row.expires_at) }
   }
   const settle = (who: typeof buyer, checkoutId: string, amountMinor: number, reference: string) =>
     commitCommerceWitnessPayment(admin.db, merchant.id, checkoutId, who.account, amountMinor, reference)

@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { TestContext } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { sql, type SQL } from 'drizzle-orm'
+import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
+import { deployment } from '../../auth/tests/fixtures.ts'
 import type { connectDatabase } from '../src/client.ts'
 import { migrateDatabase } from '../src/migrate.ts'
 import { createOutboxDelivery } from '../src/outbox.ts'
+import { seedUncertainDispatch } from './commerce-billing-fixture.ts'
 
 type Database = ReturnType<typeof connectDatabase>['db']
 type Executor = Pick<Database, 'execute'>
@@ -29,6 +33,7 @@ interface Fixture {
   governance: Database
   ownerSettings: Parameters<typeof migrateDatabase>[0]
   merchantId: string
+  deploymentId: string
   admit(): Promise<Checkout>
   prepareForUpgrade(): Promise<void>
   afterUpgrade(): Promise<void>
@@ -45,7 +50,7 @@ async function single<T extends Record<string, unknown>>(database: Executor, que
 }
 
 export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
-  const { owner, commerce, governance, merchantId, admit } = fixture
+  const { owner, commerce, governance, merchantId, deploymentId, admit } = fixture
   const env = sql`'test'::public.governance_environment`
   const at = '2026-01-01T00:00:00.000Z'
   const digest = 'ab'.repeat(32)
@@ -67,6 +72,11 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
   const zeroTax = await admit()
   const pending = await admit()
   const expired = await admit()
+  // Topic 12.3 §3.3 (checkpoint 12.3.2): both quote pins freeze at the 0020 upgrade, so
+  // the already-expired pending checkout is supplied as a pre-upgrade row the migration
+  // must preserve - exactly the state a real 0013 database could contain.
+  await owner.execute(sql`update public.checkouts
+    set expires_at = clock_timestamp() - interval '1 second' where id = ${expired.id}`)
   const uncertain = await admit()
   for (const checkout of [zeroTax, pending]) {
     await owner.execute(sql`insert into commerce_fixture.activation_controls
@@ -145,14 +155,45 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
     sql`select * from commerce_access.record_dispatch_transition(${env}, ${checkout}::uuid, ${state}, ${ref})`
   const dispatch = (checkout: string, state: string, ref: string | null = null) =>
     single<{ outcome: string; dispatch_state: string }>(commerce, transitionQuery(checkout, state, ref))
+  // Topic 12.3 §5.1 (checkpoint 12.3.2, approved D8): on the migrated world the only
+  // transition into dispatch_started_uncertain is the authorized start command, so the
+  // owner-side seed carries the complete start tuple and the shipped confirmed-reference
+  // transition runs afterwards (the commerce-billing-fixture discipline).
   const expectDispatch = async (checkout: Checkout) => {
-    assert.deepEqual(await dispatch(checkout.id, 'dispatch_started_uncertain'),
-      { outcome: 'recorded', dispatch_state: 'dispatch_started_uncertain' })
+    await seedUncertainDispatch(owner, 'test', deploymentId, checkout.id)
     assert.deepEqual(await dispatch(checkout.id, 'dispatched', `billing-${checkout.id}`),
       { outcome: 'recorded', dispatch_state: 'dispatched' })
   }
-  const expire = (id: string) => owner.execute(sql`update public.checkouts
-    set expires_at = clock_timestamp() - interval '1 second' where id = ${id}`)
+  // The direct authorized-start driver for the lock subtests below (the races-file
+  // discipline): the world's verified binding, the account's live identity and the
+  // checkout's frozen request id, with the caller-staged deadline.
+  const policyVersion = verificationRuntimeFixture('test').policies.identity!.policy.version
+  const identityDeployment = verificationRuntimeContext(deployment).identityDeployment!
+  const startFor = async (executor: Executor, checkout: Checkout, invocationId: string,
+    deadlineMs = Date.now() + 30_000) => {
+    // The provenance read runs on the disposable owner: the restricted commerce login
+    // reaches the checkout only through the authorized start command itself.
+    const { rows: [provenance] } = await owner.execute<{ subject: string, request_id: string }>(sql`
+      select i.subject, c.request_id::text as request_id
+      from public.checkouts c
+      join public.auth_identities i on i.account_id = c.account_id
+        and i.provider = 'clerk' and i.revoked_at is null
+      where c.id = ${checkout.id} order by i.id limit 1`)
+    if (!provenance?.subject || !provenance.request_id) throw new Error('authorized start provenance unavailable')
+    return single<{ outcome: string; dispatch_state: string | null; merchant_account_id: string | null }>(executor, sql`
+      select * from commerce_access.start_checkout_dispatch(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${provenance.subject},
+        ${checkout.account}::uuid, ${checkout.id}::uuid, ${provenance.request_id}::uuid,
+        ${invocationId}::uuid, ${createHash('sha256').update(`migration:${checkout.id}:${invocationId}`).digest('hex')},
+        ${policyVersion}, ${Date.now() + 10 * 60_000}::bigint, ${deadlineMs}::bigint,
+        clock_timestamp() + interval '5 minutes', 'start', ${merchantId}::uuid, null, null)`)
+  }
+  const allowActivation = (checkout: Checkout) => owner.execute(sql`
+    insert into commerce_fixture.activation_controls (environment, account_id, key, state, valid_until) values
+    ('test', ${checkout.account}, 'account_security', 'clear', clock_timestamp() + interval '1 hour'),
+    ('test', ${checkout.account}, 'account_privacy', 'clear', clock_timestamp() + interval '1 hour')`)
   const stored = async (checkout: Checkout) => single<{ state: string; payments: number; grants: number }>(owner, sql`
     select c.state,
       (select count(*)::int from public.payments p where p.checkout_id = c.id) as payments,
@@ -211,12 +252,13 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
   await t.test('expiry needs committed non-dispatch evidence and uncertain dispatch survives', async () => {
     await expectDispatch(zeroTax)
     await expectDispatch(pending)
-    assert.deepEqual(await dispatch(uncertain.id, 'dispatch_started_uncertain'),
-      { outcome: 'recorded', dispatch_state: 'dispatch_started_uncertain' })
+    // The approved D8 world: the only entry into dispatch_started_uncertain is the
+    // authorized start command, so the owner-side seed carries the complete start tuple
+    // and the shipped reset/reference transitions keep their 6.6 semantics.
+    await seedUncertainDispatch(owner, 'test', deploymentId, uncertain.id)
     await assert.rejects(owner.execute(sql`update public.checkout_dispatch_state
       set dispatch_state = 'dispatched', provider_checkout_ref = 'unpaired-reference', updated_at = clock_timestamp()
       where checkout_id = ${uncertain.id}`), (error) => pgCode(error) === '23514')
-    for (const checkout of [uncertain, expired]) await expire(checkout.id)
     assert.deepEqual(await dispatch(uncertain.id, 'not_dispatched'),
       { outcome: 'provider_unavailable', dispatch_state: 'dispatch_started_uncertain' })
     assert.deepEqual(await dispatch(expired.id, 'not_dispatched'),
@@ -820,31 +862,17 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
     [{ processing_state: 'received', attempts: 0, payment_id: null }])
   })
 
-  await t.test('dispatch rechecks quote expiry after waiting for the merchant lock', async () => {
+  await t.test('the authorized start rechecks its time bounds after waiting for the merchant lock', async () => {
     const checkout = await admit()
-    const signature = 'commerce_access.record_dispatch_transition(public.governance_environment,uuid,text,text)'
-    const { rows: [{ definition: original }] } = await owner.execute<{ definition: string }>(sql`
-      select pg_get_functiondef(${signature}::regprocedure) as definition`)
-    assert.equal(original.split('clock_timestamp()').length - 1, 2)
-    await owner.execute(sql.raw(`
-      create function commerce_fixture.dispatch_test_clock() returns timestamptz
-      language plpgsql volatile as $fixture$
-      declare calls integer; base timestamptz;
-      begin
-        calls := coalesce(nullif(current_setting('commerce_fixture.dispatch_test_clock_calls', true), ''), '0')::integer;
-        base := nullif(current_setting('commerce_fixture.dispatch_test_clock_base', true), '')::timestamptz;
-        perform set_config('commerce_fixture.dispatch_test_clock_calls', (calls + 1)::text, true);
-        return base + calls * interval '1 second';
-      end
-      $fixture$`))
-    const seam = original.split('clock_timestamp()').join('commerce_fixture.dispatch_test_clock()')
-    assert.equal(seam.split('commerce_fixture.dispatch_test_clock()').join('clock_timestamp()'), original)
-    await owner.execute(sql.raw(seam))
-
-    const { rows: [{ base }] } = await owner.execute<{ base: string }>(sql`
-      select (clock_timestamp() + interval '10 seconds')::text as base`)
-    await owner.execute(sql`update public.checkouts
-      set expires_at = ${base}::timestamptz + interval '500 milliseconds' where id = ${checkout.id}`)
+    await allowActivation(checkout)
+    // The approved D8 world: the generic start branch is removed, so the post-lock
+    // fresh-clock recheck runs inside the authorized start command. The staged bound is
+    // the caller-supplied operation deadline: the start queues on the merchant lock,
+    // the deadline elapses while it waits, and the post-wait clock read denies start
+    // (§5.1 checks the deadline, session expiry, frozen quote expiry and send cutoff
+    // together after every wait; the frozen-expiry staging is covered by
+    // commerce-billing-races.test.ts on the full chain).
+    const deadlineMs = Date.now() + 500
     const releaseMerchant = latch()
     const merchantLocked = latch<number>()
     const holder = owner.transaction(async (tx) => {
@@ -858,36 +886,31 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
     const dispatchTransaction = commerce.transaction(async (tx) => {
       const { rows: [{ pid }] } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
       dispatchStarted.resolve(pid)
-      await tx.execute(sql`select
-        set_config('commerce_fixture.dispatch_test_clock_base', ${base}, true),
-        set_config('commerce_fixture.dispatch_test_clock_calls', '0', true)`)
-      return single<{ outcome: string; dispatch_state: string }>(tx,
-        transitionQuery(checkout.id, 'dispatch_started_uncertain'))
+      return startFor(tx, checkout, randomUUID(), deadlineMs)
     })
     const dispatchPid = await dispatchStarted.promise
-    let result: { outcome: string; dispatch_state: string } | undefined
+    let result: Awaited<ReturnType<typeof startFor>> | undefined
     try {
       await waitForBlocker(dispatchPid, holderPid)
+      await delay(700)
       releaseMerchant.resolve(undefined)
       result = await dispatchTransaction
     } finally {
       releaseMerchant.resolve(undefined)
       await Promise.allSettled([holder, dispatchTransaction])
-      await owner.execute(sql.raw(original))
-      await owner.execute(sql`drop function commerce_fixture.dispatch_test_clock()`)
     }
-    assert.deepEqual(result, { outcome: 'checkout_unresolved', dispatch_state: 'not_dispatched' })
+    assert.deepEqual(result, { outcome: 'checkout_unavailable', dispatch_state: null, merchant_account_id: null })
     assert.deepEqual((await owner.execute(sql`select dispatch_state from public.checkout_dispatch_state
       where checkout_id = ${checkout.id}`)).rows, [{ dispatch_state: 'not_dispatched' }])
   })
 
-  await t.test('dispatch serializes with merchant retirement in either lock order', async () => {
+  await t.test('the authorized start serializes with merchant retirement in either lock order', async () => {
     const dispatchFirst = await admit()
+    await allowActivation(dispatchFirst)
     const dispatchReady = latch<number>()
     const allowDispatchCommit = latch()
     const dispatchTransaction = commerce.transaction(async (tx) => {
-      const result = await single<{ outcome: string; dispatch_state: string }>(tx,
-        transitionQuery(dispatchFirst.id, 'dispatch_started_uncertain'))
+      const result = await startFor(tx, dispatchFirst, randomUUID())
       const { rows: [{ pid }] } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
       dispatchReady.resolve(pid)
       await allowDispatchCommit.promise
@@ -906,7 +929,8 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
     } finally {
       allowDispatchCommit.resolve(undefined)
     }
-    assert.deepEqual(await dispatchTransaction, { outcome: 'recorded', dispatch_state: 'dispatch_started_uncertain', pid: dispatchPid })
+    assert.deepEqual(await dispatchTransaction,
+      { outcome: 'recorded', dispatch_state: 'dispatch_started_uncertain', merchant_account_id: null, pid: dispatchPid })
     await retireAfterDispatch
 
     await owner.transaction(async (tx) => {
@@ -916,6 +940,7 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
     })
 
     const retirementFirst = await admit()
+    await allowActivation(retirementFirst)
     const allowRetirementCommit = latch()
     const retirementLocked = latch<number>()
     const retirementTransaction = owner.transaction(async (tx) => {
@@ -929,8 +954,7 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
     const deniedDispatch = commerce.transaction(async (tx) => {
       const { rows: [{ pid }] } = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`)
       dispatchStarted.resolve(pid)
-      return { result: await single<{ outcome: string; dispatch_state: string }>(tx,
-        transitionQuery(retirementFirst.id, 'dispatch_started_uncertain')), pid }
+      return { result: await startFor(tx, retirementFirst, randomUUID()), pid }
     })
     const deniedPid = await dispatchStarted.promise
     try {
@@ -940,7 +964,9 @@ export async function verifyBillingMigration(t: TestContext, fixture: Fixture) {
     }
     await retirementTransaction
     const denied = await deniedDispatch
-    assert.deepEqual(denied.result, { outcome: 'checkout_unresolved', dispatch_state: 'not_dispatched' })
+    // The retired merchant breaks the frozen route chain before any write: the start
+    // denies with the route-chain outcome and leaves the checkout untouched.
+    assert.deepEqual(denied.result, { outcome: 'offer_unavailable', dispatch_state: null, merchant_account_id: null })
     assert.deepEqual((await owner.execute(sql`select dispatch_state from public.checkout_dispatch_state
       where checkout_id = ${retirementFirst.id}`)).rows, [{ dispatch_state: 'not_dispatched' }])
     assert.deepEqual(await stored(retirementFirst), { state: 'pending', payments: 0, grants: 0 })

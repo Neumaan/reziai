@@ -52,6 +52,14 @@ function matchesGateway(received: string | string[] | undefined, secret: string)
   return supplied.length === expected.length && timingSafeEqual(supplied, expected)
 }
 
+// Topic 12.3 §1.3 (checkpoint 12.3.2): the request-scoped RS-002 observation surface.
+// The recheck closure re-invokes the same RS-002 verifier with the request's current
+// validated policy and existing limiter over the original authentication input, outside
+// every database transaction, and rechecks the same identity; each observation binds the
+// identity-policy version the gateway used. A denied, expired, timed-out or unavailable
+// check fails closed at the calling boundary.
+export type SessionRecheckResult = { status: 'verified'; expiresAtMs: number } | { status: string }
+
 type VerifiedHandler = (request: FastifyRequest, reply: FastifyReply,
   actor: IdentityContext & {
     accountId: string
@@ -59,6 +67,7 @@ type VerifiedHandler = (request: FastifyRequest, reply: FastifyReply,
     identityPolicyVersion: string
     sessionExpiresAt: number
     noteMarketPolicyVersion?: (version: string | undefined) => void
+    recheckSession?: () => Promise<SessionRecheckResult>
   }) => Promise<unknown>
 
 export type PublishedRuntimeReader = () => Promise<ReturnType<typeof readRuntime>>
@@ -73,7 +82,7 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
   }
 
   return async function handle(request: FastifyRequest, reply: FastifyReply,
-    mode: 'session' | 'setup' | 'governance' | 'privacy' | 'eligibility' | 'policy' | 'protected' | 'pass-status', verified?: VerifiedHandler,
+    mode: 'session' | 'setup' | 'governance' | 'privacy' | 'eligibility' | 'policy' | 'protected' | 'pass-status' | 'commerce', verified?: VerifiedHandler,
     protectedAction: string = authIngress.protected) {
     const provision = mode === 'setup'
     const started = Date.now()
@@ -94,7 +103,7 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
       if ((origin !== undefined && origin !== deployment.origin) ||
           (fetchSite !== undefined && fetchSite !== 'same-origin')) return fail(403, 'access_denied')
       const mutation = (provision || mode === 'governance' || mode === 'privacy' || mode === 'eligibility' ||
-        mode === 'policy' || mode === 'protected') && request.method !== 'GET'
+        mode === 'policy' || mode === 'protected' || mode === 'commerce') && request.method !== 'GET'
       if (mutation) {
         const action = provision
           ? authIngress.setup
@@ -106,7 +115,9 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
                 ? authIngress.policy
                 : mode === 'protected'
                   ? protectedAction
-                  : authIngress.governance
+                  : mode === 'commerce'
+                    ? authIngress.commerce
+                    : authIngress.governance
         if (origin !== deployment.origin || request.headers[authIngress.action] !== action) {
           return fail(403, 'access_denied')
         }
@@ -186,6 +197,19 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
       }
       signal.throwIfAborted()
       if (Date.now() >= session.expiresAt) return fail(401, 'session_expired')
+      // Topic 12.3 §1.3 (checkpoint 12.3.2): the request-scoped recheck closure over the
+      // original authentication input. It carries no reusable claim material out of this
+      // request and is dropped with it.
+      const recheckSession = async (): Promise<SessionRecheckResult> => {
+        signal.throwIfAborted()
+        const rechecked = await clerk.verify(token, policy!, signal, callProvider)
+        if (rechecked.status !== 'verified') return { status: rechecked.status }
+        if (Date.now() >= rechecked.expiresAt) return { status: 'session_expired' }
+        if (rechecked.identity.provider !== identity.provider ||
+            rechecked.identity.issuer !== identity.issuer ||
+            rechecked.identity.subject !== identity.subject) return { status: 'access_denied' }
+        return { status: 'verified', expiresAtMs: rechecked.expiresAt }
+      }
       if (verified) {
         if (result.status !== 'verified') return fail(403, 'access_denied')
         const value = await verified(request, reply, {
@@ -197,6 +221,7 @@ export function authenticatedHandler(deps: AuthDependencies, publishedRuntime?: 
           noteMarketPolicyVersion(version) {
             if (version) marketPolicyVersion = version
           },
+          ...(mode === 'commerce' ? { recheckSession } : {}),
         })
         outcome = String(reply.statusCode)
         return value

@@ -163,14 +163,147 @@ export const checkoutStatus = z.discriminatedUnion('status', [
 ])
 export type CheckoutStatus = z.output<typeof checkoutStatus>
 
+// Topic 12.3 §§1.2–1.3 (checkpoint 12.3.2): the authenticated checkout write surface. The
+// shared typed failure envelope carries the gateway outcomes, the Gate 1/admission
+// vocabulary and the first-dispatch vocabulary; every denial has zero checkout fields and
+// zero URL exposure. dispatch_uncertain is the committed-uncertainty report for any
+// post-start failure (§1.3); checkout_unavailable is the deterministic pre-start refusal;
+// binding_conflict is the closed evidence-writer scope/generation denial.
+export const checkoutWriteError = z.strictObject({
+  status: z.enum([
+    'sign_in_required',
+    'session_expired',
+    'rate_limited',
+    'invalid_request',
+    'access_denied',
+    'stale_policy',
+    'acceptance_required',
+    'eligibility_required',
+    'market_unavailable',
+    'policy_unavailable',
+    'scope_unavailable',
+    'scope_mismatch',
+    'offer_unavailable',
+    'active_pass',
+    'pending_checkout',
+    'conflict',
+    'authority_unavailable',
+    'checkout_unavailable',
+    'binding_conflict',
+    'dispatch_uncertain',
+    'not_found',
+    'unavailable',
+    'commerce_unavailable',
+  ]),
+  trace: uuid.optional(),
+})
+export type CheckoutWriteErrorBody = z.output<typeof checkoutWriteError>
+
+// The §1.2 exact transaction-order conflict class and the §1.3 dispatch gate share the
+// 409 state-conflict code; the deterministic unavailable and committed-uncertainty
+// outcomes fail closed at 503; the gateway outcomes keep their established codes.
+export const checkoutWriteErrorHttpStatus: Readonly<Record<CheckoutWriteErrorBody['status'], number>> = Object.freeze({
+  sign_in_required: 401,
+  session_expired: 401,
+  rate_limited: 429,
+  invalid_request: 400,
+  access_denied: 403,
+  stale_policy: 409,
+  acceptance_required: 409,
+  eligibility_required: 409,
+  market_unavailable: 409,
+  policy_unavailable: 409,
+  scope_unavailable: 409,
+  scope_mismatch: 409,
+  offer_unavailable: 409,
+  active_pass: 409,
+  pending_checkout: 409,
+  conflict: 409,
+  authority_unavailable: 409,
+  checkout_unavailable: 409,
+  binding_conflict: 409,
+  dispatch_uncertain: 503,
+  not_found: 409,
+  unavailable: 503,
+  commerce_unavailable: 503,
+})
+
+// §1.2 GET /api/commerce/checkout/quote: the closed advisory query and the closed
+// projection. The account is resolved from the verified claim pair; the response carries
+// only the market, SKU, the opaque frozen price UUID, the amount, the currency and the
+// safe display terms — never a route, merchant, publication or provider identifier.
+export const checkoutQuoteQuery = z.strictObject({
+  market: canonicalMarketCode,
+  offerId,
+  currency: z.string().regex(/^[A-Z]{3}$/),
+})
+export type CheckoutQuoteQuery = z.output<typeof checkoutQuoteQuery>
+
+export const checkoutQuoteView = z.strictObject({
+  status: z.literal('available'),
+  market: canonicalMarketCode,
+  offerId,
+  priceId: uuid,
+  amountMinor: z.int().positive(),
+  currency: z.string().regex(/^[A-Z]{3}$/),
+  purchasedTerms: passPurchasedTerms,
+})
+export type CheckoutQuoteView = z.output<typeof checkoutQuoteView>
+
+// §1.2 POST /api/commerce/checkout: the closed admission request — the original tuple
+// only, with no account, deployment, environment, merchant, provider reference, deadline,
+// expiry or acceptance assertion (the server derives the merchant from the immutable
+// price and the quote window from the active publication).
+export const checkoutAdmissionRequest = z.strictObject({
+  requestId: uuid,
+  market: canonicalMarketCode,
+  offerId,
+  catalogPriceId: uuid,
+  quotedAmountMinor: z.int().positive(),
+  quotedCurrency: z.string().regex(/^[A-Z]{3}$/),
+})
+export type CheckoutAdmissionRequest = z.output<typeof checkoutAdmissionRequest>
+
+// Both an inserted checkout and an exact recovery return the same closed receipt; the
+// original expiry is returned unchanged and the response starts no dispatch, carries no
+// session URL, no merchant or provider identifier and no entitlement claim.
+export const checkoutAdmissionView = z.strictObject({
+  status: z.literal('admitted'),
+  checkoutId: uuid,
+  requestId: uuid,
+  expiresAt: z.iso.datetime(),
+})
+export type CheckoutAdmissionView = z.output<typeof checkoutAdmissionView>
+
+// §1.3 POST /api/commerce/checkout/dispatch: the explicit first-dispatch action accepts
+// only the original checkout and request identifiers.
+export const checkoutDispatchRequest = z.strictObject({
+  checkoutId: uuid,
+  requestId: uuid,
+})
+export type CheckoutDispatchRequest = z.output<typeof checkoutDispatchRequest>
+
+// The one permitted URL exposure: a provider-hosted checkout URL released to the calling
+// buyer only, no-store, after the confirmed reference persistence and the disclosure-time
+// recheck (§1.3). The URL is never persisted, logged or re-exposed.
+export const checkoutDispatchView = z.strictObject({
+  status: z.literal('redirect'),
+  checkoutUrl: z.url().refine((value) => value.startsWith('https://'), 'A provider checkout URL must be https'),
+})
+export type CheckoutDispatchView = z.output<typeof checkoutDispatchView>
+
 // Topic 12.1 §5 12.1.4 route contracts: the public offers projection (no identity input) and
 // the account-scoped pass-status read (verified claims only — no client-supplied account).
 // Topic 12.3 §6 adds the account-scoped read-only checkout-status read on the same
-// authenticated gateway (no query or path selectors).
+// authenticated gateway (no query or path selectors). Topic 12.3 §1.2–§1.3 (checkpoint
+// 12.3.2) add the authenticated checkout quote/admission/dispatch entry points.
 export const commerceContract = {
   publicOffers: oc.route({ method: 'GET', path: routes.apiPublicOffers }).output(publicOffersView),
   passStatus: oc.route({ method: 'GET', path: routes.apiPassStatus }).output(passStatus),
   checkoutStatus: oc.route({ method: 'GET', path: routes.apiCheckoutStatus }).output(checkoutStatus),
+  checkoutQuote: oc.route({ method: 'GET', path: routes.apiCheckoutQuote }).output(checkoutQuoteView),
+  checkoutAdmission: oc.route({ method: 'POST', path: routes.apiCheckoutAdmission }).output(checkoutAdmissionView),
+  checkoutDispatch: oc.route({ method: 'POST', path: routes.apiCheckoutDispatch }).output(checkoutDispatchView),
 }
 
 export const commercePassError = z.strictObject({

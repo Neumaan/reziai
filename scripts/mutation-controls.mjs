@@ -14,6 +14,10 @@ const migration16 = 'packages/db/migrations/0016_fence_deferred_billing_claims.s
 const migration17 = 'packages/db/migrations/0017_provider_ingress.sql'
 const migration18 = 'packages/db/migrations/0018_dodo_comparison_session.sql'
 const migration19 = 'packages/db/migrations/0019_checkout_status.sql'
+const migration20 = 'packages/db/migrations/0020_checkout_admission_dispatch.sql'
+const apiCommerce = 'apps/api/src/commerce.ts'
+const expirySweep = 'packages/db/src/commerce-expiry-sweep.ts'
+const privateInvocation = 'packages/db/src/dodo-private-invocation.ts'
 const controls = [
   ...[
     ['duplicate polling timer replacement removed',
@@ -273,6 +277,124 @@ const controls = [
       '',
     ]],
     assertion: 'checkout = {"quoteWindowMinutes":60}',
+  },
+  {
+    // Topic 12.3 §3.3 (checkpoint 12.3.2, V5): removing the two quote-pin equality
+    // predicates from the 0012 insert guard's UPDATE branch lets an owner-side
+    // expiry or provenance mutation through. The HTTP pin-mutation acceptance is
+    // the designated assertion.
+    name: '12.3.2 V5 checkout quote pins mutable',
+    file: migration20, tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'the HTTP checkout surface',
+    edits: [[
+      "    OR OLD.expires_at IS DISTINCT FROM NEW.expires_at\n    OR OLD.quote_publication_id IS DISTINCT FROM NEW.quote_publication_id\n",
+      '',
+    ]],
+    assertion: 'both quote pins are immutable after admission',
+  },
+  {
+    // Topic 12.3 §1.2/§5.1 (checkpoint 12.3.2, V4): admitting a client-supplied
+    // quotedExpiresAt through the closed request contract restores the pre-0020
+    // caller-derived expiry surface. The HTTP initial-validation acceptance is the
+    // designated assertion. (The retained-overload counterfactual is separately
+    // caught by the exact commerce readiness privilege allowlist, which fails
+    // closed before any route serves.)
+    name: '12.3.2 V4 client-supplied expiry accepted',
+    file: 'packages/api-contract/src/commerce.ts', tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'the HTTP checkout surface',
+    edits: [[
+      "  quotedCurrency: z.string().regex(/^[A-Z]{3}$/),\n})\nexport type CheckoutAdmissionRequest = z.output<typeof checkoutAdmissionRequest>",
+      "  quotedCurrency: z.string().regex(/^[A-Z]{3}$/),\n  quotedExpiresAt: z.iso.datetime().optional(),\n})\nexport type CheckoutAdmissionRequest = z.output<typeof checkoutAdmissionRequest>",
+    ]],
+    assertion: 'the server-derived expiry rejects client-supplied expiry input',
+  },
+  {
+    // Topic 12.3 §1.2 (checkpoint 12.3.2, V20): dropping the revoked-identity
+    // condition from the post-wait identity re-read under #2 lets a concurrently
+    // revoked identity reach the tuple comparison - producing a conflict or even a
+    // receipt instead of the zero-field access_denied. The revocation-first race
+    // acceptance is the designated assertion. The pattern matches the top-level
+    // race-matrix suite: node:test runs a test only when the pattern matches its
+    // own name or an ancestor's, so a leaf-only pattern selects nothing and the
+    // mutated file would pass vacuously.
+    name: '12.3.2 V20 revoked identity recheck omitted under the account lock',
+    file: migration20, tests: ['tests/commerce-billing-races.test.ts'], pattern: 'the deterministic billing race matrix',
+    edits: [[
+      "  PERFORM i.id FROM public.auth_identities i\n    WHERE i.provider = 'clerk' AND i.issuer = bound_issuer AND i.subject = bound_subject\n      AND i.account_id = resolved_account AND i.revoked_at IS NULL\n    FOR SHARE;\n",
+      "  PERFORM i.id FROM public.auth_identities i\n    WHERE i.provider = 'clerk' AND i.issuer = bound_issuer AND i.subject = bound_subject\n      AND i.account_id = resolved_account\n    FOR SHARE;\n",
+    ]],
+    assertion: 'the revoked identity denies with the zero-field access_denied after the wait',
+  },
+  {
+    // Topic 12.3 §3.4 (checkpoint 12.3.2, V18): dropping the exact-integral window
+    // check lets a malformed active checkout slice derive a window, admitting a new
+    // checkout from invalid policy. The isolation acceptance is the designated
+    // assertion. The pattern matches the top-level publication-guard suite (the
+    // V18 acceptance is a subtest): node:test runs a test only when the pattern
+    // matches its own name or an ancestor's, so a leaf-only pattern selects
+    // nothing and the mutated file would pass vacuously.
+    name: '12.3.2 V18 invalid active checkout slice admits',
+    file: migration20, tests: ['tests/checkout-status-publication.test.ts'], pattern: 'the staged 0019 publication guard',
+    edits: [[
+      "  RETURN trunc(window_minutes) = window_minutes\n    AND window_minutes BETWEEN 20 AND 1440;\n",
+      "  RETURN window_minutes BETWEEN 20 AND 1440;\n",
+    ]],
+    assertion: 'an invalid active window never admits a new checkout',
+  },
+  {
+    // Topic 12.3 §1.2 (checkpoint 12.3.2, V13): serializing the resolved merchant
+    // binding into the quote response breaks the closed projection. The strict
+    // view parse fails the request; the closed-projection acceptance is the
+    // designated assertion.
+    name: '12.3.2 V13 quote response leaks the merchant binding',
+    file: apiCommerce, tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'the HTTP checkout surface',
+    edits: [[
+      "          priceId: quote.priceId,\n          amountMinor: quote.amountMinor,",
+      "          priceId: quote.priceId,\n          merchantAccountId: quote.merchantAccountId,\n          amountMinor: quote.amountMinor,",
+    ]],
+    assertion: 'the advisory quote serves only the closed projection',
+  },
+  {
+    // Topic 12.3 §2.7 (checkpoint 12.3.2, V11): broadening the bounded selector to
+    // uncertain rows lets the sweep attempt the guarded not_dispatched transition
+    // on a dispatch_started_uncertain checkout. The never-selected acceptance is
+    // the designated assertion. (The busy-skip counterfactual hangs the stub
+    // harness rather than failing an assertion, so the in-flight discipline stays
+    // a positive test assertion.) The pattern matches the top-level real-chain
+    // suite containing the never-selected subtest: node:test runs a test only
+    // when the pattern matches its own name or an ancestor's, so a leaf-only
+    // pattern selects nothing and the mutated file would pass vacuously.
+    name: '12.3.2 V11 expiry selector broadened to uncertain rows',
+    file: migration20, tests: ['tests/commerce-expiry-sweep.test.ts'], pattern: 'on the real chain',
+    edits: [[
+      "    AND d.dispatch_state = 'not_dispatched'\n",
+      '',
+    ]],
+    assertion: 'the bounded selector never selects a live, uncertain, dispatched or paid row',
+  },
+  {
+    // Topic 12.3 §1.3 (checkpoint 12.3.2): removing the pre-start rechecked-expiry
+    // refusal lets a session whose observed expiry precedes the pinned private
+    // deadline start a dispatch. The shorter-expiry acceptance is the designated
+    // assertion.
+    name: '12.3.2 V26 pre-start rechecked deadline rule removed',
+    file: privateInvocation, tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'rechecked expiry',
+    edits: [[
+      "      const startExpiry = recheckedExpiryAtMs(beforeStart)\n      if (startExpiry !== undefined && startExpiry < deadlineMs) {\n        return { ...base, operation: 'checkout_prepare' as const, status: 'checkout_unavailable' }\n      }\n",
+      '',
+    ]],
+    assertion: 'a shorter rechecked expiry refuses before the start transaction',
+  },
+  {
+    // Topic 12.3 §1.3/§5.3 (checkpoint 12.3.2, V8): skipping the confirmed
+    // reference persistence before the disclosure checks withholds the URL without
+    // the durable reference. The committed-reference acceptance is the designated
+    // assertion.
+    name: '12.3.2 V8 confirmed reference persistence skipped',
+    file: privateInvocation, tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'the pre-start and disclosure session observations',
+    edits: [[
+      "      const saved = await seam.saveReference(budget, { checkoutId, providerCheckoutRef: result.providerCheckoutRef })\n      if (saved.outcome !== 'recorded' || !live() ||\n          Date.now() >= Date.parse(result.sessionExpiresAtUtc!)) return uncertain",
+      "      if (!live() ||\n          Date.now() >= Date.parse(result.sessionExpiresAtUtc!)) return uncertain",
+    ]],
+    assertion: 'the committed reference is preserved even when the buyer authorization withholds its URL',
   },
   {
     // V22 counterfactual (Topic 12.3 §7.2, checkpoint #255): removing only the
