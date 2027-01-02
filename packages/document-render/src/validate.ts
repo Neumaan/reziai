@@ -23,6 +23,13 @@ import {
 export function validateRenderInputs(value: unknown, policy: EditorPolicy): RenderInputs {
   const snapshot = snapshotForValidation(value)
   const parsed = renderInputsSchema.parse(snapshot)
+  // Evidence integrity: the record claims the policy version whose catalog,
+  // bounds and geometry actually validated it. A record stamped with a
+  // different version string misrepresents its own evidence and is rejected
+  // rather than re-stamped (the boundary validates, never normalizes).
+  if (parsed.policyVersion !== policy.version) {
+    throw new RangeError(`Invalid render inputs: the record's policy version ${parsed.policyVersion} does not match the consumed policy ${policy.version}`)
+  }
   assertRendererSafeSettings(parsed.settings as EffectiveRenderSettings, policy)
   return deepFreeze(parsed)
 }
