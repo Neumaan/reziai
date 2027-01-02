@@ -808,4 +808,73 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     assert.equal(passAfterRouteRevocation.status, 'effective')
     assert.equal(passAfterRouteRevocation.purchasedTerms.refundTermsRef, terms.version)
   })
+
+  await t.test('the runtime owns the bounded expiry pass and resolves an abandoned checkout at startup', async () => {
+    // Topic 12.3 §2.7 acceptance: the real runtime composition starts the pass after the
+    // sixth-pool readiness check with no verifier configured. The abandoned expired
+    // admissible checkout is seeded before startup, so the runtime's own startup pass —
+    // not a buyer or provider call — resolves it and releases the account-wide block
+    // (observed through the ownership-bound pass-status projection, which stays live
+    // after the route revocation above).
+    const [account] = await admin.db.insert(accounts).values({}).returning()
+    const identity = { ...buyer.identity, subject: `user_c14a_sweep_${randomUUID()}` }
+    await admin.db.insert(authIdentities).values({ ...identity, accountId: account.id })
+    const person = { account, identity }
+    const price = await frozenPriceId()
+    await attest(person)
+    await accept(person)
+    const { rows: [pins] } = await admin.db.execute<{
+      acceptance_id: string, publication_id: string, catalog_id: string, contractual_version: string,
+      material_version: string, bundle_digest: string, document_versions: unknown, notice_version: string | null
+    }>(sql`
+      select e.id as acceptance_id, e.publication_id, e.catalog_id, e.contractual_version,
+        e.material_version, e.bundle_digest_sha256 as bundle_digest, e.document_versions,
+        e.notice_document_version as notice_version
+      from public.policy_acceptance_events e
+      where e.account_id = ${person.account.id} and e.publication_id is not null
+      order by e.occurred_at desc limit 1
+    `)
+    const abandoned = randomUUID()
+    await admin.db.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('resume_studio.commerce_checkout_insert', 'on', true)`)
+      await tx.execute(sql`insert into public.checkouts (id, account_id, catalog_price_id, route_version_id,
+          request_id, merchant_account_id, provider_checkout_ref, state, quoted_amount_minor, quoted_currency,
+          created_at, expires_at, updated_at, acceptance_id, policy_publication_id, accepted_contractual_version,
+          accepted_material_version, accepted_bundle_digest, accepted_document_versions, accepted_notice_version,
+          catalog_id)
+        values (${abandoned}, ${person.account.id}, ${price.id}, ${routeVersionId}, ${randomUUID()},
+          ${merchant.id}, null, 'pending', ${price.amount_minor}, 'CAD',
+          clock_timestamp(), clock_timestamp() - interval '1 second', clock_timestamp(), ${pins.acceptance_id},
+          ${pins.publication_id}, ${pins.contractual_version}, ${pins.material_version}, ${pins.bundle_digest},
+          ${JSON.stringify(pins.document_versions)}::jsonb, ${pins.notice_version}, ${pins.catalog_id})`)
+    })
+    // The account-wide admission block is live before the runtime starts.
+    assert.deepEqual(await store.readPassStatus(actor(person), context()),
+      { status: 'no_effective_pass', pendingCheckout: true })
+    const sweepServer = await createConfiguredApiServer({ ...serverBindings, COMMERCE_CREDENTIALS_JSON: undefined }, {
+      ...serverOptions, listen: true, host: '127.0.0.1', port: 0,
+    })
+    closers.push(sweepServer.close)
+    assert.equal((await fetch(`http://127.0.0.1:${(sweepServer.app.server.address() as AddressInfo).port}/readyz`)).status, 200)
+    const deadline = Date.now() + 15_000
+    let resolved: { state: string } | undefined
+    while (Date.now() < deadline) {
+      const { rows: [row] } = await admin.db.execute<{ state: string }>(sql`
+        select state from public.checkouts where id = ${abandoned}`)
+      resolved = row
+      if (row?.state === 'unfulfilled') break
+      await delay(100)
+    }
+    assert.equal(resolved?.state, 'unfulfilled')
+    const { rows: [dispatch] } = await admin.db.execute<{ dispatch_state: string; provider_checkout_ref: string | null }>(sql`
+      select dispatch_state, provider_checkout_ref from public.checkout_dispatch_state where checkout_id = ${abandoned}`)
+    assert.deepEqual(dispatch, { dispatch_state: 'not_dispatched', provider_checkout_ref: null })
+    assert.deepEqual((await admin.db.execute<{ payments: number; grants: number }>(sql`
+      select (select count(*)::int from public.payments p where p.checkout_id = ${abandoned}) as payments,
+        (select count(*)::int from public.access_grants g where g.account_id = ${person.account.id}) as grants`)).rows[0],
+    { payments: 0, grants: 0 })
+    // The guarded expiry transition alone released the account-wide admission block.
+    assert.deepEqual(await store.readPassStatus(actor(person), context()),
+      { status: 'no_effective_pass', pendingCheckout: false })
+  })
 })

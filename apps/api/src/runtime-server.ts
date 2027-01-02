@@ -10,6 +10,7 @@ import { seedLegalProjectionSnapshot, seedProjectionSnapshot } from '@resume-stu
 import { readRuntime, verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { connectDatabase } from '@resume-studio/db'
 import { createCommerceStore } from '@resume-studio/db/commerce'
+import { createExpirySweep } from '@resume-studio/db/commerce-expiry-sweep'
 import { createEligibilityStore } from '@resume-studio/db/eligibility'
 import { createGovernanceAuthorityConnection, createPublicationGovernance } from '@resume-studio/db/governance'
 import { createIdentityStore } from '@resume-studio/db/identity'
@@ -61,6 +62,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
 
   let outboxTimer: ReturnType<typeof setInterval> | undefined
   let inFlightDrain: Promise<void> | undefined
+  let expirySweep: ReturnType<typeof createExpirySweep> | undefined
 
   async function closeAll() {
     if (outboxTimer) {
@@ -70,6 +72,9 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
     if (inFlightDrain) {
       await inFlightDrain.catch(() => undefined)
     }
+    // The bounded expiry pass stops with this runtime: cancel outstanding work and
+    // await confirmed cleanup before the pools close (Topic 12.3 §2.7).
+    await expirySweep?.stop()
     await Promise.allSettled([...pools.map((pool) => pool.close()), governanceAuthority?.close()])
   }
 
@@ -171,6 +176,24 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
         }
 
         await Promise.all(readinessChecks.map((check) => check()))
+
+        // Topic 12.3 §2.7 (checkpoint 12.3.2): the bounded expiry pass starts after the
+        // sixth-pool readiness check and stops with this runtime. It runs wherever this
+        // slice admits checkouts, including with no verifier configured, and reads the
+        // effective typed `commerce.checkoutExpirySweep` slice from the published
+        // runtime before every pass; the bounded max(10s, outbox poll) fallback with one
+        // candidate per pass covers a missing, invalid or unreadable policy.
+        if (commerce) {
+          const runtimeReader = publishedRuntime
+          expirySweep = createExpirySweep(commerce, {
+            readPolicy: runtimeReader
+              ? async () => (await runtimeReader()).commerce?.checkoutExpirySweep
+              : () => undefined,
+            fallbackIntervalMs: databases.outboxPollIntervalMs,
+            report: (event) => console.info(JSON.stringify(event)),
+          })
+          expirySweep.start()
+        }
 
         const initialSnapshot = await presentation.hydrate()
         await drainOutbox()

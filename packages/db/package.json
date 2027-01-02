@@ -8,6 +8,7 @@
     "./dodo-verifier": "./src/dodo-verifier.ts",
     "./billing-worker": "./src/billing-worker.ts",
     "./commerce": "./src/commerce.ts",
+    "./commerce-expiry-sweep": "./src/commerce-expiry-sweep.ts",
     ".": "./src/client.ts",
     "./migrate": "./src/migrate.ts",
     "./identity": "./src/identity.ts",
