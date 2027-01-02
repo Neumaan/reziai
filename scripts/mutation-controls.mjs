@@ -292,16 +292,19 @@ const controls = [
     assertion: 'both quote pins are immutable after admission',
   },
   {
-    // Topic 12.3 §5.1 (checkpoint 12.3.2, V4): retaining the pre-0020 16-argument
-    // admit_checkout overload leaves the caller-supplied expiry contract callable.
-    // The migrated-world overload-absence acceptance is the designated assertion.
-    name: '12.3.2 V4 pre-0020 admission overload retained',
-    file: migration20, tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'the HTTP checkout surface',
+    // Topic 12.3 §1.2/§5.1 (checkpoint 12.3.2, V4): admitting a client-supplied
+    // quotedExpiresAt through the closed request contract restores the pre-0020
+    // caller-derived expiry surface. The HTTP initial-validation acceptance is the
+    // designated assertion. (The retained-overload counterfactual is separately
+    // caught by the exact commerce readiness privilege allowlist, which fails
+    // closed before any route serves.)
+    name: '12.3.2 V4 client-supplied expiry accepted',
+    file: 'packages/api-contract/src/commerce.ts', tests: ['tests/dodo-checkout-dispatch.test.ts'], pattern: 'the HTTP checkout surface',
     edits: [[
-      "DROP FUNCTION commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, uuid, bigint, char, timestamptz);\n--> statement-breakpoint\n",
-      '',
+      "  quotedCurrency: z.string().regex(/^[A-Z]{3}$/),\n})\nexport type CheckoutAdmissionRequest = z.output<typeof checkoutAdmissionRequest>",
+      "  quotedCurrency: z.string().regex(/^[A-Z]{3}$/),\n  quotedExpiresAt: z.iso.datetime().optional(),\n})\nexport type CheckoutAdmissionRequest = z.output<typeof checkoutAdmissionRequest>",
     ]],
-    assertion: 'the pre-0020 16-argument overload is removed',
+    assertion: 'the server-derived expiry rejects client-supplied expiry input',
   },
   {
     // Topic 12.3 §1.2 (checkpoint 12.3.2, V20): dropping the revoked-identity

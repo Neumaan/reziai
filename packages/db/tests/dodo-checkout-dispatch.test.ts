@@ -812,7 +812,7 @@ test('the HTTP checkout surface serves the closed quote, admission and first-dis
   // expiry field rejects at the closed request contract, and the prior 16-argument
   // SQL overload no longer exists on the migrated world.
   const legacyExpiry = await admissionPost(buyer, { ...admissionBody, requestId: randomUUID(), quotedExpiresAt: new Date().toISOString() })
-  assert.equal(legacyExpiry.status, 400)
+  assert.equal(legacyExpiry.status, 400, 'the server-derived expiry rejects client-supplied expiry input')
   const overload = await world.admin.db.execute<{ signature: string | null }>(sql`
     select to_regprocedure('commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, uuid, bigint, char, timestamptz)')::text as signature`)
   assert.equal(overload.rows[0].signature, null, 'the pre-0020 16-argument overload is removed')
