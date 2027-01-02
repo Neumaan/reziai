@@ -10,12 +10,12 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@resume-studio/config": "workspace:*",
     "@fontsource-variable/inter": "5.3.1",
     "@fontsource/lato": "5.3.1",
     "@fontsource/lora": "5.3.1",
     "@react-pdf/renderer": "4.9.2",
-    "docx": "9.16.2",
+    "@resume-studio/config": "workspace:*",
+    "@resume-studio/document-render": "workspace:*",
     "lucide-react": "0.468.0",
     "pdfjs-dist": "6.2.108",
     "react": "19.3.1",

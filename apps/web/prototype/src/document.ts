@@ -4,6 +4,17 @@ import {
   type RenderSettings, type RenderSettingsField, type SavedRenderSettings,
 } from '@resume-studio/config/editor-policy'
 
+// The render content contract (types, labels and the one shared content
+// interpretation) moved into the shared document/render package in RS-009 E5;
+// this module re-exports it so the editor, the preview and the storage
+// lifecycle keep ONE implementation of what "content" means (no duplicated
+// engine, no second interpretation). The editor-facing helpers below stay
+// here: they are storage and UI concerns, not rendering.
+export {
+  contactItems, hasContent, hasEntryContent, safeLink, sectionLabels,
+} from '@resume-studio/document-render/content'
+import { contactItems, hasContent, hasEntryContent, sectionLabels } from '@resume-studio/document-render/content'
+
 export type Section = EditorSectionId
 export type EntrySection = 'experience' | 'education' | 'projects' | 'certifications'
 export type Bullet = { id: string; text: string }
@@ -42,15 +53,6 @@ export type Resume = ResumeContent & { metadata: unknown }
 // The resume section registry is owned by the shared editor policy contract
 // (RS-009); the editor, preview and restore path consume it from there.
 export const sections: readonly Section[] = editorSectionIds
-
-export const sectionLabels: Record<Section, string> = {
-  summary: 'Summary',
-  experience: 'Experience',
-  education: 'Education',
-  projects: 'Projects',
-  skills: 'Skills',
-  certifications: 'Certifications',
-}
 
 export const createId = () => crypto.randomUUID()
 export const createBullet = (text = ''): Bullet => ({ id: createId(), text })
@@ -130,38 +132,6 @@ export function sampleResume(policy: EditorPolicy = activeEditorPolicy): Resume 
     }],
     skills: ['Product design', 'User research', 'Prototyping', 'Design systems', 'Accessibility', 'Figma'],
   }
-}
-
-export function hasContent(resume: ResumeContent, section: Section): boolean {
-  if (section === 'summary') return Boolean(resume.summary.trim())
-  if (section === 'skills') return resume.skills.some((skill) => skill.trim())
-  return resume[section].some(hasEntryContent)
-}
-
-export function hasEntryContent(entry: Entry): boolean {
-  return Boolean(entry.title.trim() || entry.organization.trim() || entry.dates.trim() || entry.url.trim()
-    || entry.bullets.some((bullet) => bullet.text.trim()))
-}
-
-export function safeLink(value: string): string | undefined {
-  const trimmed = value.trim()
-  if (!trimmed) return
-  const withProtocol = /^[a-z][a-z\d+.-]*:/i.test(trimmed) ? trimmed : `https://${trimmed}`
-  try {
-    const url = new URL(withProtocol)
-    if (url.protocol === 'https:' || url.protocol === 'http:') return url.href
-  } catch {
-    return
-  }
-}
-
-export function contactItems(basics: Resume['basics']) {
-  return [
-    { text: basics.email, url: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(basics.email) ? `mailto:${basics.email}` : undefined },
-    { text: basics.phone, url: undefined },
-    { text: basics.location, url: undefined },
-    { text: basics.website, url: safeLink(basics.website) },
-  ].filter(({ text }) => text.trim())
 }
 
 export function reorder<T>(array: readonly T[], from: number, to: number): T[] {

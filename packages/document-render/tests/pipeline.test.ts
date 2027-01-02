@@ -1,42 +1,16 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createRequire } from 'node:module'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { createElement } from 'react'
-import { Font, pdf } from '@react-pdf/renderer'
-import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs'
 import {
   activeEditorPolicy, editorPaperDimensions, resolveEffectiveRenderSettings,
-  type EffectiveRenderSettings, type RenderSettings,
+  type EffectiveRenderSettings,
 } from '@resume-studio/config/editor-policy'
-import { sampleResume, type Entry, type Resume } from '../src/document.ts'
-import { ResumePDF } from '../src/pdf-document.ts'
-import { renderWithAdaptiveFit } from '../src/render-pipeline.ts'
+import { renderWithAdaptiveFit } from '../src/pipeline.ts'
+import {
+  extractItems, fixtureResume, generateReal, headingCount, longFixtureResume, prefs,
+  type FixtureResume, type Generated,
+} from './fixtures.ts'
 
-const require = createRequire(import.meta.url)
-
-// Node-side font registration: the same @fontsource woff sources the browser
-// registers through Vite, embedded as data URIs (node fetch cannot read
-// file:// sources). Registration happens once per process.
-const fontSource = (family: string, weight: 400 | 700) => {
-  const path = require.resolve(join('@fontsource', family.toLowerCase(), 'files', `${family.toLowerCase()}-latin-${weight}-normal.woff`))
-  return `data:font/woff;base64,${readFileSync(path).toString('base64')}`
-}
-Font.register({ family: 'Lato', fonts: [{ src: fontSource('lato', 400) }, { src: fontSource('lato', 700), fontWeight: 700 }] })
-Font.register({ family: 'Lora', fonts: [{ src: fontSource('lora', 400) }, { src: fontSource('lora', 700), fontWeight: 700 }] })
-
-type Generated = { pages: number; blob: Blob; doc: Awaited<ReturnType<typeof pdfjs.getDocument>['promise']> }
-async function generateReal(resume: Resume): Promise<(settings: EffectiveRenderSettings) => Promise<Generated>> {
-  return async (settings) => {
-    const blob = await pdf(createElement(ResumePDF, { resume, settings })).toBlob()
-    const data = new Uint8Array(await blob.arrayBuffer())
-    const doc = await pdfjs.getDocument({ data, isEvalSupported: false, useSystemFonts: false }).promise
-    return { pages: doc.numPages, blob, doc }
-  }
-}
-
-async function renderResumePdf(resume: Resume, onePage: boolean, generate?: (settings: EffectiveRenderSettings) => Promise<Generated>) {
+async function renderResumePdf(resume: FixtureResume, onePage: boolean, generate?: (settings: EffectiveRenderSettings) => Promise<Generated>) {
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   const outcome = await renderWithAdaptiveFit({
     base,
@@ -45,42 +19,6 @@ async function renderResumePdf(resume: Resume, onePage: boolean, generate?: (set
     generate: generate ?? await generateReal(resume),
   })
   return { ...outcome, base }
-}
-
-type Item = { text: string; size: number; x: number; y: number }
-
-async function extractItems(doc: Generated['doc']): Promise<Item[]> {
-  const items: Item[] = []
-  for (let number = 1; number <= doc.numPages; number++) {
-    const page = await doc.getPage(number)
-    const content = await page.getTextContent()
-    for (const item of content.items) {
-      if ('str' in item && item.str.trim()) {
-        items.push({ text: item.str.trim(), size: item.transform[3], x: item.transform[4], y: item.transform[5] })
-      }
-    }
-  }
-  return items
-}
-
-function headingCount(items: Item[], heading: string): number {
-  return items.filter(({ text }) => text.toUpperCase() === heading.toUpperCase()).length
-}
-
-function prefs(overrides: Partial<RenderSettings>): Resume['metadata'] {
-  return { ...sampleResume().metadata, ...overrides } as Resume['metadata']
-}
-
-function longResume(entries: number, bullets: number): Resume {
-  const resume = sampleResume()
-  resume.basics.name = 'Taylor Longform'
-  const make = (index: number): Entry => ({
-    id: `entry-${index}`, title: `Senior Role ${index}`, organization: `Company ${index}`, dates: `20${10 + index} – 20${11 + index}`, url: '',
-    bullets: Array.from({ length: bullets }, (_, b) => ({ id: `b-${index}-${b}`, text: `Delivered measurable outcome ${index}.${b} by leading a cross-functional initiative with clear owners.` })),
-  })
-  resume.experience = Array.from({ length: entries }, (_, index) => make(index))
-  resume.summary = 'Comprehensive summary. '.repeat(30)
-  return resume
 }
 
 // The qualified ladder's fitted values for base fontSize 11, margins 47,
@@ -96,7 +34,7 @@ const fittedForScale: Record<number, { fontSize: number; margins: number; spacin
 }
 
 test('the exact independent-review reproduction: unsafe saved preferences are resolved before rendering and the record matches the bytes', async () => {
-  const resume = sampleResume()
+  const resume = fixtureResume()
   resume.metadata = prefs({ fontSize: 20, sectionOrder: ['summary', 'summary'] })
   const { settings, inputs, output } = await renderResumePdf(resume, false)
   // The recorded render inputs describe a complete, safe render.
@@ -133,7 +71,7 @@ test('invalid, duplicated and incomplete section orders never drop candidate con
     ['summary', 'experience', 'education', 'projects', 'skills', 'certifications', 'summary'],
     undefined,
   ]
-  const resume = sampleResume()
+  const resume = fixtureResume()
   for (const sectionOrder of orders) {
     resume.metadata = prefs({ sectionOrder: sectionOrder as never })
     const { inputs, output } = await renderResumePdf(resume, false)
@@ -148,7 +86,7 @@ test('invalid, duplicated and incomplete section orders never drop candidate con
 
 test('out-of-range typography is resolved into the validated bounds and the bytes carry the recorded values', async () => {
   for (const fontSize of [-5, 0, 99, Number.NaN, Number.POSITIVE_INFINITY]) {
-    const resume = sampleResume()
+    const resume = fixtureResume()
     resume.metadata = prefs({ fontSize: fontSize as never })
     const { inputs, output } = await renderResumePdf(resume, false)
     assert.equal(inputs.settings.fontSize >= activeEditorPolicy.typography.fontSize.min
@@ -159,7 +97,7 @@ test('out-of-range typography is resolved into the validated bounds and the byte
     await output.doc.loadingTask.destroy()
   }
   for (const margins of [-20, 400, Number.NaN]) {
-    const resume = sampleResume()
+    const resume = fixtureResume()
     resume.metadata = prefs({ margins: margins as never })
     const { inputs, output } = await renderResumePdf(resume, false)
     assert.equal(inputs.settings.margins >= activeEditorPolicy.typography.margins.min
@@ -174,7 +112,7 @@ test('out-of-range typography is resolved into the validated bounds and the byte
 })
 
 test('unsupported template, font and paper size fall back to the registered catalog and the record agrees', async () => {
-  const resume = sampleResume()
+  const resume = fixtureResume()
   resume.metadata = prefs({ template: 'elegant', font: 'Comic Sans', pageSize: 'FOLIO' })
   const { inputs, output } = await renderResumePdf(resume, false)
   assert.equal(inputs.settings.template, activeEditorPolicy.newDraftDefaults.template)
@@ -190,7 +128,7 @@ test('unsupported template, font and paper size fall back to the registered cata
 
 test('page-size changes reach both the generated bytes and the record', async () => {
   for (const [paperSize, expected] of [['LETTER', editorPaperDimensions.LETTER], ['A4', editorPaperDimensions.A4]] as const) {
-    const resume = sampleResume()
+    const resume = fixtureResume()
     resume.metadata = prefs({ pageSize: paperSize })
     const { inputs, output } = await renderResumePdf(resume, false)
     assert.equal(inputs.settings.pageSize, paperSize)
@@ -203,7 +141,7 @@ test('page-size changes reach both the generated bytes and the record', async ()
 
 test('font selection reaches the generated bytes', async () => {
   for (const [font, marker] of [['Lato', /Lato-Regular/], ['Lora', /Lora-Regular/]] as const) {
-    const resume = sampleResume()
+    const resume = fixtureResume()
     resume.metadata = prefs({ font })
     const { inputs, output } = await renderResumePdf(resume, false)
     assert.equal(inputs.settings.font, font)
@@ -214,7 +152,7 @@ test('font selection reaches the generated bytes', async () => {
 })
 
 test('adaptive fitting selects a condensed rung, and the record carries the exact fitted inputs of the selected bytes', async () => {
-  const resume = longResume(6, 3)
+  const resume = longFixtureResume(6, 3)
   resume.summary = 'Comprehensive summary. '.repeat(6)
   resume.metadata = prefs({})
   const { settings, inputs, fitScale, output } = await renderResumePdf(resume, true)
@@ -235,7 +173,7 @@ test('adaptive fitting selects a condensed rung, and the record carries the exac
 })
 
 test('exhausted fitting returns the final rung with its exact inputs instead of inventing a record', async () => {
-  const resume = longResume(46, 6)
+  const resume = longFixtureResume(46, 6)
   resume.metadata = prefs({})
   const { settings, inputs, fitScale, output } = await renderResumePdf(resume, true)
   assert.ok(output.pages > 1, 'the document cannot fit on one page even at the smallest rung')
@@ -248,7 +186,7 @@ test('exhausted fitting returns the final rung with its exact inputs instead of 
 })
 
 test('a failed render attempt propagates the failure; no record is emitted for bytes that were never generated', async () => {
-  const resume = sampleResume()
+  const resume = fixtureResume()
   resume.metadata = prefs({})
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   const failures: number[] = []
@@ -269,7 +207,7 @@ test('a failed render attempt propagates the failure; no record is emitted for b
 })
 
 test('the record is the exact settings object passed to the selected generation attempt', async () => {
-  const resume = longResume(12, 5)
+  const resume = longFixtureResume(12, 5)
   resume.metadata = prefs({})
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   const attempts: EffectiveRenderSettings[] = []
@@ -295,7 +233,7 @@ test('the record is the exact settings object passed to the selected generation 
 })
 
 test('a superseded rendering attempt aborts before any generation work', async () => {
-  const resume = sampleResume()
+  const resume = fixtureResume()
   resume.metadata = prefs({})
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   let generated = 0
@@ -313,7 +251,7 @@ test('a superseded rendering attempt aborts before any generation work', async (
 })
 
 test('without one-page fitting the pipeline renders exactly one attempt at the base settings', async () => {
-  const resume = longResume(12, 5)
+  const resume = longFixtureResume(12, 5)
   resume.metadata = prefs({})
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   const attempts: EffectiveRenderSettings[] = []
@@ -338,7 +276,7 @@ test('without one-page fitting the pipeline renders exactly one attempt at the b
 })
 
 test('repeated rendering of the same document is deterministic in content, layout and recorded inputs', async () => {
-  const resume = longResume(6, 4)
+  const resume = longFixtureResume(6, 4)
   resume.metadata = prefs({ font: 'Lora', fontSize: 12.5, margins: 40, spacing: 1.2, pageSize: 'A4' })
   const first = await renderResumePdf(resume, false)
   const second = await renderResumePdf(resume, false)
@@ -358,7 +296,7 @@ test('repeated rendering of the same document is deterministic in content, layou
 })
 
 test('content is preserved through every rendering path: fitted results never drop candidate text', async () => {
-  const resume = longResume(6, 3)
+  const resume = longFixtureResume(6, 3)
   resume.metadata = prefs({})
   const fitted = await renderResumePdf(resume, true)
   const plain = await renderResumePdf(resume, false)
@@ -381,7 +319,7 @@ function ownedAttempt(pages: number, rung: number): Owned {
 }
 
 test('first-attempt success transfers the selected attempt unreleased to its consumer', async () => {
-  const resume = sampleResume()
+  const resume = fixtureResume()
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   const disposalCounts: number[] = []
   const outcome = await renderWithAdaptiveFit({
@@ -398,7 +336,7 @@ test('first-attempt success transfers the selected attempt unreleased to its con
 })
 
 test('intermediate-rung success releases every earlier rejected attempt exactly once', async () => {
-  const resume = longResume(6, 3)
+  const resume = longFixtureResume(6, 3)
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   const attempts: Owned[] = []
   const outcome = await renderWithAdaptiveFit({
@@ -419,7 +357,7 @@ test('intermediate-rung success releases every earlier rejected attempt exactly 
 })
 
 test('full ladder exhaustion releases all rejected attempts and returns the final rung', async () => {
-  const resume = sampleResume()
+  const resume = fixtureResume()
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   const attempts: Owned[] = []
   const outcome = await renderWithAdaptiveFit({
@@ -439,7 +377,7 @@ test('full ladder exhaustion releases all rejected attempts and returns the fina
 })
 
 test('a generation failure after earlier rejections leaves no unreleased attempt behind', async () => {
-  const resume = sampleResume()
+  const resume = fixtureResume()
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   const attempts: Owned[] = []
   await assert.rejects(renderWithAdaptiveFit({
@@ -463,7 +401,7 @@ test('a generation failure after earlier rejections leaves no unreleased attempt
 })
 
 test('cancellation between attempts releases every prior rejected attempt', async () => {
-  const resume = sampleResume()
+  const resume = fixtureResume()
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   const attempts: Owned[] = []
   let current = true
@@ -489,7 +427,7 @@ test('cancellation between attempts releases every prior rejected attempt', asyn
 })
 
 test('superseded generation inside the generator releases its own partially allocated attempt', async () => {
-  const resume = sampleResume()
+  const resume = fixtureResume()
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   const attempts: Owned[] = []
   let current = true
@@ -515,7 +453,7 @@ test('superseded generation inside the generator releases its own partially allo
 })
 
 test('the fit ladder is capped at the execution boundary regardless of the supplied policy', async () => {
-  const resume = sampleResume()
+  const resume = fixtureResume()
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   // An unfrozen impostor policy whose 40-rung ladder bypasses schema
   // validation: the pipeline itself must cap generation attempts at the
@@ -535,7 +473,7 @@ test('the fit ladder is capped at the execution boundary regardless of the suppl
 })
 
 test('no renderer invocation happens for input whose recorded evidence would be rejected', async () => {
-  const resume = sampleResume()
+  const resume = fixtureResume()
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   // An unfrozen impostor with an invalid section order: the pipeline must
   // reject it BEFORE any generation work.
@@ -549,7 +487,7 @@ test('no renderer invocation happens for input whose recorded evidence would be 
 })
 
 test('a mutating impostor cannot make the emitted bytes disagree with the recorded evidence', async () => {
-  const resume = sampleResume()
+  const resume = fixtureResume()
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   // A getter "time bomb": every value is individually valid at every check,
   // but reads drift over time — the exact adversarial-review impostor.
@@ -579,7 +517,7 @@ test('a mutating impostor cannot make the emitted bytes disagree with the record
 })
 
 test('fitted settings are immutable: a mid-flight mutation attempt cannot corrupt the record or the bytes', async () => {
-  const resume = sampleResume()
+  const resume = fixtureResume()
   const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
   let generations = 0
   const pipeline = renderWithAdaptiveFit({
@@ -607,7 +545,7 @@ test('fitted settings are immutable: a mid-flight mutation attempt cannot corrup
 })
 
 test('rapid successive real renders do not accumulate live pdf.js documents', async () => {
-  const resume = longResume(6, 3)
+  const resume = longFixtureResume(6, 3)
   resume.metadata = prefs({})
   const rounds = 3
   for (let round = 0; round < rounds; round += 1) {

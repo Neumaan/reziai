@@ -1,13 +1,13 @@
 import { createElement } from 'react'
 import { Document, Font, Link, Page, Text, View } from '@react-pdf/renderer'
 import type { EffectiveRenderSettings } from '@resume-studio/config/editor-policy'
-import { contactItems, hasContent, hasEntryContent, safeLink, sectionLabels, type Resume } from './document.ts'
+import { contactItems, hasContent, hasEntryContent, safeLink, sectionLabels, type ResumeContent } from './content.ts'
 
 // Shared, runtime-agnostic renderer globals. `Font.register` needs
 // environment-specific font sources, so it stays with the browser wiring in
-// pdf.tsx and node tests; the hyphenation callback is font-independent and
-// belongs here so the browser preview and the node PDF suite produce the same
-// line breaking.
+// the prototype's pdf.tsx and the node test fixtures; the hyphenation
+// callback is font-independent and belongs here so the browser preview and
+// the node PDF suite produce the same line breaking.
 Font.registerHyphenationCallback((word) => [word])
 
 const ink = '#202634'
@@ -19,7 +19,7 @@ const muted = '#465365'
 // every section with content renders exactly once and no candidate content is
 // silently dropped. The candidate's saved preferences never reach this
 // component directly.
-export function ResumePDF({ resume, settings }: { resume: Resume; settings: EffectiveRenderSettings }) {
+export function ResumePDF({ resume, settings }: { resume: ResumeContent; settings: EffectiveRenderSettings }) {
   const { basics } = resume
   const { font, fontSize, margins, pageSize, spacing, template } = settings
   const modern = template === 'modern'

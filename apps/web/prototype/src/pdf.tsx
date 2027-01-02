@@ -1,4 +1,4 @@
-import { Font, pdf } from '@react-pdf/renderer'
+import { Font } from '@react-pdf/renderer'
 import { getDocument, GlobalWorkerOptions, type PDFDocumentProxy } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import latoRegular from '@fontsource/lato/files/lato-latin-400-normal.woff?url'
@@ -9,9 +9,9 @@ import {
   activeEditorPolicy, resolveEffectiveRenderSettings,
   type EffectiveRenderSettings, type RenderInputs,
 } from '@resume-studio/config/editor-policy'
+import { renderPdf } from '@resume-studio/document-render/pdf'
+import { renderWithAdaptiveFit } from '@resume-studio/document-render/pipeline'
 import type { Resume } from './document.ts'
-import { ResumePDF } from './pdf-document.ts'
-import { renderWithAdaptiveFit } from './render-pipeline.ts'
 
 Font.register({ family: 'Lato', fonts: [{ src: latoRegular }, { src: latoBold, fontWeight: 700 }] })
 Font.register({ family: 'Lora', fonts: [{ src: loraRegular }, { src: loraBold, fontWeight: 700 }] })
@@ -52,10 +52,13 @@ async function buildPreview(resume: Resume, onePage: boolean, isCurrent: () => b
     isCurrent,
     // The generator owns the resources of a failed attempt: a partially
     // created loading task is destroyed here, before the error propagates,
-    // because the pipeline never sees an output it could dispose.
+    // because the pipeline never sees an output it could dispose. Byte
+    // generation itself is delegated to the shared package entry, which
+    // validates the attempt settings through the snapshotted record boundary
+    // (#264) and generates from the frozen evidence values.
     generate: async (attemptSettings) => {
       // Retain the source bytes for download while PDF.js transfers its own buffer.
-      const blob = await pdf(<ResumePDF resume={resume} settings={attemptSettings} />).toBlob()
+      const { blob } = await renderPdf(resume, attemptSettings, activeEditorPolicy)
       const loadingTask = getDocument({ data: await blob.arrayBuffer() })
       try {
         const document = await loadingTask.promise

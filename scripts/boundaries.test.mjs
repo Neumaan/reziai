@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
@@ -26,7 +26,7 @@ const allowedBrowserConfigSubmodules = new Set([
 function assertBrowserSurface(content, label) {
   assert.doesNotMatch(
     content,
-    /@resume-studio\/(?:auth|db|rate-limit|api-contract\/(?:auth-routes|governance))|@clerk\/backend|cloudflare:workers|(?:\.\.\/)+.*\bprototype\b/,
+    /@resume-studio\/(?:auth|db|rate-limit|document-render|api-contract\/(?:auth-routes|governance))|@clerk\/backend|cloudflare:workers|(?:\.\.\/)+.*\bprototype\b/,
     label,
   )
   for (const match of content.matchAll(/@resume-studio\/config\/([A-Za-z0-9_-]+)/g)) {
@@ -86,9 +86,14 @@ test('browser entry points only import allowlisted public config and exclude ser
 // editor-policy submodule only, and must not reach server-only packages, the
 // production application, the worker or deployment internals. This closes the
 // prototype's exclusion from the production import scan without weakening the
-// production checks (RS-009 E1 remediation).
+// production checks (RS-009 E1 remediation). RS-009 E5 adds the shared
+// document/render package to the prototype's allowlist (the prototype now
+// consumes the render core from there) while the PRODUCTION surface keeps
+// excluding that package entirely: production backend document generation and
+// delivery remain gated behind RS-017 and are not activated by E5.
 test('the editor prototype stays inside its scoped boundary: editor-policy config only, no server or production app internals', () => {
   const allowedPrototypeConfigSubmodules = new Set(['editor-policy'])
+  const allowedPrototypeDocumentRenderSubmodules = new Set(['content', 'docx', 'pdf', 'pipeline'])
   for (const file of sourceFiles('apps/web/prototype/src')) {
     const content = readFileSync(file, 'utf8')
     assert.doesNotMatch(
@@ -107,9 +112,40 @@ test('the editor prototype stays inside its scoped boundary: editor-policy confi
     for (const match of content.matchAll(/packages\/config\/(?:src\/)?([A-Za-z0-9_-]+)/g)) {
       assert.ok(allowedPrototypeConfigSubmodules.has(match[1]), `${file}: disallowed config path packages/config/${match[1]}`)
     }
+    for (const match of content.matchAll(/@resume-studio\/document-render(?:\/([A-Za-z0-9_-]+))?/g)) {
+      assert.ok(allowedPrototypeDocumentRenderSubmodules.has(match[1] ?? ''), `${file}: disallowed document-render submodule import`)
+    }
   }
   // The production side of the boundary keeps excluding the prototype.
   for (const file of sourceFiles('apps/web/src')) {
     assert.doesNotMatch(readFileSync(file, 'utf8'), /(?:\.\.\/)+.*\bprototype\b/, `${file}: production must not import the prototype`)
+  }
+})
+
+// RS-009 E5: the document/render core lives in ONE place. The prototype must
+// consume the shared package (no local pipeline or PDF component files, no
+// direct docx engine dependency), and the shared package itself must stay
+// inside the editor-policy config submodule and never reach app, server or
+// prototype territory — one engine, one policy interpretation.
+test('the render core lives only in the shared document-render package', () => {
+  assert.ok(!existsSync('apps/web/prototype/src/render-pipeline.ts'), 'the adaptive-fit pipeline moved to the shared package; the prototype must not keep a local copy')
+  assert.ok(!existsSync('apps/web/prototype/src/pdf-document.ts'), 'the PDF document component moved to the shared package; the prototype must not keep a local copy')
+  for (const file of sourceFiles('apps/web/prototype/src')) {
+    assert.doesNotMatch(
+      readFileSync(file, 'utf8'),
+      /from ['"]docx['"]|\bPacker\.toBlob\b|\bPacker\.toBuffer\b/,
+      `${file}: the Word generation engine is owned by the shared document-render package`,
+    )
+  }
+  for (const file of sourceFiles('packages/document-render/src')) {
+    const content = readFileSync(file, 'utf8')
+    assert.doesNotMatch(
+      content,
+      /@resume-studio\/(?:auth|db|rate-limit|api-contract)|@clerk\/backend|cloudflare:workers|apps\/web/,
+      `${file}: the shared render package must not reach server or app territory`,
+    )
+    for (const match of content.matchAll(/@resume-studio\/config\/([A-Za-z0-9_-]+)/g)) {
+      assert.ok(match[1] === 'editor-policy', `${file}: the shared render package may consume the editor-policy config submodule only`)
+    }
   }
 })
