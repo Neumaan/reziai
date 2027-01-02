@@ -1,19 +1,35 @@
 import { AlignmentType, Document, ExternalHyperlink, HeadingLevel, Packer, Paragraph, TextRun } from 'docx'
-import { editorPaperDimensions, type EffectiveRenderSettings } from '@resume-studio/config/editor-policy'
+import {
+  activeEditorPolicy, assertRendererSafeSettings, editorPaperDimensions, isSafeRendererMeasure,
+  rendererUnitConversions, type EditorPolicy, type EffectiveRenderSettings,
+} from '@resume-studio/config/editor-policy'
 import { contactItems, hasContent, hasEntryContent, safeLink, sectionLabels, type Resume } from './document.ts'
 
 // The Word export consumes the same renderer-safe effective settings as the
 // PDF preview and plain-text export; the saved preferences never reach the
-// generator directly.
-export async function renderDocx(resume: Resume, settings: EffectiveRenderSettings): Promise<Blob> {
+// generator directly. The generator revalidates its input at the boundary —
+// nominal typing does not establish runtime safety — so a mutated or impostor
+// settings object throws BEFORE any generation work, and every converted
+// measure comes from the shared contract's authoritative conversions so the
+// emitted XML can never disagree with the validated geometry.
+export async function renderDocx(resume: Resume, settings: EffectiveRenderSettings, policy: EditorPolicy = activeEditorPolicy): Promise<Blob> {
+  assertRendererSafeSettings(settings, policy)
   const { basics } = resume
-  const size = Math.round(settings.fontSize * 2)
-  const line = Math.round(276 * settings.spacing)
+  const size = rendererUnitConversions.fontHalfPoints(settings.fontSize)
+  const nameSize = rendererUnitConversions.nameFontHalfPoints(size)
+  const line = rendererUnitConversions.lineSpacingTwips(settings.spacing)
+  const sectionGap = rendererUnitConversions.sectionGapTwips(settings.spacing)
   const font = settings.font
   const accent = settings.template === 'modern' ? '2556C8' : '202634'
   const alignment = settings.template === 'classic' ? AlignmentType.CENTER : AlignmentType.LEFT
+  // Defensive: the derived measures are deterministic functions of validated
+  // inputs; assert them so a future conversion change cannot emit non-finite
+  // or non-integer values into the Open XML without failing loudly.
+  for (const measure of [size, nameSize, line, sectionGap]) {
+    if (!isSafeRendererMeasure(measure)) throw new RangeError(`Unsafe derived renderer measure: ${String(measure)}`)
+  }
   const paragraphs: Paragraph[] = []
-  if (basics.name.trim()) paragraphs.push(new Paragraph({ alignment, children: [new TextRun({ text: basics.name, size: Math.round(size * 2.35), bold: true, color: accent })] }))
+  if (basics.name.trim()) paragraphs.push(new Paragraph({ alignment, children: [new TextRun({ text: basics.name, size: nameSize, bold: true, color: accent })] }))
   if (basics.headline.trim()) paragraphs.push(new Paragraph({ alignment, children: [new TextRun({ text: basics.headline, bold: true })] }))
   const contact = contactItems(basics).flatMap(({ text, url }, index) => [
     ...(index > 0 ? [new TextRun('   |   ')] : []),
@@ -24,7 +40,7 @@ export async function renderDocx(resume: Resume, settings: EffectiveRenderSettin
   for (const section of settings.sectionOrder) {
     if (!hasContent(resume, section)) continue
     paragraphs.push(new Paragraph({
-      heading: HeadingLevel.HEADING_1, keepNext: true, spacing: { before: Math.round(155 * settings.spacing), after: 55 },
+      heading: HeadingLevel.HEADING_1, keepNext: true, spacing: { before: sectionGap, after: 55 },
       children: [new TextRun({ text: sectionLabels[section].toUpperCase(), size, bold: true, color: accent, font })],
     }))
     if (section === 'summary') {
@@ -54,13 +70,14 @@ export async function renderDocx(resume: Resume, settings: EffectiveRenderSettin
     }
   }
 
-  const margin = Math.round(settings.margins * 20)
+  const margin = rendererUnitConversions.marginTwips(settings.margins)
   // Page geometry derives from the contract's registered paper dimensions
-  // (PDF points converted to twips); the export defines no second geometry
-  // source (RS-009 configuration authority).
+  // through the SAME authoritative twip conversion the geometry validation
+  // uses; the export defines no second geometry or rounding source
+  // (RS-009 configuration authority).
   const dimensions = {
-    width: Math.round(editorPaperDimensions[settings.pageSize].width * 20),
-    height: Math.round(editorPaperDimensions[settings.pageSize].height * 20),
+    width: rendererUnitConversions.paperTwips(editorPaperDimensions[settings.pageSize].width),
+    height: rendererUnitConversions.paperTwips(editorPaperDimensions[settings.pageSize].height),
   }
   return Packer.toBlob(new Document({
     title: resume.title,

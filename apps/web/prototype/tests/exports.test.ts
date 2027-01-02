@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { inflateRawSync } from 'node:zlib'
-import { activeEditorPolicy, editorPaperDimensions, resolveEffectiveRenderSettings } from '@resume-studio/config/editor-policy'
+import {
+  activeEditorPolicy, defaultEditorPolicy, editorPaperDimensions, editorPolicySchema,
+  rendererUnitConversions, resolveEffectiveRenderSettings, type EditorPolicy,
+} from '@resume-studio/config/editor-policy'
 import { sampleResume, type Resume } from '../src/document.ts'
 import { renderDocx } from '../src/exports.ts'
 
@@ -35,6 +38,16 @@ function zipEntries(buffer: Buffer): Map<string, string> {
     offset += 46 + filenameLength + extraLength + commentLength
   }
   return files
+}
+
+async function renderDocxWith(resume: Resume, settings: ReturnType<typeof resolveEffectiveRenderSettings>['settings']) {
+  const blob = await renderDocx(resume, settings)
+  return zipEntries(Buffer.from(await blob.arrayBuffer()))
+}
+
+async function renderDocxWithPolicy(resume: Resume, settings: ReturnType<typeof resolveEffectiveRenderSettings>['settings'], policy: Parameters<typeof renderDocx>[2]) {
+  const blob = await renderDocx(resume, settings, policy)
+  return zipEntries(Buffer.from(await blob.arrayBuffer()))
 }
 
 async function docxFor(resume: Resume) {
@@ -102,4 +115,83 @@ test('valid saved preferences reach the Word export unchanged', async () => {
   const stylesXml = files.get('word/styles.xml') ?? ''
   assert.ok(documentXml.includes('w:top="940"'), 'the saved 47pt margins render verbatim (940 twips)')
   assert.ok(stylesXml.includes('w:val="22"'), 'the saved 11pt font size renders verbatim (22 half-points)')
+})
+
+// ---- RS-009 E1 second remediation: renderer-safe geometry and numerics ----
+
+test('the Word generator rejects collapsing geometry before generating any bytes', async () => {
+  const resume = sampleResume()
+  const base = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy).settings
+  // The independent-review Letter case: 305.99pt margins leave exactly zero
+  // usable width after twip conversion (12240 - 2x6120).
+  const letterCollapse = { ...base, margins: 305.99, pageSize: 'LETTER' } as typeof base
+  await assert.rejects(renderDocx(resume, letterCollapse), /usable area|safe renderer measure/,
+    'mutation target: zero-usable-width Letter geometry must be rejected before generation')
+  // The independent-review A4 case: 297.639pt margins leave exactly zero
+  // usable width on the A4 sheet (11906 - 2x5953).
+  const a4Collapse = { ...base, margins: 297.639, pageSize: 'A4' } as typeof base
+  await assert.rejects(renderDocx(resume, a4Collapse), /usable area|safe renderer measure/,
+    'zero-usable-width A4 geometry must be rejected before generation')
+  // Just past the point boundary is rejected for the raw point area.
+  const negative = { ...base, margins: 306.01, pageSize: 'LETTER' } as typeof base
+  await assert.rejects(renderDocx(resume, negative), /usable area/)
+  // The largest margins whose rounded twip form keeps positive usable width
+  // still generate, with the exact converted geometry in the XML. This needs
+  // a schema-valid permissive policy (LETTER-only catalog, wide margin
+  // control), exercised through the injectable policy parameter.
+  const permissive = editorPolicySchema.parse(structuredClone(defaultEditorPolicy) as never) as never as typeof defaultEditorPolicy
+  ;(permissive.catalog as { paperSizes: string[] }).paperSizes = ['LETTER']
+  ;(permissive.newDraftDefaults as { pageSize: string }).pageSize = 'LETTER'
+  ;(permissive.typography.margins as { max: number }).max = 305.97
+  const validatedPermissive = editorPolicySchema.parse(permissive)
+  const boundary = { ...base, margins: 305.97, pageSize: 'LETTER' } as typeof base
+  const files = await renderDocxWithPolicy(resume, boundary, validatedPermissive)
+  const geometry = (files.get('word/document.xml') ?? '').match(/<w:pgSz [^>]*\/>/)?.[0] ?? ''
+  assert.ok(geometry.includes('w:w="12240"'), 'the Letter page width in twips is the contract conversion')
+  const margins = (files.get('word/document.xml') ?? '').match(/w:left="(\d+)"/)?.[1]
+  assert.equal(margins, String(rendererUnitConversions.marginTwips(305.97)), 'the boundary margin is the contract conversion (6119 twips)')
+})
+
+test('the Word generator rejects overflowing typography before generating any bytes', async () => {
+  const resume = sampleResume()
+  const base = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy).settings
+  // The independent-review case: Number.MAX_VALUE passed the old schema and
+  // threw inside the generator ("Invalid value 'Infinity'"); it is now
+  // rejected at the boundary before any generation work.
+  const overflowFont = { ...base, fontSize: Number.MAX_VALUE } as typeof base
+  await assert.rejects(renderDocx(resume, overflowFont), /safe renderer measure/,
+    'mutation target: a font size whose converted measure overflows must be rejected before generation')
+  // The independent-review case: extreme spacing previously serialized
+  // w:line="Infinity" into the Word XML; it is now rejected at the boundary.
+  const overflowSpacing = { ...base, spacing: 1e308 } as typeof base
+  await assert.rejects(renderDocx(resume, overflowSpacing), /safe renderer measure/,
+    'a spacing whose line measure overflows must be rejected before generation')
+})
+
+test('a mutated or impostor section order never reaches the Word generator', async () => {
+  const resume = sampleResume()
+  const base = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy).settings
+  const impostor = { ...base, sectionOrder: ['summary', 'summary', 'education', 'projects', 'skills', 'certifications'] } as typeof base
+  await assert.rejects(renderDocx(resume, impostor), /permutation/,
+    'mutation target: an invalid section order must be rejected at the generator boundary, so duplicate headings can never be emitted')
+})
+
+test('emitted Word XML carries only finite integer geometry and typography measures', async () => {
+  const resume = sampleResume()
+  resume.metadata = prefs({ font: 'Lora', fontSize: 12.5, margins: 40, spacing: 1.2, pageSize: 'A4' })
+  const files = await docxFor(resume)
+  const documentXml = files.get('word/document.xml') ?? ''
+  const stylesXml = files.get('word/styles.xml') ?? ''
+  assert.ok(!documentXml.includes('Infinity') && !stylesXml.includes('Infinity'), 'no Infinity is serialized into the Word XML')
+  assert.ok(!documentXml.includes('NaN') && !stylesXml.includes('NaN'), 'no NaN is serialized into the Word XML')
+  // Every geometry and typography measure in the XML is a finite integer.
+  for (const xml of [documentXml, stylesXml]) {
+    for (const match of xml.matchAll(/(?:w:line|w:before|w:after|w:sz|w:w|w:h|w:top|w:right|w:bottom|w:left) w:val="([^"]+)"/g)) {
+      assert.ok(/^-?\d+$/.test(match[1]!), `the measure ${match[0]} is a plain integer`)
+    }
+  }
+  // The usable width on A4 stays strictly positive with the shared conversions.
+  const pageWidth = Number(documentXml.match(/<w:pgSz [^>]*w:w="(\d+)"/)?.[1])
+  const leftMargin = Number(documentXml.match(/w:left="(\d+)"/)?.[1])
+  assert.ok(pageWidth - 2 * leftMargin > 0, `usable width ${pageWidth - 2 * leftMargin} twips stays positive`)
 })

@@ -3,8 +3,9 @@ import { test } from 'node:test'
 import {
   activeEditorPolicy, applyFitScale, assertRendererSafeSettings, defaultEditorPolicy, editorFontFamilies,
   editorPaperDimensions, editorPaperSizeIds, editorPolicySchema, editorPolicyVersion, editorSectionIds,
-  editorTemplateIds, maxFitScaleRungs, parseEditorPolicy, renderInputsFor, renderInputsSchema,
-  renderSettingsFields, renderSettingsSchema, resolveEffectiveRenderSettings,
+  editorTemplateIds, isSafeRendererMeasure, maxFitScaleRungs, parseEditorPolicy, renderInputsFor,
+  renderInputsSchema, renderSettingsFields, renderSettingsSchema, rendererUnitConversions,
+  resolveEffectiveRenderSettings,
   type EditorPolicy, type EffectiveRenderSettings, type RenderSettings,
 } from '../src/editor-policy.ts'
 
@@ -119,12 +120,26 @@ test('policy geometry validation keeps positive usable dimensions for every regi
   assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
     { path: ['typography', 'margins'], value: { min: 24, max: 460, step: 1, default: 47 } },
   ])).success, false, 'a 460pt margin maximum must be rejected (non-positive usable width on Letter)')
-  // Exact accepted boundary on Letter (Letter-only catalog): usable width 612 - 2*305.99 > 0.
+  // The second independent-review case: 305.99pt margins pass the raw point
+  // check (612 - 2*305.99 = 0.02 > 0) but collapse to EXACTLY zero usable
+  // width after the Word converter's twip rounding (12240 - 2*6120 = 0), so
+  // the policy must be rejected on the converted representation.
   assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
     { path: ['catalog', 'paperSizes'], value: ['LETTER'] },
     { path: ['typography', 'margins'], value: { min: 24, max: 305.99, step: 1, default: 47 } },
-  ])).success, true)
-  // Just past the boundary: 612 - 2*306.01 < 0 is rejected.
+  ])).success, false, 'a 305.99pt margin maximum must be rejected (zero usable twips width after conversion)')
+  // The accepted boundary is the largest margin whose ROUNDED twip form keeps
+  // positive usable width: round(305.97 * 20) = 6119 twips, 12240 - 2*6119 > 0.
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['catalog', 'paperSizes'], value: ['LETTER'] },
+    { path: ['typography', 'margins'], value: { min: 24, max: 305.97, step: 1, default: 47 } },
+  ])).success, true, 'the last margin value with positive usable twips width is accepted')
+  // One twip past that boundary already collapses the converted usable width.
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['catalog', 'paperSizes'], value: ['LETTER'] },
+    { path: ['typography', 'margins'], value: { min: 24, max: 305.975, step: 1, default: 47 } },
+  ])).success, false, '305.975pt rounds to 6120 twips and leaves zero usable width')
+  // Just past the point boundary: 612 - 2*306.01 < 0 is rejected.
   assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
     { path: ['catalog', 'paperSizes'], value: ['LETTER'] },
     { path: ['typography', 'margins'], value: { min: 24, max: 306.01, step: 1, default: 47 } },
@@ -143,6 +158,12 @@ test('policy geometry validation keeps positive usable dimensions for every regi
     { path: ['catalog', 'paperSizes'], value: ['A4'] },
     { path: ['typography', 'margins'], value: { min: 24, max: 300, step: 1, default: 47 } },
   ])).success, false)
+  // The second independent-review A4 case: 297.639pt passes the raw point
+  // check (595.28 - 2*297.639 = 0.002 > 0) but rounds to 5953 twips on a
+  // 11906-twip sheet — exactly zero usable width.
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['typography', 'margins'], value: { min: 24, max: 297.639, step: 1, default: 47 } },
+  ])).success, false, 'a 297.639pt margin maximum must be rejected (zero usable A4 twips width after conversion)')
   // Usable height is validated as well (tall margins on Letter).
   assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
     { path: ['catalog', 'paperSizes'], value: ['LETTER'] },
@@ -394,4 +415,116 @@ test('render inputs never silently normalize unsafe settings: the record throws 
   // Schema-level violations fail the versioned evidence schema itself.
   assert.throws(() => renderInputsFor(asEffective({ ...validSettings, margins: -5 }), defaultEditorPolicy))
   assert.throws(() => renderInputsFor(asEffective({ ...validSettings, sectionOrder: ['summary', 'summary'] }), defaultEditorPolicy))
+})
+
+// ---- RS-009 E1 second-remediation contracts --------------------------------
+
+test('renderer-numeric safety: overflowing typography is rejected at the schema, not during generation', () => {
+  const asEffective = (settings: RenderSettings) => settings as unknown as EffectiveRenderSettings
+  // The independent-review case: Number.MAX_VALUE passes `finite().positive()`
+  // but its converted renderer measures are not safe integers.
+  assert.equal(renderSettingsSchema.safeParse({ ...validSettings, fontSize: Number.MAX_VALUE }).success, false,
+    'mutation target: a font size whose converted measure is not a safe integer must be rejected by the settings schema')
+  assert.equal(renderSettingsSchema.safeParse({ ...validSettings, spacing: 1e308 }).success, false,
+    'a spacing whose line measure overflows must be rejected by the settings schema')
+  assert.equal(renderSettingsSchema.safeParse({ ...validSettings, margins: Number.MAX_VALUE }).success, false)
+  // Boundary behavior immediately below, at and above the safe limits: values
+  // that convert to safe integers remain accepted.
+  assert.equal(renderSettingsSchema.safeParse({ ...validSettings, fontSize: 1e6 }).success, true,
+    'a large but safely-representable font size still passes the representation check (product bounds stay policy-owned)')
+  assert.equal(renderSettingsSchema.safeParse({ ...validSettings, spacing: 1e6 }).success, true)
+  // The runtime assert enforces the same representation-level guarantees.
+  assert.throws(() => assertRendererSafeSettings(asEffective({ ...validSettings, fontSize: Number.MAX_VALUE }), defaultEditorPolicy),
+    /safe renderer measure|Unsafe effective render settings/,
+    'the runtime assert rejects unsafe numeric conversions')
+  assert.throws(() => assertRendererSafeSettings(asEffective({ ...validSettings, spacing: 1e308 }), defaultEditorPolicy),
+    /safe renderer measure/)
+})
+
+test('standalone render-input evidence enforces renderer-safe geometry and numerics without a policy', () => {
+  // The independent-review case: 460pt margins previously passed the
+  // standalone schema (positive finite numbers only) — the evidence schema
+  // now rejects collapsing geometry and unsafe numerics on its own.
+  assert.equal(renderInputsSchema.safeParse({
+    schemaVersion: 1, policyVersion: editorPolicyVersion,
+    settings: { ...validSettings, margins: 460 },
+  }).success, false, 'mutation target: standalone evidence must reject non-positive usable geometry')
+  assert.equal(renderInputsSchema.safeParse({
+    schemaVersion: 1, policyVersion: editorPolicyVersion,
+    settings: { ...validSettings, margins: 305.99, pageSize: 'LETTER' },
+  }).success, false, 'standalone evidence must reject zero-usable-twips Letter geometry')
+  assert.equal(renderInputsSchema.safeParse({
+    schemaVersion: 1, policyVersion: editorPolicyVersion,
+    settings: { ...validSettings, margins: 297.639, pageSize: 'A4' },
+  }).success, false, 'standalone evidence must reject zero-usable-twips A4 geometry')
+  assert.equal(renderInputsSchema.safeParse({
+    schemaVersion: 1, policyVersion: editorPolicyVersion,
+    settings: { ...validSettings, fontSize: Number.MAX_VALUE },
+  }).success, false, 'standalone evidence must reject unsafe numeric conversions')
+  // The largest margins whose rounded twip forms keep positive usable width
+  // still produce valid standalone evidence.
+  assert.equal(renderInputsSchema.safeParse({
+    schemaVersion: 1, policyVersion: editorPolicyVersion,
+    settings: { ...validSettings, margins: 305.97, pageSize: 'LETTER' },
+  }).success, true)
+})
+
+test('policy-level numeric safety rejects control bounds, defaults and floors that overflow the representations', () => {
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['typography', 'fontSize'], value: { min: 8.5, max: Number.MAX_VALUE, step: 0.5, default: 11 } },
+  ])).success, false, 'a font control maximum that overflows the renderer representations must be rejected')
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['typography', 'spacing'], value: { min: 0.75, max: 1e308, step: 0.05, default: 1 } },
+  ])).success, false, 'a spacing control maximum that overflows the line measure must be rejected')
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['onePageFit', 'minimumSpacing'], value: 1e308 },
+  ])).success, false, 'a fit floor that overflows the line measure must be rejected')
+  assert.equal(editorPolicySchema.safeParse(validPolicyFixture([
+    { path: ['newDraftDefaults', 'fontSize'], value: 1e308 },
+  ])).success, false, 'a new-draft default that overflows the representations must be rejected')
+})
+
+test('validated policies and resolved settings are runtime-immutable', () => {
+  // The parsed policy is deep-frozen: mutating the fit ladder in place throws.
+  const parsed = parseEditorPolicy(structuredClone(defaultEditorPolicy))
+  assert.equal(Object.isFrozen(parsed), true)
+  assert.equal(Object.isFrozen(parsed.onePageFit.scaleLadder), true)
+  assert.throws(() => { (parsed.onePageFit.scaleLadder as number[]).push(0.5) }, TypeError,
+    'mutation target: the parsed fit ladder cannot be extended in place')
+  // Resolved effective settings and their nested arrays are frozen; ordinary
+  // typed mutation throws and the resolved order stays complete and unique.
+  const { settings } = resolveEffectiveRenderSettings(validSettings, defaultEditorPolicy)
+  assert.equal(Object.isFrozen(settings), true)
+  assert.equal(Object.isFrozen(settings.sectionOrder), true)
+  assert.throws(() => { (settings.sectionOrder as string[])[2] = 'summary' }, TypeError,
+    'mutation target: the resolved section order cannot be mutated in place')
+  assert.deepEqual([...settings.sectionOrder], [...validSettings.sectionOrder],
+    'a blocked mutation leaves the resolved order exactly as it was resolved')
+  // Fitted settings are frozen too, and the versioned record is frozen.
+  const fitted = applyFitScale(settings, 0.9, defaultEditorPolicy)
+  assert.equal(Object.isFrozen(fitted), true)
+  const inputs = renderInputsFor(settings, defaultEditorPolicy)
+  assert.equal(Object.isFrozen(inputs), true)
+  assert.equal(Object.isFrozen(inputs.settings), true)
+})
+
+test('the authoritative renderer-unit conversions match the emitted representations', () => {
+  assert.equal(rendererUnitConversions.marginTwips(47), 940)
+  assert.equal(rendererUnitConversions.paperTwips(612), 12240)
+  assert.equal(rendererUnitConversions.paperTwips(595.28), 11906)
+  assert.equal(rendererUnitConversions.fontHalfPoints(11), 22)
+  assert.equal(rendererUnitConversions.nameFontHalfPoints(30), 71)
+  assert.equal(rendererUnitConversions.lineSpacingTwips(1), 276)
+  assert.equal(rendererUnitConversions.sectionGapTwips(1), 155)
+  // The exact collapse boundaries from the independent review.
+  assert.equal(rendererUnitConversions.marginTwips(305.99), 6120)
+  assert.equal(rendererUnitConversions.paperTwips(612) - 2 * rendererUnitConversions.marginTwips(305.99), 0)
+  assert.equal(rendererUnitConversions.marginTwips(297.639), 5953)
+  assert.equal(rendererUnitConversions.paperTwips(595.28) - 2 * rendererUnitConversions.marginTwips(297.639), 0)
+  // The safe-measure envelope.
+  assert.equal(isSafeRendererMeasure(Number.MAX_VALUE * 2), false)
+  assert.equal(isSafeRendererMeasure(276 * 1e308), false)
+  assert.equal(isSafeRendererMeasure(12240), true)
+  assert.equal(isSafeRendererMeasure(2 ** 31 - 1), true)
+  assert.equal(isSafeRendererMeasure(2 ** 31), false)
 })

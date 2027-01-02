@@ -20,16 +20,23 @@ import { componentVersion } from './versions.ts'
 //      out-of-bounds values are recovered field-by-field by
 //      `resolveEffectiveRenderSettings` and never silently rewritten.
 //   2. Validated editor policy (`editorPolicySchema`): the trusted boundary
-//      every consumed policy must pass, including cross-field geometry for
-//      every supported paper-size and margin combination and a bounded
-//      adaptive-fit ladder.
+//      every consumed policy must pass, including renderer-numeric safety for
+//      every bound, default and fit floor, cross-field geometry for every
+//      supported paper-size and margin combination in BOTH representations
+//      (PDF points and converted twips), and a bounded adaptive-fit ladder.
+//      Parsed policies are deep-frozen so validated bounds cannot be mutated
+//      in place.
 //   3. Renderer-safe effective settings (`EffectiveRenderSettings`): complete,
 //      validated inputs produced only by `resolveEffectiveRenderSettings` and
-//      transformed only by `applyFitScale`. Rendering may consume nothing else.
+//      transformed only by `applyFitScale`. Rendering may consume nothing else,
+//      every renderer revalidates its input before generation, and resolved
+//      settings are deep-frozen so ordinary typed mutation throws instead of
+//      silently invalidating a validated object.
 //   4. Versioned rendering evidence (`renderInputsSchema`): the render-input
 //      record for one rendering execution; it must equal the effective inputs
 //      that produced the emitted bytes (`renderInputsFor`), never a normalized
-//      approximation of them.
+//      approximation of them, and it enforces the same representation-level
+//      geometry and numeric safety standalone.
 
 // Code-registered V1.0 editor capabilities. The schema references only these
 // identifiers; deferred or unknown editor capabilities are rejected.
@@ -62,6 +69,100 @@ export const editorPaperDimensions = {
 // room for finer-grained ladders while capping one adaptive-fit attempt at 32
 // PDF generations.
 export const maxFitScaleRungs = 32
+
+// The authoritative renderer-unit conversions. The Word export converts PDF
+// points to OOXML twips (1pt = 20 twips) and half-points (1pt = 2 hp), and
+// converts the spacing factor through the export's fixed reference measures
+// (276 twips single-line reference, 155 twips section-gap reference). The
+// geometry and numeric validation below and the generators in the prototype
+// MUST share these exact conversions: a value may never pass validation while
+// its converted form collapses or overflows in the emitted document (RS-009
+// renderer-safe geometry remediation). Rounding is part of the contract — a
+// margin whose rounded twip form leaves zero usable width is unsafe even when
+// the unrounded point form stays barely positive.
+export const rendererUnitConversions = {
+  fontHalfPoints: (points: number): number => Math.round(points * 2),
+  nameFontHalfPoints: (fontHalfPoints: number): number => Math.round(fontHalfPoints * 2.35),
+  marginTwips: (points: number): number => Math.round(points * 20),
+  paperTwips: (points: number): number => Math.round(points * 20),
+  lineSpacingTwips: (spacing: number): number => Math.round(276 * spacing),
+  sectionGapTwips: (spacing: number): number => Math.round(155 * spacing),
+} as const
+
+// Technical safety envelope for every converted renderer measure. The
+// supported document representations serialize measures as integers: OOXML
+// ST_TwipsMeasure/ST_HpsMeasure and the docx serializer write 32-bit integers,
+// and every conversion result must therefore be a finite, safely-representable
+// integer within the signed 32-bit range after rounding. This is a technical
+// bound justified by the representations themselves, not product policy: the
+// policy control bounds stay far below it, and values like Number.MAX_VALUE
+// (whose doubled form is Infinity) or 1e308 (whose line-spacing form
+// overflows) must be rejected BEFORE generation instead of throwing inside the
+// generator or emitting "Infinity" into the document XML.
+export const maxRendererMeasure = 2 ** 31 - 1
+
+export function isSafeRendererMeasure(value: number): boolean {
+  if (!Number.isFinite(value)) return false
+  const rounded = Math.round(value)
+  return Number.isSafeInteger(rounded) && rounded >= -maxRendererMeasure && rounded <= maxRendererMeasure
+}
+
+// Absolute renderer-safety violations for one settings value: numeric
+// conversions that must stay safe integers, and paper geometry that must keep
+// a strictly positive usable area in BOTH supported representations — PDF
+// points as consumed by the browser renderer, and OOXML twips after the exact
+// rounding the Word export performs. This predicate is representation-level
+// (policy-independent) so the versioned render-input schema enforces the same
+// guarantees for standalone evidence that runtime asserts enforce for live
+// rendering.
+export function rendererSafetyViolations(settings: RenderSettings): string[] {
+  const violations: string[] = []
+  const fontHalfPoints = rendererUnitConversions.fontHalfPoints(settings.fontSize)
+  if (!isSafeRendererMeasure(fontHalfPoints)
+    || !isSafeRendererMeasure(rendererUnitConversions.nameFontHalfPoints(fontHalfPoints))) {
+    violations.push(`fontSize ${String(settings.fontSize)}pt does not convert to a safe renderer measure`)
+  }
+  if (!isSafeRendererMeasure(rendererUnitConversions.lineSpacingTwips(settings.spacing))
+    || !isSafeRendererMeasure(rendererUnitConversions.sectionGapTwips(settings.spacing))) {
+    violations.push(`spacing ${String(settings.spacing)} does not convert to a safe renderer measure`)
+  }
+  if (!isSafeRendererMeasure(rendererUnitConversions.marginTwips(settings.margins))) {
+    violations.push(`margins ${String(settings.margins)}pt do not convert to a safe renderer measure`)
+  }
+  const dimensions = editorPaperDimensions[settings.pageSize]
+  if (dimensions) {
+    const usableWidthPt = dimensions.width - 2 * settings.margins
+    const usableHeightPt = dimensions.height - 2 * settings.margins
+    if (usableWidthPt <= 0 || usableHeightPt <= 0) {
+      violations.push(`margins ${String(settings.margins)}pt leave a non-positive usable area (${usableWidthPt}pt x ${usableHeightPt}pt) on ${settings.pageSize}`)
+    } else {
+      const usableWidthTwips = rendererUnitConversions.paperTwips(dimensions.width) - 2 * rendererUnitConversions.marginTwips(settings.margins)
+      const usableHeightTwips = rendererUnitConversions.paperTwips(dimensions.height) - 2 * rendererUnitConversions.marginTwips(settings.margins)
+      if (usableWidthTwips <= 0 || usableHeightTwips <= 0) {
+        violations.push(`margins ${String(settings.margins)}pt leave a non-positive usable area after twip conversion (${usableWidthTwips} x ${usableHeightTwips} twips) on ${settings.pageSize}`)
+      }
+    }
+  }
+  return violations
+}
+
+// Runtime immutability for validated contract objects. TypeScript nominal
+// branding alone does not establish runtime immutability: a resolved section
+// order or a parsed fit ladder must not be invalidatable through ordinary
+// typed mutation. Validated policies, effective settings and versioned render
+// inputs are deep-frozen at their production boundaries; every renderer
+// additionally revalidates its input before generation, so an unfrozen
+// impostor object is rejected at the boundary instead of silently corrupting
+// the output (mutation in strict-mode modules throws on frozen objects).
+export function deepFreeze<T>(value: T): T {
+  if (!value || typeof value !== 'object') return value
+  if (Object.isFrozen(value)) return value
+  for (const nested of Object.values(value as Record<string, unknown>)) {
+    if (nested && typeof nested === 'object' && !Object.isFrozen(nested)) deepFreeze(nested)
+  }
+  Object.freeze(value)
+  return value
+}
 
 function unique<T>(values: readonly T[]): boolean {
   return new Set(values).size === values.length
@@ -182,21 +283,64 @@ export const editorPolicySchema = z.strictObject({
   if (!isPermutation(defaults.sectionOrder, policy.sections.ids)) {
     ctx.addIssue({ code: 'custom', path: ['newDraftDefaults', 'sectionOrder'], message: 'New-draft section order must cover the section registry' })
   }
+  // Renderer-numeric safety: every bound, default and fit floor must itself
+  // survive the renderer-unit conversions, so a policy cannot demand values
+  // that collapse or overflow in the emitted representations.
+  for (const [key, value] of [
+    ['typography.fontSize.min', policy.typography.fontSize.min],
+    ['typography.fontSize.max', policy.typography.fontSize.max],
+    ['typography.fontSize.default', policy.typography.fontSize.default],
+    ['onePageFit.minimumFontSize', policy.onePageFit.minimumFontSize],
+    ['newDraftDefaults.fontSize', policy.newDraftDefaults.fontSize],
+  ] as const) {
+    const halfPoints = rendererUnitConversions.fontHalfPoints(value)
+    if (!isSafeRendererMeasure(halfPoints) || !isSafeRendererMeasure(rendererUnitConversions.nameFontHalfPoints(halfPoints))) {
+      ctx.addIssue({ code: 'custom', path: key.split('.') as [string, ...string[]], message: `${key} ${String(value)}pt does not convert to a safe renderer measure` })
+    }
+  }
+  for (const [key, value] of [
+    ['typography.margins.min', policy.typography.margins.min],
+    ['typography.margins.max', policy.typography.margins.max],
+    ['typography.margins.default', policy.typography.margins.default],
+    ['onePageFit.minimumMargins', policy.onePageFit.minimumMargins],
+    ['newDraftDefaults.margins', policy.newDraftDefaults.margins],
+  ] as const) {
+    if (!isSafeRendererMeasure(rendererUnitConversions.marginTwips(value))) {
+      ctx.addIssue({ code: 'custom', path: key.split('.') as [string, ...string[]], message: `${key} ${String(value)}pt does not convert to a safe renderer measure` })
+    }
+  }
+  for (const [key, value] of [
+    ['typography.spacing.min', policy.typography.spacing.min],
+    ['typography.spacing.max', policy.typography.spacing.max],
+    ['typography.spacing.default', policy.typography.spacing.default],
+    ['onePageFit.minimumSpacing', policy.onePageFit.minimumSpacing],
+    ['newDraftDefaults.spacing', policy.newDraftDefaults.spacing],
+  ] as const) {
+    if (!isSafeRendererMeasure(rendererUnitConversions.lineSpacingTwips(value))
+      || !isSafeRendererMeasure(rendererUnitConversions.sectionGapTwips(value))) {
+      ctx.addIssue({ code: 'custom', path: key.split('.') as [string, ...string[]], message: `${key} ${String(value)} does not convert to a safe renderer measure` })
+    }
+  }
   // Cross-field geometry: every supported paper-size and margin combination
-  // must keep a positive usable rendering area. The worst case is the margin
-  // control's maximum, because restored and explicit values are clamped into
-  // [min, max] before rendering; a policy whose maximum margins do not fit a
-  // registered sheet would let effective settings collapse the page to a
-  // zero-or-negative content area.
+  // must keep a positive usable rendering area in BOTH supported
+  // representations — PDF points and the twips the Word converter emits after
+  // rounding. The worst case is the margin control's maximum, because
+  // restored and explicit values are clamped into [min, max] before
+  // rendering; a policy whose maximum margins collapse the usable area of a
+  // registered sheet (for example 305.99pt on US Letter or 297.639pt on A4,
+  // whose rounded twip forms leave exactly zero usable width) must be
+  // rejected here, before any renderer consumes it.
   for (const paperSize of policy.catalog.paperSizes) {
     const dimensions = editorPaperDimensions[paperSize]
     const usableWidth = dimensions.width - 2 * policy.typography.margins.max
     const usableHeight = dimensions.height - 2 * policy.typography.margins.max
-    if (usableWidth <= 0 || usableHeight <= 0) {
+    const usableWidthTwips = rendererUnitConversions.paperTwips(dimensions.width) - 2 * rendererUnitConversions.marginTwips(policy.typography.margins.max)
+    const usableHeightTwips = rendererUnitConversions.paperTwips(dimensions.height) - 2 * rendererUnitConversions.marginTwips(policy.typography.margins.max)
+    if (usableWidth <= 0 || usableHeight <= 0 || usableWidthTwips <= 0 || usableHeightTwips <= 0) {
       ctx.addIssue({
         code: 'custom',
         path: ['typography', 'margins', 'max'],
-        message: `Margin maximum ${policy.typography.margins.max}pt leaves a non-positive usable area on ${paperSize} (${usableWidth}pt x ${usableHeight}pt); every registered paper size must keep positive usable dimensions`,
+        message: `Margin maximum ${policy.typography.margins.max}pt leaves a non-positive usable area on ${paperSize} (${usableWidth}pt x ${usableHeight}pt; ${usableWidthTwips} x ${usableHeightTwips} twips after conversion); every registered paper size must keep positive usable dimensions in points and twips`,
       })
     }
   }
@@ -222,9 +366,12 @@ export type EffectiveRenderSettings = RenderSettings & { readonly [effectiveRend
 
 // Complete, validated settings values. The schema is the renderer-safety
 // layer: identifiers must be registered, typography must be finite and
-// positive, and the section order must be a complete, unique permutation of
+// positive, the section order must be a complete, unique permutation of
 // the V1.0 registry so no candidate content can be silently dropped by a
-// duplicated or incomplete order.
+// duplicated or incomplete order, and every numeric value must survive the
+// actual renderer-unit conversions — a positive usable area in points AND
+// twips and safe integer measures — so standalone render-input evidence
+// enforces the same representation-level guarantees as live rendering.
 const positiveFiniteNumber = z.number().finite().positive()
 export const renderSettingsSchema = z.strictObject({
   template: z.enum(editorTemplateIds),
@@ -235,6 +382,10 @@ export const renderSettingsSchema = z.strictObject({
   pageSize: z.enum(editorPaperSizeIds),
   sectionOrder: z.array(z.enum(editorSectionIds)).refine((order) => isPermutation(order, editorSectionIds),
     'Effective section order must be a complete, unique permutation of the registered V1.0 sections'),
+}).superRefine((settings, ctx) => {
+  for (const violation of rendererSafetyViolations(settings)) {
+    ctx.addIssue({ code: 'custom', path: [], message: `Unsafe renderer measures: ${violation}` })
+  }
 })
 export type RenderSettings = z.output<typeof renderSettingsSchema>
 
@@ -336,24 +487,29 @@ export function resolveEffectiveRenderSettings(input: SavedRenderSettings | unkn
     margins: collect(boundedNumber(source.margins, policy.typography.margins, 'margins')),
     spacing: collect(boundedNumber(source.spacing, policy.typography.spacing, 'spacing')),
     sectionOrder: collect(recoveredOrder(source.sectionOrder, policy)),
-  } as EffectiveRenderSettings
+  }
   // Invariant: effective render inputs are renderer-safe by construction.
   // The parse is the static safety layer; the assertive check below adds the
   // policy-relative bounds, catalog membership, section completeness and
-  // geometry that a static schema cannot know.
-  renderSettingsSchema.parse(settings)
-  assertRendererSafeSettings(settings, policy)
-  return { settings, adjustments }
+  // geometry that a static schema cannot know. The parse output — a fresh
+  // validated clone — is deep-frozen, so ordinary typed mutation of the
+  // resolved settings (or their nested section order) throws instead of
+  // silently invalidating a validated object.
+  const validated = renderSettingsSchema.parse(settings) as EffectiveRenderSettings
+  assertRendererSafeSettings(validated, policy)
+  return { settings: deepFreeze(validated), adjustments }
 }
 
 /**
  * Assert that effective settings are safe to render under the given validated
  * policy: identifiers registered in the policy catalog, typography within the
  * policy's control bounds, a complete unique section order over the policy's
- * registry, and a positive usable area for the settings' paper size and
- * margins. Throws `RangeError` on violation; a validated policy plus
- * `resolveEffectiveRenderSettings` can never produce a violation, so a throw
- * indicates a programming error rather than a recoverable draft.
+ * registry, renderer-safe numeric conversions, and a positive usable area for
+ * the settings' paper size and margins in BOTH supported representations
+ * (PDF points and the twips the Word converter emits). Throws `RangeError`
+ * on violation; a validated policy plus `resolveEffectiveRenderSettings` can
+ * never produce a violation, so a throw indicates a programming error or a
+ * mutated/impostor settings object rather than a recoverable draft.
  */
 export function assertRendererSafeSettings(settings: EffectiveRenderSettings, policy: EditorPolicy): void {
   const violations: string[] = []
@@ -369,14 +525,7 @@ export function assertRendererSafeSettings(settings: EffectiveRenderSettings, po
   if (!isPermutation(settings.sectionOrder, policy.sections.ids)) {
     violations.push('sectionOrder is not a complete, unique permutation of the policy section registry')
   }
-  const dimensions = editorPaperDimensions[settings.pageSize]
-  if (dimensions) {
-    const usableWidth = dimensions.width - 2 * settings.margins
-    const usableHeight = dimensions.height - 2 * settings.margins
-    if (usableWidth <= 0 || usableHeight <= 0) {
-      violations.push(`margins ${settings.margins}pt leave a non-positive usable area (${usableWidth}pt x ${usableHeight}pt) on ${settings.pageSize}`)
-    }
-  }
+  violations.push(...rendererSafetyViolations(settings))
   if (violations.length > 0) {
     throw new RangeError(`Unsafe effective render settings: ${violations.join('; ')}`)
   }
@@ -404,7 +553,7 @@ export function applyFitScale(settings: EffectiveRenderSettings, scale: number, 
       Math.max(policy.onePageFit.minimumSpacing, settings.spacing * scale)),
   } as EffectiveRenderSettings
   assertRendererSafeSettings(fitted, policy)
-  return fitted
+  return deepFreeze(fitted)
 }
 
 /**
@@ -420,13 +569,14 @@ export function renderInputsFor(settings: EffectiveRenderSettings, policy: Edito
   // The record boundary validates rather than normalizes: settings outside
   // the policy bounds, a duplicated or incomplete section order, or unsafe
   // geometry throw instead of being silently corrected, because a record that
-  // disagrees with the generated bytes is a correctness defect.
+  // disagrees with the generated bytes is a correctness defect. The record is
+  // deep-frozen: versioned evidence cannot be mutated after the fact.
   assertRendererSafeSettings(settings, policy)
-  return renderInputsSchema.parse({
+  return deepFreeze(renderInputsSchema.parse({
     schemaVersion: editorRenderInputsSchemaVersion,
     policyVersion: policy.version,
     settings,
-  })
+  }))
 }
 
 /**
@@ -434,19 +584,23 @@ export function renderInputsFor(settings: EffectiveRenderSettings, policy: Edito
  * policy that reaches the renderer must pass the full schema, including
  * cross-field geometry for every registered paper size and the bounded fit
  * ladder; consumption of an unvalidated policy object is a programming error.
+ * The validated result is deep-frozen: a parsed fit ladder or catalog cannot
+ * be mutated in place to exceed the validated bounds, and the render pipeline
+ * additionally caps attempts at `maxFitScaleRungs` at the execution boundary.
  */
 export function parseEditorPolicy(policy: unknown): EditorPolicy {
-  return editorPolicySchema.parse(policy)
+  return deepFreeze(editorPolicySchema.parse(policy))
 }
 
 // The code-registered V1.0 editor policy. These values reproduce the qualified
 // prototype behavior exactly (templates, fonts, paper sizes, control bounds,
 // defaults and one-page fit floors) and are the single authoritative source
 // consumed by the editor controls, the browser preview and future shared
-// document rendering. The schema validates this instance at the trusted
+// document rendering. The registered instance is deep-frozen so it cannot be
+// mutated after registration, and the schema validates it at the trusted
 // consumption boundary below; runtime publication replaces the consumed
 // instance, not the contract, in a later reviewed checkpoint.
-export const defaultEditorPolicy: EditorPolicy = {
+export const defaultEditorPolicy: EditorPolicy = deepFreeze({
   schemaVersion: 1,
   version: editorPolicyVersion,
   catalog: {
@@ -479,7 +633,7 @@ export const defaultEditorPolicy: EditorPolicy = {
     spacing: 1,
     sectionOrder: [...editorSectionIds],
   },
-}
+})
 
 /**
  * The validated policy instance the prototype consumes: the code-registered
