@@ -838,8 +838,18 @@ test('prototype browser regressions through the real application', async (t) => 
     await t.test('P1-2: the app preview renders the recovered complete order through its normal entry', async () => {
       const draft = { ...seededDraft, basics: { ...seededDraft.basics, name: 'Alex Morgan' }, summary: 'Seeded professional overview for the extraction probe.', experience: [{ id: 'e1', title: 'Product Role', organization: 'Seeded co', dates: '2020 – 2021', url: '', bullets: [{ id: 'b1', text: 'Owned the redesign end to end.' }], evidence: [] }], skills: ['Prototyping'], metadata: { template: 'classic', font: 'Lato', fontSize: 20, margins: 47, spacing: 1, pageSize: 'LETTER', sectionOrder: ['summary', 'summary'] } }
       await openWith(page, { resume: draft, versions: [] })
-      // Wait for the live preview to render the generated PDF.
-      await waitFor(page, `!!document.querySelector('.paper-stack canvas')`, 15_000)
+      // Wait for the live preview to render the generated PDF, ending in an
+      // explicit assertion on the invariant under test: a preview that never
+      // renders (for example because generation consumed unvalidated raw
+      // saved preferences and failed) must fail this scenario loudly.
+      let rendered = false
+      const deadline = Date.now() + 15_000
+      while (Date.now() < deadline) {
+        rendered = await page.evalJs<boolean>(`!!document.querySelector('.paper-stack canvas')`)
+        if (rendered) break
+        await sleep(120)
+      }
+      assert.ok(rendered, 'the preview must render through its normal entry so each recovered section must appear exactly once as a rendered section heading')
       await page.evalJs(`document.querySelector('button[aria-label="Extracted text"]').click(); true`)
       await waitFor(page, `!!document.querySelector('.inspection pre') && document.querySelector('.inspection pre').textContent.length > 0`, 15_000)
       const extracted = await page.evalJs<string>(`document.querySelector('.inspection pre').textContent`)
