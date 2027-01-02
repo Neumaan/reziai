@@ -139,6 +139,7 @@ export function assessBlockLanguage(
   options: LanguagePolicy,
   exemptChecker: (normalized: string) => boolean = () => false,
   budget?: WorkBudget,
+  allowHeaderEntity = false,
 ): LanguageVerdict {
   budget?.use(text.length * 2 + 1)
   const normalized = normalizeKey(text)
@@ -166,8 +167,9 @@ export function assessBlockLanguage(
 
   const clauses = splitClauses(text)
   if (clauses.length > 1) {
-    const pipeHeaderWithDates = text.includes('|') && text.split(/\s*\|\s*/).some((part) => !('reason' in parseDateRange(part.trim())))
-    const verdicts = clauses.map((clause) => ({ clause, verdict: assessBlockLanguage(clause, options, exemptChecker, budget) }))
+    const pipeHeaderWithDates = allowHeaderEntity && text.includes('|')
+      && text.split(/\s*\|\s*/).some((part) => !('reason' in parseDateRange(part.trim())))
+    const verdicts = clauses.map((clause) => ({ clause, verdict: assessBlockLanguage(clause, options, exemptChecker, budget, false) }))
     const hasSupported = verdicts.some(({ verdict }) => verdict.verdict === 'supported')
     for (const { clause, verdict } of verdicts) {
       if (verdict.verdict === 'supported') continue

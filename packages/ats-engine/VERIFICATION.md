@@ -40,3 +40,7 @@ Reproduced all four material findings against `b62f40793204f4db8cb59b49f56a88786
 | Bounded clause scanning | `Python` + 39,900 spaces + `required.` took ~951 ms due to regex backtracking on `\s+[—–-]\s+`, and 39,900 `!` runs hit `[.!?]+$` backtracking. | Single-pass `O(n)` clause scanning and tail punctuation stripping eliminate backtracking, executing 39,900-character adversarial inputs in ~1–19 ms with deterministic `WorkBudget` enforcement. |
 
 Verification added [stabilization.test.ts](tests/stabilization.test.ts) with 14 regression, deterministic seeded combinatorial, metamorphic, and scaling tests (139 behavioral tests total) and controls `81`–`88` (88 discriminating mutation controls total) in [MUTATIONS.md](MUTATIONS.md).
+
+## Focused P1 pipe-header isolation
+
+Reproduced the remaining P1 bypass on `449589325668ce83191ae13214a2f8b4967eb72eafd0a0847c0173fa45b5e87a` where `assessMatch` scored `100` (`['confirmed', 'confirmed']`) for `"Used Python | Sin Experiencia | 2022 - Present"`, `"Built Python APIs | Nunca Utilicé | 2022 - Present"`, and `"Used Python | Ohne Erfahrung | 2022 - Present"`. Removed the ambient `pipeHeaderWithDates` exemption from `assessBlockLanguage` (`allowHeaderEntity = false` default) and restricted it explicitly to reliably identified document-level entry headers (`source.kind === 'line'` in `deriveContentBlocks`), adding two regression suites in [stabilization.test.ts](tests/stabilization.test.ts) (141 behavioral tests total) and mutation controls `89`–`90` (90 total).

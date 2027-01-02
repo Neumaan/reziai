@@ -306,5 +306,11 @@ export const controls = [
     'const clauses = splitClauses(text)',
     "const clauses = text.normalize('NFKC').split(/[;；]|\\s+[—–-]\\s+/)",
     'stabilization', 'clause scanning and work accounting scale linearly across long inputs', { message: /expected linear O\(n\) execution under 100ms/ }),
+  control('89 Direct language assessment enables document pipe-header exemption', 'language.ts',
+    'allowHeaderEntity = false,', 'allowHeaderEntity = true,',
+    'stabilization', 'structured evidence never inherits document pipe-header exemptions', { message: /structured evidence with unsupported pipe clause must withhold/ }),
+  control('90 Structured evidence blocks in document coverage inherit pipe-header exemption', 'quality.ts',
+    "block.source.kind === 'line' && block.allowHeaderEntity === true,", 'true,',
+    'stabilization', 'structured evidence with pipe-header shape withholds document quality with exact evidenceId', { message: /structured evidence in assessDocument must never use header entity exemption/ }),
 
 ]

@@ -1,6 +1,6 @@
 # Mutation verification
 
-The baseline passed 139 tests across 6 suites. 88 of 88 controls failed the named behavioral assertion with the designated diagnostic.
+The baseline passed 141 tests across 6 suites. 90 of 90 controls failed the named behavioral assertion with the designated diagnostic.
 
 Run with `pnpm --filter @resume-studio/ats-engine test:mutations`. The runner checks the structured diagnostic from the one selected test and removes each isolated source copy. Output is deterministic. To refresh this file, redirect the successful output to a temporary file, then replace this report.
 
@@ -94,3 +94,5 @@ Run with `pnpm --filter @resume-studio/ats-engine test:mutations`. The runner ch
 | 86 Pipe separator bypasses language eligibility | pipe and slash separators enforce independent clause language eligibility | Killed |
 | 87 Unicode non-breaking hyphen rejected in personal names | Unicode name punctuation and combining marks preserve scoring eligibility | Killed |
 | 88 Clause scanning skips fast linear split and reintroduces backtracking | clause scanning and work accounting scale linearly across long inputs | Killed |
+| 89 Direct language assessment enables document pipe-header exemption | structured evidence never inherits document pipe-header exemptions | Killed |
+| 90 Structured evidence blocks in document coverage inherit pipe-header exemption | structured evidence with pipe-header shape withholds document quality with exact evidenceId | Killed |

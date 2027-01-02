@@ -289,3 +289,80 @@ test('input-size and work-budget scaling across adversarial shapes', () => {
     assert.ok(durations[3] < 150, `${label} took ${durations[3].toFixed(1)}ms at 39.9k chars`)
   }
 })
+
+// ---------------------------------------------------------------------------
+// 3. Structured evidence vs. document entry-header isolation
+// ---------------------------------------------------------------------------
+
+test('structured evidence never inherits document pipe-header exemptions', () => {
+  const posting = 'Python required.\n5 years of Python required.'
+  const datedRange = parseDateRange('2022 - Present') as DateRange
+  const cases = [
+    'Used Python | Sin Experiencia | 2022 - Present',
+    'Built Python APIs | Nunca Utilicé | 2022 - Present',
+    'Used Python | Ohne Erfahrung | 2022 - Present',
+    'Used Python | sin experiencia | 2022 - Present',
+    'Used Python | SIN EXPERIENCIA | 2022 - Present',
+    'Sin Experiencia | Used Python | 2022 - Present',
+    '2022 - Present | Sin Experiencia | Used Python',
+    'Used Python — Sin Experiencia — 2022 - Present',
+    'Used Python – Sin Experiencia – 2022 - Present',
+    'Used Python / Sin Experiencia / 2022 - Present',
+    'Used Python; Sin Experiencia; 2022 - Present',
+    'Used Python, Sin Experiencia, 2022 - Present',
+  ]
+  for (const text of cases) {
+    for (const dates of [datedRange, undefined]) {
+      const result = match(posting, [evidence('pipe-ev', text, { dates })])
+      assert.equal(result.match.available, false, 'structured evidence with unsupported pipe clause must withhold')
+      assert.equal(result.match.withheldReason, 'language-coverage', text)
+      assert.deepEqual(result.findings[0]?.evidence, [{ kind: 'evidence', evidenceId: 'pipe-ev', excerpt: text.slice(0, 120) }])
+    }
+  }
+  for (const kind of ['bullet', 'project-bullet', 'skill-entry', 'summary', 'headline', 'education-entry', 'certification-entry', 'confirmed-fact'] as const) {
+    const unit = evidence(`kind-${kind}`, 'Used Python | Sin Experiencia | 2022 - Present', {
+      kind, section: 'experience', dates: datedRange, provenance: 'verified-fact',
+    })
+    assert.equal(match(posting, [unit]).match.withheldReason, 'language-coverage', `kind=${kind} must not inherit header exemption`)
+  }
+  // Positive control: ordinary English skill + duration still confirms at 100.
+  const positive = match(posting, [evidence('pos-en', 'Used Python for backend APIs and services.', { dates: datedRange })])
+  assert.equal(positive.match.score, 100)
+  assert.deepEqual(positive.matches.map((item) => item.status), ['confirmed', 'confirmed'])
+})
+
+test('structured evidence with pipe-header shape withholds document quality with exact evidenceId', () => {
+  const datedRange = parseDateRange('2022 - Present') as DateRange
+  const docWithHeader = [
+    'Alex Morgan', 'alex@example.org', '+1 555 555 0191', 'Summary',
+    'Built tools for customers and improved our release process.',
+    'Experience',
+    'Senior Product Designer | Forma Studio | 2022 - Present',
+    '- Led product research and increased activation by 20%.',
+    'Education',
+    'BFA, Communication Design | Parsons School of Design | 2015 - 2019',
+  ]
+  // Genuine document entry headers remain supported.
+  const clean = assess(docWithHeader)
+  assert.equal(clean.quality.available, true)
+  assert.ok(clean.overall)
+
+  // Structured evidence passed alongside a clean document must withhold and cite the exact evidenceId.
+  const mixedUnits = [
+    evidence('en-good', 'Built Python services for internal teams.', { dates: datedRange }),
+    evidence('es-pipe', 'Senior Engineer | Sin Experiencia | 2022 - Present', { kind: 'headline', section: 'experience', dates: datedRange }),
+  ]
+  const docResult = assessDocument({
+    document: { items: itemsFor(docWithHeader), metadata: { format: 'pdf', pageCount: 1, itemCount: 0 } },
+    evidence: mixedUnits,
+    now,
+  })
+  assert.equal(docResult.quality.withheldReason, 'language-coverage', 'structured evidence in assessDocument must never use header entity exemption')
+  assert.deepEqual(docResult.language.uncoveredBlocks.map((block) => block.source), [{ kind: 'evidence', evidenceId: 'es-pipe' }])
+  assert.equal(docResult.readability.available, true)
+
+  // Un-bulleted action statements or bulleted lines in document text must still withhold.
+  assert.equal(assess([...docWithHeader, 'Used Python | Sin Experiencia | 2022 - Present']).quality.withheldReason, 'language-coverage')
+  assert.equal(assess([...docWithHeader, '- Senior Engineer | Sin Experiencia | 2022 - Present']).quality.withheldReason, 'language-coverage')
+})
+

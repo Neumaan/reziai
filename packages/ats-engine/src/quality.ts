@@ -28,6 +28,20 @@ export type ContentBlock = {
   readonly source: CoverageSource
   readonly dates?: DateRange
   readonly incidental?: boolean
+  readonly allowHeaderEntity?: boolean
+}
+
+const ENTRY_HEADER_SECTIONS = new Set(['experience', 'education', 'projects', 'certifications'])
+const HEADER_STATEMENT_LEAD = /^(?:i|we|built|used|developed|led|managed|designed|implemented|created|worked|deployed|configured|wrote|maintained|shipped|tested|ran|operated|analyzed|automated|improved|increased|reduced|delivered|collaborated|supported|contributed|earned|completed)\b/
+
+function isDocumentEntryHeaderLine(section: string, bulletLike: boolean, isDateLine: boolean, content: string): boolean {
+  if (bulletLike || isDateLine || !ENTRY_HEADER_SECTIONS.has(section) || !content.includes('|')) return false
+  const parts = content.split(/\s*\|\s*/).map((part) => part.trim()).filter(Boolean)
+  if (parts.length < 2 || parts.length > 4) return false
+  if ('reason' in parseDateRange(parts[parts.length - 1])) return false
+  const lead = parts[0]
+  if (/[.!?]$/.test(lead) || lead.split(/\s+/).length > 8) return false
+  return !HEADER_STATEMENT_LEAD.test(normalizeKey(lead))
 }
 
 /**
@@ -60,13 +74,14 @@ export function deriveContentBlocks(lines: readonly ExtractedLine[], sections: r
       : currentSection === 'skills' ? 'skill-list'
       : currentSection === 'summary' ? 'paragraph'
       : 'other'
+    const allowHeaderEntity = isDocumentEntryHeaderLine(currentSection, bulletLike, isDateLine, content)
     blocks.push({
       id: `line-${line.page}-${line.line}`,
       text: content.replace(/^[-•▪●*·◦o]\s+/, ''),
       kind,
       section: currentSection,
       source: { kind: 'line', page: line.page, line: line.line },
-      dates: isDateLine ? parsed : undefined, incidental,
+      dates: isDateLine ? parsed : undefined, incidental, allowHeaderEntity,
     })
   }
   return blocks
@@ -150,6 +165,7 @@ export function assessCoverage(
       block.text,
       languagePolicy,
       isTechnicalTerm, budget,
+      block.source.kind === 'line' && block.allowHeaderEntity === true,
     )
     if (verdict.verdict !== 'supported') {
       const language = { language: verdict.language, confidence: verdict.confidence }
