@@ -547,3 +547,117 @@ test('the authoritative renderer-unit conversions match the emitted representati
   assert.equal(isSafeRendererMeasure(0.2), false, 'a value whose converted measure rounds to zero is rejected')
   assert.equal(isSafeRendererMeasure(-5), false)
 })
+
+// ---- RS-009 E5 (#264): snapshot-before-validation at the record boundary ----
+
+test('a stateful settings impostor cannot make the record disagree with the validated values', () => {
+  const base = resolveEffectiveRenderSettings(validSettings, activeEditorPolicy).settings
+  // Every getter returns a value that is individually valid at EVERY read;
+  // reads drift after the first access. The exact stateful-getter impostor
+  // the independent review asked the boundary to defeat.
+  let templateReads = 0
+  let fontReads = 0
+  let fontSizeReads = 0
+  let marginsReads = 0
+  const impostor = {
+    ...base,
+    get template() {
+      templateReads += 1
+      return templateReads === 1 ? 'classic' : 'modern'
+    },
+    get font() {
+      fontReads += 1
+      return fontReads === 1 ? 'Lato' : 'Lora'
+    },
+    get fontSize() {
+      fontSizeReads += 1
+      return fontSizeReads === 1 ? 11 : 15
+    },
+    get margins() {
+      marginsReads += 1
+      return marginsReads === 1 ? 47 : 72
+    },
+  } as typeof base
+  const record = renderInputsFor(impostor, activeEditorPolicy)
+  // Mutation target: the record carries exactly the values read ONCE at the
+  // boundary — the values that were validated — never a later drift.
+  assert.equal(record.settings.template, 'classic',
+    'mutation target: the record carries the first-read template, which is the value that was validated')
+  assert.equal(record.settings.font, 'Lato')
+  assert.equal(record.settings.fontSize, 11)
+  assert.equal(record.settings.margins, 47)
+  // The validated snapshot is what the evidence freezes.
+  assert.ok(Object.isFrozen(record) && Object.isFrozen(record.settings))
+})
+
+test('a Proxy impostor is captured once and cannot split validation from the record', () => {
+  const base = resolveEffectiveRenderSettings(validSettings, activeEditorPolicy).settings
+  // The trap target must be a mutable plain copy (a Proxy over a frozen
+  // object may not lie about its read-only properties — the JS invariant
+  // itself would throw before the boundary could be exercised).
+  const target = { ...base, sectionOrder: [...base.sectionOrder] }
+  let sectionOrderReads = 0
+  const impostor = new Proxy(target, {
+    get(target, property, receiver) {
+      if (property === 'sectionOrder') {
+        sectionOrderReads += 1
+        return sectionOrderReads === 1
+          ? [...activeEditorPolicy.sections.ids]
+          : [...activeEditorPolicy.sections.ids].reverse()
+      }
+      return Reflect.get(target, property, receiver)
+    },
+  }) as typeof base
+  const record = renderInputsFor(impostor, activeEditorPolicy)
+  assert.deepEqual([...record.settings.sectionOrder], [...activeEditorPolicy.sections.ids],
+    'mutation target: the record carries the first-read section order, never a later trap drift')
+  assert.equal(sectionOrderReads, 1, 'the trap was consulted exactly once at the boundary')
+})
+
+test('the snapshot boundary fails closed on exotics, hostile shapes and bounded sizes', () => {
+  const base = resolveEffectiveRenderSettings(validSettings, activeEditorPolicy).settings
+  // A getter that throws propagates: no record is produced for unreadable input.
+  const throwing = { ...base, get font() { throw new Error('boom') } } as typeof base
+  assert.throws(() => renderInputsFor(throwing, activeEditorPolicy), /boom/,
+    'a throwing getter fails closed at the boundary')
+  // Function values cannot be validated data.
+  const functional = { ...base, font: () => 'Lato' } as never as typeof base
+  assert.throws(() => renderInputsFor(functional, activeEditorPolicy), /function values cannot be snapshotted/,
+    'function values are rejected before validation')
+  // Class instances are rejected instead of lossily copied.
+  class ImpostorSettings { value: unknown; constructor(value: unknown) { this.value = value } }
+  assert.throws(() => renderInputsFor(new ImpostorSettings(base) as never, activeEditorPolicy), /only plain objects, arrays and primitives/,
+    'exotic object shapes are rejected before validation')
+  // A hostile __proto__ key cannot redirect the snapshot's prototype; it is
+  // copied as an ordinary key and rejected by the strict schema.
+  const polluted = { ...base, ['__proto__']: {Injected: 'prototype'} } as never as typeof base
+  assert.throws(() => renderInputsFor(polluted, activeEditorPolicy), /Unrecognized key/,
+    'a hostile __proto__ key is copied as ordinary data and rejected by the strict schema')
+  assert.equal(Object.getPrototypeOf(resolveEffectiveRenderSettings(validSettings, activeEditorPolicy).settings), Object.prototype)
+  // Bounded capture: an oversized array is rejected before allocation grows.
+  const oversized = { ...base, sectionOrder: new Array(500).fill('summary') } as never as typeof base
+  assert.throws(() => renderInputsFor(oversized, activeEditorPolicy), /exceeds the bounded length/,
+    'an oversized array is rejected at the snapshot bound')
+  // Bounded capture: a deeply nested value is rejected at the depth bound.
+  let deep: unknown = {}
+  for (let index = 0; index < 40; index += 1) deep = { nested: deep }
+  const deepSettings = { ...base, font: deep } as never as typeof base
+  assert.throws(() => renderInputsFor(deepSettings, activeEditorPolicy), /exceeds the bounded nesting depth/,
+    'a hostile deep graph is rejected at the depth bound')
+})
+
+test('frozen validated settings produce identical records through the snapshotted boundary', () => {
+  const base = resolveEffectiveRenderSettings(validSettings, activeEditorPolicy).settings
+  const record = renderInputsFor(base, activeEditorPolicy)
+  assert.deepEqual({ ...record.settings }, { ...base })
+  assert.equal(record.schemaVersion, 1)
+  assert.equal(record.policyVersion, editorPolicyVersion)
+  // The snapshot is a private copy: later mutation of an UNFROZEN source
+  // object cannot reach an already-produced record.
+  const mutable = { ...base } as RenderSettings
+  const recordedFontSize = base.fontSize
+  const frozenRecord = renderInputsFor(mutable as EffectiveRenderSettings, activeEditorPolicy)
+  ;(mutable as { fontSize: number }).fontSize = 15
+  assert.equal(frozenRecord.settings.fontSize, recordedFontSize,
+    'the record is isolated from the caller object after the boundary')
+})
