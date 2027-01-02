@@ -240,6 +240,34 @@ function startStaticServers() {
     reads: 0,
     posts: [],
   }
+  // #255 (Topic 12.3 §6): the checkout-status fixture projection. The states and
+  // polling triple mirror the api-contract checkoutStatus view exactly; this is
+  // technical browser verification of the read-only page, never D9 acceptance of
+  // the buyer-facing copy (docs/v1.0/255-D9-COPY-INVENTORY.md).
+  const checkoutTerms = {
+    durationDays: 30,
+    refundTermsRef: 'synthetic-refund.1',
+    expiryTermsRef: 'synthetic-refund.1',
+    allowances: {
+      allowancesSchemaVersion: 1,
+      units: [
+        { unit: 'ai.completions.budget', definitionVersion: 1, included: 4 },
+        { unit: 'exports.document.credits', definitionVersion: 1, included: 2 },
+      ],
+    },
+  }
+  const checkoutStatusScenario = { name: 'pending_preparing', reads: 0, holdNextResponse: null,
+    expiry: Date.now() + 10 * 60_000, maxDurationMs: 300_000, maxDelayMs: 2000, initialMs: 1000,
+    inFlight: 0, maxInFlight: 0 }
+  const sessionScenario = { holdNextResponse: null }
+
+  function resetCheckoutStatusScenario(name) {
+    checkoutStatusScenario.name = name
+    checkoutStatusScenario.reads = 0
+    checkoutStatusScenario.inFlight = 0
+    checkoutStatusScenario.maxInFlight = 0
+    checkoutStatusScenario.initialMs = 1000
+  }
 
   function resetEligibilityScenario(name) {
     eligibilityScenario.name = name
@@ -307,12 +335,42 @@ function startStaticServers() {
       sendJson(res, 200, enabled ? authConfig : { status: 'verification_disabled' })
       return
     }
+    if (url.pathname === '/api/commerce/checkout-status' && req.method === 'GET') {
+      checkoutStatusScenario.reads++
+      checkoutStatusScenario.inFlight++
+      checkoutStatusScenario.maxInFlight = Math.max(checkoutStatusScenario.maxInFlight, checkoutStatusScenario.inFlight)
+      res.on('close', () => { checkoutStatusScenario.inFlight-- })
+      const payload = checkoutStatusScenario.name === 'no_checkout' ? { status: 'no_checkout' } : {
+        status: 'selected',
+        selection: 'unresolved',
+        state: checkoutStatusScenario.name === 'awaiting' ? 'pending_awaiting_confirmation' : 'pending_preparing',
+        checkoutLifecycle: 'pending',
+        dispatchPhase: 'not_dispatched',
+        paymentDisposition: null,
+        expiresAt: new Date(checkoutStatusScenario.expiry).toISOString(),
+        purchasedTerms: checkoutTerms,
+        pendingCheckout: true,
+        effectivePassForSelectedCheckout: false,
+        polling: { initialMs: checkoutStatusScenario.initialMs, maxDelayMs: checkoutStatusScenario.maxDelayMs, maxDurationMs: checkoutStatusScenario.maxDurationMs },
+      }
+      const held = checkoutStatusScenario.holdNextResponse
+      checkoutStatusScenario.holdNextResponse = null
+      const reply = () => {
+        if (!res.destroyed) sendJson(res, 200, payload)
+      }
+      if (held) void held.then(reply)
+      else reply()
+      return
+    }
     if (url.pathname === '/api/auth/session' && req.method === 'GET') {
       if (eligibilityScenario.name === 'fallback' && policyScenario.name === 'fallback') {
         sendJson(res, 503, { status: 'unavailable' })
         return
       }
-      sendJson(res, 200, {
+      const held = sessionScenario.holdNextResponse
+      sessionScenario.holdNextResponse = null
+      if (held) await held
+      if (!res.destroyed) sendJson(res, 200, {
         status: 'verified',
         accountId: '00000000-0000-4000-8000-000000000001',
         policyVersion: 'identity.1',
@@ -596,6 +654,9 @@ function startStaticServers() {
           eligibilityScenario,
           resetPolicyScenario,
           policyScenario,
+          resetCheckoutStatusScenario,
+          checkoutStatusScenario,
+          sessionScenario,
           close: () => new Promise((done) => {
             webServer.closeAllConnections?.()
             protoServer.closeAllConnections?.()
@@ -859,7 +920,7 @@ const CLERK_STUB_SCRIPT = `(() => {
     getToken: async () => 'browser-verify-token',
   };
   const user = { id: 'user_browser_verify', organizationMemberships: [] };
-  const state = { user, session, organization: null, client: { sessions: [session] } };
+  let state = { user, session, organization: null, client: { sessions: [session] } };
   const listeners = new Set();
   const statusListeners = new Set();
   const Clerk = {
@@ -895,10 +956,17 @@ const CLERK_STUB_SCRIPT = `(() => {
         try { listener(Clerk.status); } catch {}
       }
     },
-    signOut: async () => {},
+    signOut: async () => globalThis.replaceFixtureSession(null),
     __internal_updateProps: async () => {},
   };
   globalThis.Clerk = Clerk;
+  globalThis.replaceFixtureSession = (id) => {
+    const nextSession = id ? { ...session, id } : null;
+    const client = { sessions: nextSession ? [nextSession] : [] };
+    state = { user: nextSession ? user : null, session: nextSession, organization: null, client };
+    Object.assign(Clerk, { ...state, __internal_lastEmittedResources: state });
+    for (const listener of [...listeners]) listener(state);
+  };
 })();`
 
 const CLERK_UI_STUB_SCRIPT = `globalThis.__internal_ClerkUICtor = globalThis.__internal_ClerkUICtor || function ClerkUI() {};`
@@ -1035,6 +1103,426 @@ async function checkPageAccessibility(browser, label, heading, consoleErrors, ex
   console.log(`PASS ${label} h1="${heading}" axe_violations=0 console_errors=0`)
 }
 
+async function verifyCheckoutRevalidation(browser, servers) {
+  const label = 'checkout auth revalidation'
+  const scenario = servers.checkoutStatusScenario
+  servers.resetPolicyScenario('initial-accept')
+  servers.policyScenario.accepted = true
+  const clock = await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+    (() => {
+      const wall = Date.now.bind(Date)
+      const elapsed = performance.now.bind(performance)
+      window.quoteClocks = { wall: 0, elapsed: 0 }
+      Date.now = () => wall() + window.quoteClocks.wall
+      performance.now = () => elapsed() + window.quoteClocks.elapsed
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    })()
+  ` })
+
+  async function visit({ quoteMs = 30000, durationMs = 30000 } = {}) {
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.maxDurationMs = durationMs
+    scenario.maxDelayMs = 1000
+    scenario.expiry = Date.now() + quoteMs
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await waitForHeading(browser, 'Current checkout', label)
+    assert.equal(scenario.reads, 1, 'one initial checkout status read')
+  }
+
+  const setClocks = (wall, elapsed) => browser.evalJs(
+    `Object.assign(window.quoteClocks, {wall:${wall}, elapsed:${elapsed}}); true`)
+  const visibility = (state) => browser.evalJs(`
+    Object.defineProperty(document, 'visibilityState', {configurable:true, value:${JSON.stringify(state)}})
+    document.dispatchEvent(new Event('visibilitychange')); true`)
+  const focus = () => browser.evalJs(`window.dispatchEvent(new Event('focus')); true`)
+  const manual = () => clickWhenReady(browser, 'manual status recheck',
+    `[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Recheck status')`, label)
+  async function waitForCount(wanted) {
+    for (let attempt = 0; attempt < 80 && scenario.reads < wanted; attempt++) await sleep(25)
+    assert.equal(scenario.reads, wanted, 'checkout GET count')
+  }
+  async function assertNoFurtherGets(count, assertion) {
+    await sleep(1150)
+    assert.equal(scenario.reads, count, assertion)
+  }
+
+  try {
+    await visit({ quoteMs: 8000 })
+    await visibility('hidden')
+    await setClocks(-60000, 8500)
+    await visibility('visible')
+    await focus()
+    await waitForHeading(browser, 'Current checkout', label)
+    assert.equal(scenario.reads, 1, 'refocus after monotonic quote expiry performs no automatic GET')
+    await manual()
+    await waitForCount(2)
+    await assertNoFurtherGets(2, 'manual recheck after rollback retains the original quote deadline')
+
+    await visit({ durationMs: 4000 })
+    const verify = Promise.withResolvers()
+    servers.sessionScenario.holdNextResponse = verify.promise
+    try {
+      await focus()
+      await waitForHeading(browser, 'Checking your session', label)
+      assert.equal(await browser.evalJs(`!![...document.querySelectorAll('h1')].find(h => h.textContent === 'Current checkout')`), false,
+        'protected checkout content is hidden while authentication is unresolved')
+      await focus()
+      await focus()
+    } finally {
+      verify.resolve()
+    }
+    await waitForHeading(browser, 'Current checkout', label)
+    assert.equal(scenario.reads, 1, 'repeated focus performs no new immediate GET')
+    await waitForCount(2)
+    await setClocks(0, 4500)
+    await assertNoFurtherGets(2, 'same-session revalidation does not renew the visit deadline')
+
+    await visit()
+    await setClocks(35000, 0)
+    const authResponse = Promise.withResolvers()
+    servers.sessionScenario.holdNextResponse = authResponse.promise
+    try {
+      await focus()
+      await waitForHeading(browser, 'Checking your session', label)
+    } finally {
+      authResponse.resolve()
+    }
+    await waitForHeading(browser, 'Current checkout', label)
+    await setClocks(0, 0)
+    await manual()
+    await waitForCount(2)
+    await assertNoFurtherGets(2, 'wall-clock expiry observed on revalidation remains stopped')
+
+    scenario.expiry = Date.now() + 60000
+    await manual()
+    await waitForCount(3)
+    await waitForCount(4)
+    await browser.evalJs(`window.replaceFixtureSession('sess_replacement'); true`)
+    await waitForCount(5)
+    await waitForHeading(browser, 'Current checkout', label)
+    const signOut = 'Sign out'
+    await clickWhenReady(browser, signOut,
+      `[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Sign out')`, label)
+    await waitForHeading(browser, 'Sign in to Resume Studio', label)
+    await assertNoFurtherGets(5, 'logout cancels all previous-session timers')
+    await browser.evalJs(`window.replaceFixtureSession('sess_signed_back_in'); true`)
+    await waitForCount(6)
+
+    scenario.name = 'no_checkout'
+    await manual()
+    await waitForHeading(browser, 'No checkout', label)
+    await waitForCount(7)
+    await focus()
+    await waitForHeading(browser, 'No checkout', label)
+    await assertNoFurtherGets(7, 'refocus preserves the terminal automatic polling stop')
+    console.log('PASS checkout auth revalidation: hidden 1→1, manual 1→2, retained visit 1→2 only, new quote 2→4, new session 4→5, logout 5→5, terminal 7→7 GETs')
+  } finally {
+    servers.sessionScenario.holdNextResponse = null
+    scenario.expiry = Date.now() + 10 * 60_000
+    scenario.maxDurationMs = 300_000
+    scenario.maxDelayMs = 2000
+    await browser.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: clock.identifier })
+  }
+}
+
+
+// #255 third-round P1/P2 regressions: the two confirmed lifecycle failures and the
+// adjacent transitions they expose. The page-level visibility override, the fixture
+// clock and the held responses make every trigger deterministic; the server-side GET
+// counter, the in-flight high-water mark and the pending-timer instrumentation make
+// every observation exact.
+async function verifyCheckoutLiveness(browser, servers) {
+  const label = 'checkout liveness'
+  const scenario = servers.checkoutStatusScenario
+  servers.resetPolicyScenario('initial-accept')
+  servers.policyScenario.accepted = true
+  const clock = await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+    (() => {
+      const wall = Date.now.bind(Date)
+      const elapsed = performance.now.bind(performance)
+      window.quoteClocks = { wall: 0, elapsed: 0 }
+      Date.now = () => wall() + window.quoteClocks.wall
+      performance.now = () => elapsed() + window.quoteClocks.elapsed
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+    })()
+  ` })
+  const visibility = (state) => browser.evalJs(`
+    Object.defineProperty(document, 'visibilityState', {configurable:true, value:${JSON.stringify(state)}})
+    document.dispatchEvent(new Event('visibilitychange')); true`)
+  const focus = () => browser.evalJs(`window.dispatchEvent(new Event('focus')); true`)
+  const pendingTimers = () => browser.evalJs('window.__pendingPollingTimers()')
+  const pollingMode = () => browser.evalJs(
+    `document.querySelector('[data-checkout-polling]')?.getAttribute('data-checkout-polling') ?? null`)
+  async function waitForCount(wanted, timeoutMs = 4000) {
+    for (let attempt = 0; attempt < timeoutMs / 25 && scenario.reads < wanted; attempt++) await sleep(25)
+    assert.equal(scenario.reads, wanted, 'checkout GET count')
+  }
+  async function assertStableCount(count, ms = 1200) {
+    await sleep(ms)
+    assert.equal(scenario.reads, count, 'checkout GET count stays stable')
+  }
+
+  try {
+    // P1: authentication completes while the page is hidden. The visit must not be
+    // stranded in loading — no GET may run while hidden, and becoming visible must
+    // trigger exactly the eligible initial read.
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.maxDurationMs = 300_000
+    scenario.maxDelayMs = 1000
+    scenario.expiry = Date.now() + 60_000
+    const authHold = Promise.withResolvers()
+    servers.sessionScenario.holdNextResponse = authHold.promise
+    const loaded = browser.once('Page.loadEventFired')
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await loaded
+    await waitForBodyText(browser, 'Verifying account access', label)
+    await visibility('hidden')
+    authHold.resolve()
+    await sleep(300)
+    assert.equal(scenario.reads, 0, 'no checkout GET while authentication completed hidden')
+    assert.equal(await pendingTimers(), 0, 'no polling timer while hidden')
+
+    // Becoming visible triggers the eligible initial read; repeated visibility and
+    // focus events during it abort and retry it single-flight, never duplicates.
+    const statusHold = Promise.withResolvers()
+    scenario.holdNextResponse = statusHold.promise
+    await visibility('visible')
+    await waitForCount(1, 3000)
+    await visibility('hidden')
+    await visibility('visible')
+    await waitForCount(2, 3000)
+    statusHold.resolve()
+    await waitForHeading(browser, 'Current checkout', label)
+    assert.ok(scenario.maxInFlight <= 1, `concurrent checkout GETs observed: ${scenario.maxInFlight}`)
+    // The focus revalidation restores the live schedule within the original
+    // deadlines: exactly one continuation, one scheduled timer, no duplicates.
+    await focus()
+    await waitForCount(3, 4000)
+    assert.ok(scenario.maxInFlight <= 1, `concurrent checkout GETs through revalidation: ${scenario.maxInFlight}`)
+    assert.equal(await pendingTimers(), 1, 'exactly one scheduled recheck timer after recovery')
+
+    // P2: refocus interrupts an in-flight automatic GET. The continuation must be
+    // restored within the original deadlines and the UI marker must stay truthful.
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.maxDurationMs = 8000
+    scenario.expiry = Date.now() + 60_000
+    const loaded2 = browser.once('Page.loadEventFired')
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await loaded2
+    await waitForCount(1)
+    const autoHold = Promise.withResolvers()
+    scenario.holdNextResponse = autoHold.promise
+    await sleep(1300)
+    assert.equal(scenario.reads, 2, 'the scheduled automatic read is in flight')
+    assert.equal(await pendingTimers(), 0, 'no additional timer while the automatic read runs')
+    await focus()
+    await waitForHeading(browser, 'Current checkout', label)
+    autoHold.resolve()
+    // The interrupted read recovers: exactly one continuation fires, single-flight.
+    await waitForCount(3, 4000)
+    assert.ok(scenario.maxInFlight <= 1, `concurrent checkout GETs after interruption: ${scenario.maxInFlight}`)
+    // The UI polling marker must match the live continuation (a scheduled timer or
+    // an in-flight read) at every observation point.
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const mode = await pollingMode()
+      const timers = await pendingTimers()
+      assert.ok(mode !== 'automatic' || timers >= 1 || scenario.inFlight >= 1,
+        `UI claims automatic rechecks with ${timers} timers and ${scenario.inFlight} in-flight reads`)
+      await sleep(100)
+    }
+    // The visit budget (8000ms) bounds the recovered schedule: after the budget
+    // passes, no further automatic read can ever be scheduled.
+    await sleep(9500)
+    const frozen = scenario.reads
+    await assertStableCount(frozen, 2000)
+
+    // Adjacent: an interrupted initial read retries exactly once through a
+    // revalidation while no completed state exists.
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.maxDurationMs = 300_000
+    const loaded3 = browser.once('Page.loadEventFired')
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await loaded3
+    const initialHold = Promise.withResolvers()
+    scenario.holdNextResponse = initialHold.promise
+    await waitForCount(1, 3000)
+    await focus()
+    initialHold.resolve()
+    await waitForCount(2, 4000)
+    await waitForHeading(browser, 'Current checkout', label)
+    assert.ok(scenario.maxInFlight <= 1, `concurrent checkout GETs during initial interruption: ${scenario.maxInFlight}`)
+
+    // Adjacent: session replacement during an in-flight automatic read aborts it
+    // and the replacement visit performs its own single initial read.
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    const loaded4 = browser.once('Page.loadEventFired')
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await loaded4
+    await waitForCount(1)
+    const replaceHold = Promise.withResolvers()
+    scenario.holdNextResponse = replaceHold.promise
+    await sleep(1300)
+    await browser.evalJs(`window.replaceFixtureSession('sess_liveness_b'); true`)
+    replaceHold.resolve()
+    await sleep(400)
+    await waitForHeading(browser, 'Current checkout', label)
+    assert.ok(scenario.maxInFlight <= 1, `concurrent checkout GETs across session replacement: ${scenario.maxInFlight}`)
+    await waitForCount(3, 4000)
+    // The replacement visit owns its own schedule; nothing from the replaced
+    // session survives it.
+    await sleep(1500)
+    assert.ok(scenario.reads >= 3, 'the replacement visit reads on its own schedule')
+    assert.ok(scenario.maxInFlight <= 1, `concurrent checkout GETs on the replacement visit: ${scenario.maxInFlight}`)
+
+    // P2 (follow-up): natural polling cutoff — the visit budget expiring with no
+    // response in flight — ends the continuation with zero timers and zero in-flight
+    // requests. The rendered polling marker must follow (manual), not keep claiming
+    // automatic rechecks from the last response's render.
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.initialMs = 1000
+    scenario.maxDelayMs = 1000
+    scenario.maxDurationMs = 3000
+    scenario.expiry = Date.now() + 60_000
+    const loaded6 = browser.once('Page.loadEventFired')
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await loaded6
+    await waitForHeading(browser, 'Current checkout', label)
+    await sleep(4500)
+    const cutoffReads = scenario.reads
+    await assertStableCount(cutoffReads, 2000)
+    assert.equal(await pendingTimers(), 0, 'no pending recheck timer after natural cutoff')
+    assert.equal(await pollingMode(), 'manual', 'natural cutoff renders the manual polling status')
+
+    // P1 (follow-up): rapid visibility restoration BEFORE the canceled initial GET
+    // settles must re-acquire the eligible initial read. The hidden→visible pair is
+    // dispatched in one task, so the aborted fetch's settlement cannot run between
+    // the two handlers — the exact stranding ordering.
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.maxDurationMs = 300_000
+    scenario.maxDelayMs = 2000
+    scenario.expiry = Date.now() + 60_000
+    const loaded5 = browser.once('Page.loadEventFired')
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await loaded5
+    const firstHold = Promise.withResolvers()
+    scenario.holdNextResponse = firstHold.promise
+    await waitForCount(1, 4000)
+    const secondHold = Promise.withResolvers()
+    scenario.holdNextResponse = secondHold.promise
+    await browser.evalJs(`
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+      document.dispatchEvent(new Event('visibilitychange'))
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
+      document.dispatchEvent(new Event('visibilitychange')); true`)
+    firstHold.resolve()
+    await waitForCount(2, 4000)
+    secondHold.resolve()
+    await waitForHeading(browser, 'Current checkout', label)
+    await waitForCount(3, 5000)
+    assert.equal(await pendingTimers(), 1, 'exactly one recheck timer after rapid restoration')
+
+    // Remaining blocker (fifth-round review): visibility loss during authentication
+    // revalidation. The checkout screen unmounts and removes its visibility listener
+    // while the visit schedule stays retained concealed; repeated hide/show pairs
+    // during the pending revalidation must leave the automatic schedule discarded
+    // (§3.6) — authentication completion must not resurrect it.
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.maxDurationMs = 300_000
+    scenario.maxDelayMs = 2000
+    scenario.expiry = Date.now() + 60_000
+    const loaded7 = browser.once('Page.loadEventFired')
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await loaded7
+    await waitForHeading(browser, 'Current checkout', label)
+    assert.equal(await pendingTimers(), 1, 'one scheduled recheck before revalidation')
+    const reauthHold = Promise.withResolvers()
+    servers.sessionScenario.holdNextResponse = reauthHold.promise
+    await focus()
+    await waitForBodyText(browser, 'Verifying account access', label)
+    assert.equal(await pendingTimers(), 0, 'the revalidation concealment clears the scheduled timer')
+    // Repeated visibility transitions while authentication remains pending.
+    await visibility('hidden')
+    await visibility('visible')
+    await visibility('hidden')
+    await visibility('visible')
+    reauthHold.resolve()
+    await waitForHeading(browser, 'Current checkout', label)
+    // §3.6: no automatic GET, no automatic timer, no automatic request in flight,
+    // and the rendered marker offers manual rechecks only.
+    await assertStableCount(1, 2000)
+    assert.equal(await pendingTimers(), 0, 'no automatic recheck timer after the discard')
+    assert.equal(scenario.inFlight, 0, 'no automatic request in flight after the discard')
+    assert.equal(await pollingMode(), 'manual', 'the discarded schedule renders manual rechecks')
+    // The explicit manual recheck follows the approved contract: one read, and its
+    // response schedules a fresh recheck within the original visit budget.
+    await clickWhenReady(browser, 'recheck status button',
+      `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Recheck status')`, label)
+    await waitForCount(2, 4000)
+    await sleep(400)
+    assert.equal(await pendingTimers(), 1, 'the manual response schedules one fresh recheck')
+    assert.equal(await pollingMode(), 'automatic', 'the manual response restores a live continuation')
+    assert.ok(scenario.maxInFlight <= 1, `concurrent checkout GETs through the manual recheck: ${scenario.maxInFlight}`)
+
+    // Adjacent: session replacement during authentication revalidation — the
+    // discarded retained visit (and every listener) cannot affect the fresh visit.
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.maxDurationMs = 300_000
+    scenario.maxDelayMs = 2000
+    scenario.expiry = Date.now() + 60_000
+    const loaded8 = browser.once('Page.loadEventFired')
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await loaded8
+    await waitForHeading(browser, 'Current checkout', label)
+    const revalReplaceHold = Promise.withResolvers()
+    servers.sessionScenario.holdNextResponse = revalReplaceHold.promise
+    await focus()
+    await waitForBodyText(browser, 'Verifying account access', label)
+    await visibility('hidden')
+    await browser.evalJs(`window.replaceFixtureSession('sess_reval_b'); true`)
+    revalReplaceHold.resolve()
+    // The replacement mounts while hidden (no initial read — §3.6), then the
+    // eligible initial read fires exactly once on the visible restoration.
+    await visibility('visible')
+    await waitForCount(2, 5000)
+    await waitForHeading(browser, 'Current checkout', label)
+    assert.ok(scenario.maxInFlight <= 1, `concurrent checkout GETs across revalidation replacement: ${scenario.maxInFlight}`)
+    await sleep(1500)
+    assert.ok(scenario.reads >= 2, 'the replacement visit reads on its own schedule')
+
+    // Adjacent: natural cutoff during the temporary unmount — the visit budget
+    // expires while authentication is pending; the remount must not re-arm.
+    servers.resetCheckoutStatusScenario('pending_preparing')
+    scenario.maxDurationMs = 3000
+    scenario.maxDelayMs = 2000
+    scenario.expiry = Date.now() + 60_000
+    const loaded9 = browser.once('Page.loadEventFired')
+    await browser.send('Page.navigate', { url: servers.webOrigin + '/app/checkout/status' })
+    await loaded9
+    await waitForHeading(browser, 'Current checkout', label)
+    const cutoffHold = Promise.withResolvers()
+    servers.sessionScenario.holdNextResponse = cutoffHold.promise
+    await focus()
+    await waitForBodyText(browser, 'Verifying account access', label)
+    // The 3000ms visit budget expires during the concealment window.
+    await sleep(3600)
+    cutoffHold.resolve()
+    await waitForHeading(browser, 'Current checkout', label)
+    await assertStableCount(1, 2000)
+    assert.equal(await pendingTimers(), 0, 'a budget exhausted during the unmount never re-arms')
+    assert.equal(await pollingMode(), 'manual', 'the exhausted budget renders manual rechecks')
+
+    console.log(`PASS checkout liveness: hidden auth 0→visible initial read, single-flight flips, revalidation recovery 1 timer, interrupted automatic recovers within budget, marker consistent, replacement isolated, rapid restoration re-acquires, revalidation visibility discard preserved (${scenario.reads} GETs)`)
+  } finally {
+    servers.sessionScenario.holdNextResponse = null
+    servers.checkoutStatusScenario.holdNextResponse = null
+    scenario.expiry = Date.now() + 10 * 60_000
+    scenario.maxDurationMs = 300_000
+    scenario.maxDelayMs = 2000
+    scenario.initialMs = 1000
+    await browser.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: clock.identifier })
+  }
+}
+
 async function run() {
   const servers = await startStaticServers()
   let marketing
@@ -1043,12 +1531,41 @@ async function run() {
   const exceptions = []
 
   try {
-    marketing = await startMarketingWorker()
+    if (!process.argv.includes('--checkout-revalidation')) marketing = await startMarketingWorker()
     browser = await launchBrowser()
     await browser.send('Page.enable')
     await browser.send('Runtime.enable')
     await browser.send('Log.enable')
     await installClerkInterception(browser)
+    // #255 P1-1: instrument window.setTimeout/clearTimeout so the checkout-status
+    // section can observe the polling schedule's live timers. Only recheck-scale
+    // delays (>= 900ms) are tracked; short incidental timers are ignored, and a
+    // cleared or naturally fired handle leaves the set when it is cleared.
+    await browser.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+      (() => {
+        const pending = new Set()
+        const origSet = window.setTimeout, origClear = window.clearTimeout
+        window.setTimeout = function (handler, delay, ...rest) {
+          const id = origSet.call(window, handler, delay, ...rest)
+          if (typeof delay === 'number' && delay >= 900) pending.add(id)
+          return id
+        }
+        window.clearTimeout = function (id, ...rest) {
+          origClear.call(window, id, ...rest)
+          pending.delete(id)
+          return undefined
+        }
+        window.__pendingPollingTimers = () => pending.size
+      })()
+    ` })
+    if (process.argv.includes('--checkout-revalidation')) {
+      await verifyCheckoutRevalidation(browser, servers)
+      return
+    }
+    if (process.argv.includes('--checkout-liveness')) {
+      await verifyCheckoutLiveness(browser, servers)
+      return
+    }
     browser.on('Runtime.consoleAPICalled', (params) => {
       if (params.type === 'error') consoleErrors.push(JSON.stringify(params.args))
     })
@@ -1468,6 +1985,108 @@ async function run() {
         await checkPageAccessibility(browser, label, scenario.finalHeading, unexpectedConsoleErrors, exceptions)
       }
     }
+
+    // #255 (Topic 12.3 §6): the read-only checkout-status page against the fixture
+    // endpoint. Technical browser verification only — the copy rendered here is the
+    // D9-proposed text pending product-owner and legal approval
+    // (docs/v1.0/255-D9-COPY-INVENTORY.md); this section claims no D9 acceptance.
+    {
+      const label = 'checkout-status [desktop]'
+      consoleErrors.length = 0
+      exceptions.length = 0
+      await browser.send('Emulation.setDeviceMetricsOverride', {
+        width: 1440, height: 900, deviceScaleFactor: 1, mobile: false,
+      })
+      await browser.send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+      })
+
+      // Enter through the real authenticated shell: attested eligibility and an
+      // accepted contractual policy gate the checkout-status route.
+      servers.resetEligibilityScenario('attestation')
+      const shellLoaded = browser.once('Page.loadEventFired')
+      await browser.send('Page.navigate', { url: `${servers.webOrigin}/app` })
+      await shellLoaded
+      await waitForHeading(browser, 'Confirm market and adult eligibility', label)
+      await clickWhenReady(browser, 'market US radio', `document.querySelector('#elig-market-US')`, label)
+      await clickWhenReady(browser, 'attestation confirmation checkbox', `document.querySelector('#eligibility-confirm-checkbox')`, label)
+      await clickWhenReady(browser, 'attestation submit button',
+        `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Confirm and submit self-attestation')`, label)
+      await waitForHeading(browser, 'Workspace ready', label)
+      servers.policyScenario.name = 'initial-accept'
+      const policyReload = browser.once('Page.loadEventFired')
+      await browser.send('Page.navigate', { url: `${servers.webOrigin}/app/settings/policy` })
+      await policyReload
+      await waitForHeading(browser, 'Accept current contractual terms', label)
+      await clickWhenReady(browser, 'policy acceptance checkbox', `document.querySelector('#policy-accept-checkbox')`, label)
+      await clickWhenReady(browser, 'accept policy submit button',
+        `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Accept current terms')`, label)
+      await waitForEval(browser, 'policy acceptance committed',
+        `[...document.querySelectorAll('button')].every((b) => b.textContent?.trim() !== 'Accept current terms')`, label)
+
+      // The read-only status page itself.
+      servers.resetCheckoutStatusScenario('pending_preparing')
+      const statusLoaded = browser.once('Page.loadEventFired')
+      await browser.send('Page.navigate', { url: `${servers.webOrigin}/app/checkout/status` })
+      await statusLoaded
+      await waitForHeading(browser, 'Current checkout', label)
+      await waitForBodyText(browser, 'Pending — preparing', label)
+      await waitForBodyText(browser, 'Your checkout is being prepared. Nothing is reported about any charge at this stage.', label)
+      await waitForBodyText(browser, 'Quote window closes:', label)
+      await waitForBodyText(browser, '30-day pass', label)
+      await waitForEval(browser, 'automatic recheck marker',
+        `document.querySelector('[data-checkout-polling="automatic"]') != null`, label)
+      // §3.6: the automatic recheck fires (initialMs 1000, doubling capped at 2000).
+      await new Promise((done) => setTimeout(done, 1700))
+      assert.ok(servers.checkoutStatusScenario.reads >= 2, `${label} automatic recheck reads`)
+      // Hold the next manual response beyond the pending automatic timeout.
+      // The manual GET must stay in flight without another scheduled read.
+      servers.resetCheckoutStatusScenario('awaiting')
+      const manualResponse = Promise.withResolvers()
+      servers.checkoutStatusScenario.holdNextResponse = manualResponse.promise
+      try {
+        await clickWhenReady(browser, 'recheck status button',
+          `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Recheck status')`, label)
+        await waitForEval(browser, 'manual recheck in flight',
+          `[...document.querySelectorAll('button')].some((b) => b.disabled && b.textContent?.trim() === 'Checking…')`, label)
+        await new Promise((done) => setTimeout(done, 2200))
+        assert.equal(servers.checkoutStatusScenario.reads, 1, `${label} an automatic GET must not preempt the held manual read`)
+      } finally {
+        manualResponse.resolve()
+      }
+      await waitForBodyText(browser, 'Pending — awaiting confirmation', label)
+      assert.ok(servers.checkoutStatusScenario.reads >= 1, `${label} manual recheck read`)
+      // P1-1: after the manual recheck's response replaced the pending automatic
+      // timer, exactly one live recheck-scale timer remains (never a duplicate), and
+      // over the following window the schedule reads at its own cadence with no
+      // duplicated reads (the fixture polling is 1000ms initial / 2000ms cap).
+      await new Promise((done) => setTimeout(done, 400))
+      const pendingTimers = await browser.evalJs('window.__pendingPollingTimers()')
+      assert.ok(pendingTimers <= 1, `${label} duplicate polling timers after manual recheck: ${pendingTimers}`)
+      const readsAtManual = servers.checkoutStatusScenario.reads
+      await new Promise((done) => setTimeout(done, 5000))
+      const readsInWindow = servers.checkoutStatusScenario.reads - readsAtManual
+      assert.ok(readsInWindow >= 1 && readsInWindow <= 3,
+        `${label} duplicate scheduled reads after manual recheck: ${readsInWindow} reads in 5s`)
+      // A no_checkout response renders the no-checkout branch and stops the schedule.
+      servers.resetCheckoutStatusScenario('no_checkout')
+      await clickWhenReady(browser, 'recheck status button',
+        `[...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Recheck status')`, label)
+      await waitForHeading(browser, 'No checkout', label)
+      await waitForBodyText(browser, 'There is no checkout for this account yet.', label)
+      const readsAtStop = servers.checkoutStatusScenario.reads
+      await new Promise((done) => setTimeout(done, 2500))
+      assert.equal(servers.checkoutStatusScenario.reads, readsAtStop,
+        `${label} polling must stop after the no-checkout response`)
+      // The same accessibility and console-error discipline as every other page.
+      await checkPageAccessibility(browser, label, 'No checkout', consoleErrors, exceptions)
+      console.log(`PASS ${label} automatic_reads>=2 manual_recheck=state_change polling_stops=no_checkout`)
+    }
+    await verifyCheckoutRevalidation(browser, servers)
+    // The checkout liveness scenarios are part of the required browser verification
+    // (hosted CI runs this default path), not an optional local-only mode; the
+    // --checkout-liveness flag still runs them standalone for focused reproduction.
+    await verifyCheckoutLiveness(browser, servers)
   } finally {
     await browser?.close()
     await marketing?.close()

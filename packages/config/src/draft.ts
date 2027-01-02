@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { identityDraftValuesSchema, storedIdentityPolicySchema } from './auth-policy.ts'
 import { capabilityIds, capabilityRegistry } from './capabilities.ts'
 import type { CapabilityId, PolicySection } from './capabilities.ts'
-import { commerceDraftSchema, commercePolicySchema, commerceTransitionSchema, sameCommercePolicyContent, versionCommercePolicy } from './commerce-route.ts'
+import { checkoutStatusPollingSchema, commerceDraftSchema, commercePolicySchema, commerceTransitionSchema, sameCommercePolicyContent, versionCommercePolicy } from './commerce-route.ts'
 import {
   canonicalMarketCode, eligibilityDraftValuesSchema, eligibilityPolicySchema, sameEligibilityMarketContent,
   sameEligibilityPolicyContent, versionEligibilityPolicy,
@@ -180,13 +180,81 @@ function unchanged<T extends { version: string }>(base: T | undefined, candidate
   return base !== undefined && canonicalJson(base) === canonicalJson({ ...candidate, version: base.version })
 }
 
-function parseDraft(json: string) {
+function exactIntegerToken(value: number, source: string | undefined) {
+  if (!Number.isSafeInteger(value) || source === undefined) return false
+  // JSON.parse has already matched the token to the JSON number grammar.
+  // Compare the decimal scale to the trailing zeroes without expanding the exponent.
+  const match = /^-?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(source)
+  if (!match) return false
+  const [, whole, fraction = '', exponent = '0'] = match
+  const digits = whole + fraction
+  let end = digits.length
+  while (end > 0 && digits[end - 1] === '0') end--
+  return end === 0 || Number(exponent) >= fraction.length - (digits.length - end)
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
+}
+
+// The bounded draft/publish ingress uses the original JSON token. The native
+// parser keeps the established decoded-key and last-duplicate-wins semantics.
+// Structural recognition never rejects an inexact polling token: provenance is
+// carried into draft validation and the protected publish boundary instead, so
+// authorization and section scope are decided before numeric findings.
+type ParsedSettingsJson = {
+  value: unknown
+  inexactPolling: WeakMap<object, Set<string>>
+}
+
+function parseSettingsJsonDetailed(json: string): ParsedSettingsJson {
+  const inexactPolling = new WeakMap<object, Set<string>>()
+  const value: unknown = JSON.parse(json, function (this: object, key: string, fieldValue: unknown,
+    context?: { source?: string }) {
+    if (Object.hasOwn(checkoutStatusPollingSchema.shape, key) && typeof fieldValue === 'number' &&
+        !exactIntegerToken(fieldValue, context?.source)) {
+      let keys = inexactPolling.get(this)
+      if (!keys) {
+        keys = new Set()
+        inexactPolling.set(this, keys)
+      }
+      keys.add(key)
+    }
+    return fieldValue
+  })
+  return { value, inexactPolling }
+}
+
+function pollingTokenKeys(change: unknown, inexactPolling: WeakMap<object, Set<string>>): string[] {
+  const values = record(record(change)?.values)
+  const polling = record(values?.checkoutStatusPolling)
+  if (!polling) return []
+  return [...(inexactPolling.get(polling) ?? [])].sort()
+}
+
+// Decode a protected HTTP command and check the exact same object that will
+// reach the typed writer. The caller uses this flag after action/section scope
+// checks and never uses an inexact request as a replay candidate.
+export function parsePublishSettingsJson(json: string) {
+  if (json.length > operatorRequestBytes || encoder.encode(json).byteLength > operatorRequestBytes) {
+    throw new SyntaxError('Settings request exceeds the transport bound')
+  }
+  const parsed = parseSettingsJsonDetailed(json)
+  const proposal = record(record(parsed.value)?.proposal)
+  const exact = !Array.isArray(proposal?.changes) || !proposal.changes.some((change) =>
+    record(change)?.section === 'commerce' && pollingTokenKeys(change, parsed.inexactPolling).length > 0)
+  return { value: parsed.value, exact }
+}
+
+function parseDraft(json: string, inspectTokens = false) {
   if (typeof json !== 'string') return { error: 'invalid_type' as const }
   if (json.length > operatorRequestBytes || encoder.encode(json).byteLength > operatorRequestBytes) {
     return { error: 'unsafe_bound' as const }
   }
   try {
-    return { proposal: proposalSchema.safeParse(JSON.parse(json)) }
+    if (!inspectTokens) return { proposal: proposalSchema.safeParse(JSON.parse(json)) }
+    const parsed = parseSettingsJsonDetailed(json)
+    return { proposal: proposalSchema.safeParse(parsed.value), inexactPolling: parsed.inexactPolling }
   } catch {
     return { error: 'invalid_type' as const }
   }
@@ -235,8 +303,14 @@ export function draftCommerceQualifications(json: string) {
   return parsed.success ? parsed.data.routes.map(({ qualification }) => qualification) : []
 }
 
+function tokenFindings(change: unknown, inexactPolling: WeakMap<object, Set<string>> | undefined): Finding[] {
+  if (!inexactPolling) return []
+  return pollingTokenKeys(change, inexactPolling)
+    .map((key) => finding('invalid_type', `commerce.checkoutStatusPolling.${key}`))
+}
+
 export function validateDraft(json: string, context: DraftContext): DraftResult {
-  const draft = parseDraft(json)
+  const draft = parseDraft(json, true)
   if (!draft.proposal) return reject('invalid', [finding(draft.error, 'proposal')])
   const { proposal } = draft
   if (!proposal.success) return reject('invalid', schemaFindings(proposal.error.issues))
@@ -350,9 +424,20 @@ export function validateDraft(json: string, context: DraftContext): DraftResult 
       if (sameEligibilityPolicyContent(eligibility, parsed.data)) continue
       eligibility = parsed.data
     } else if (change.section === 'commerce') {
+      const tokens = tokenFindings(change, draft.inexactPolling)
       const authored = commerceDraftSchema.safeParse(change.values)
       if (!authored.success) {
-        issues.push(...schemaFindings(authored.error.issues, 'commerce'))
+        const schema = schemaFindings(authored.error.issues, 'commerce')
+        issues.push(...schema)
+        for (const tokenFinding of tokens) {
+          if (!issues.some(({ code, path }) => code === tokenFinding.code && path === tokenFinding.path)) {
+            issues.push(tokenFinding)
+          }
+        }
+        continue
+      }
+      if (tokens.length) {
+        issues.push(...tokens)
         continue
       }
       const { offers, ...routes } = authored.data

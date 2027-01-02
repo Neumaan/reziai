@@ -11,7 +11,8 @@ import type { readCommerceCredentials } from '@resume-studio/config/commerce-dep
 import { rollbackEligibilityPolicy, sameEligibilityPolicyContent } from '@resume-studio/config/eligibility-policy'
 import { rollbackLegalPolicy, sameLegalPolicyContent } from '@resume-studio/config/legal-policy'
 import {
-  draftCommerceQualifications, draftEligibilityQualifications, draftLegalQualification, draftQualification, draftSections, publicationDiff,
+  draftCommerceQualifications, draftEligibilityQualifications, draftLegalQualification, draftQualification, draftSections,
+  parsePublishSettingsJson, publicationDiff,
   publishGovernanceInput, publishSettingsInput, rollbackSettingsInput, settingsHistoryInput, validateDraft,
   versionDraftPolicies,
 } from '@resume-studio/config/draft'
@@ -793,12 +794,20 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
     async publishSettings(actor: Actor, input: unknown) {
       requireCondition(authority, 'unavailable')
       return transact(actor, true, async (tx) => {
-        const parsed = publishSettingsInput.safeParse(input)
+        let decoded: { value: unknown; exact: boolean }
+        try {
+          decoded = typeof input === 'string' ? parsePublishSettingsJson(input) : { value: input, exact: true }
+        } catch {
+          throw new GovernanceError('invalid_request')
+        }
+        const parsed = publishSettingsInput.safeParse(decoded.value)
         requireCondition(parsed.success, 'invalid_request')
         const { proposal, commerceTransition } = parsed.data
         const authored = { ...parsed.data, reason: proposal.reason }
-        const replayed = await settingsCommand(tx, actor, 'settings.publish', authored)
-        if (replayed) return replayed
+        if (decoded.exact) {
+          const replayed = await settingsCommand(tx, actor, 'settings.publish', authored)
+          if (replayed) return replayed
+        }
         const state = await operatorState(tx, actor, Boolean(commerceTransition))
         requireCondition(publication && state.published, 'unavailable')
         const action = 'settings.publish'
@@ -807,6 +816,7 @@ function createGovernanceCommands(db: Database, deployment: LocalGovernance,
         requireCondition(expectedActivePublication?.kind === 'published', 'invalid_request')
         const sections = proposal.changes.map(({ section }) => section)
         assertSettingsScope(state, action, sections)
+        requireCondition(decoded.exact, 'invalid_request')
         const json = JSON.stringify(proposal)
         // Publication keeps the unfiltered context here and asserts the authoritative route
         // registry at the commit seam instead (assertCommerceRoutes; Topic 12.1 §2.2).

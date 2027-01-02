@@ -134,7 +134,7 @@ test('commerce migrations replay from fresh and populated 0011 databases with re
   const { rows: migrationRows } = await admin.db.execute<{ count: number }>(sql`
     select count(*)::int as count from drizzle.__drizzle_migrations
   `)
-  assert.equal(migrationRows[0].count, 19)
+  assert.equal(migrationRows[0].count, 20)
   const { rows: extensionRows } = await admin.db.execute<{ extname: string }>(sql`
     select extname from pg_extension where extname = 'btree_gist'
   `)
@@ -287,7 +287,7 @@ test('commerce migrations replay from fresh and populated 0011 databases with re
       const { rows: upgradeCount } = await post.db.execute<{ count: number }>(sql`
         select count(*)::int as count from drizzle.__drizzle_migrations
       `)
-      assert.equal(upgradeCount[0].count, 19)
+      assert.equal(upgradeCount[0].count, 20)
       const { rows: identityRows } = await post.db.execute<{ count: number }>(sql`
         select count(*)::int as count from public.auth_identities where subject = ${`grants_upgrade_${suffix}`}
       `)
@@ -326,7 +326,7 @@ test('commerce migrations replay from fresh and populated 0011 databases with re
     const { rows: freshCount } = await restrictedAdmin.db.execute<{ count: number }>(sql`
       select count(*)::int as count from drizzle.__drizzle_migrations
     `)
-    assert.equal(freshCount[0].count, 19)
+    assert.equal(freshCount[0].count, 20)
     for (const entryPoint of commerceEntryPoints) {
       const { rows } = await restrictedAdmin.db.execute<{ runtime: boolean; public: boolean; owner: boolean }>(sql`
         select has_function_privilege('resume_commerce_runtime'::name, ${entryPoint}::regprocedure::text, 'EXECUTE') as runtime,
@@ -375,7 +375,7 @@ test('commerce migrations replay from fresh and populated 0011 databases with re
         const { rows: upgradeCount } = await postRestricted.db.execute<{ count: number }>(sql`
           select count(*)::int as count from drizzle.__drizzle_migrations
         `)
-        assert.equal(upgradeCount[0].count, 19)
+        assert.equal(upgradeCount[0].count, 20)
         const { rows: functionRows } = await postRestricted.db.execute<{ prosrc: string }>(sql`
           select p.prosrc from pg_proc p
           join pg_namespace n on n.oid = p.pronamespace

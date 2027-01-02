@@ -17,7 +17,7 @@ test('serves an uncacheable workspace shell without exposing the local prototype
       },
     },
   }
-  for (const path of ['/app', '/app/checkout/status', '/ops/settings']) {
+  for (const path of ['/app', '/ops/settings']) {
     const result = await worker.fetch(new Request(origin + path), bindings)
     assert.equal(result.status, 503)
     assert.equal(result.headers.get('Cache-Control'), 'no-store')
@@ -27,7 +27,7 @@ test('serves an uncacheable workspace shell without exposing the local prototype
 
   const asset = await worker.fetch(new Request(`${origin}/app/assets/index.js`), bindings)
   assert.equal(asset.status, 200)
-  assert.deepEqual(seen, ['/index.html', '/index.html', '/index.html', '/assets/index.js'])
+  assert.deepEqual(seen, ['/index.html', '/index.html', '/assets/index.js'])
 
   const wrongOrigin = await worker.fetch(new Request('https://different.example.test/app'), bindings)
   assert.equal(wrongOrigin.status, 404)
@@ -41,7 +41,7 @@ test('serves an uncacheable workspace shell without exposing the local prototype
     APP_ENVIRONMENT: 'production',
   })
   assert.equal(wrongBindings.status, 503)
-  assert.equal(seen.length, 4)
+  assert.equal(seen.length, 3)
 })
 
 test('exposes only the public auth projection and preserves closed candidate and operations routes', async () => {
@@ -64,11 +64,35 @@ test('exposes only the public auth projection and preserves closed candidate and
   assert.doesNotMatch(csp, /script-src [^;]+unsafe-/)
   const signUp = await worker.fetch(new Request(origin + '/app/sign-up'), bindings)
   assert.doesNotMatch(signUp.headers.get('Content-Security-Policy') ?? '', /clerk\.com|clerk\.accounts\.dev/)
-  assert.equal((await worker.fetch(new Request(origin + '/app/checkout/status'), bindings)).status, 503)
+  // Topic 12.3 §6 (12.3.1): the canonical checkout-status shell is an enabled auth-shell
+  // route, while still-unknown candidate routes stay closed.
+  assert.equal((await worker.fetch(new Request(origin + '/app/checkout/status'), bindings)).status, 200)
+  assert.equal((await worker.fetch(new Request(origin + '/app/checkout/unknown'), bindings)).status, 503)
   assert.equal((await worker.fetch(new Request(origin + '/ops/settings'), bindings)).status, 503)
   assert.equal((await worker.fetch(new Request('https://example.test/app'), {
     ...bindings, PUBLIC_ORIGIN: 'https://example.test', APP_ENVIRONMENT: 'production',
   })).status, 503)
+})
+
+test('checkout return destinations are navigation-only redirects to the account-status page', async () => {
+  const bindings = {
+    APP_ENVIRONMENT: 'test', PUBLIC_ORIGIN: origin,
+    ASSETS: { fetch: async () => new Response('<main>shell</main>') },
+  }
+  const checkoutId = '7c37b090-6d94-4a5c-9d2b-39f4234c4d81'
+  // Topic 12.3 §6 (12.3.1): success/cancel destinations discard the checkout UUID, the
+  // callback outcome and any query data as authority — navigation only, zero writes.
+  for (const outcome of ['success', 'cancel'] as const) {
+    const result = await worker.fetch(new Request(
+      `${origin}/app/checkout/${checkoutId}/${outcome}?reference=forged&status=paid`), bindings)
+    assert.equal(result.status, 302)
+    assert.equal(result.headers.get('location'), '/app/checkout/status')
+    assert.equal(result.headers.get('Cache-Control'), 'no-store')
+    assert.equal(result.headers.get('X-Robots-Tag'), 'noindex, nofollow')
+  }
+  // Malformed return identifiers never match the navigation-only destinations.
+  assert.equal((await worker.fetch(new Request(`${origin}/app/checkout/not-a-uuid/success`), bindings)).status, 503)
+  assert.equal((await worker.fetch(new Request(`${origin}/app/checkout/${checkoutId}/other`), bindings)).status, 503)
 })
 
 test('serves the scoped shared presentation while identity and operations remain closed', async () => {

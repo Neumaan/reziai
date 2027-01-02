@@ -4,7 +4,7 @@ import { identityPolicyMatchesDeployment, storedIdentityPolicySchema } from './a
 import { capabilityRegistry, orderCapabilities } from './capabilities.ts'
 import type { CapabilityId, PolicySection } from './capabilities.ts'
 import { commerceOffersSchema, resolveCommerceOfferBindings } from './commerce-offers.ts'
-import { commercePolicySchema, commerceRouteMatchesQualification, localCommerceRouteQualification } from './commerce-route.ts'
+import { commercePolicySchema, commerceRouteMatchesQualification, checkoutStatusPollingSchema, localCommerceRouteQualification } from './commerce-route.ts'
 import type { CommercePolicy, CommerceRouteQualification } from './commerce-route.ts'
 import { deploymentEnvironment } from './deployment.ts'
 import {
@@ -122,11 +122,21 @@ export function decodeRuntimeForRead(input: unknown) {
   }
   let commerce: CommercePolicy | undefined
   if (rawCommerce && typeof rawCommerce === 'object' && !Array.isArray(rawCommerce)) {
-    const { offers, ...routePolicy } = rawCommerce as Record<string, unknown>
+    // Runtime isolation (Topic 12.3 §3.4/§3.6): the checkoutStatusPolling slice is
+    // separated from the route object before strict route validation and parsed
+    // independently, in the same manner as the offers isolation. A malformed polling
+    // slice drops only its own projection; valid routes, offers and provider
+    // operations stay available.
+    const { offers, checkoutStatusPolling, ...routePolicy } = rawCommerce as Record<string, unknown>
     const routes = commercePolicySchema.safeParse(routePolicy)
     if (routes.success && routes.data.environment === core.data.environment) {
       const offerPolicy = commerceOffersSchema.safeParse(offers)
-      commerce = offerPolicy.success ? { ...routes.data, offers: offerPolicy.data } : routes.data
+      const polling = checkoutStatusPollingSchema.safeParse(checkoutStatusPolling)
+      commerce = {
+        ...routes.data,
+        ...(offerPolicy.success ? { offers: offerPolicy.data } : {}),
+        ...(polling.success ? { checkoutStatusPolling: polling.data } : {}),
+      }
     }
   }
   const data: RuntimeSnapshot = {

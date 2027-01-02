@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { foundationPresentation } from '@resume-studio/config/presentation'
 import { isAuthApiPath, routes } from '@resume-studio/config/routes'
 import { authContract } from '../src/auth-routes.ts'
-import { commerceContract, passStatus, passStatusError, publicOffersView } from '../src/commerce.ts'
+import { checkoutStatus, checkoutStatusPolling, commerceContract, passStatus, passStatusError, publicOffersView } from '../src/commerce.ts'
 import { eligibilityContract, eligibilityError } from '../src/eligibility.ts'
 import { gatewayRouteList, gatewayRoutes, matchGatewayRoute } from '../src/gateway.ts'
 import { governanceContract, validateSettingsResult } from '../src/governance.ts'
@@ -21,6 +21,7 @@ test('R-4 gatewayRouteList covers every isAuthApiPath route uniquely with matchi
     routes.eligibilityAttestation,
     routes.policy,
     routes.apiPassStatus,
+    routes.apiCheckoutStatus,
     routes.policyAcceptance,
   ]
   assert.deepEqual(gatewayRouteList.map((r) => r.path), expectedPaths)
@@ -40,10 +41,13 @@ test('R-4 gatewayRouteList covers every isAuthApiPath route uniquely with matchi
   assert.equal(matchGatewayRoute('/api/unknown'), undefined)
   assert.equal(matchGatewayRoute(routes.apiPresentation), undefined)
   assert.equal(isAuthApiPath(routes.apiPresentation), false)
-  // Topic 12.1 §5 12.1.4: the pass-status read is the only commerce route on the authenticated
-  // gateway path; the public offers projection is a public endpoint outside both sets.
+  // Topic 12.1 §5 12.1.4: the pass-status read and the Topic 12.3 §6 checkout-status read
+  // are the only commerce routes on the authenticated gateway path; the public offers
+  // projection is a public endpoint outside both sets.
   assert.equal(matchGatewayRoute(routes.apiPassStatus)?.method, 'GET')
   assert.equal(matchGatewayRoute(routes.apiPassStatus)?.successSchema, passStatus)
+  assert.equal(matchGatewayRoute(routes.apiCheckoutStatus)?.method, 'GET')
+  assert.equal(matchGatewayRoute(routes.apiCheckoutStatus)?.successSchema, checkoutStatus)
   assert.equal(matchGatewayRoute(routes.apiPublicOffers), undefined)
   assert.equal(matchGatewayRoute(routes.apiPublicCommerce), undefined)
   assert.equal(isAuthApiPath(routes.apiPublicOffers), false)
@@ -63,6 +67,8 @@ test('R-4 API contract routes align with routes.ts and validate input/output sch
   assert.equal(commerceContract.publicOffers['~orpc'].route.path, routes.apiPublicOffers)
   assert.equal(commerceContract.passStatus['~orpc'].route.method, 'GET')
   assert.equal(commerceContract.passStatus['~orpc'].route.path, routes.apiPassStatus)
+  assert.equal(commerceContract.checkoutStatus['~orpc'].route.method, 'GET')
+  assert.equal(commerceContract.checkoutStatus['~orpc'].route.path, routes.apiCheckoutStatus)
 
   const opsPrefix = `/api${routes.operations}/`
   for (const endpoint of Object.values(governanceContract)) {
@@ -128,4 +134,28 @@ test('Topic 12.1 §5 12.1.4 commerce endpoint contracts stay allowlisted and typ
       }],
     }).success, false, internal)
   }
+})
+
+test('the checkout status polling contract enforces the cross-field ordering at every parse boundary', () => {
+  const polling = checkoutStatusPolling
+  assert.ok(polling.safeParse({ initialMs: 1000, maxDelayMs: 30000, maxDurationMs: 120000 }).success)
+  assert.ok(polling.safeParse({ initialMs: 30000, maxDelayMs: 30000, maxDurationMs: 300000 }).success)
+  assert.ok(!polling.safeParse({ initialMs: 30000, maxDelayMs: 1000, maxDurationMs: 120000 }).success,
+    'initial above the delay cap must reject')
+  assert.ok(!polling.safeParse({ initialMs: 2000, maxDelayMs: 30000, maxDurationMs: 1000 }).success,
+    'initial above the visit duration must reject')
+  // The union schema applies the same ordering to a full selected view.
+  const view = {
+    status: 'selected', selection: 'unresolved', state: 'pending_preparing',
+    checkoutLifecycle: 'pending', dispatchPhase: 'not_dispatched', paymentDisposition: null,
+    expiresAt: '2027-01-01T00:00:00.000Z',
+    purchasedTerms: {
+      durationDays: 30, refundTermsRef: 'refund.1', expiryTermsRef: 'refund.1',
+      allowances: { allowancesSchemaVersion: 1, units: [{ unit: 'ai.completions.budget', definitionVersion: 1, included: 4 }] },
+    },
+    pendingCheckout: true, effectivePassForSelectedCheckout: false,
+    polling: { initialMs: 30000, maxDelayMs: 1000, maxDurationMs: 120000 },
+  } as const
+  assert.ok(!checkoutStatus.safeParse(view).success, 'a cross-field-invalid polling triple rejects the view')
+  assert.ok(checkoutStatus.safeParse({ ...view, polling: { initialMs: 1000, maxDelayMs: 30000, maxDurationMs: 120000 } }).success)
 })
