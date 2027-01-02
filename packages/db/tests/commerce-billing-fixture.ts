@@ -46,8 +46,12 @@ export type BillingWorld = {
   suffix: string
   deploymentId: string
   logins: Record<string, string>
+  /** The disposable fixture's role URL builder (fixture-runtime passwords). */
+  roleUrl: (login: string) => string
   admin: { db: Database; close: () => Promise<unknown> }
   observer: Database
+  /** The disposable fixture's cleanup stack: composed servers close through it (FIFO with the fixture teardown). */
+  closers: Array<() => Promise<unknown>>
   store: CommerceStore
   ownerStore: CommerceStore
   workerStore: CommerceStore
@@ -920,7 +924,7 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
       return { verifierUrl: await verifierUrl(), commerceUrl: roleUrl(logins.commerce),
         context: { issuer: storeBinding.issuer, runtimeContext: storeBinding.runtimeContext } }
     },
-    suffix, deploymentId, logins, openVerifier, verifierUrl, upgradeProviderIngress, businessRef: merchant.providerMerchantRef,
+    suffix, deploymentId, logins, roleUrl, closers, openVerifier, verifierUrl, upgradeProviderIngress, businessRef: merchant.providerMerchantRef,
     admin: { db: admin.db, close: admin.close },
     // #245: the read-only system-view observer. The disposable cluster's own
     // superuser pool (already used for fixture role provisioning) is the only

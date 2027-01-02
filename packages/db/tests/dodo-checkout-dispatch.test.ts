@@ -3,13 +3,19 @@ import { createVerifierCommands } from '../src/dodo-verifier.ts'
 import assert from 'node:assert/strict'
 import { isDeepStrictEqual } from 'node:util'
 import { connect as connectSocket } from 'node:net'
+import type { AddressInfo } from 'node:net'
 import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { chmod, mkdir, rm } from 'node:fs/promises'
 import { test } from 'node:test'
 import { sql } from 'drizzle-orm'
 import { verificationRuntimeFixture } from '@resume-studio/config/runtime'
-import { installBillingWorld, type BillingWorld } from './commerce-billing-fixture.ts'
+import { routes } from '@resume-studio/config/routes'
+import { authIngress } from '../../api-contract/src/auth.ts'
+import { deployment, fixtureBindings, providerSession, sessionToken } from '../../auth/tests/fixtures.ts'
+import { syntheticMarketA } from '../../config/tests/eligibility-fixture.ts'
+import { createConfiguredApiServer } from '../../../apps/api/src/runtime-server.ts'
+import { installBillingWorld, type BillingPerson, type BillingWorld } from './commerce-billing-fixture.ts'
 import { createCheckoutDispatchSeam } from '../src/commerce.ts'
 import { createDodoPrivateClient, encodePrivateFrame, type CheckoutDispatchGateOutcome, type CheckoutDispatchSeam, type CheckoutSessionContext, type PrivateResponse } from '../src/dodo-private-invocation.ts'
 import { createDodoVerifierService, type DodoProviderTransportRequest } from '../src/dodo-verifier-service.ts'
@@ -62,14 +68,24 @@ function mockTransport(state: MockProvider) {
 // observation -> the committed authorized start -> the same-connection
 // continuation (verifier evidence + final authorization + the single send) ->
 // confirmed reference persistence -> the disclosure observation and the exposure
-// gate. The hooks inject the stage faults the fault matrix needs.
+// gate. The hooks inject the stage faults the fault matrix needs. A recheck hook
+// may carry the observed session expiry (§1.3: an expiry earlier than the
+// original private deadline refuses before start; at disclosure it shortens the
+// operation budget).
+type RecheckInjection = 'verified' | 'denied' | { verifiedWithExpiryMs: number }
 type DispatchHooks = {
   beforeStart?: () => Promise<void>
   startOutcome?: (input: Parameters<CheckoutDispatchSeam['start']>[1]) => Promise<CheckoutDispatchGateOutcome>
   saveOutcome?: (providerCheckoutRef: string) => Promise<CheckoutDispatchGateOutcome>
   exposeOutcome?: () => Promise<CheckoutDispatchGateOutcome>
-  recheckBeforeStart?: 'verified' | 'denied'
-  recheckBeforeExposure?: 'verified' | 'denied'
+  recheckBeforeStart?: RecheckInjection
+  recheckBeforeExposure?: RecheckInjection
+}
+
+const recheckResult = (injection: RecheckInjection | undefined) => {
+  if (injection === 'denied') return { status: 'access_denied' as const }
+  if (typeof injection === 'object') return { status: 'verified' as const, expiresAtMs: injection.verifiedWithExpiryMs }
+  return { status: 'verified' as const }
 }
 
 async function installCheckoutWorld(t: Parameters<typeof installBillingWorld>[0], prefix: string) {
@@ -158,12 +174,12 @@ async function installCheckoutWorld(t: Parameters<typeof installBillingWorld>[0]
     const session: CheckoutSessionContext = { ...world.actor(),
       sessionExpiresAtMs: Date.now() + 10 * 60_000,
       identityPolicyVersion,
-      recheckBeforeStart: async () => ({ status: hooks.recheckBeforeStart === 'denied' ? 'access_denied' : 'verified' as const }),
-      recheckBeforeExposure: async () => ({ status: hooks.recheckBeforeExposure === 'denied' ? 'access_denied' : 'verified' as const }),
+      recheckBeforeStart: async () => recheckResult(hooks.recheckBeforeStart),
+      recheckBeforeExposure: async () => recheckResult(hooks.recheckBeforeExposure),
     }
     return client.checkoutSession({ checkoutId, checkoutRequestId: row.request_id }, seam, session)
   }
-  return { world, client, dispatch, provider, credentials, verifierUrl, products, service }
+  return { world, client, dispatch, provider, credentials, verifierUrl, products, service, socketDirectory }
 }
 
 async function dispatchState(world: BillingWorld, checkoutId: string) {
@@ -402,6 +418,34 @@ test('the pre-start and disclosure session observations gate the two boundaries'
   assert.deepEqual(await dispatchState(world, deniedExposure),
     { state: 'pending', dispatch: 'dispatched', ref: 'session_' + deniedExposure },
     'the committed reference is preserved even when the buyer authorization withholds its URL')
+  assert.equal(provider.requests.length, 1)
+})
+
+test('a rechecked expiry earlier than the private deadline refuses before start and shortens disclosure', async t => {
+  const { world, dispatch, provider } = await installCheckoutWorld(t, 'dodre')
+  // Topic 12.3 §1.3 (checkpoint 12.3.2): the recheck expiry rules. A pre-start
+  // observation whose expiry precedes the original private deadline refuses before
+  // the start transaction — the pinned deadline must never outlive the observed
+  // session, and a new authorized invocation can use the shorter budget. At
+  // disclosure the earlier expiry shortens the operation budget: the URL never
+  // emits at or past it, while the committed reference is preserved.
+  const shorterBuyer = await world.newBuyer('shorterexpiry')
+  const shorter = await world.admit(shorterBuyer)
+  const refused = await dispatch(shorter, { recheckBeforeStart: { verifiedWithExpiryMs: Date.now() + 2_000 } })
+  assert.equal(refused.status, 'checkout_unavailable')
+  assert.deepEqual(await dispatchState(world, shorter), { state: 'pending', dispatch: 'not_dispatched', ref: null },
+    'a shorter rechecked expiry commits zero start transitions')
+  assert.equal(await dispatchEvidence(world, shorter), undefined)
+  assert.equal(provider.requests.length, 0)
+
+  const elapsedBuyer = await world.newBuyer('elapsedexpiry')
+  const elapsed = await world.admit(elapsedBuyer)
+  const withheld = await dispatch(elapsed, { recheckBeforeExposure: { verifiedWithExpiryMs: Date.now() - 1 } })
+  assert.equal(withheld.status, 'dispatch_uncertain', 'an already-elapsed rechecked expiry withholds the URL')
+  assert.equal(withheld.checkoutUrl, undefined)
+  assert.deepEqual(await dispatchState(world, elapsed),
+    { state: 'pending', dispatch: 'dispatched', ref: 'session_' + elapsed },
+    'the committed reference is preserved when the shortened budget elapses')
   assert.equal(provider.requests.length, 1)
 })
 
@@ -655,3 +699,346 @@ function readOne(socket: import('node:net').Socket): Promise<{ payload: Buffer }
     socket.once('close', closed)
   })
 }
+
+// Topic 12.3 §§1.2–1.3 (checkpoint 12.3.2): the HTTP checkout surface over the real
+// runtime composition — the same disposable world, verifier socket and restricted
+// logins, with the Fastify server started exactly as the runtime starts it. The closed
+// quote projection, the admission/recovery receipt with its exact conflict semantics,
+// the CSRF'd write boundary and the first-dispatch redirect contract run end to end,
+// including the request-scoped RS-002 recheck closures through the mocked Clerk
+// transport.
+test('the HTTP checkout surface serves the closed quote, admission and first-dispatch contract', async (t) => {
+  const { world, provider, socketDirectory } = await installCheckoutWorld(t, 'dodht')
+  const sessionSubjects = new Map<string, string>()
+  const sessionReads = { count: 0, failFrom: Number.POSITIVE_INFINITY }
+  const transport = async (url: RequestInfo | URL) => {
+    sessionReads.count += 1
+    const sid = new URL(String(url)).pathname.split('/').at(-1)!
+    if (sessionReads.count >= sessionReads.failFrom) return new Response('revoked', { status: 404 })
+    return Response.json(providerSession({ id: sid, user_id: sessionSubjects.get(sid), created_at: Date.now() - 60_000 }))
+  }
+  const serverBindings = {
+    ...fixtureBindings, APP_ENVIRONMENT: 'test',
+    DATABASE_URL: world.roleUrl(world.logins.identity), GOVERNANCE_DATABASE_URL: world.roleUrl(world.logins.governance),
+    GOVERNANCE_AUTHORITY_DATABASE_URL: world.roleUrl(world.logins.authority),
+    GOVERNANCE_AUTHORITY_CONNECTION_BUDGET: JSON.stringify({ peakProcesses: 1, otherConnections: 5, reservedConnections: 3, connectionLimit: 100 }),
+    PRIVACY_DATABASE_URL: world.roleUrl(world.logins.privacy), ELIGIBILITY_DATABASE_URL: world.roleUrl(world.logins.eligibility),
+    POLICY_DATABASE_URL: world.roleUrl(world.logins.policy), COMMERCE_DATABASE_URL: world.roleUrl(world.logins.commerce),
+    COMMERCE_CREDENTIALS_JSON: JSON.stringify({
+      api: { 'key.1': { provider: 'dodo', value: `dodo_test_${'a'.repeat(40)}` } },
+      webhooks: { 'hook.1': { provider: 'dodo', value: `whsec_${'a'.repeat(40)}` } },
+    }),
+    COMMERCE_VERIFIER_SOCKET_DIR: socketDirectory,
+    DEPLOYMENT_ID: world.deploymentId, DATABASE_POOL_MAX: '2', OUTBOX_POLL_INTERVAL_MS: '60000',
+  }
+  const serverOptions = {
+    listen: true as const, host: '127.0.0.1', port: 0, skipProviderBindingCheck: true,
+    limiter: { reserve: async () => () => {} }, report: () => {}, transport: transport as typeof fetch,
+    // The Dodo world composes its own credential matcher (the deployed composition
+    // derives the ordinary provider's credentials from the bindings).
+    commerceCredentials: {
+      matches: (provider: string, apiRef: string, webhookRef: string) =>
+        provider === 'dodo' && apiRef === 'key.1' && webhookRef === 'hook.1',
+    },
+  }
+  const server = await createConfiguredApiServer(serverBindings, serverOptions)
+  world.closers.push(() => server.close())
+  const origin = `http://127.0.0.1:${(server.app.server.address() as AddressInfo).port}`
+
+  const gatewayHeaders = {
+    [authIngress.gateway]: deployment.gatewaySecret,
+    [authIngress.clientIp]: '127.0.0.1',
+    origin: deployment.origin,
+    'sec-fetch-site': 'same-origin',
+  }
+  const session = (person: BillingPerson) => {
+    const sid = `sess_dodht_${person.identity.subject}`
+    sessionSubjects.set(sid, person.identity.subject)
+    return { ...gatewayHeaders, cookie: `__session=${sessionToken({ sub: person.identity.subject, sid })}` }
+  }
+  const writeHeaders = (person: BillingPerson) => ({
+    ...session(person), 'content-type': 'application/json', [authIngress.action]: authIngress.commerce,
+  })
+  const quoteRead = (person: BillingPerson, query: string) =>
+    fetch(`${origin}${routes.apiCheckoutQuote}${query}`, { headers: session(person) })
+  const admissionPost = (person: BillingPerson, body: unknown, headersOverride: Record<string, string | undefined> = {}) =>
+    fetch(`${origin}${routes.apiCheckoutAdmission}`, {
+      method: 'POST',
+      headers: { ...writeHeaders(person), ...headersOverride },
+      body: JSON.stringify(body),
+    })
+  const dispatchPost = (person: BillingPerson, body: unknown) =>
+    fetch(`${origin}${routes.apiCheckoutDispatch}`, {
+      method: 'POST', headers: writeHeaders(person), body: JSON.stringify(body),
+    })
+
+  const buyer = await world.newBuyer('httpbuyer')
+  await world.attest(buyer)
+  await world.accept(buyer)
+  const requestRow = async (checkoutId: string) => (await world.admin.db.execute<{ request_id: string }>(sql`
+    select request_id::text as request_id from public.checkouts where id = ${checkoutId}`)).rows[0]
+
+  // §1.2 the advisory quote: the closed projection, the strict query discipline and the
+  // no-store boundary.
+  const quote = await quoteRead(buyer, `?market=${encodeURIComponent(syntheticMarketA)}&offerId=pass.synthetic&currency=CAD`)
+  assert.equal(quote.status, 200)
+  assert.equal(quote.headers.get('cache-control'), 'no-store')
+  const quoteBody = await quote.json()
+  assert.deepEqual(Object.keys(quoteBody).sort(),
+    ['amountMinor', 'currency', 'market', 'offerId', 'priceId', 'purchasedTerms', 'status'])
+  assert.equal(quoteBody.status, 'available')
+  assert.equal(quoteBody.offerId, 'pass.synthetic')
+  assert.equal(quoteBody.amountMinor, Number(world.price.amount_minor))
+  assert.doesNotMatch(JSON.stringify(quoteBody), new RegExp(`${world.merchantId}|${world.routeVersionId}|fixture_price_1|key\\.1`))
+  assert.equal((await quoteRead(buyer, '?market=X&offerId=pass.synthetic&currency=CAD')).status, 400)
+  assert.equal((await quoteRead(buyer, `?market=${encodeURIComponent(syntheticMarketA)}&offerId=pass.synthetic&currency=CAD&extra=1`)).status, 400)
+  const unknownOffer = await quoteRead(buyer, `?market=${encodeURIComponent(syntheticMarketA)}&offerId=pass.unknown&currency=CAD`)
+  assert.deepEqual(await unknownOffer.json(), { status: 'offer_unavailable' })
+  assert.equal(unknownOffer.status, 409)
+  const noGateway = await fetch(`${origin}${routes.apiCheckoutQuote}`)
+  assert.equal(noGateway.status, 403, 'the gateway secret check precedes every session read')
+  const noSession = await fetch(`${origin}${routes.apiCheckoutQuote}`, { headers: gatewayHeaders })
+  assert.equal(noSession.status, 401)
+  assert.deepEqual(await noSession.json(), { status: 'sign_in_required' })
+
+  // §1.2 the admission command: the closed receipt, exact replay, the typed conflict
+  // and the account-wide pending block.
+  const requestId = randomUUID()
+  const admissionBody = {
+    requestId, market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: quoteBody.priceId,
+    quotedAmountMinor: quoteBody.amountMinor, quotedCurrency: 'CAD',
+  }
+  // V4 (Topic 12.3 §1.2/§5.1): the server derives the expiry. The old caller-supplied
+  // expiry field rejects at the closed request contract, and the prior 16-argument
+  // SQL overload no longer exists on the migrated world.
+  const legacyExpiry = await admissionPost(buyer, { ...admissionBody, requestId: randomUUID(), quotedExpiresAt: new Date().toISOString() })
+  assert.equal(legacyExpiry.status, 400)
+  const overload = await world.admin.db.execute<{ signature: string | null }>(sql`
+    select to_regprocedure('commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, uuid, bigint, char, timestamptz)')::text as signature`)
+  assert.equal(overload.rows[0].signature, null, 'the pre-0020 16-argument overload is removed')
+
+  const admitted = await admissionPost(buyer, admissionBody)
+  assert.equal(admitted.status, 200)
+  assert.equal(admitted.headers.get('cache-control'), 'no-store')
+  const receipt = await admitted.json()
+  assert.deepEqual(Object.keys(receipt).sort(), ['checkoutId', 'expiresAt', 'requestId', 'status'])
+  assert.equal(receipt.status, 'admitted')
+  assert.equal(receipt.requestId, requestId)
+  assert.ok(Date.parse(receipt.expiresAt) > Date.now(), 'the derived quote window is live')
+  assert.ok(Date.parse(receipt.expiresAt) <= Date.now() + 61 * 60_000, 'the published 60-minute window bounds the receipt')
+
+  // Exact replay: the frozen receipt returns unchanged — no new checkout, no renewal.
+  const replay = await admissionPost(buyer, admissionBody)
+  assert.equal(replay.status, 200)
+  assert.deepEqual(await replay.json(), receipt)
+
+  // A republication changes the active publication id; the frozen receipt still
+  // returns unchanged — recovery never re-derives the quote window.
+  await world.publishQuoteWindow(30)
+  const replayAfterPublication = await admissionPost(buyer, admissionBody)
+  assert.equal(replayAfterPublication.status, 200)
+  assert.deepEqual(await replayAfterPublication.json(), receipt)
+  await world.publishQuoteWindow(60)
+
+  // Same request id, different immutable input: the typed 409 conflict, zero fields.
+  const conflict = await admissionPost(buyer, { ...admissionBody, quotedAmountMinor: quoteBody.amountMinor + 1 })
+  assert.equal(conflict.status, 409)
+  assert.deepEqual(await conflict.json(), { status: 'conflict' })
+
+  // V7 (§1.2): each immutable tuple field varies independently under valid scope -
+  // the same request id with a different offer or currency is the same typed
+  // conflict with zero writes.
+  assert.equal((await admissionPost(buyer, { ...admissionBody, offerId: 'pass.other' })).status, 409)
+  assert.equal((await admissionPost(buyer, { ...admissionBody, quotedCurrency: 'USD' })).status, 409)
+
+  // A different request id while the first checkout is pending: the account-wide
+  // block is the typed pending_checkout denial.
+  const secondRequest = await admissionPost(buyer, { ...admissionBody, requestId: randomUUID() })
+  assert.equal(secondRequest.status, 409)
+  assert.deepEqual(await secondRequest.json(), { status: 'pending_checkout' })
+
+  // A guessed request id in another account reveals nothing about the first account:
+  // the second account gets its own independent checkout.
+  const stranger = await world.newBuyer('httpstranger')
+  await world.attest(stranger)
+  await world.accept(stranger)
+  const strangerAdmission = await admissionPost(stranger, { ...admissionBody, catalogPriceId: quoteBody.priceId })
+  assert.equal(strangerAdmission.status, 200)
+  const strangerReceipt = await strangerAdmission.json()
+  assert.notEqual(strangerReceipt.checkoutId, receipt.checkoutId)
+
+  // The write boundary: a missing or wrong action header and a wrong content type deny
+  // before any commerce command.
+  assert.equal((await admissionPost(buyer, admissionBody, { [authIngress.action]: undefined })).status, 403)
+  assert.equal((await admissionPost(buyer, admissionBody, { [authIngress.action]: 'governance' })).status, 403)
+  assert.equal((await admissionPost(buyer, admissionBody, { 'content-type': 'text/plain' })).status, 400)
+  const malformed = await admissionPost(buyer, { ...admissionBody, extra: 'x' })
+  assert.equal(malformed.status, 400)
+  assert.deepEqual(await malformed.json(), { status: 'invalid_request' })
+
+  // A revoked identity denies with zero checkout fields before a receipt or conflict.
+  const revoked = await world.newBuyer('httprevoked')
+  await world.attest(revoked)
+  await world.accept(revoked)
+  await world.admin.db.execute(sql`update public.auth_identities set revoked_at = clock_timestamp()
+    where account_id = ${revoked.account.id}`)
+  const revokedAdmission = await admissionPost(revoked, { ...admissionBody, requestId: randomUUID() })
+  assert.equal(revokedAdmission.status, 403)
+  assert.deepEqual(await revokedAdmission.json(), { status: 'access_denied' })
+
+  // V5 (§3.3): both quote pins are immutable after admission. Owner-side attempts to
+  // shorten, extend, swap or clear the frozen expiry and its publication provenance
+  // all reject, and the legitimate dispatched transition retains both pins.
+  const pinAttempts = [
+    sql`update public.checkouts set expires_at = expires_at - interval '1 minute' where id = ${receipt.checkoutId}`,
+    sql`update public.checkouts set expires_at = expires_at + interval '1 minute' where id = ${receipt.checkoutId}`,
+    sql`update public.checkouts set quote_publication_id = (select id from public.config_publications
+        where environment = 'test' order by created_at limit 1) where id = ${receipt.checkoutId}`,
+    sql`update public.checkouts set quote_publication_id = null where id = ${receipt.checkoutId}`,
+  ]
+  for (const attempt of pinAttempts) {
+    await assert.rejects(() => world.admin.db.execute(attempt), (error: unknown) => {
+      const code = (error as { code?: string })?.code ?? ((error as { cause?: { code?: string } })?.cause?.code)
+      return code === '23514'
+    })
+  }
+  const pinsBefore = await world.admin.db.execute<{ expires_at: string; publication: string | null }>(sql`
+    select expires_at::text, quote_publication_id::text as publication from public.checkouts where id = ${receipt.checkoutId}`)
+  assert.ok(pinsBefore.rows[0].publication, 'the admitted checkout pins its publication provenance')
+
+  // §1.3 the first-dispatch action over HTTP: the buyer journey admitted above runs
+  // the full §5.3 protocol and only the original validated response carries the URL.
+  const dispatchBody = { checkoutId: receipt.checkoutId, requestId }
+  const redirect = await dispatchPost(buyer, dispatchBody)
+  assert.equal(redirect.status, 200)
+  assert.equal(redirect.headers.get('cache-control'), 'no-store')
+  const redirectBody = await redirect.json()
+  assert.deepEqual(Object.keys(redirectBody).sort(), ['checkoutUrl', 'status'])
+  assert.equal(redirectBody.status, 'redirect')
+  assert.match(redirectBody.checkoutUrl, /^https:\/\/api\.dodopayments\.test\/checkout\//)
+  assert.equal(provider.requests.length, 1, 'exactly one provider creation request over HTTP')
+  assert.equal(provider.requests[0].idempotencyKey, 'checkout:' + receipt.checkoutId)
+  assert.deepEqual(await dispatchState(world, receipt.checkoutId),
+    { state: 'pending', dispatch: 'dispatched', ref: `session_${receipt.checkoutId}` })
+
+  // A repeated action cannot re-dispatch the committed reference.
+  const repeat = await dispatchPost(buyer, dispatchBody)
+  assert.equal(repeat.status, 409)
+  assert.deepEqual(await repeat.json(), { status: 'checkout_unavailable' })
+  assert.equal(provider.requests.length, 1)
+
+  // Ownership: a foreign buyer's dispatch action on this checkout denies before any
+  // disclosure, and a mismatched request id denies the same way.
+  assert.equal((await dispatchPost(stranger, dispatchBody)).status, 403)
+  assert.equal((await dispatchPost(buyer, { checkoutId: receipt.checkoutId, requestId: randomUUID() })).status, 403)
+
+  // The typed pre-start refusal: an expired admitted checkout never starts.
+  const expiredBuyer = await world.newBuyer('httpexpired')
+  await world.attest(expiredBuyer)
+  await world.accept(expiredBuyer)
+  const expiredCheckout = await world.insertCheckout(expiredBuyer, { expiresAt: new Date(Date.now() - 60_000) })
+  const expiredRefused = await dispatchPost(expiredBuyer, { checkoutId: expiredCheckout, requestId: (await requestRow(expiredCheckout)).request_id })
+  assert.equal(expiredRefused.status, 409)
+  assert.deepEqual(await expiredRefused.json(), { status: 'checkout_unavailable' })
+
+  // §1.3 commit ambiguity: a provider failure after the committed start reports
+  // dispatch_uncertain over HTTP, retains the obligation and never exposes a URL; the
+  // status projection shows the S2 completing-verification state; a repeated action
+  // cannot restart the first send.
+  provider.failNext = true
+  const uncertainBuyer = await world.newBuyer('httpuncertain')
+  await world.attest(uncertainBuyer)
+  await world.accept(uncertainBuyer)
+  const uncertainCheckout = await world.admit(uncertainBuyer)
+  const uncertainResult = await dispatchPost(uncertainBuyer, {
+    checkoutId: uncertainCheckout, requestId: (await requestRow(uncertainCheckout)).request_id,
+  })
+  assert.equal(uncertainResult.status, 503)
+  const uncertainBody = await uncertainResult.json()
+  assert.equal(uncertainBody.status, 'dispatch_uncertain')
+  assert.ok(uncertainBody.trace)
+  assert.deepEqual(await dispatchState(world, uncertainCheckout),
+    { state: 'pending', dispatch: 'dispatch_started_uncertain', ref: null })
+  const uncertainStatus = await fetch(`${origin}${routes.apiCheckoutStatus}`, { headers: session(uncertainBuyer) })
+  assert.equal((await uncertainStatus.json()).state, 'pending_completing_verification')
+  assert.equal((await dispatchPost(uncertainBuyer, {
+    checkoutId: uncertainCheckout, requestId: (await requestRow(uncertainCheckout)).request_id,
+  })).status, 409)
+
+  // The request-scoped RS-002 rechecks. A session that dies before the pre-start
+  // observation refuses before the start with zero writes; a session that dies at the
+  // disclosure observation withholds the URL while the committed reference persists.
+  const deniedStartBuyer = await world.newBuyer('httpdeniedstart')
+  await world.attest(deniedStartBuyer)
+  await world.accept(deniedStartBuyer)
+  const deniedStartCheckout = await world.admit(deniedStartBuyer)
+  sessionReads.failFrom = sessionReads.count + 2
+  const deniedStart = await dispatchPost(deniedStartBuyer, {
+    checkoutId: deniedStartCheckout, requestId: (await requestRow(deniedStartCheckout)).request_id,
+  })
+  assert.equal(deniedStart.status, 409)
+  assert.deepEqual(await deniedStart.json(), { status: 'checkout_unavailable' })
+  assert.deepEqual(await dispatchState(world, deniedStartCheckout), { state: 'pending', dispatch: 'not_dispatched', ref: null })
+  assert.equal(await dispatchEvidence(world, deniedStartCheckout), undefined)
+
+  const deniedExposureBuyer = await world.newBuyer('httpdeniedexposure')
+  await world.attest(deniedExposureBuyer)
+  await world.accept(deniedExposureBuyer)
+  const deniedExposureCheckout = await world.admit(deniedExposureBuyer)
+  sessionReads.failFrom = sessionReads.count + 3
+  const deniedExposure = await dispatchPost(deniedExposureBuyer, {
+    checkoutId: deniedExposureCheckout, requestId: (await requestRow(deniedExposureCheckout)).request_id,
+  })
+  assert.equal(deniedExposure.status, 503)
+  assert.equal((await deniedExposure.json()).status, 'dispatch_uncertain')
+  assert.deepEqual(await dispatchState(world, deniedExposureCheckout),
+    { state: 'pending', dispatch: 'dispatched', ref: `session_${deniedExposureCheckout}` },
+    'the committed reference persists when the disclosure observation denies the URL')
+  sessionReads.failFrom = Number.POSITIVE_INFINITY
+
+  // §1.3 the deterministic no-verifier refusal: without the socket binding the action
+  // answers checkout_unavailable and every read stays available.
+  const noVerifierServer = await createConfiguredApiServer({ ...serverBindings, COMMERCE_VERIFIER_SOCKET_DIR: undefined },
+    { ...serverOptions, transport: transport as typeof fetch })
+  world.closers.push(() => noVerifierServer.close())
+  const noVerifierOrigin = `http://127.0.0.1:${(noVerifierServer.app.server.address() as AddressInfo).port}`
+  const freshBuyer = await world.newBuyer('httpfresh')
+  await world.attest(freshBuyer)
+  await world.accept(freshBuyer)
+  const freshAdmission = await fetch(`${noVerifierOrigin}${routes.apiCheckoutAdmission}`, {
+    method: 'POST', headers: writeHeaders(freshBuyer), body: JSON.stringify({ ...admissionBody, requestId: randomUUID() }),
+  })
+  assert.equal(freshAdmission.status, 200)
+  const freshReceipt = await freshAdmission.json()
+  const noVerifierDispatch = await fetch(`${noVerifierOrigin}${routes.apiCheckoutDispatch}`, {
+    method: 'POST', headers: writeHeaders(freshBuyer),
+    body: JSON.stringify({ checkoutId: freshReceipt.checkoutId, requestId: freshReceipt.requestId }),
+  })
+  assert.equal(noVerifierDispatch.status, 409)
+  assert.deepEqual(await noVerifierDispatch.json(), { status: 'checkout_unavailable' })
+  const noVerifierStatus = await fetch(`${noVerifierOrigin}${routes.apiCheckoutStatus}`, { headers: session(freshBuyer) })
+  assert.equal(noVerifierStatus.status, 200)
+  assert.equal((await noVerifierStatus.json()).state, 'pending_preparing')
+
+  // V1 (§1.2): the Gate 1 denial vocabulary surfaces through the HTTP boundary - a
+  // revoked market eligibility qualification denies a fresh admission with the typed
+  // market_unavailable before any checkout row. The revocation is terminal (the
+  // qualification ledger is monotonic), so this runs last.
+  // V1 (§1.2): the Gate 1 denial vocabulary surfaces through the HTTP boundary - a
+  // revoked market eligibility qualification denies a fresh admission with the typed
+  // market_unavailable before any checkout row.
+  const unqualified = await world.newBuyer('httpunqualified')
+  await world.attest(unqualified)
+  await world.accept(unqualified)
+  await world.admin.db.execute(sql`
+    update public.identity_qualifications set evidence = jsonb_set(evidence, '{status}', '"revoked"'::jsonb)
+    where environment = 'test' and deployment_id = ${world.deploymentId}
+      and id = (select value->>'qualification' from public.settings_versions s,
+        jsonb_array_elements(s.settings->'eligibility'->'markets') value
+        where s.environment = 'test' and s.id = (select settings_id from public.config_publications
+          where environment = 'test' and id = (select publication_id from public.active_config_publications where environment = 'test'))
+        limit 1)`)
+  const unqualifiedAdmission = await admissionPost(unqualified, { ...admissionBody, requestId: randomUUID() })
+  assert.equal(unqualifiedAdmission.status, 409)
+  assert.deepEqual(await unqualifiedAdmission.json(), { status: 'market_unavailable' })
+})

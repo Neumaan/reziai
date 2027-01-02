@@ -251,6 +251,13 @@ export type CheckoutDispatchSeam = {
 // refuses before start.
 export type CheckoutSessionRecheck = { status: 'verified'; expiresAtMs?: number } | { status: string }
 
+// The optional rechecked session expiry: present only on a verified observation.
+function recheckedExpiryAtMs(recheck: CheckoutSessionRecheck): number | undefined {
+  if (recheck.status !== 'verified') return undefined
+  const { expiresAtMs } = recheck as { expiresAtMs?: number }
+  return typeof expiresAtMs === 'number' ? expiresAtMs : undefined
+}
+
 export type CheckoutSessionContext = IdentityContext & {
   sessionExpiresAtMs: number
   identityPolicyVersion: string
@@ -375,6 +382,10 @@ export function createDodoPrivateClient(options: PrivateSocketBinding & { remain
       if (beforeStart.status !== 'verified' || !live()) {
         return { ...base, operation: 'checkout_prepare' as const, status: 'checkout_unavailable' }
       }
+      const startExpiry = recheckedExpiryAtMs(beforeStart)
+      if (startExpiry !== undefined && startExpiry < deadlineMs) {
+        return { ...base, operation: 'checkout_prepare' as const, status: 'checkout_unavailable' }
+      }
       // Stage: the committed authorized start (§5.1 start mode) - the
       // linearization point for admission to dispatch.
       const start = await seam.start(budget, startInput(plan.planDigest, plan.sendByUtc))
@@ -393,15 +404,20 @@ export function createDodoPrivateClient(options: PrivateSocketBinding & { remain
           Date.now() >= Date.parse(result.sessionExpiresAtUtc!)) return uncertain
       // Stage: the disclosure-time RS-002 observation, then the zero-write
       // exposure gate with the exact confirmed reference and the qualified
-      // session expiry (§1.3/§5.1 check_exposure mode).
+      // session expiry (§1.3/§5.1 check_exposure mode). A rechecked expiry
+      // earlier than the original operation budget shortens it: the URL never
+      // emits at or past the shorter expiry.
       const beforeExposure = await session.recheckBeforeExposure()
       if (beforeExposure.status !== 'verified' || !live()) return uncertain
+      const disclosureExpiry = recheckedExpiryAtMs(beforeExposure) ?? Infinity
+      if (Date.now() >= disclosureExpiry) return uncertain
       const exposure = await seam.expose(budget, {
         ...startInput(plan.planDigest, plan.sendByUtc),
         expectedProviderCheckoutRef: result.providerCheckoutRef,
         providerSessionExpiresAtUtc: result.sessionExpiresAtUtc!,
       })
       if (exposure.outcome !== 'allowed' || !live() ||
+          Date.now() >= disclosureExpiry ||
           Date.now() >= Date.parse(result.sessionExpiresAtUtc!)) return uncertain
       return result
     } catch { return uncertain }

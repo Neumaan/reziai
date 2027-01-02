@@ -17,7 +17,7 @@ import type { EligibilityStoreApi } from './eligibility.ts'
 import { registerPolicyRoutes } from './policy.ts'
 import type { PolicyStoreApi } from './policy.ts'
 import { registerCommerceRoutes } from './commerce.ts'
-import type { CommerceStoreApi } from './commerce.ts'
+import type { CheckoutDispatchClient, CommerceStoreApi } from './commerce.ts'
 import type { createCommerceStore } from '@resume-studio/db/commerce'
 import type { PublicOffersProjection } from '@resume-studio/config/commerce-offers'
 
@@ -28,6 +28,8 @@ export type ApiCompositionOptions = {
   readPublicOffers?: () => Promise<PublicOffersProjection | undefined>
   policy?: Pick<PolicyStoreApi, 'environment' | 'issuer' | 'checkReadiness' | 'read' | 'accept'>
   commerce?: Pick<ReturnType<typeof createCommerceStore>, 'readPublicRoutes'> & CommerceStoreApi
+  /** Topic 12.3 §1.3: the private first-dispatch client toward the isolated verifier socket. */
+  checkoutDispatchClient?: CheckoutDispatchClient
 }
 
 export function createApi(bindings: unknown, checkReadiness: () => Promise<void>, auth?: AuthDependencies,
@@ -158,7 +160,8 @@ export function createApi(bindings: unknown, checkReadiness: () => Promise<void>
   }
 
   if ((options?.commerce?.readPassStatus || options?.commerce?.readCheckoutStatus) && auth) {
-    app.register(async (commerceApi) => registerCommerceRoutes(commerceApi, auth, options.commerce!, runtimeReader))
+    app.register(async (commerceApi) =>
+      registerCommerceRoutes(commerceApi, auth, options.commerce!, runtimeReader, options.checkoutDispatchClient))
   }
 
   return { app, deployment }

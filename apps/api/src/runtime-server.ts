@@ -2,6 +2,7 @@ import {
   DeploymentConfigError,
   readServerAuthDeployment,
   readServerDatabaseDeployments,
+  readVerifierSocketDirectory,
 } from '@resume-studio/config/deployment'
 import { readIdentityPolicy } from '@resume-studio/config/auth-policy'
 import { readOrdinaryCommerceCredentials } from '@resume-studio/config/commerce-deployment'
@@ -11,6 +12,7 @@ import { readRuntime, verificationRuntimeContext, verificationRuntimeFixture } f
 import { connectDatabase } from '@resume-studio/db'
 import { createCommerceStore } from '@resume-studio/db/commerce'
 import { createExpirySweep } from '@resume-studio/db/commerce-expiry-sweep'
+import { createDodoPrivateClient } from '@resume-studio/db/dodo-private-invocation'
 import { createEligibilityStore } from '@resume-studio/db/eligibility'
 import { createGovernanceAuthorityConnection, createPublicationGovernance } from '@resume-studio/db/governance'
 import { createIdentityStore } from '@resume-studio/db/identity'
@@ -32,6 +34,13 @@ export type ServerStartOptions = {
   limiter?: AuthLimiter
   skipProviderBindingCheck?: boolean
   report?: AuthDependencies['report']
+  /**
+   * Topic 12.3 (checkpoint 12.3.2): the commerce credential matcher for a composed
+   * provider runtime (the Dodo fixture/world composition). The deployed composition
+   * derives its own ordinary credentials from the bindings; this seam never changes
+   * the deployment contract.
+   */
+  commerceCredentials?: { matches(provider: string, apiRef: string, webhookRef: string): boolean }
 }
 
 export async function createConfiguredApiServer(bindings: unknown, options: ServerStartOptions = {}) {
@@ -41,7 +50,9 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
   if (hasCapabilityDb && !identityDeployment) {
     throw new DeploymentConfigError(['AUTH_MODE'])
   }
-  const commerceCredentials = databases.commerce ? readOrdinaryCommerceCredentials(bindings) : undefined
+  const commerceCredentials = databases.commerce
+    ? options.commerceCredentials ?? readOrdinaryCommerceCredentials(bindings)
+    : undefined
 
   const pools: ReturnType<typeof connectDatabase>[] = []
   const identityPool = connectDatabase(databases.identity)
@@ -86,6 +97,7 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
     let eligibility: ReturnType<typeof createEligibilityStore> | undefined
     let policyStore: ReturnType<typeof createPolicyStore> | undefined
     let commerce: ReturnType<typeof createCommerceStore> | undefined
+    let checkoutDispatchClient: ReturnType<typeof createDodoPrivateClient> | undefined
     let publishedRuntime: PublishedRuntimeReader | undefined
     let readPresentationSnapshot: (() => ReturnType<typeof seedProjectionSnapshot>) | undefined
     let readLegalSnapshot:
@@ -173,6 +185,24 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
         if (commercePool) {
           commerce = createCommerceStore(commercePool.db, publicationConfig, commerceCredentials)
           readinessChecks.push(commerce.checkReadiness)
+          // Topic 12.3 §§1.3/5.3 (checkpoint 12.3.2): the first-dispatch private client
+          // toward the isolated provider-verifier socket. The composition is the local
+          // fixture identity (the verifier of this environment runs as this service user);
+          // the hardened distinct-uid production composition stays behind the closed
+          // external qualification gates. Without the socket binding the dispatch route
+          // simply does not register — the expiry pass and every read stay available.
+          const socketDirectory = readVerifierSocketDirectory({
+            COMMERCE_VERIFIER_SOCKET_DIR: (bindings as Record<string, unknown> | null)?.COMMERCE_VERIFIER_SOCKET_DIR,
+          })
+          if (socketDirectory) {
+            checkoutDispatchClient = createDodoPrivateClient({
+              socketDirectory,
+              deployment: { environment: env as 'test' | 'development', deploymentId: databases.deploymentId! },
+              expectedVerifierUid: process.getuid!(),
+              callerGid: process.getgid!(),
+              launcherUid: process.getuid!(),
+            })
+          }
         }
 
         await Promise.all(readinessChecks.map((check) => check()))
@@ -245,7 +275,8 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
       governance,
       privacy,
       eligibility,
-      { publishedRuntime, readPresentationSnapshot, readLegalSnapshot, readPublicOffers, policy: policyStore, commerce },
+      { publishedRuntime, readPresentationSnapshot, readLegalSnapshot, readPublicOffers, policy: policyStore, commerce,
+        checkoutDispatchClient },
     )
     app.addHook('onClose', async () => {
       await closeAll()

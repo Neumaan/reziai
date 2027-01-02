@@ -6,6 +6,7 @@ import { checkoutStatusFixture } from '../../../apps/api/tests/checkout-status-f
 import { createIdentityStore } from '../src/identity.ts'
 import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { deployment as testDeployment, fixtureBindings } from '../../auth/tests/fixtures.ts'
+import { syntheticMarketA } from '../../config/tests/eligibility-fixture.ts'
 import { installBillingWorld, type BillingPerson } from './commerce-billing-fixture.ts'
 
 // Checkpoint 12.3 acceptance (Topic 12.3 §3.4/§3.6 and §7.2): the staged publication
@@ -274,6 +275,62 @@ test('the staged 0019 publication guard validates polling and rejects both defer
     assert.equal(view.status, 'selected')
     if (view.status !== 'selected') return
     assert.deepEqual(view.polling, polling)
+  })
+
+  await t.test('V18: an invalid active checkout slice alone never impairs the other projections or recovery', async () => {
+    // Topic 12.3 §3.4 (checkpoint 12.3.2): an owner-seeded malformed active
+    // commerce.checkout slice drops only its own consumption - the status
+    // projection, offer resolution and the frozen recovery receipt stay
+    // available, while new admission fails closed with the typed
+    // offer_unavailable (the window can never be derived from an invalid slice).
+    const holder = await world.newBuyer('v18holder')
+    await world.attest(holder)
+    await world.accept(holder)
+    const resolver = await world.newBuyer('v18resolver')
+    await world.attest(resolver)
+    await world.accept(resolver)
+    const holderStatus = () => world.store.readCheckoutStatus(actor(holder), context())
+    const quote = await world.resolve(holder)
+    assert.equal(quote.status, 'available')
+    const frozenRequestId = randomUUID()
+    const frozen = await world.store.admitCheckout(actor(holder), context(), {
+      market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: quote.priceId,
+      requestId: frozenRequestId, quotedAmountMinor: quote.amountMinor, quotedCurrency: quote.currency,
+    })
+    assert.equal((await holderStatus()).status, 'selected')
+    await seedCommerceKey(undefined, 'checkout', { quoteWindowMinutes: 60.5 })
+    try {
+      // The status projection and a fresh account's offer resolution stay available.
+      assert.equal((await holderStatus()).status, 'selected')
+      assert.equal((await world.resolve(resolver)).status, 'available')
+      // Recovery: the exact original tuple returns the frozen receipt without
+      // consuming the invalid slice.
+      const recovered = await world.store.admitCheckout(actor(holder), context(), {
+        market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: quote.priceId,
+        requestId: frozenRequestId, quotedAmountMinor: quote.amountMinor, quotedCurrency: quote.currency,
+      })
+      assert.deepEqual(recovered, frozen)
+      // A scoped conflict still compares before the slice is consumed.
+      await assert.rejects(world.store.admitCheckout(actor(holder), context(), {
+        market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: quote.priceId,
+        requestId: frozenRequestId, quotedAmountMinor: quote.amountMinor + 1, quotedCurrency: quote.currency,
+      }), (error: unknown) => error instanceof Error && (error as { status?: string }).status === 'conflict')
+      // New admission fails closed: no checkout row is ever derived from an
+      // invalid active window.
+      await assert.rejects(world.store.admitCheckout(actor(resolver), context(), {
+        market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: quote.priceId,
+        requestId: randomUUID(), quotedAmountMinor: quote.amountMinor, quotedCurrency: quote.currency,
+      }), (error: unknown) => error instanceof Error && (error as { status?: string }).status === 'offer_unavailable')
+    } finally {
+      await stripCommerceKey('checkout')
+      await world.publishQuoteWindow(60)
+    }
+    // With the valid slice republished, new admission works again.
+    const after = await world.store.admitCheckout(actor(resolver), context(), {
+      market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: quote.priceId,
+      requestId: randomUUID(), quotedAmountMinor: quote.amountMinor, quotedCurrency: quote.currency,
+    })
+    assert.equal(after.status, 'admitted')
   })
 
   await t.test('republishing without polling removes the projection; a malformed active slice also omits it', async () => {

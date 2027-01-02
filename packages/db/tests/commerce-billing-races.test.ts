@@ -861,4 +861,93 @@ test('the deterministic billing race matrix holds invariants under observed lock
         { state: 'resolved', payments: 1, grants: 1, ledger: 1 })
     }
   })
+
+  // Topic 12.3 §1.2 (checkpoint 12.3.2, V20): authorization precedes receipt or
+  // conflict. The #2 account lock orders a concurrent identity revocation against an
+  // admission: the revoked identity denies with the zero-field access_denied after
+  // the wait - never a receipt and never the conflict a mismatched tuple would
+  // otherwise produce. The winner's tuple is permanent under both concurrent
+  // request-id orders, and the authorized waiter receives the typed conflict.
+  await t.test('V20: authorization precedes receipt or conflict under both commit orders', async () => {
+    const revokedBuyer = await world.newBuyer('v20revoked')
+    await world.attest(revokedBuyer)
+    await world.accept(revokedBuyer)
+    const revokedQuote = await world.resolve(revokedBuyer)
+    const tuple = {
+      market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: revokedQuote.priceId,
+      quotedAmountMinor: revokedQuote.amountMinor, quotedCurrency: revokedQuote.currency,
+    }
+
+    // (1) The revocation commits first under #2: the waiter's post-wait identity
+    // recheck denies access_denied before any tuple comparison - even with a
+    // mismatched amount that would otherwise be the conflict.
+    const revoker = await holdBillingTransaction(world.admin.db, async (tx) => {
+      await tx.execute(sql`select id from public.accounts where id = ${revokedBuyer.account.id} for update`)
+      await tx.execute(sql`update public.auth_identities set revoked_at = clock_timestamp()
+        where account_id = ${revokedBuyer.account.id}`)
+    })
+    const waiter = world.createCommerceStore(1)
+    const waiterPid = await backendPid(waiter.db)
+    const deniedAttempt = attempt(waiter.store.admitCheckout(actor(revokedBuyer), context(), {
+      ...tuple, requestId: randomUUID(), quotedAmountMinor: tuple.quotedAmountMinor + 1,
+    }))
+    await waitForBlocker(observe, waiterPid, revoker.pid)
+    await revoker.release()
+    const denied = await deniedAttempt
+    assert.ok(denied.error instanceof CommerceError && denied.error.status === 'access_denied',
+      `the revoked identity denies with zero fields, received ${JSON.stringify(denied)}`)
+    assert.equal((await world.admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.checkouts where account_id = ${revokedBuyer.account.id}`)).rows[0].count, 0)
+
+    // (2) The admission commits first: the receipt stands, and the terminal
+    // revocation turns the exact replay into the same zero-field access_denied -
+    // never the frozen receipt, never the conflict.
+    const survivor = await world.newBuyer('v20survivor')
+    await world.attest(survivor)
+    await world.accept(survivor)
+    const survivorQuote = await world.resolve(survivor)
+    const survivorTuple = {
+      market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: survivorQuote.priceId,
+      quotedAmountMinor: survivorQuote.amountMinor, quotedCurrency: survivorQuote.currency,
+    }
+    const survivorRequestId = randomUUID()
+    const receipt = await world.store.admitCheckout(actor(survivor), context(), {
+      ...survivorTuple, requestId: survivorRequestId,
+    })
+    await world.admin.db.execute(sql`update public.auth_identities set revoked_at = clock_timestamp()
+      where account_id = ${survivor.account.id}`)
+    await assert.rejects(world.store.admitCheckout(actor(survivor), context(), {
+      ...survivorTuple, requestId: survivorRequestId,
+    }), hasStatus('access_denied'))
+    await assert.rejects(world.store.admitCheckout(actor(survivor), context(), {
+      ...survivorTuple, requestId: survivorRequestId, quotedAmountMinor: survivorTuple.quotedAmountMinor + 1,
+    }), hasStatus('access_denied'))
+    assert.equal((await world.admin.db.execute<{ count: number }>(sql`
+      select count(*)::int as count from public.checkouts where account_id = ${survivor.account.id}`)).rows[0].count, 1,
+      'exactly the original receipt row survives')
+
+    // (3) Concurrent different request ids under both commit orders: the #2 winner
+    // admits; the account-wide pending block denies the waiter with the typed
+    // pending_checkout regardless of which request wins the lock.
+    for (const order of [0, 1]) {
+      const racer = await world.newBuyer(`v20racer${order}`)
+      await world.attest(racer)
+      await world.accept(racer)
+      const racerQuote = await world.resolve(racer)
+      const racers = [world.createCommerceStore(1), world.createCommerceStore(1)]
+      const requests = [randomUUID(), randomUUID()]
+      const fired = requests.map((requestId, index) =>
+        attempt(racers[(index + order) % 2].store.admitCheckout(actor(racer), context(), {
+          market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: racerQuote.priceId,
+          requestId, quotedAmountMinor: racerQuote.amountMinor, quotedCurrency: racerQuote.currency,
+        })))
+      const results = [await fired[0], await fired[1]]
+      const outcomes = results.map((result) =>
+        result.error instanceof CommerceError ? result.error.status : result.value?.status)
+      assert.deepEqual([...outcomes].sort(), ['admitted', 'pending_checkout'],
+        `one receipt and one account-wide block, received ${JSON.stringify(outcomes)}`)
+      assert.equal((await world.admin.db.execute<{ count: number }>(sql`
+        select count(*)::int as count from public.checkouts where account_id = ${racer.account.id}`)).rows[0].count, 1)
+    }
+  })
 })

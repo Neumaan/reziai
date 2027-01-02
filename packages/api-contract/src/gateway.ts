@@ -6,7 +6,11 @@ import {
   policyAcceptanceInput, policyAcceptanceReceipt, policyError, policyQueryInput, policyView,
 } from './policy.ts'
 import { consentInput, consentReceipt, privacyError, privacyView } from './privacy.ts'
-import { checkoutStatus, passStatus, passStatusError, passStatusErrorHttpStatus } from './commerce.ts'
+import {
+  checkoutAdmissionRequest, checkoutAdmissionView, checkoutDispatchRequest, checkoutDispatchView,
+  checkoutQuoteQuery, checkoutQuoteView, checkoutStatus, checkoutWriteError, checkoutWriteErrorHttpStatus,
+  passStatus, passStatusError, passStatusErrorHttpStatus,
+} from './commerce.ts'
 
 export type GatewayRouteSpec = Readonly<{
   path: string
@@ -86,6 +90,34 @@ export const gatewayRouteList: readonly GatewayRouteSpec[] = Object.freeze([
     successSchema: checkoutStatus,
     errorSchema: passStatusError,
     errorStatuses: passStatusErrorHttpStatus,
+  }),
+  Object.freeze({
+    path: routes.apiCheckoutQuote,
+    method: 'GET',
+    query: checkoutQuoteQuery,
+    successSchema: checkoutQuoteView,
+    errorSchema: checkoutWriteError,
+    errorStatuses: checkoutWriteErrorHttpStatus,
+  }),
+  Object.freeze({
+    path: routes.apiCheckoutAdmission,
+    method: 'POST',
+    action: authIngress.commerce,
+    bodyLimit: authIngress.commerceBodyLimit,
+    input: checkoutAdmissionRequest,
+    successSchema: checkoutAdmissionView,
+    errorSchema: checkoutWriteError,
+    errorStatuses: checkoutWriteErrorHttpStatus,
+  }),
+  Object.freeze({
+    path: routes.apiCheckoutDispatch,
+    method: 'POST',
+    action: authIngress.commerce,
+    bodyLimit: authIngress.commerceBodyLimit,
+    input: checkoutDispatchRequest,
+    successSchema: checkoutDispatchView,
+    errorSchema: checkoutWriteError,
+    errorStatuses: checkoutWriteErrorHttpStatus,
   }),
   Object.freeze({
     path: routes.policyAcceptance,
