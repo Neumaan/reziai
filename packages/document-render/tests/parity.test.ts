@@ -217,6 +217,20 @@ test('both formats reject the same invalid inputs before generating any bytes', 
     'the PDF boundary rejects malformed content before bytes')
   await assert.rejects(renderDocx(malformedContent, settings), /Invalid render content:/,
     'the DOCX boundary rejects malformed content before bytes')
+  // Strings no format can encode faithfully are rejected by BOTH boundaries
+  // with the SAME error, so the formats can never accept-then-mangle them
+  // differently (adversarial-review reproduction: the preview dropped the
+  // hostile character while the Word export wrote U+FFFD).
+  const hostileStrings: unknown[] = [
+    { ...content, basics: { ...content.basics, name: 'Alex \u0001 Morgan' } },
+    { ...content, basics: { ...content.basics, headline: 'Broken \uD800 Headline' } },
+  ]
+  for (const hostile of hostileStrings) {
+    await assert.rejects(renderPdf(hostile, settings), /no document format can encode faithfully/,
+      'the PDF boundary rejects unencodable strings before bytes')
+    await assert.rejects(renderDocx(hostile, settings), /no document format can encode faithfully/,
+      'the DOCX boundary rejects unencodable strings before bytes')
+  }
 })
 
 test('adaptive-fit evidence parity: the fitted record drives both formats\' emitted geometry', async () => {

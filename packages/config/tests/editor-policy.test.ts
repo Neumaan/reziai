@@ -661,3 +661,36 @@ test('frozen validated settings produce identical records through the snapshotte
   assert.equal(frozenRecord.settings.fontSize, recordedFontSize,
     'the record is isolated from the caller object after the boundary')
 })
+
+// ---- RS-009 E5 adversarial-review hardening: bounded capture ---------------
+
+test('a drifting-length array trap cannot extend a bounded capture', () => {
+  const base = resolveEffectiveRenderSettings(validSettings, activeEditorPolicy).settings
+  let lengthReads = 0
+  // The trap reports a small bounded length on the first read (the bound
+  // check) and grows it on every later read. The capture loop must iterate
+  // against the CAPTURED length, never re-read the trap.
+  const drifting = new Proxy([...activeEditorPolicy.sections.ids], {
+    get(target, property, receiver) {
+      if (property === 'length') {
+        lengthReads += 1
+        return lengthReads === 1 ? 6 : 100_000
+      }
+      return Reflect.get(target, property, receiver)
+    },
+  })
+  const settings = { ...base, sectionOrder: drifting as never } as typeof base
+  const record = renderInputsFor(settings, activeEditorPolicy)
+  assert.equal(record.settings.sectionOrder.length, 6,
+    'mutation target: the capture iterates against the once-read bounded length, never a drifting trap')
+  assert.deepEqual([...record.settings.sectionOrder], [...activeEditorPolicy.sections.ids])
+})
+
+test('a hostile wide object is rejected at the bounded width before allocation', () => {
+  const base = resolveEffectiveRenderSettings(validSettings, activeEditorPolicy).settings
+  const wide: Record<string, unknown> = {}
+  for (let index = 0; index < 200; index += 1) wide[`key${index}`] = index
+  const settings = { ...base, font: wide } as never as typeof base
+  assert.throws(() => renderInputsFor(settings, activeEditorPolicy), /exceeds the bounded width/,
+    'mutation target: a wide object graph is rejected at the width bound before memory grows')
+})

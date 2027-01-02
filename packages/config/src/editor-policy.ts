@@ -224,11 +224,17 @@ export function snapshotForValidation<T>(value: T, bounds: ValidationSnapshotBou
       throw new RangeError(`Unsafe validation input: the object graph exceeds the bounded nesting depth (${bounds.maxDepth})`)
     }
     if (Array.isArray(input)) {
-      if (input.length > bounds.maxArrayLength) {
-        throw new RangeError(`Unsafe validation input: an array of ${input.length} entries exceeds the bounded length (${bounds.maxArrayLength})`)
+      // The length is read EXACTLY ONCE and the capture loop iterates against
+      // that captured value: a Proxy or subclass whose length trap drifts
+      // after the bound check cannot extend the capture (adversarial-review
+      // finding: re-reading `length` per iteration let a drifting trap bypass
+      // the bound and allocate unboundedly).
+      const length = input.length
+      if (length > bounds.maxArrayLength) {
+        throw new RangeError(`Unsafe validation input: an array of ${length} entries exceeds the bounded length (${bounds.maxArrayLength})`)
       }
       const items: unknown[] = []
-      for (let index = 0; index < input.length; index += 1) {
+      for (let index = 0; index < length; index += 1) {
         items.push(capture(input[index], depth + 1))
       }
       return items
@@ -237,11 +243,19 @@ export function snapshotForValidation<T>(value: T, bounds: ValidationSnapshotBou
     if (prototype !== Object.prototype && prototype !== null) {
       throw new TypeError('Unsafe validation input: only plain objects, arrays and primitives can be snapshotted')
     }
+    // The key list is captured ONCE and its width is bounded by the same
+    // technical limit as array length: a hostile wide object (an ownKeys trap
+    // reporting hundreds of thousands of keys) is rejected before the copy
+    // allocates, instead of exhausting memory one property at a time.
+    const keys = Object.keys(input)
+    if (keys.length > bounds.maxArrayLength) {
+      throw new RangeError(`Unsafe validation input: an object with ${keys.length} keys exceeds the bounded width (${bounds.maxArrayLength})`)
+    }
     // defineProperty semantics for every key: a hostile `__proto__` key is
     // copied as an ordinary own data property instead of redirecting the
     // prototype, and getters are read exactly once through the property get.
     const copy: Record<string, unknown> = Object.create(Object.prototype)
-    for (const key of Object.keys(input)) {
+    for (const key of keys) {
       Object.defineProperty(copy, key, {
         value: capture((input as Record<string, unknown>)[key], depth + 1),
         enumerable: true,

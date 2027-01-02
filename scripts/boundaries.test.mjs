@@ -26,7 +26,7 @@ const allowedBrowserConfigSubmodules = new Set([
 function assertBrowserSurface(content, label) {
   assert.doesNotMatch(
     content,
-    /@resume-studio\/(?:auth|db|rate-limit|document-render|api-contract\/(?:auth-routes|governance))|@clerk\/backend|cloudflare:workers|(?:\.\.\/)+.*\bprototype\b/,
+    /@resume-studio\/(?:auth|db|rate-limit|document-render|api-contract\/(?:auth-routes|governance))|@clerk\/backend|cloudflare:workers|(?:\.\.\/)+.*\bprototype\b|(?:\.\.\/)+.*packages\/document-render/,
     label,
   )
   for (const match of content.matchAll(/@resume-studio\/config\/([A-Za-z0-9_-]+)/g)) {
@@ -115,6 +115,10 @@ test('the editor prototype stays inside its scoped boundary: editor-policy confi
     for (const match of content.matchAll(/@resume-studio\/document-render(?:\/([A-Za-z0-9_-]+))?/g)) {
       assert.ok(allowedPrototypeDocumentRenderSubmodules.has(match[1] ?? ''), `${file}: disallowed document-render submodule import`)
     }
+    // The package must be reached by its workspace specifier, never by a
+    // relative path that would bypass the submodule allowlist above.
+    assert.doesNotMatch(content, /(?:\.\.\/)+.*packages\/(?:document-render|config|ats-engine|db|api-contract)/,
+      `${file}: the prototype must import workspace packages by specifier, not by relative path`)
   }
   // The production side of the boundary keeps excluding the prototype.
   for (const file of sourceFiles('apps/web/src')) {

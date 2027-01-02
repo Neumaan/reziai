@@ -118,3 +118,92 @@ test('the content bounds are enforced before any allocation grows', () => {
   assert.throws(() => snapshotResumeContent({ ...resume, experience: [{ ...resume.experience[0]!, bullets: manyBullets }] }),
     new RegExp(`bullets exceeds the bounded bullet count \\(${renderContentBounds.maxBulletsPerEntry}\\)`))
 })
+
+// ---- adversarial-review hardening: single-pass capture and faithful strings -
+
+test('an iterator-swapping skills array cannot inject unvalidated content (validated == captured)', () => {
+  const resume = fixtureResume()
+  // The hostile array serves pristine strings to any FIRST full iteration
+  // (the validator) and injected objects to any SECOND iteration (a copy).
+  // With single-pass validate-and-capture there is no second iteration.
+  let arrayReads = 0
+  const swapped = new Proxy(['Product design', 'User research'], {
+    get(target, property, receiver) {
+      if (property === 'length') return 2
+      if (typeof property === 'string' && /^\d+$/.test(property)) {
+        arrayReads += 1
+        // Every element read serves a valid string first, an injected object
+        // on any later read of the same index.
+        const reads = arrayReads
+        const index = Number(property)
+        return reads <= 2 ? target[index] : { toString: () => 'NEVER-VALIDATED-INJECTED-TEXT' }
+      }
+      return Reflect.get(target, property, receiver)
+    },
+  })
+  const impostor = { ...resume, skills: swapped }
+  const snapshot = snapshotResumeContent(impostor)
+  assert.deepEqual(snapshot.skills, ['Product design', 'User research'],
+    'mutation target: the captured skills are exactly the values that were validated, never a later trap drift')
+  assert.ok(snapshot.skills.every((skill) => typeof skill === 'string'),
+    'no unvalidated object can reach the renderers through the skills copy')
+})
+
+test('a drifting-length content array cannot extend a bounded capture', () => {
+  const resume = fixtureResume()
+  let lengthReads = 0
+  const drifting = new Proxy(resume.experience, {
+    get(target, property, receiver) {
+      if (property === 'length') {
+        lengthReads += 1
+        return lengthReads === 1 ? resume.experience.length : 5_000
+      }
+      return Reflect.get(target, property, receiver)
+    },
+  })
+  const snapshot = snapshotResumeContent({ ...resume, experience: drifting })
+  assert.equal(snapshot.experience.length, resume.experience.length,
+    'mutation target: the entries capture iterates against the once-read length, never a drifting trap')
+  assert.equal(lengthReads, 1, 'the length trap was consulted exactly once')
+  // The same guarantee for bullets.
+  let bulletLengthReads = 0
+  const driftingBullets = new Proxy(resume.experience[0]!.bullets, {
+    get(target, property, receiver) {
+      if (property === 'length') {
+        bulletLengthReads += 1
+        return bulletLengthReads === 1 ? resume.experience[0]!.bullets.length : 5_000
+      }
+      return Reflect.get(target, property, receiver)
+    },
+  })
+  const snapshotBullets = snapshotResumeContent({
+    ...resume,
+    experience: [{ ...resume.experience[0]!, bullets: driftingBullets }, resume.experience[1]!],
+  })
+  assert.equal(snapshotBullets.experience[0]!.bullets.length, resume.experience[0]!.bullets.length,
+    'mutation target: the bullets capture iterates against the once-read length')
+})
+
+test('strings no document format can encode faithfully are rejected at the boundary', () => {
+  const resume = fixtureResume()
+  // The adversarial-review reproductions: a C0 control character (the Word
+  // writer drops it, the PDF writer splits the run) and a lone surrogate
+  // (the Word writer emits U+FFFD, the PDF writer drops it). Both are
+  // rejected once, here, so the formats can never disagree on accepted
+  // content.
+  const hostile: unknown[] = [
+    { ...resume, basics: { ...resume.basics, name: 'Alex \u0001 Morgan' } },
+    { ...resume, basics: { ...resume.basics, headline: 'Broken \uD800 Headline' } },
+    { ...resume, summary: 'Summary with \u000B a vertical tab' },
+    { ...resume, skills: ['Clean skill', 'Skill with \uFFFE an invalid character'] },
+    { ...resume, experience: [{ ...resume.experience[0]!, title: 'Role \uDFFF' }] },
+    { ...resume, experience: [{ ...resume.experience[0]!, bullets: [{ id: 'b', text: 'Bullet with \u0000 a NUL' }] }] },
+  ]
+  for (const value of hostile) {
+    assert.throws(() => snapshotResumeContent(value), /no document format can encode faithfully/,
+      `mutation target: ${JSON.stringify(value).slice(0, 60)} must be rejected before any renderer`)
+  }
+  // The control characters both formats encode natively stay accepted.
+  const clean = snapshotResumeContent({ ...resume, summary: 'Line one\nLine two\tindented\r\n' })
+  assert.equal(clean.summary, 'Line one\nLine two\tindented\r\n')
+})

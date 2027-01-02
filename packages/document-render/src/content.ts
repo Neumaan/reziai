@@ -56,17 +56,38 @@ export const renderContentBounds = {
   maxSkills: 500,
 } as const
 
+// Characters that neither supported document representation can faithfully
+// encode: XML 1.0 forbids most C0 controls (and both engines silently drop
+// or replace them today, each in its own way), and lone surrogate code points
+// are invalid Unicode that the engines mangle DIFFERENTLY (the Word writer
+// emits U+FFFD while the PDF writer drops the run). A boundary-accepted value
+// must mean the same thing in every format, so such strings are rejected
+// here, once, fail-closed — never silently normalized per format
+// (adversarial-review finding: the formats disagreed on accepted hostile
+// strings, breaking the parity claim in both directions). Tab, newline and
+// carriage return are the control characters both formats encode natively.
+const unrenderableCharacter = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uD800-\uDFFF\uFFFE\uFFFF]/
+
+function isRenderableString(value: string): boolean {
+  return !unrenderableCharacter.test(value)
+}
+
 // ---- the snapshot boundary (#264: snapshot before validation) --------------
 //
-// Every property of the caller's object is read EXACTLY ONCE, and validation
-// runs on the captured values as they are read, so a stateful getter, a Proxy
-// trap or a concurrently mutating impostor can never make the validated
-// content differ from the content the renderers consume. The boundary is
-// fail-closed: anything that is not the documented plain shape is rejected
-// with a `render content` error BEFORE any renderer is invoked — nominal
-// typing is not runtime authority. Only the contract fields are read; every
-// other property of the caller's object (identifiers, saved preferences,
-// evidence annotations) is ignored, never copied, never rejected.
+// Every property of the caller's object is read EXACTLY ONCE — validated and
+// captured in the SAME read, so a stateful getter, an iterator-swapping
+// array, a Proxy trap or a concurrently mutating impostor can never make the
+// validated content differ from the content the renderers consume
+// (adversarial-review finding: validating in one pass and copying in a second
+// let a hostile array serve pristine values to the validator and injected
+// objects to the copy). Array lengths are likewise read once and the capture
+// loops iterate against the captured value, so a drifting length trap cannot
+// extend a bounded capture. The boundary is fail-closed: anything that is
+// not the documented plain shape — or a string no document format can
+// faithfully encode — is rejected with a `render content` error BEFORE any
+// renderer is invoked. Only the contract fields are read; every other
+// property of the caller's object (identifiers, saved preferences, evidence
+// annotations) is ignored, never copied, never rejected.
 
 function plainObject(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -84,6 +105,9 @@ function readString(container: Record<string, unknown>, key: string, label: stri
   if (typeof value !== 'string') {
     throw new TypeError(`Invalid render content: ${label} must be a string`)
   }
+  if (!isRenderableString(value)) {
+    throw new TypeError(`Invalid render content: ${label} contains a character no document format can encode faithfully (control character or invalid Unicode)`)
+  }
   return value
 }
 
@@ -91,11 +115,12 @@ function snapshotBullets(value: unknown, label: string): Bullet[] {
   if (!Array.isArray(value)) {
     throw new TypeError(`Invalid render content: ${label} must be an array`)
   }
-  if (value.length > renderContentBounds.maxBulletsPerEntry) {
+  const length = value.length
+  if (length > renderContentBounds.maxBulletsPerEntry) {
     throw new RangeError(`Invalid render content: ${label} exceeds the bounded bullet count (${renderContentBounds.maxBulletsPerEntry})`)
   }
   const bullets: Bullet[] = []
-  for (let index = 0; index < value.length; index += 1) {
+  for (let index = 0; index < length; index += 1) {
     const bullet = plainObject(value[index], `${label}[${index}]`)
     bullets.push({
       id: readString(bullet, 'id', `${label}[${index}].id`),
@@ -109,11 +134,12 @@ function snapshotEntries(value: unknown, label: string): Entry[] {
   if (!Array.isArray(value)) {
     throw new TypeError(`Invalid render content: ${label} must be an array`)
   }
-  if (value.length > renderContentBounds.maxEntriesPerSection) {
+  const length = value.length
+  if (length > renderContentBounds.maxEntriesPerSection) {
     throw new RangeError(`Invalid render content: ${label} exceeds the bounded entry count (${renderContentBounds.maxEntriesPerSection})`)
   }
   const entries: Entry[] = []
-  for (let index = 0; index < value.length; index += 1) {
+  for (let index = 0; index < length; index += 1) {
     const entry = plainObject(value[index], `${label}[${index}]`)
     entries.push({
       id: readString(entry, 'id', `${label}[${index}].id`),
@@ -129,11 +155,13 @@ function snapshotEntries(value: unknown, label: string): Entry[] {
 
 /**
  * Capture and validate the render content for one rendering attempt from an
- * untrusted value. Reads every contract field exactly once into a fresh plain
- * object and throws a descriptive `render content` error on the first
- * violation, so no renderer is ever invoked on unvalidated content. The
- * returned snapshot is private to the rendering attempt: later mutation of
- * the caller's object cannot reach it.
+ * untrusted value. Reads every contract field exactly once — validating and
+ * capturing in the same read — into a fresh plain object, and throws a
+ * descriptive `render content` error on the first violation, so no renderer
+ * is ever invoked on unvalidated content and no accepted string can be
+ * silently mangled by one format but not the other. The returned snapshot is
+ * private to the rendering attempt: later mutation of the caller's object
+ * cannot reach it.
  */
 export function snapshotResumeContent(value: unknown): ResumeContent {
   const document = plainObject(value, 'the resume document')
@@ -142,13 +170,22 @@ export function snapshotResumeContent(value: unknown): ResumeContent {
   if (!Array.isArray(skills)) {
     throw new TypeError('Invalid render content: skills must be an array')
   }
-  if (skills.length > renderContentBounds.maxSkills) {
+  const skillsLength = skills.length
+  if (skillsLength > renderContentBounds.maxSkills) {
     throw new RangeError(`Invalid render content: skills exceeds the bounded length (${renderContentBounds.maxSkills})`)
   }
-  for (const skill of skills) {
+  // Validate and capture in ONE pass: each element is read exactly once, and
+  // the copy is built from the value that was actually validated.
+  const skillsCopy: string[] = []
+  for (let index = 0; index < skillsLength; index += 1) {
+    const skill = skills[index]
     if (typeof skill !== 'string') {
       throw new TypeError('Invalid render content: every skills entry must be a string')
     }
+    if (!isRenderableString(skill)) {
+      throw new TypeError('Invalid render content: a skills entry contains a character no document format can encode faithfully (control character or invalid Unicode)')
+    }
+    skillsCopy.push(skill)
   }
   return {
     title: readString(document, 'title', 'title'),
@@ -161,7 +198,7 @@ export function snapshotResumeContent(value: unknown): ResumeContent {
       website: readString(basics, 'website', 'basics.website'),
     },
     summary: readString(document, 'summary', 'summary'),
-    skills: [...skills],
+    skills: skillsCopy,
     experience: snapshotEntries(document.experience, 'experience'),
     education: snapshotEntries(document.education, 'education'),
     projects: snapshotEntries(document.projects, 'projects'),
