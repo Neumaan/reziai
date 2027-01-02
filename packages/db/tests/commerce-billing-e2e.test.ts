@@ -515,11 +515,10 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
   // reach unfulfilled; only committed not_dispatched evidence does.
   await t.test('dispatch uncertainty retention gates unfulfilled behind committed evidence', async () => {
     const buyer = await world.newBuyer('uncertain')
-    const checkoutId = await world.admit(buyer)
+    // Topic 12.3 §3.3 (checkpoint 12.3.2): expires_at is frozen at admission, so
+    // the expired window is an owner insert with the buyer's acceptance pins.
+    const checkoutId = await world.insertCheckout(buyer, { expiresAt: new Date(Date.now() - 1_000) })
     await seedUncertainDispatch(world.admin.db, 'test', world.deploymentId, checkoutId)
-    // Expire the quote window.
-    await world.admin.db.execute(sql`update public.checkouts
-      set expires_at = clock_timestamp() - interval '1 second' where id = ${checkoutId}`)
     // A simulated ambiguous dispatch must remain pending in every test: direct owner
     // resolution is rejected by the guard.
     await assert.rejects(
@@ -540,14 +539,12 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
 
     // Missing evidence rows surface through the obligation read and never resolve.
     const missingBuyer = await world.newBuyer('missingevidence')
-    const missingCheckout = await world.admit(missingBuyer)
+    const missingCheckout = await world.insertCheckout(missingBuyer, { expiresAt: new Date(Date.now() - 1_000) })
     await world.admin.db.transaction(async (tx) => {
       await tx.execute(sql`alter table public.checkout_dispatch_state disable trigger billing_dispatch_no_delete`)
       await tx.execute(sql`delete from public.checkout_dispatch_state where checkout_id = ${missingCheckout}`)
       await tx.execute(sql`alter table public.checkout_dispatch_state enable trigger billing_dispatch_no_delete`)
     })
-    await world.admin.db.execute(sql`update public.checkouts
-      set expires_at = clock_timestamp() - interval '1 second' where id = ${missingCheckout}`)
     await assert.rejects(
       () => world.admin.db.execute(sql`update public.checkouts set state = 'unfulfilled' where id = ${missingCheckout}`),
       (error: unknown) => pgCode(error) === '23514',
@@ -557,9 +554,7 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
 
     // Committed not_dispatched evidence with a passed quote permits unfulfilled.
     const undispatchedBuyer = await world.newBuyer('undispatched')
-    const undispatched = await world.admit(undispatchedBuyer)
-    await world.admin.db.execute(sql`update public.checkouts
-      set expires_at = clock_timestamp() - interval '1 second' where id = ${undispatched}`)
+    const undispatched = await world.insertCheckout(undispatchedBuyer, { expiresAt: new Date(Date.now() - 1_000) })
     const expired = await world.store.recordDispatchTransition(context(), {
       checkoutId: undispatched, targetState: 'not_dispatched', providerCheckoutRef: null,
     })

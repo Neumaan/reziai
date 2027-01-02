@@ -19,7 +19,7 @@ import { createGovernanceAuthorityConnection, createPublicationGovernance } from
 import { commitCommerceWitnessPayment, installCommerceSettlementFixture, recordCommerceSettlementWitness } from './commerce-settlement-fixture.ts'
 import { bootstrapCommerceDevelopment } from './commerce-development-fixture.ts'
 import { commerceDisposableFixture } from './commerce-disposable-fixture.ts'
-import { migrateThrough0013 } from './commerce-baseline-migrations.ts'
+import { provisionDodoBinding } from './provider-fixture.ts'
 import {
   accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
 } from '../src/schema.ts'
@@ -44,6 +44,10 @@ test('commerce admission outcome map preserves the exhaustive Gate 1 vocabulary'
     offer_unavailable: 'offer_unavailable',
     active_pass: 'active_pass',
     pending_checkout: 'pending_checkout',
+    // Topic 12.3 §1.2 (checkpoint 12.3.2): an exact-tuple replay returns the
+    // frozen receipt; a mismatched request under valid scope is the typed
+    // conflict with zero checkout fields and zero writes.
+    conflict: 'conflict',
     unavailable: 'commerce_unavailable',
   })
   assert.equal(Object.isFrozen(commerceAdmissionErrorMap), true)
@@ -65,7 +69,10 @@ const context = (timeoutMs = 8_000) => ({ deadline: Date.now() + timeoutMs, sign
 // unknown outcomes and unexpected cardinality.
 test('commerce store entry points serve admission, activation and pass reads with typed parity', async (t) => {
   const { suffix, logins, deploymentId, closers, roleUrl, createLogin, setup } = commerceDisposableFixture(t, 'c13s')
-  const admin = await setup(migrateThrough0013)
+  // Checkpoint 12.3.2: the replacement admission ABI (14 arguments, server-
+  // derived quote window) exists only from 0020, so the typed-parity matrix now
+  // runs against the full migration chain.
+  const admin = await setup()
 
   function connect(group: keyof typeof logins) {
     const pool = connectDatabase({ ...settings, connectionUrl: roleUrl(logins[group]) })
@@ -223,6 +230,9 @@ test('commerce store entry points serve admission, activation and pass reads wit
       ...qualified, id: qualification, environment: 'test', kind: 'commerce-seller-route',
       source: 'local-publication', status: 'current', releaseOwnerApprovalDigest: routeDigest,
     })}::jsonb)`)
+  // From 0017 the registry assertion requires the provisioned dodo binding for
+  // a dodo route; the full-chain world provisions it like the billing fixture.
+  await provisionDodoBinding(admin.db, deploymentId, merchant.id)
 
   const terms = legal.contractual.documents['refund-pass-terms']
   const offerFor = (amountMinor: number) => ({
@@ -238,6 +248,9 @@ test('commerce store entry points serve admission, activation and pass reads wit
   const commercePolicy = commercePolicySchema.parse({
     schemaVersion: 1, environment: 'test', version: 'commerce.c13s', activeSellerProfileId: supplier.id,
     routes: [parsedRoute],
+    // Topic 12.3 §3.2 (checkpoint 12.3.2): the quote policy publishes with the
+    // offers so the server-derived window is available at admission.
+    checkout: { quoteWindowMinutes: 60 },
     offers: { schemaVersion: 1, version: 'offers.c13s', offers: [
       offerFor(1000),
       { ...offerFor(3000), offerId: 'pass.pro' },
@@ -259,6 +272,7 @@ test('commerce store entry points serve admission, activation and pass reads wit
       expectedActivePublication: active,
       changes: [{ section: 'commerce', values: {
         activeSellerProfileId: commercePolicy.activeSellerProfileId, routes: commercePolicy.routes,
+        checkout: commercePolicy.checkout,
         offers: { schemaVersion: 1, offers: commercePolicy.offers!.offers },
       } }],
     },
@@ -312,7 +326,9 @@ test('commerce store entry points serve admission, activation and pass reads wit
   await attest()
   await accept()
 
-  await assert.rejects(store.checkReadiness(), /Commerce database role unavailable or overprivileged/)
+  // Checkpoint 12.3.2: the world runs the full migration chain, so the
+  // restricted commerce role satisfies the readiness probe outright.
+  await store.checkReadiness()
 
   const frozenPrices = async () => (await admin.db.execute<{ id: string; sku: string; amount_minor: string }>(sql`
     select cp.id, cp.sku, cp.amount_minor::text as amount_minor
@@ -628,14 +644,26 @@ test('commerce store entry points serve admission, activation and pass reads wit
   const checkoutId = admitted.checkoutId
   const paymentId = await admin.db.transaction(async (tx) => {
     await tx.execute(sql`select id from public.accounts where id = ${buyer.account.id} for update`)
-    const { rows } = await tx.execute<{ id: string }>(sql`
-      insert into public.payments (checkout_id, account_id, merchant_account_id, provider_transaction_ref, currency,
-        subtotal_minor, tax_minor, total_minor, refund_minor, status, provider_updated_at, settled_at)
-      values (${checkoutId}, ${buyer.account.id}, ${merchant.id}, ${`txn-c13s-${suffix}`}, 'CAD',
-        1000, 0, 1000, 0, 'fixture-verified', now(), now())
-      returning id
-    `)
-    return rows[0].id
+    // The seedLegacyPayment discipline: the full-chain payment guards drop
+    // inside this owner transaction and are restored exactly as shipped.
+    await tx.execute(sql`alter table public.payments drop constraint payments_status_state`)
+    await tx.execute(sql`alter table public.payments disable trigger billing_payment_state_guard`)
+    await tx.execute(sql`alter table public.payments disable trigger billing_payment_evidence`)
+    try {
+      const { rows } = await tx.execute<{ id: string }>(sql`
+        insert into public.payments (checkout_id, account_id, merchant_account_id, provider_transaction_ref, currency,
+          subtotal_minor, tax_minor, total_minor, refund_minor, status, provider_updated_at, settled_at)
+        values (${checkoutId}, ${buyer.account.id}, ${merchant.id}, ${`txn-c13s-${suffix}`}, 'CAD',
+          1000, 0, 1000, 0, 'fixture-verified', now(), now())
+        returning id
+      `)
+      return rows[0].id
+    } finally {
+      await tx.execute(sql`alter table public.payments enable trigger billing_payment_state_guard`)
+      await tx.execute(sql`alter table public.payments enable trigger billing_payment_evidence`)
+      await tx.execute(sql`alter table public.payments add constraint payments_status_state
+        check (status in ('settled','requires_resolution','disputed','refunded')) not valid`)
+    }
   })
   await assert.rejects(store.activatePass(actor(), context(), { paymentId }), hasStatus('authority_unavailable'))
   assert.deepEqual((await admin.db.execute(sql`select id from public.access_grants`)).rows, [])
@@ -734,8 +762,17 @@ test('commerce store entry points serve admission, activation and pass reads wit
     await installCommerceSettlementFixture(admin.db, [buyer.account, other.account])
     await recordCommerceSettlementWitness(admin.db, paymentId, `txn-c13s-${suffix}`)
 
-    // Dispatch the first checkout before admitting the second. Each payment has its own pins.
-    await admin.db.execute(sql`update public.checkouts set state = 'succeeded' where id = ${checkoutId}`)
+    // Resolve the first checkout before admitting the second. Each payment has its
+    // own pins. The seedLegacyPayment discipline: the 0014 resolution guard drops
+    // inside this owner transaction and is restored exactly as shipped.
+    await admin.db.transaction(async (tx) => {
+      await tx.execute(sql`alter table public.checkouts disable trigger billing_checkout_resolution`)
+      try {
+        await tx.execute(sql`update public.checkouts set state = 'succeeded' where id = ${checkoutId}`)
+      } finally {
+        await tx.execute(sql`alter table public.checkouts enable trigger billing_checkout_resolution`)
+      }
+    })
     const second = await admit()
     assert.notEqual(second.checkoutId, checkoutId)
     const competingPayment = await commitCommerceWitnessPayment(

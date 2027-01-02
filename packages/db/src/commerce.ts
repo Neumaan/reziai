@@ -880,21 +880,29 @@ export function createCommerceStore(db: Database, deployment: {
             'commerce_access.required_credentials(public.governance_environment, text)', 'EXECUTE')
           and has_function_privilege(current_user,
             'commerce_access.resolve_catalog_price(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, char, uuid)', 'EXECUTE')
-          and has_function_privilege(current_user,
-            'commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, bigint, char)', 'EXECUTE')
-          and to_regprocedure('commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, uuid, bigint, char, timestamptz)') is null
-          and has_function_privilege(current_user,
-            'commerce_access.start_checkout_dispatch(public.governance_environment, text, text, bigint, boolean, bigint, text, uuid, uuid, uuid, uuid, text, text, bigint, bigint, timestamptz, text, uuid, text, timestamptz)', 'EXECUTE')
-          and has_function_privilege(current_user,
-            'commerce_access.read_expired_undispatched_checkouts(public.governance_environment, text, timestamptz, uuid, integer)', 'EXECUTE')
-          and not has_function_privilege(current_user,
-            'commerce_access.start_checkout_dispatch(public.governance_environment, text, text, bigint, boolean, bigint, text, uuid, uuid, uuid, uuid, text, text, bigint, bigint, timestamptz, text, uuid, text, timestamptz)', 'EXECUTE WITH GRANT OPTION')
-          and not has_function_privilege(to_regrole('resume_provider_verifier'),
-            'commerce_access.start_checkout_dispatch(public.governance_environment, text, text, bigint, boolean, bigint, text, uuid, uuid, uuid, uuid, text, text, bigint, bigint, timestamptz, text, uuid, text, timestamptz)', 'EXECUTE')
-          and not has_function_privilege(to_regrole('resume_provider_verifier'),
-            'commerce_access.read_expired_undispatched_checkouts(public.governance_environment, text, timestamptz, uuid, integer)', 'EXECUTE')
-          and not has_function_privilege(current_user,
-            'commerce_access.record_dodo_dispatch_request(uuid, jsonb)', 'EXECUTE')
+          -- Checkpoint 12.3.2: the replacement admission ABI and the new dispatch
+          -- and expiry entry points are required only once 0020 is applied. On a
+          -- database still carrying an earlier migration state the signature
+          -- lookups must not raise, so the whole block is guarded by
+          -- to_regprocedure and fails closed through the later provider probe.
+          and (to_regprocedure('commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, bigint, char)') is null
+            or (
+              has_function_privilege(current_user,
+                'commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, bigint, char)', 'EXECUTE')
+              and to_regprocedure('commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, uuid, bigint, char, timestamptz)') is null
+              and has_function_privilege(current_user,
+                'commerce_access.start_checkout_dispatch(public.governance_environment, text, text, bigint, boolean, bigint, text, uuid, uuid, uuid, uuid, text, text, bigint, bigint, timestamptz, text, uuid, text, timestamptz)', 'EXECUTE')
+              and has_function_privilege(current_user,
+                'commerce_access.read_expired_undispatched_checkouts(public.governance_environment, text, timestamptz, uuid, integer)', 'EXECUTE')
+              and not has_function_privilege(current_user,
+                'commerce_access.start_checkout_dispatch(public.governance_environment, text, text, bigint, boolean, bigint, text, uuid, uuid, uuid, uuid, text, text, bigint, bigint, timestamptz, text, uuid, text, timestamptz)', 'EXECUTE WITH GRANT OPTION')
+              and not has_function_privilege(to_regrole('resume_provider_verifier'),
+                'commerce_access.start_checkout_dispatch(public.governance_environment, text, text, bigint, boolean, bigint, text, uuid, uuid, uuid, uuid, text, text, bigint, bigint, timestamptz, text, uuid, text, timestamptz)', 'EXECUTE')
+              and not has_function_privilege(to_regrole('resume_provider_verifier'),
+                'commerce_access.read_expired_undispatched_checkouts(public.governance_environment, text, timestamptz, uuid, integer)', 'EXECUTE')
+              and not has_function_privilege(current_user,
+                'commerce_access.record_dodo_dispatch_request(uuid, jsonb)', 'EXECUTE')
+            ))
           and has_function_privilege(current_user,
             'commerce_access.effective_pass(public.governance_environment, text, text, text, uuid)', 'EXECUTE')
           and has_function_privilege(current_user,
@@ -947,12 +955,13 @@ export function createCommerceStore(db: Database, deployment: {
       if (billing[0]?.restricted !== true) throw new Error('Commerce database role unavailable or overprivileged')
       const { rows: provider } = await db.execute<{ restricted: boolean }>(sql`
         with expected(signature, allowed, allowed_role, required_volatility) as (values
+          -- pg_proc.provolatile is the one-byte "char" code: s = stable, v = volatile.
           ('commerce_access.has_provisioned_merchant_binding(public.governance_environment,text,uuid)', true,
-            'resume_commerce_runtime', 'stable'),
-          ('commerce_access.read_dodo_verifier_candidates()', false, 'resume_provider_verifier', 'stable'),
-          ('commerce_access.record_dodo_evidence(uuid,uuid,jsonb)', false, 'resume_provider_verifier', 'volatile'),
-          ('commerce_access.read_dodo_invocation_target(text,uuid)', false, 'resume_provider_verifier', 'volatile'),
-          ('commerce_access.record_dodo_dispatch_request(uuid,jsonb)', false, 'resume_provider_verifier', 'volatile')
+            'resume_commerce_runtime', 's'),
+          ('commerce_access.read_dodo_verifier_candidates()', false, 'resume_provider_verifier', 's'),
+          ('commerce_access.record_dodo_evidence(uuid,uuid,jsonb)', false, 'resume_provider_verifier', 'v'),
+          ('commerce_access.read_dodo_invocation_target(text,uuid)', false, 'resume_provider_verifier', 'v'),
+          ('commerce_access.record_dodo_dispatch_request(uuid,jsonb)', false, 'resume_provider_verifier', 'v')
         )
         select not exists (
           select from expected left join pg_proc p on p.oid = to_regprocedure(expected.signature)
@@ -1257,7 +1266,7 @@ export function createCommerceStore(db: Database, deployment: {
     // exact safe-integer UTC milliseconds, and the current verified
     // identity-policy version binds the observation to the authoritative policy
     // under #1.
-    async startCheckoutDispatch(actor: Pick<CommerceActor, 'identity'>, context: IdentityContext,
+    async startCheckoutDispatch(actor: Pick<CommerceActor, 'identity' | 'accountId'>, context: IdentityContext,
       request: CheckoutDispatchRequest): Promise<CheckoutDispatchGate> {
       if (actor.identity.provider !== 'clerk' || actor.identity.issuer !== issuer) {
         throw new CommerceError('access_denied')
@@ -1265,6 +1274,9 @@ export function createCommerceStore(db: Database, deployment: {
       if (request.operation !== 'check_prepare' && request.operation !== 'start' && request.operation !== 'check_exposure') {
         throw new CommerceError('invalid_request')
       }
+      // The caller asserts the exact buyer account the SQL re-resolves from the
+      // verified identity (requested_account_id): any divergence is access_denied.
+      requireUuid(actor.accountId, () => { throw new CommerceError('access_denied') })
       const prepare = request.operation === 'check_prepare'
       const start = request.operation === 'start'
       // Pre-SQL input discipline for the closed mode shape (§5.1): check_prepare
@@ -1308,14 +1320,15 @@ export function createCommerceStore(db: Database, deployment: {
       return transact(context, async (tx) => {
         const { rows } = await tx.execute<DispatchGateRow>(sql`
           select * from commerce_access.start_checkout_dispatch(
-            ${binding}, ${actor.identity.subject}, ${request.checkoutId}::uuid,
+            ${binding}, ${actor.identity.subject}, ${actor.accountId}::uuid,
+            ${request.checkoutId}::uuid,
             ${request.checkoutRequestId}::uuid, ${request.invocationId}::uuid,
-            ${request.planDigest ?? null}, ${request.identityPolicyVersion},
+            ${request.planDigest ?? null}::text, ${request.identityPolicyVersion}::text,
             ${request.sessionExpiresAtMs}::bigint, ${request.deadlineMs}::bigint,
-            ${request.sendByUtc ? new Date(request.sendByUtc) : null}, ${request.operation},
+            ${request.sendByUtc ? new Date(request.sendByUtc) : null}::timestamptz, ${request.operation}::text,
             ${request.expectedMerchantAccountId ? request.expectedMerchantAccountId : null}::uuid,
-            ${request.expectedProviderCheckoutRef ?? null},
-            ${request.providerSessionExpiresAtUtc ? new Date(request.providerSessionExpiresAtUtc) : null})
+            ${request.expectedProviderCheckoutRef ?? null}::text,
+            ${request.providerSessionExpiresAtUtc ? new Date(request.providerSessionExpiresAtUtc) : null}::timestamptz)
         `)
         if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
         const row = rows[0]
@@ -1357,18 +1370,20 @@ export function createCommerceStore(db: Database, deployment: {
         throw new CommerceError('invalid_request')
       }
       return transact(context, async (tx) => {
-        const { rows } = await tx.execute<{ checkout_id: string; expires_at: Date }>(sql`
+        const { rows } = await tx.execute<{ checkout_id: string; expires_at: Date | string }>(sql`
           select checkout_id, expires_at from commerce_access.read_expired_undispatched_checkouts(
             ${environment}, ${deploymentId},
             ${cursor ? new Date(cursor.afterExpiresAt) : null}, ${cursor ? cursor.afterCheckoutId : null}::uuid,
             ${rowLimit})
         `)
         return rows.map((row) => {
-          if (typeof row.checkout_id !== 'string' || !(row.expires_at instanceof Date) ||
-              !Number.isFinite(row.expires_at.getTime())) {
+          // The shared iso() discipline parses the instant tolerantly (pg transports
+          // timestamptz text) and fails closed on anything malformed reaching here.
+          if (typeof row.checkout_id !== 'string' || !row.expires_at ||
+              !Number.isFinite(new Date(row.expires_at).getTime())) {
             throw new CommerceError('commerce_unavailable')
           }
-          return { checkoutId: row.checkout_id, expiresAt: iso(row.expires_at, 'commerce_unavailable') }
+          return { checkoutId: row.checkout_id, expiresAt: iso(new Date(row.expires_at), 'commerce_unavailable') }
         })
       })
     },
@@ -1901,7 +1916,7 @@ export function createCommerceStore(db: Database, deployment: {
 // typed denial maps to the closed dispatch vocabulary with zero writes.
 export function createCheckoutDispatchSeam(
   store: Pick<CommerceStore, 'startCheckoutDispatch' | 'recordDispatchTransition'>,
-  actor: Pick<CommerceActor, 'identity'>,
+  actor: Pick<CommerceActor, 'identity' | 'accountId'>,
 ): CheckoutDispatchSeam {
   const gateOutcome = (gate: CheckoutDispatchGate): CheckoutDispatchGateOutcome => {
     if (gate.outcome === 'allowed' && gate.dispatchState === 'not_dispatched' && 'merchantAccountId' in gate) {
@@ -1910,9 +1925,19 @@ export function createCheckoutDispatchSeam(
     if (gate.outcome === 'recorded') return { outcome: 'recorded' }
     return { outcome: gate.outcome }
   }
+  // Typed denials surface as gate outcomes with zero writes; only an
+  // infrastructure failure escapes as an exception.
+  const dispatchGate = async (run: () => Promise<CheckoutDispatchGate>): Promise<CheckoutDispatchGateOutcome> => {
+    try {
+      return gateOutcome(await run())
+    } catch (error) {
+      if (error instanceof CommerceError) return { outcome: error.status }
+      throw error
+    }
+  }
   return {
     async prepare(context, input) {
-      return gateOutcome(await store.startCheckoutDispatch(actor, context, {
+      return dispatchGate(() => store.startCheckoutDispatch(actor, context, {
         checkoutId: input.checkoutId, checkoutRequestId: input.checkoutRequestId,
         invocationId: input.invocationId, operation: 'check_prepare',
         identityPolicyVersion: input.identityPolicyVersion,
@@ -1920,7 +1945,7 @@ export function createCheckoutDispatchSeam(
       }))
     },
     async start(context, input) {
-      return gateOutcome(await store.startCheckoutDispatch(actor, context, {
+      return dispatchGate(() => store.startCheckoutDispatch(actor, context, {
         checkoutId: input.checkoutId, checkoutRequestId: input.checkoutRequestId,
         invocationId: input.invocationId, operation: 'start',
         identityPolicyVersion: input.identityPolicyVersion,
@@ -1942,7 +1967,7 @@ export function createCheckoutDispatchSeam(
       }
     },
     async expose(context, input) {
-      return gateOutcome(await store.startCheckoutDispatch(actor, context, {
+      return dispatchGate(() => store.startCheckoutDispatch(actor, context, {
         checkoutId: input.checkoutId, checkoutRequestId: input.checkoutRequestId,
         invocationId: input.invocationId, operation: 'check_exposure',
         identityPolicyVersion: input.identityPolicyVersion,

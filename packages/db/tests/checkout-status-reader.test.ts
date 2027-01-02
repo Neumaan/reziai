@@ -403,9 +403,9 @@ test('the read-only checkout-status reader serves the ownership-bound account pr
     // S7 through the committed Topic 6.6 expiry writer (record_dispatch_transition
     // 'not_dispatched'), never through a missing response.
     const buyer = await world.newBuyer('timedout')
-    const checkoutId = await world.admit(buyer)
-    await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 second'
-      where id = ${checkoutId}`)
+    // Topic 12.3 §3.3 (checkpoint 12.3.2): expires_at is frozen at admission, so
+    // the expired window is an owner insert with the buyer's acceptance pins.
+    const checkoutId = await world.insertCheckout(buyer, { expiresAt: new Date(Date.now() - 1_000) })
     const expired = await world.store.recordDispatchTransition(context(), {
       checkoutId, targetState: 'not_dispatched', providerCheckoutRef: null,
     })
@@ -429,10 +429,8 @@ test('the read-only checkout-status reader serves the ownership-bound account pr
     // An uncertain row is never reset or resolved by the expiry writer: uncertainty stays
     // pending with the null reference preserved.
     const uncertainBuyer = await world.newBuyer('uncertain-kept')
-    const uncertainCheckout = await world.admit(uncertainBuyer)
+    const uncertainCheckout = await world.insertCheckout(uncertainBuyer, { expiresAt: new Date(Date.now() - 1_000) })
     await seedUncertainDispatch(world.admin.db, 'test', world.deploymentId, uncertainCheckout)
-    await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 second'
-      where id = ${uncertainCheckout}`)
     const attempted = await world.store.recordDispatchTransition(context(), {
       checkoutId: uncertainCheckout, targetState: 'not_dispatched', providerCheckoutRef: null,
     })
@@ -551,8 +549,11 @@ test('the read-only checkout-status reader serves the ownership-bound account pr
       return id
     }
 
-    // A foreign unresolved checkout denies exactly as read_pass_status does.
-    const foreignPending = await insertDevCheckout(false)
+    // A foreign unresolved checkout denies exactly as read_pass_status does. The
+    // row is created with a passed expiry (Topic 12.3 §3.3: expires_at is frozen
+    // at insertion) - a pending state is unresolved regardless of quote expiry,
+    // and the later terminal transition needs no post-insert mutation.
+    const foreignPending = await insertDevCheckout(true)
     const denied = await selectStatus('test', world.deploymentId, world.store.issuer,
       buyer.identity.subject, buyer.account.id)
     assert.equal(denied.outcome, 'access_denied')
@@ -569,8 +570,6 @@ test('the read-only checkout-status reader serves the ownership-bound account pr
     // Resolve the foreign row to terminal: with no unresolved checkout and terminal
     // records only in a foreign environment, the read returns the same zero-field
     // access_denied — never a foreign terminal fallback.
-    await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '2 hours'
-      where id = ${foreignPending}`)
     const expiredForeign = await world.store.recordDispatchTransition(context(), {
       checkoutId: foreignPending, targetState: 'not_dispatched', providerCheckoutRef: null,
     })
@@ -583,9 +582,7 @@ test('the read-only checkout-status reader serves the ownership-bound account pr
 
     // Mixed environment: a bound-environment terminal row plus the foreign terminal row
     // selects only the bound-environment record (deterministic (updated_at, id) DESC).
-    const bound = await world.admit(buyer)
-    await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 second'
-      where id = ${bound}`)
+    const bound = await world.insertCheckout(buyer, { expiresAt: new Date(Date.now() - 1_000) })
     await world.store.recordDispatchTransition(context(), {
       checkoutId: bound, targetState: 'not_dispatched', providerCheckoutRef: null,
     })

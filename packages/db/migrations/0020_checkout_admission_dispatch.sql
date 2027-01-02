@@ -211,8 +211,12 @@ ALTER TABLE "checkout_dispatch_state" ADD COLUMN "deadline_ms" bigint;
 ALTER TABLE "checkout_dispatch_state" ADD COLUMN "send_by" timestamp with time zone;
 --> statement-breakpoint
 ALTER TABLE "checkout_dispatch_state" ADD CONSTRAINT "checkout_dispatch_start_tuple_shape" CHECK (
-  ("checkout_dispatch_state"."dispatch_state" = 'not_dispatched') =
-    ("checkout_dispatch_state"."start_invocation_id" is null
+  -- Topic 12.3 §5.4/§2.7 (checkpoint 12.3.2, approved D8): the start pins are
+  -- all-or-nothing with no dispatch-state coupling - a pre-0020 row keeps its
+  -- NULL provenance in any state, an authorized start freezes the complete
+  -- tuple in every later state, and the §2.7 expiry sweep returns an expired
+  -- row to not_dispatched while the frozen tuple is retained.
+  (("checkout_dispatch_state"."start_invocation_id" is null
       and "checkout_dispatch_state"."start_at" is null
       and "checkout_dispatch_state"."plan_digest" is null
       and "checkout_dispatch_state"."actor_identity_id" is null
@@ -223,11 +227,8 @@ ALTER TABLE "checkout_dispatch_state" ADD CONSTRAINT "checkout_dispatch_start_tu
       and "checkout_dispatch_state"."session_expires_at_ms" is null
       and "checkout_dispatch_state"."deadline_ms" is null
       and "checkout_dispatch_state"."send_by" is null)
-  -- Topic 12.3 §5.4: legacy uncertain/dispatched rows with no start pins never
-  -- qualify for the new path - the pins are all-or-nothing, so an authorized-start
-  -- row carries the complete tuple and a pre-0020 row keeps NULL provenance.
-  and ("checkout_dispatch_state"."start_invocation_id" is null or (
-      "checkout_dispatch_state"."start_at" is not null
+    or ("checkout_dispatch_state"."start_invocation_id" is not null
+      and "checkout_dispatch_state"."start_at" is not null
       and "checkout_dispatch_state"."plan_digest" is not null
       and "checkout_dispatch_state"."actor_identity_id" is not null
       and "checkout_dispatch_state"."bound_deployment" is not null
@@ -430,13 +431,16 @@ BEGIN
       RETURN;
     END IF;
     keys := keys || candidate_rows.merchant_account_id;
-    candidates := candidates || jsonb_build_array(
+    -- jsonb || jsonb concatenates element-wise, so the per-candidate tuple is
+    -- wrapped once: the digest producer appends each candidate as one nested
+    -- nine-field array, byte-identical to the TypeScript producer.
+    candidates := candidates || jsonb_build_array(jsonb_build_array(
       candidate_rows.merchant_account_id::text, candidate_rows.provider_merchant_ref,
       candidate_rows.api_credential_ref, candidate_rows.webhook_secret_ref,
       candidate_rows.binding_generation::text, candidate_rows.key_generation::text,
       candidate_rows.current_slot_ref, candidate_rows.old_slot,
       CASE WHEN candidate_rows.old_cutoff IS NULL THEN NULL
-        ELSE to_char(candidate_rows.old_cutoff AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END);
+        ELSE to_char(candidate_rows.old_cutoff AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END));
   END LOOP;
   IF candidate_count < 1 THEN RETURN; END IF;
 
@@ -605,10 +609,10 @@ BEGIN
     -- the checkout pin on replay (§1.2).
     SELECT r.merchant_account_id, r.seller_id INTO chain
       FROM public.catalog_prices cp
+      INNER JOIN public.catalog_versions cv2 ON cv2.id = cp.catalog_version_id
       INNER JOIN public.settlement_route_versions r ON r.environment = cv2.environment AND r.id = cp.route_version_id
       INNER JOIN public.payment_merchant_accounts m ON m.environment = r.environment AND m.id = r.merchant_account_id
       INNER JOIN public.seller_profiles s ON s.environment = r.environment AND s.id = r.seller_id
-      INNER JOIN public.catalog_versions cv2 ON cv2.id = cp.catalog_version_id
       WHERE cp.id = existing.price_id AND cp.route_version_id = existing.route_version_id
         AND cv2.environment = bound_environment;
     IF NOT FOUND OR chain.merchant_account_id IS DISTINCT FROM existing.merchant_account_id THEN
@@ -752,7 +756,7 @@ BEGIN
     -- frozen price's route must be the current route version, and the route's
     -- registered merchant must be that route's merchant.
     OR quote.route_version_id::text IS DISTINCT FROM quote.active_route_version
-    OR quote.active_merchant IS DISTINCT FROM quote.registered_merchant
+    OR quote.active_merchant IS DISTINCT FROM quote.registered_merchant::text
     OR NOT commerce_access.active_offer_matches(admit_checkout.bound_environment, catalog_price_id) THEN
     RETURN QUERY SELECT 'offer_unavailable'::text, NULL::uuid, NULL::uuid, NULL::uuid, NULL::timestamptz;
     RETURN;
@@ -903,7 +907,7 @@ BEGIN
     OR bound_issuer IS NULL OR btrim(bound_issuer) = ''
     OR bound_subject IS NULL OR btrim(bound_subject) = ''
     OR bound_provider_max_session_age_ms IS NULL OR bound_provider_max_session_age_ms <= 0
-      OR bound_provider_max_session_age_ms > 86400000 * 365
+      OR bound_provider_max_session_age_ms > (86400000::bigint * 365)
     OR bound_provider_activity_qualified IS NULL
     OR bound_provider_token_lifetime_ms IS NULL
       OR bound_provider_token_lifetime_ms NOT BETWEEN 1000 AND 300000
@@ -1017,11 +1021,14 @@ BEGIN
     RETURN;
   END IF;
   IF founder_account IS DISTINCT FROM resolved_account THEN
-    SELECT min(i.id) INTO founder_identity
+    -- No min(uuid) aggregate exists; the lowest active clerk identity id is
+    -- selected with an ordered LIMIT instead.
+    SELECT i.id INTO founder_identity
       FROM public.auth_identities i
       INNER JOIN public.privileged_role_assignments a ON a.environment = bound_environment
         AND a.account_id = founder_account AND a.role_kind = 'founder' AND a.revoked_at IS NULL
-      WHERE i.account_id = founder_account AND i.provider = 'clerk' AND i.revoked_at IS NULL;
+      WHERE i.account_id = founder_account AND i.provider = 'clerk' AND i.revoked_at IS NULL
+      ORDER BY i.id LIMIT 1;
     IF founder_identity IS NULL THEN
       RETURN QUERY SELECT 'authority_unavailable'::text, NULL::text, NULL::uuid;
       RETURN;
@@ -1273,15 +1280,15 @@ BEGIN
       SET dispatch_state = 'dispatch_started_uncertain',
           start_invocation_id = invocation_id,
           start_at = now_ts,
-          plan_digest = plan_digest,
+          plan_digest = start_checkout_dispatch.plan_digest,
           actor_identity_id = resolved_identity,
-          bound_deployment = bound_deployment,
+          bound_deployment = start_checkout_dispatch.bound_deployment,
           start_publication_id = active_publication,
           identity_policy_version = verified_identity_policy_version,
           acceptance_evidence_id = gate_one.acceptance_id,
-          session_expires_at_ms = session_expires_at_ms,
-          deadline_ms = deadline_ms,
-          send_by = send_by,
+          session_expires_at_ms = start_checkout_dispatch.session_expires_at_ms,
+          deadline_ms = start_checkout_dispatch.deadline_ms,
+          send_by = start_checkout_dispatch.send_by,
           updated_at = now_ts
       WHERE d.checkout_id = start_checkout_dispatch.checkout_id;
     RETURN QUERY SELECT 'recorded'::text, 'dispatch_started_uncertain'::text, NULL::uuid;
@@ -1320,9 +1327,9 @@ BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM commerce_access.dodo_dispatch_requests request
     WHERE request.checkout_id = start_checkout_dispatch.checkout_id
-      AND request.invocation_id = invocation_id
-      AND request.plan_digest = plan_digest
-      AND request.deadline_ms = deadline_ms
+      AND request.invocation_id = start_checkout_dispatch.invocation_id
+      AND request.plan_digest = start_checkout_dispatch.plan_digest
+      AND request.deadline_ms = start_checkout_dispatch.deadline_ms
       AND request.merchant_account_id = expected_merchant_account_id) THEN
     RETURN QUERY SELECT 'checkout_unresolved'::text, NULL::text, NULL::uuid;
     RETURN;
@@ -1532,11 +1539,12 @@ BEGIN
     PERFORM 1 FROM public.accounts a WHERE a.id = founder_account AND a.state = 'active' AND a.deleted_at IS NULL FOR SHARE;
   END IF;
   IF founder_account IS NOT NULL THEN
-    SELECT min(i.id) INTO founder_identity
+    SELECT i.id INTO founder_identity
       FROM public.auth_identities i
       INNER JOIN public.privileged_role_assignments a ON a.environment = scope.environment
         AND a.account_id = founder_account AND a.role_kind = 'founder' AND a.revoked_at IS NULL
-      WHERE i.account_id = founder_account AND i.provider = 'clerk' AND i.revoked_at IS NULL;
+      WHERE i.account_id = founder_account AND i.provider = 'clerk' AND i.revoked_at IS NULL
+      ORDER BY i.id LIMIT 1;
     IF founder_identity IS NULL THEN
       RETURN QUERY SELECT 'binding_changed'::text;
       RETURN;
@@ -1689,17 +1697,19 @@ BEGIN
   -- The canonical minimum reconstructable representation (§5.2): the frozen v1
   -- checkout body rebuilt from the stored derivation inputs must match the exact
   -- byte buffer that reaches the fixture transport and the Topic 7.8 SHA-256
-  -- digest over [origin, method, path, encodedBody, idempotencyKey].
-  reconstructed := jsonb_build_object(
-      'product_id', request->>'providerProductRef',
-      'quantity', 1,
-      'confirm', false,
-      'ttl_minutes', (request->>'ttlMinutes')::int,
-      'success_url', request->>'returnUrlBase' || '/checkout/' || record_dodo_dispatch_request.checkout_id::text || '/success',
-      'cancel_url', request->>'returnUrlBase' || '/checkout/' || record_dodo_dispatch_request.checkout_id::text || '/cancel',
-      'metadata', jsonb_build_object('checkout_id', record_dodo_dispatch_request.checkout_id::text))::text;
-  -- The shipped builder emits compact JSON with exactly this field order; the
-  -- canonical durable input is bounded and no URL regeneration from current
+  -- digest over [origin, method, path, encodedBody, idempotencyKey]. jsonb
+  -- reorders keys and its ::text adds spaces, so the compact shipped field
+  -- order (product_id, quantity, confirm, ttl_minutes, success_url, cancel_url,
+  -- metadata) is rebuilt by explicit concatenation with to_jsonb for the
+  -- string escaping only.
+  reconstructed := '{"product_id":' || to_jsonb(request->>'providerProductRef')::text
+    || ',"quantity":1,"confirm":false,"ttl_minutes":' || (request->>'ttlMinutes')::int::text
+    || ',"success_url":' || to_jsonb(request->>'returnUrlBase' || '/checkout/'
+      || record_dodo_dispatch_request.checkout_id::text || '/success')::text
+    || ',"cancel_url":' || to_jsonb(request->>'returnUrlBase' || '/checkout/'
+      || record_dodo_dispatch_request.checkout_id::text || '/cancel')::text
+    || ',"metadata":{"checkout_id":' || to_jsonb(record_dodo_dispatch_request.checkout_id::text)::text || '}}';
+  -- The canonical durable input is bounded and no URL regeneration from current
   -- settings is permitted.
   IF octet_length(reconstructed) > 8192
     OR request->>'idempotencyKey' IS DISTINCT FROM 'checkout:' || record_dodo_dispatch_request.checkout_id::text THEN
@@ -1758,7 +1768,8 @@ GRANT EXECUTE ON FUNCTION commerce_access.record_dodo_dispatch_request(uuid, jso
 -- successfully completed command linearizes database authorization.
 ALTER FUNCTION commerce_access.read_dodo_invocation_target(text, uuid) RENAME TO read_dodo_invocation_target_0018;
 --> statement-breakpoint
-REVOKE ALL ON FUNCTION commerce_access.read_dodo_invocation_target_0018(text, uuid) FROM PUBLIC, resume_commerce_runtime;
+REVOKE ALL ON FUNCTION commerce_access.read_dodo_invocation_target_0018(text, uuid)
+  FROM PUBLIC, resume_commerce_runtime, resume_provider_verifier;
 --> statement-breakpoint
 CREATE FUNCTION commerce_access.read_dodo_invocation_target(target_kind text, local_id uuid)
 RETURNS TABLE (kind text, merchant_account_id uuid, provider_checkout_ref text, provider_transaction_ref text,
@@ -1827,11 +1838,12 @@ BEGIN
     PERFORM 1 FROM public.accounts a WHERE a.id = final_founder_account AND a.state = 'active' AND a.deleted_at IS NULL FOR SHARE;
   END IF;
   IF final_founder_account IS NOT NULL THEN
-    SELECT min(i.id) INTO final_founder_identity
+    SELECT i.id INTO final_founder_identity
       FROM public.auth_identities i
       INNER JOIN public.privileged_role_assignments a ON a.environment = scope.environment
         AND a.account_id = final_founder_account AND a.role_kind = 'founder' AND a.revoked_at IS NULL
-      WHERE i.account_id = final_founder_account AND i.provider = 'clerk' AND i.revoked_at IS NULL;
+      WHERE i.account_id = final_founder_account AND i.provider = 'clerk' AND i.revoked_at IS NULL
+      ORDER BY i.id LIMIT 1;
   END IF;
   IF final_founder_identity IS NOT NULL AND final_founder_identity < final_actor_identity THEN
     PERFORM 1 FROM public.auth_identities i WHERE i.id = final_founder_identity AND i.revoked_at IS NULL FOR SHARE;

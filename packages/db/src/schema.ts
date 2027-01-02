@@ -981,8 +981,12 @@ export const checkoutDispatchState = pgTable('checkout_dispatch_state', {
     and (${table.providerCheckoutRef} is null or octet_length(${table.providerCheckoutRef}) between 1 and 256)
     and isfinite(${table.recordedAt}) and isfinite(${table.updatedAt}) and ${table.updatedAt} >= ${table.recordedAt}`),
   check('checkout_dispatch_start_tuple_shape', sql`
-    (${table.dispatchState} = 'not_dispatched') =
-      (${table.startInvocationId} is null
+    -- Topic 12.3 §5.4/§2.7 (checkpoint 12.3.2, approved D8): the start pins are
+    -- all-or-nothing with no dispatch-state coupling - a pre-0020 row keeps its
+    -- NULL provenance in any state, an authorized start freezes the complete
+    -- tuple in every later state, and the §2.7 expiry sweep returns an expired
+    -- row to not_dispatched while the frozen tuple is retained.
+    ((${table.startInvocationId} is null
         and ${table.startAt} is null
         and ${table.planDigest} is null
         and ${table.actorIdentityId} is null
@@ -993,8 +997,8 @@ export const checkoutDispatchState = pgTable('checkout_dispatch_state', {
         and ${table.sessionExpiresAtMs} is null
         and ${table.deadlineMs} is null
         and ${table.sendBy} is null)
-    and (${table.startInvocationId} is null or (
-        ${table.startAt} is not null
+      or (${table.startInvocationId} is not null
+        and ${table.startAt} is not null
         and ${table.planDigest} is not null
         and ${table.actorIdentityId} is not null
         and ${table.boundDeployment} is not null

@@ -127,7 +127,7 @@ export async function seedUncertainDispatch(db: { execute: (query: never) => Pro
       (select e.id from public.policy_acceptance_events e
         join public.checkouts c on c.account_id = e.account_id
         where c.id = ${checkoutId} and e.publication_id = p.id
-        order by e.accepted_at desc limit 1) as acceptance_id
+        order by e.occurred_at desc limit 1) as acceptance_id
     from public.active_config_publications a
     join public.config_publications p on p.environment = a.environment and p.id = a.publication_id
     join public.auth_identities i on i.account_id = (select account_id from public.checkouts where id = ${checkoutId})
@@ -495,6 +495,22 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
   const actor = (person: BillingPerson = buyer) => ({ ...context(), accountId: person.account.id, identity: person.identity })
 
   async function admit(person: { account: { id: string }; identity: BillingPerson['identity'] }) {
+    if (options.beforeProviderIngress) {
+      // The 0016-state fixture predates checkpoint 12.3.2's replacement
+      // admission ABI: the historical test drives the prior 16-argument
+      // contract with the caller-supplied merchant and expiry directly.
+      const { rows: [legacy] } = await commerceDb.execute<{ checkout_id: string }>(sql`
+        select checkout_id from commerce_access.admit_checkout(
+          'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+          ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+          ${identityDeployment.providerTokenLifetimeMs}::bigint, ${person.identity.subject},
+          ${syntheticMarketA}, 'pass.synthetic', ${person.account.id}::uuid,
+          ${price.id}::uuid, ${randomUUID()}::uuid, ${merchant.id}::uuid,
+          ${Number(price.amount_minor)}::bigint, 'CAD', clock_timestamp() + interval '60 minutes')
+      `)
+      assertEqual(typeof legacy?.checkout_id === 'string' && legacy.checkout_id.length > 0, true)
+      return legacy.checkout_id
+    }
     const checkout = await store.admitCheckout({ ...context(), accountId: person.account.id, identity: person.identity }, context(), {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: price.id,
       requestId: randomUUID(), quotedAmountMinor: Number(price.amount_minor), quotedCurrency: 'CAD',
@@ -554,7 +570,7 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
         e.notice_document_version as notice_version
       from public.policy_acceptance_events e
       where e.account_id = ${person.account.id} and e.publication_id is not null
-      order by e.accepted_at desc limit 1
+      order by e.occurred_at desc limit 1
     `)
     const id = randomUUID()
     await admin.db.transaction(async (tx) => {
@@ -578,7 +594,17 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
   // uncertain/dispatched checkout carries the complete authorized-start tuple
   // directly (seedUncertainDispatch), then the shipped reference transition runs.
   async function dispatch(checkoutId: string) {
-    await seedUncertainDispatch(admin.db, 'test', deploymentId, checkoutId)
+    if (options.beforeProviderIngress) {
+      // The 0016-state fixture predates the pinned start tuple: the generic
+      // start branch of record_dispatch_transition still exists there and is
+      // the historical path this test exercises.
+      const seeded = await store.recordDispatchTransition(context(), {
+        checkoutId, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null,
+      } as never)
+      assertEqual(seeded.status, 'recorded')
+    } else {
+      await seedUncertainDispatch(admin.db, 'test', deploymentId, checkoutId)
+    }
     const done = await store.recordDispatchTransition(context(), {
       checkoutId, targetState: 'dispatched', providerCheckoutRef: dispatchRef(checkoutId),
     })

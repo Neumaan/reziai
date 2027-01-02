@@ -141,6 +141,7 @@ async function installCheckoutWorld(t: Parameters<typeof installBillingWorld>[0]
     const row = await requestRow(checkoutId)
     const baseSeam = createCheckoutDispatchSeam(world.store, {
       identity: { provider: 'clerk', issuer: world.store.issuer, subject: row.subject },
+      accountId: row.account_id,
     })
     const seam: CheckoutDispatchSeam = {
       prepare: baseSeam.prepare,

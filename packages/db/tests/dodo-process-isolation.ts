@@ -80,7 +80,7 @@ test('distinct Linux services exercise real ingress, committed checkout and pool
   const identityPolicyVersion = verificationRuntimeFixture('test').policies.identity!.policy.version
   const sessionExpiresAtMs = Date.now() + 10 * 60_000
   const dispatchCommand = (target: { checkoutId: string; checkoutRequestId: string }, operation = 'dispatch') => ({
-    operation, admission: target, uncertainId, actor: { identity: buyer.identity },
+    operation, admission: target, uncertainId, actor: { identity: buyer.identity, accountId: buyer.account.id },
     identityPolicyVersion, sessionExpiresAtMs,
   })
   function launch(role: 'verifier' | 'commerce' | 'unrelated') {

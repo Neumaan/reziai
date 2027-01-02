@@ -8,14 +8,15 @@ import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-
 import { deployment as testDeployment, fixtureBindings } from '../../auth/tests/fixtures.ts'
 import { installBillingWorld, type BillingPerson } from './commerce-billing-fixture.ts'
 
-// Checkpoint 12.3.1 acceptance (Topic 12.3 §3.4/§3.6 and §7.2): the staged publication
-// guard for migration 0019. The optional commerce.checkoutStatusPolling slice validates
-// at draft, protected publish, policy change and rollback through the real governance
-// gateway, and both 0020-only keys (commerce.checkout and commerce.checkoutExpirySweep,
-// including JSON null values, each key independently and both together) are rejected on
-// every protected publication, rollback and policy-change path with zero durable state
-// changes — including the retained-commerce §7.2 controls where an otherwise valid
-// unrelated-section change carries the seeded forbidden key forward on the active or
+// Checkpoint 12.3 acceptance (Topic 12.3 §3.4/§3.6 and §7.2): the staged publication
+// guard. The optional commerce.checkoutStatusPolling slice validates at draft, protected
+// publish, policy change and rollback through the real governance gateway. Checkpoint
+// 12.3.2 replaces 0019's staged key-presence rejection of commerce.checkout and
+// commerce.checkoutExpirySweep with their strict validators: valid slices publish on
+// every protected path, and malformed values — JSON null, non-integral or out-of-range
+// numbers, wrong types, unknown or missing keys — reject with zero durable state
+// changes, including the retained-commerce §7.2 controls where an otherwise valid
+// unrelated-section change carries the seeded malformed key forward on the active or
 // compatible historical commerce. The V22 counterfactual for the unconditional
 // retained-commerce call is registered in scripts/mutation-controls.mjs.
 
@@ -251,6 +252,8 @@ test('the staged 0019 publication guard validates polling and rejects both defer
       routes: previous.routes,
       ...('providerOperations' in previous ? { providerOperations: previous.providerOperations } : {}),
       offers: { schemaVersion: 1, offers: (previous.offers as { offers: unknown[] }).offers },
+      ...('checkout' in previous ? { checkout: previous.checkout } : {}),
+      ...('checkoutExpirySweep' in previous ? { checkoutExpirySweep: previous.checkoutExpirySweep } : {}),
       ...(slice ? { checkoutStatusPolling: slice } : {}),
     }
     const commerce = { ...previous }
@@ -326,17 +329,17 @@ test('the staged 0019 publication guard validates polling and rejects both defer
     assert.deepEqual(await snapshotDurable(), before)
   })
 
-  await t.test('V22: a changed-commerce publish carrying a forbidden key is rejected by the SQL guard with zero durable change', async () => {
+  await t.test('V22 (0020): a changed-commerce publish carrying the checkout keys validates, commits valid slices and rejects malformed values with zero durable change', async () => {
     const publishWithKey = async (key: string, value: unknown) => {
       const previous = await activeCommerce()
       const successor = JSON.parse(await settingsText())
       successor.commerce = { ...(previous as Record<string, unknown>), [key]: value }
       const successorText = JSON.stringify(successor)
-      const approval = await approveSuccessor(successorText, 'Staged forbidden key publish')
+      const approval = await approveSuccessor(successorText, 'Staged checkout key publish')
       const active = await activePublication()
       return () => sqlPublish(successorText, {
         proposal: {
-          schemaVersion: 1, reason: 'Staged forbidden key publish',
+          schemaVersion: 1, reason: 'Staged checkout key publish',
           expectedActivePublication: { kind: 'published', publication: { id: active.id, version: active.version } },
           changes: [{ section: 'commerce', values: successor.commerce }],
         },
@@ -344,45 +347,51 @@ test('the staged 0019 publication guard validates polling and rejects both defer
       })
     }
 
-    // Each forbidden key independently, valid-shaped and JSON null.
+    // Valid slices publish through the SQL validators (the 0019 key-presence
+    // rejection is withdrawn by 0020); each is a genuine commerce change from
+    // the fixture-seeded values, so the durable pointer moves and the active
+    // commerce carries each committed slice.
     for (const [key, value] of [
-      ['checkout', { quoteWindowMinutes: 60 }],
-      ['checkout', null],
-      ['checkoutExpirySweep', { intervalMs: 60000, batchSize: 25 }],
-      ['checkoutExpirySweep', null],
+      ['checkout', { quoteWindowMinutes: 30 }],
+      ['checkoutExpirySweep', { intervalMs: 30000, batchSize: 10 }],
     ] as Array<[string, unknown]>) {
+      const before = await snapshotDurable()
+      await (await publishWithKey(key, value))()
+      assert.notEqual((await activePublication()).id, before.pointer,
+        `${key} = ${JSON.stringify(value)} publishes through the validator`)
+      assert.deepEqual((await activeCommerce())[key], value)
+    }
+    // Each malformed value independently: JSON null, wrong types, non-integral,
+    // out-of-range, unknown and missing keys reject with the typed validator
+    // failure and zero durable change.
+    for (const [key, value, message] of [
+      ['checkout', null, 'Checkout quote policy unavailable'],
+      ['checkout', { quoteWindowMinutes: 60.5 }, 'Checkout quote policy unavailable'],
+      ['checkout', { quoteWindowMinutes: 19 }, 'Checkout quote policy unavailable'],
+      ['checkout', { quoteWindowMinutes: 1441 }, 'Checkout quote policy unavailable'],
+      ['checkout', { quoteWindowMinutes: '60' }, 'Checkout quote policy unavailable'],
+      ['checkout', { quoteWindowMinutes: 60, extra: 1 }, 'Checkout quote policy unavailable'],
+      ['checkout', {}, 'Checkout quote policy unavailable'],
+      ['checkoutExpirySweep', null, 'Checkout expiry sweep policy unavailable'],
+      ['checkoutExpirySweep', { intervalMs: 9999, batchSize: 25 }, 'Checkout expiry sweep policy unavailable'],
+      ['checkoutExpirySweep', { intervalMs: 60000, batchSize: 0 }, 'Checkout expiry sweep policy unavailable'],
+      ['checkoutExpirySweep', { intervalMs: 60000.5, batchSize: 25 }, 'Checkout expiry sweep policy unavailable'],
+      ['checkoutExpirySweep', { intervalMs: 60000 }, 'Checkout expiry sweep policy unavailable'],
+      ['checkoutExpirySweep', { intervalMs: 60000, batchSize: 25, extra: 1 }, 'Checkout expiry sweep policy unavailable'],
+    ] as Array<[string, unknown, string]>) {
       const attempt = await publishWithKey(key, value)
       const before = await snapshotDurable()
       await assert.rejects(attempt, (error: unknown) =>
-        pgCode(error) === '55000' && /Deferred checkout policy keys are unavailable/.test(pgMessage(error) ?? ''),
+        pgCode(error) === '55000' && pgMessage(error)?.includes(message) === true,
         `${key} = ${JSON.stringify(value)}`)
       assert.deepEqual(await snapshotDurable(), before, `${key} = ${JSON.stringify(value)} commits nothing`)
     }
-    // Both keys together.
-    const previous = await activeCommerce()
-    const successor = JSON.parse(await settingsText())
-    successor.commerce = { ...(previous as Record<string, unknown>),
-      checkout: { quoteWindowMinutes: 60 }, checkoutExpirySweep: { intervalMs: 60000, batchSize: 25 } }
-    const successorText = JSON.stringify(successor)
-    const approval = await approveSuccessor(successorText, 'Staged both forbidden keys')
-    const active = await activePublication()
-    const attempt = () => sqlPublish(successorText, {
-      proposal: {
-        schemaVersion: 1, reason: 'Staged both forbidden keys',
-        expectedActivePublication: { kind: 'published', publication: { id: active.id, version: active.version } },
-        changes: [{ section: 'commerce', values: successor.commerce }],
-      },
-      commerceTransition: { approvalId: approval, reconciliations: {} },
-    })
-    const before = await snapshotDurable()
-    await assert.rejects(attempt, (error: unknown) =>
-      pgCode(error) === '55000' && /Deferred checkout policy keys are unavailable/.test(pgMessage(error) ?? ''))
-    assert.deepEqual(await snapshotDurable(), before, 'both keys together commit nothing')
   })
 
-  await t.test('V22 §7.2: an unrelated-section publish carrying retained forbidden commerce is rejected at the unconditional retained-commerce validation', async () => {
-    // Owner-only fixture setup seeds the forbidden key into the ACTIVE commerce.
-    await seedCommerceKey(undefined, 'checkout', { quoteWindowMinutes: 60 })
+  await t.test('V22 §7.2: an unrelated-section publish carrying retained malformed commerce is rejected at the unconditional retained-commerce validation', async () => {
+    // Owner-only fixture setup seeds a malformed checkout key into the ACTIVE
+    // commerce (a valid slice is retained commerce the §7.2 path must carry).
+    await seedCommerceKey(undefined, 'checkout', { quoteWindowMinutes: 60.5 })
     const before = await snapshotDurable()
 
     // commerce_change is false: the successor carries forward exactly the active commerce
@@ -398,12 +407,12 @@ test('the staged 0019 publication guard validates polling and rejects both defer
         expectedActivePublication: { kind: 'published', publication: { id: active.id, version: active.version } },
         changes: [{ section: 'presentation', values: brand }],
       },
-    }), (error: unknown) => pgCode(error) === '55000' && /Deferred checkout policy keys are unavailable/.test(pgMessage(error) ?? ''),
-      'the retained-commerce publish commits a forbidden commerce key')
+    }), (error: unknown) => pgCode(error) === '55000' && pgMessage(error)?.includes('Checkout quote policy unavailable') === true,
+      'the retained-commerce publish commits a malformed commerce key')
     assert.deepEqual(await snapshotDurable(), before,
       'the retained-commerce publish commits no pointer, settings, publication, catalog, audit, outbox or transition change')
 
-    // The paired fixture without the deferred key must commit the same change.
+    // The paired fixture without the malformed key must commit the same change.
     await stripCommerceKey('checkout')
     const clean = JSON.parse(await settingsText())
     clean.presentation = { ...clean.presentation, brand }
@@ -425,18 +434,18 @@ test('the staged 0019 publication guard validates polling and rejects both defer
     const targetPublication = await activePublication()
     await world.publishPresentationChange()
 
-    // Seed the forbidden key into BOTH the active and the compatible historical
+    // Seed the malformed key into BOTH the active and the compatible historical
     // commerce (identical effective commerce JSON, same catalog).
-    await seedCommerceKey(undefined, 'checkoutExpirySweep', null)
-    await seedCommerceKey(targetPublication.id, 'checkoutExpirySweep', null)
+    await seedCommerceKey(undefined, 'checkoutExpirySweep', { intervalMs: 60000, batchSize: 26 })
+    await seedCommerceKey(targetPublication.id, 'checkoutExpirySweep', { intervalMs: 60000, batchSize: 26 })
 
     const before = await snapshotDurable()
     const targetSettings = await settingsText(targetPublication.id)
     await assert.rejects(() => sqlRollback(targetPublication.id, targetPublication.version, targetSettings),
-      (error: unknown) => pgCode(error) === '55000' && /Deferred checkout policy keys are unavailable/.test(pgMessage(error) ?? ''))
+      (error: unknown) => pgCode(error) === '55000' && pgMessage(error)?.includes('Checkout expiry sweep policy unavailable') === true)
     assert.deepEqual(await snapshotDurable(), before, 'the retained-commerce rollback commits nothing')
 
-    // The paired fixture without the deferred key commits the compatible rollback.
+    // The paired fixture without the malformed key commits the compatible rollback.
     await stripCommerceKey('checkoutExpirySweep')
     await stripCommerceKey('checkoutExpirySweep', targetPublication.id)
     const cleanTarget = await settingsText(targetPublication.id)
@@ -444,14 +453,14 @@ test('the staged 0019 publication guard validates polling and rejects both defer
     assert.notEqual((await activePublication()).id, before.pointer)
   })
 
-  await t.test('V22: a policy change carrying retained forbidden commerce is rejected through its own guard', async () => {
-    await seedCommerceKey(undefined, 'checkout', null)
+  await t.test('V22: a policy change carrying retained malformed commerce is rejected through its own guard', async () => {
+    await seedCommerceKey(undefined, 'checkout', { quoteWindowMinutes: 0 })
     const before = await snapshotDurable()
     await assert.rejects(() => sqlPolicyChange(), (error: unknown) =>
-      pgCode(error) === '55000' && /Deferred checkout policy keys are unavailable/.test(pgMessage(error) ?? ''))
+      pgCode(error) === '55000' && pgMessage(error)?.includes('Checkout quote policy unavailable') === true)
     assert.deepEqual(await snapshotDurable(), before, 'the policy change commits nothing')
 
-    // The paired policy change without the deferred key commits.
+    // The paired policy change without the malformed key commits.
     await stripCommerceKey('checkout')
     await sqlPolicyChange()
     assert.notEqual((await activePublication()).id, before.pointer)
@@ -549,9 +558,10 @@ test('the staged 0019 publication guard validates polling and rejects both defer
     assert.ok(afterAccepted.publications > before.publications)
 
     const expiredBuyer = await world.newBuyer('expired-polling')
-    const expiredCheckout = await world.admit(expiredBuyer)
-    await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 second'
-      where id = ${expiredCheckout}`)
+    // Topic 12.3 §3.3 (checkpoint 12.3.2): expires_at is frozen at admission, so
+    // the expired window is seeded as a direct owner insert with the buyer's
+    // acceptance pins instead of a post-admission expiry mutation.
+    await world.insertCheckout(expiredBuyer, { expiresAt: new Date(Date.now() - 1_000) })
     const expired = await world.store.readCheckoutStatus(actor(expiredBuyer), context())
     assert.equal(expired.status, 'selected')
     assert.equal(expired.selection, 'unresolved')
@@ -572,6 +582,8 @@ test('the staged 0019 publication guard validates polling and rejects both defer
         routes: previous.routes,
         providerOperations: previous.providerOperations,
         offers: { schemaVersion: 1, offers: (previous.offers as { offers: unknown[] }).offers },
+        ...('checkout' in previous ? { checkout: previous.checkout } : {}),
+        ...('checkoutExpirySweep' in previous ? { checkoutExpirySweep: previous.checkoutExpirySweep } : {}),
       }
       const valuesJson = `${JSON.stringify(fields).slice(0, -1)},${pollingJson}}`
       const expectedActivePublication = { kind: 'published', publication: { id: active.id, version: active.version } }

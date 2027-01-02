@@ -190,21 +190,18 @@ async function installDriverWorld(t: Parameters<typeof installBillingWorld>[0], 
     observations: async () => (await world.admin.db.execute(sql`select count(*)::int as count
       from commerce_access.provider_ingress_observations`)).rows[0].count,
   }
-  const expireQuote = (checkoutId: string) => world.admin.db.execute(sql`
-    update public.checkouts set expires_at = clock_timestamp() - interval '1 minute' where id = ${checkoutId}`)
-
-  return { world, proof, client, driver, driverStore, provider, succeededSession, ingress, sign, webhookPayment, deliver, counts, expireQuote,
+  return { world, proof, client, driver, driverStore, provider, succeededSession, ingress, sign, webhookPayment, deliver, counts,
     ...(options.restartable ? { restartVerifier } : {}) }
 }
 
 test('a committed dispatched checkout recovers from its obligation with zero webhook receipts', async (t) => {
   const { world, driver, succeededSession, counts } = await installDriverWorld(t, 'dodrc')
   const buyer = await world.newBuyer('recoverbuyer')
-  const checkout = await world.admit(buyer)
+  // Topic 12.3 §3.3 (checkpoint 12.3.2): expires_at is frozen at admission, so
+  // the expired window is an owner insert with the buyer's acceptance pins.
+  const checkout = await world.insertCheckout(buyer, { expiresAt: new Date(Date.now() - 60_000) })
   await world.dispatch(checkout)
   const transactionRef = succeededSession(checkout, `pay_${randomUUID()}`)
-  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
-    where id = ${checkout}`)
   assert.equal(await counts.webhookEvents(), 0, 'zero webhook receipts exist')
 
   // The obligation pass: a dispatched expired checkout is resolved from its
@@ -255,11 +252,9 @@ test('an uncommitted uncertain target is denied, a lost fetch retains the obliga
   // The dispatched checkout lost its provider response: the obligation stays
   // and nothing is recorded.
   const buyer = await world.newBuyer('lostfetchbuyer')
-  const checkout = await world.admit(buyer)
+  const checkout = await world.insertCheckout(buyer, { expiresAt: new Date(Date.now() - 60_000) })
   await world.dispatch(checkout)
   succeededSession(checkout, `pay_${randomUUID()}`)
-  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
-    where id = ${checkout}`)
   provider.nextFetchFails = true
 
   const failed = await driver.reconcileObligations(world.actor(), 20)
@@ -287,10 +282,8 @@ test('an uncommitted uncertain target is denied, a lost fetch retains the obliga
 test('cross-checkout substitution and foreign evidence are denied without recording', async (t) => {
   const { world, driver, provider, counts } = await installDriverWorld(t, 'dodrx')
   const buyer = await world.newBuyer('substitutionbuyer')
-  const checkout = await world.admit(buyer)
+  const checkout = await world.insertCheckout(buyer, { expiresAt: new Date(Date.now() - 60_000) })
   await world.dispatch(checkout)
-  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
-    where id = ${checkout}`)
 
   // The provider answers under the stored session reference for a different
   // session: the mismatched ref never records.
@@ -320,10 +313,8 @@ test('cross-checkout substitution and foreign evidence are denied without record
 test('incomplete provider facts keep an evidence-only observation and never settle', async (t) => {
   const { world, driver, succeededSession, counts } = await installDriverWorld(t, 'dodri')
   const buyer = await world.newBuyer('incompletebuyer')
-  const checkout = await world.admit(buyer)
+  const checkout = await world.insertCheckout(buyer, { expiresAt: new Date(Date.now() - 60_000) })
   await world.dispatch(checkout)
-  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
-    where id = ${checkout}`)
   // The provider state omits the tax fact: the bounded observation records,
   // and no settlement authority is created.
   const transactionRef = succeededSession(checkout, `pay_${randomUUID()}`, { tax: undefined })
@@ -366,11 +357,9 @@ test('webhook and reconciliation receipts converge in both commit orders with on
   // Order A: the signed webhook receipt commits first, then the obligation
   // pass records its own reconciliation receipt before any settlement.
   const firstBuyer = await world.newBuyer('webhookfirst')
-  const first = await world.admit(firstBuyer)
+  const first = await world.insertCheckout(firstBuyer, { expiresAt: new Date(Date.now() - 60_000) })
   await world.dispatch(first)
   const firstRef = succeededSession(first, `pay_${randomUUID()}`)
-  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
-    where id = ${first}`)
   const early = await deliver(sign(webhookPayment(first, firstRef)))
   assert.equal(early.status, 200)
   const lateDriver = await driver.reconcileObligations(world.actor(), 20)
@@ -380,11 +369,9 @@ test('webhook and reconciliation receipts converge in both commit orders with on
   // Order B: the reconciliation receipt commits first, then the signed
   // webhook delivery records under its own source identity.
   const secondBuyer = await world.newBuyer('driverfirst')
-  const second = await world.admit(secondBuyer)
+  const second = await world.insertCheckout(secondBuyer, { expiresAt: new Date(Date.now() - 60_000) })
   await world.dispatch(second)
   const secondRef = succeededSession(second, `pay_${randomUUID()}`)
-  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
-    where id = ${second}`)
   const earlyDriver = await driver.reconcileObligations(world.actor(), 20)
   assert.equal(earlyDriver.handled.find((entry) => entry.obligation.recordId === second)?.status, 'recorded')
   const lateWebhook = await deliver(sign(webhookPayment(second, secondRef)))
@@ -416,10 +403,8 @@ test('webhook and reconciliation receipts converge in both commit orders with on
 test('an unconfigured verifier keeps the ordinary reads and fails closed', async (t) => {
   const { world, driverStore } = await installDriverWorld(t, 'dodro')
   const buyer = await world.newBuyer('unconfiguredbuyer')
-  const checkout = await world.admit(buyer)
+  const checkout = await world.insertCheckout(buyer, { expiresAt: new Date(Date.now() - 60_000) })
   await world.dispatch(checkout)
-  await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 minute'
-    where id = ${checkout}`)
 
   // Without a private client, both passes fail closed and record nothing.
   const unconfigured = createBillingReconciliation(driverStore)
@@ -443,10 +428,10 @@ test('an unconfigured verifier keeps the ordinary reads and fails closed', async
 })
 
 test('same-version changed economics retain distinct immutable observations', async t => {
-  const { world, driver, succeededSession, counts, expireQuote } = await installDriverWorld(t, 'dodchg')
-  const checkout = await world.admit(await world.newBuyer('changed'))
+  const { world, driver, succeededSession, counts } = await installDriverWorld(t, 'dodchg')
+  const checkout = await world.insertCheckout(await world.newBuyer('changed'),
+    { expiresAt: new Date(Date.now() - 60_000) })
   await world.dispatch(checkout)
-  await expireQuote(checkout)
   const transaction = randomUUID()
   const version = utc()
   async function observe(total: number) {
@@ -739,7 +724,7 @@ test('comparison rechecks a session pinned by settlement during provider I/O', a
 })
 
 test('observation saturation beyond the obligation limit leaves the unresolved-checkout and payment window identical', async (t) => {
-  const { world, driver, ingress, sign, counts, expireQuote } = await installDriverWorld(t, 'dodsat')
+  const { world, driver, ingress, sign, counts } = await installDriverWorld(t, 'dodsat')
   // #242 R1 — the saturation regression seeds BOTH obligation kinds before
   // the baseline, exercises the reader at its actual 100-row cap, and keeps
   // every provider start inside the published ceilings: the obligations are
@@ -751,9 +736,8 @@ test('observation saturation beyond the obligation limit leaves the unresolved-c
   const checkouts: string[] = []
   for (const name of ['saturationa', 'saturationb', 'saturationc']) {
     const buyer = await world.newBuyer(name)
-    const checkout = await world.admit(buyer)
+    const checkout = await world.insertCheckout(buyer, { expiresAt: new Date(Date.now() - 60_000) })
     await world.dispatch(checkout)
-    await expireQuote(checkout)
     checkouts.push(checkout)
   }
   // Three requires_resolution payment obligations (the deferred-activation
@@ -845,9 +829,8 @@ test('observation saturation beyond the obligation limit leaves the unresolved-c
 
   // New actionable obligations still enter the window after saturation.
   const lateBuyer = await world.newBuyer('saturationlate')
-  const late = await world.admit(lateBuyer)
+  const late = await world.insertCheckout(lateBuyer, { expiresAt: new Date(Date.now() - 60_000) })
   await world.dispatch(late)
-  await expireQuote(late)
   const lateReceipt = await world.ingressCapture(`saturation-capture-${late}`, late)
   assert.equal(lateReceipt.status, 'recorded')
   await world.setPause('paused')
@@ -900,14 +883,13 @@ test('observation saturation beyond the obligation limit leaves the unresolved-c
 })
 
 test('a verifier restart between the recording and its replay recovers through persisted state only', async (t) => {
-  const { world, driver, succeededSession, counts, expireQuote, restartVerifier } =
+  const { world, driver, succeededSession, counts, restartVerifier } =
     await installDriverWorld(t, 'dodrs', { restartable: true })
   assert.ok(restartVerifier, 'the restartable driver world exposes the verifier restart')
   const buyer = await world.newBuyer('restartbuyer')
-  const checkout = await world.admit(buyer)
+  const checkout = await world.insertCheckout(buyer, { expiresAt: new Date(Date.now() - 60_000) })
   await world.dispatch(checkout)
   const transactionRef = succeededSession(checkout, `pay_restart_${randomUUID()}`)
-  await expireQuote(checkout)
 
   // #242 R3c — the restart happens at the meaningful recovery boundary: the
   // FIRST reconciliation records durable evidence through the original

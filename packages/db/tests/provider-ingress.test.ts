@@ -354,16 +354,21 @@ test('0017 preserves populated 0016 receipts, ledgers and obligations and does n
   const caseRef = `case_${randomUUID()}`
   const old = await world.ingressKind('fixture-historical-won', checkout, 'won', 10, undefined, undefined, ref, caseRef)
   assert.equal(old.status, 'recorded')
+  // Checkpoint 12.3.2 adds the quote-publication pin and the start tuple; the
+  // upgrade invariant compares the pre-0020 columns, so the added keys are
+  // projected away on both sides of the upgrade.
   const stored = () => one(db, sql`select
     (select jsonb_agg(to_jsonb(e) order by e.id) from public.webhook_events e) AS receipts,
     (select jsonb_agg(to_jsonb(f) order by f.webhook_event_id) from public.billing_event_facts f) AS facts,
     (select jsonb_agg(to_jsonb(q) order by q.webhook_event_id) from public.billing_outbox_events q) AS queue,
     (select jsonb_agg(to_jsonb(q) order by q.id) from public.outbox_events q) AS configuration_queue,
-    (select jsonb_agg(to_jsonb(c) order by c.id) from public.checkouts c) AS checkouts,
+    (select jsonb_agg(to_jsonb(c) - 'quote_publication_id' order by c.id) from public.checkouts c) AS checkouts,
     (select jsonb_agg(to_jsonb(p) order by p.id) from public.payments p) AS payments,
     (select jsonb_agg(to_jsonb(g) order by g.id) from public.access_grants g) AS grants,
     (select jsonb_agg(to_jsonb(sp) order by sp.payment_id) from public.billing_settlement_provenance sp) AS provenance,
-    (select jsonb_agg(to_jsonb(d) order by d.checkout_id) from public.checkout_dispatch_state d) AS dispatch`)
+    (select jsonb_agg(to_jsonb(d) - 'start_invocation_id' - 'start_at' - 'plan_digest' - 'actor_identity_id'
+       - 'bound_deployment' - 'start_publication_id' - 'identity_policy_version' - 'acceptance_evidence_id'
+       - 'session_expires_at_ms' - 'deadline_ms' - 'send_by' order by d.checkout_id) from public.checkout_dispatch_state d) AS dispatch`)
   const before = await stored()
   await world.upgradeProviderIngress()
   await world.upgradeProviderIngress()

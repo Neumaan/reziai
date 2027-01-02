@@ -61,7 +61,9 @@ const assertGovernance = (promise: Promise<unknown>, status: string) =>
 
 const commerceEntryPoints = [
   'commerce_access.resolve_catalog_price(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, char, uuid)',
-  'commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, uuid, bigint, char, timestamptz)',
+  // Topic 12.3 §1.2 (checkpoint 12.3.2): the replacement 14-argument admission
+  // ABI replaces the dropped caller-supplied-expiry signature.
+  'commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, bigint, char)',
   'commerce_access.effective_pass(public.governance_environment, text, text, text, uuid)',
   'commerce_access.read_pass_status(public.governance_environment, text, text, text, uuid)',
   'commerce_access.activate_pass(public.governance_environment, uuid)',
@@ -134,7 +136,7 @@ test('commerce migrations replay from fresh and populated 0011 databases with re
   const { rows: migrationRows } = await admin.db.execute<{ count: number }>(sql`
     select count(*)::int as count from drizzle.__drizzle_migrations
   `)
-  assert.equal(migrationRows[0].count, 20)
+  assert.equal(migrationRows[0].count, 21)
   const { rows: extensionRows } = await admin.db.execute<{ extname: string }>(sql`
     select extname from pg_extension where extname = 'btree_gist'
   `)
@@ -287,7 +289,7 @@ test('commerce migrations replay from fresh and populated 0011 databases with re
       const { rows: upgradeCount } = await post.db.execute<{ count: number }>(sql`
         select count(*)::int as count from drizzle.__drizzle_migrations
       `)
-      assert.equal(upgradeCount[0].count, 20)
+      assert.equal(upgradeCount[0].count, 21)
       const { rows: identityRows } = await post.db.execute<{ count: number }>(sql`
         select count(*)::int as count from public.auth_identities where subject = ${`grants_upgrade_${suffix}`}
       `)
@@ -326,7 +328,7 @@ test('commerce migrations replay from fresh and populated 0011 databases with re
     const { rows: freshCount } = await restrictedAdmin.db.execute<{ count: number }>(sql`
       select count(*)::int as count from drizzle.__drizzle_migrations
     `)
-    assert.equal(freshCount[0].count, 20)
+    assert.equal(freshCount[0].count, 21)
     for (const entryPoint of commerceEntryPoints) {
       const { rows } = await restrictedAdmin.db.execute<{ runtime: boolean; public: boolean; owner: boolean }>(sql`
         select has_function_privilege('resume_commerce_runtime'::name, ${entryPoint}::regprocedure::text, 'EXECUTE') as runtime,
@@ -375,7 +377,7 @@ test('commerce migrations replay from fresh and populated 0011 databases with re
         const { rows: upgradeCount } = await postRestricted.db.execute<{ count: number }>(sql`
           select count(*)::int as count from drizzle.__drizzle_migrations
         `)
-        assert.equal(upgradeCount[0].count, 20)
+        assert.equal(upgradeCount[0].count, 21)
         const { rows: functionRows } = await postRestricted.db.execute<{ prosrc: string }>(sql`
           select p.prosrc from pg_proc p
           join pg_namespace n on n.oid = p.pronamespace

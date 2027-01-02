@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { verificationRuntimeFixture } from '@resume-studio/config/runtime'
+import { verificationRuntimeContext, verificationRuntimeFixture } from '@resume-studio/config/runtime'
+import { deployment } from '../../auth/tests/fixtures.ts'
 import { test } from 'node:test'
 import { sql } from 'drizzle-orm'
 import { CommerceError, ProtectedDomainError, type CommerceStore } from '../src/commerce.ts'
@@ -555,6 +556,9 @@ test('the deterministic billing race matrix holds invariants under observed lock
     const second = world.createCommerceStore(1)
     const secondPid = await backendPid(second.db)
     const policyVersion = verificationRuntimeFixture('test').policies.identity!.policy.version
+    // The start binds the deployment's actual identity-provider numbers; the
+    // fixture deployment leaves the provider activity unqualified.
+    const identityDeployment = verificationRuntimeContext(deployment).identityDeployment!
     // Topic 12.3 §§2.3/5.1 (checkpoint 12.3.2, approved D8): the generic start branch
     // is removed, so the dispatch side of the race is the real authorized start
     // (start_checkout_dispatch mode 'start') and the expiry side keeps the shipped
@@ -572,7 +576,8 @@ test('the deterministic billing race matrix holds invariants under observed lock
       const startArgs = (invocationId: string) => sql`
         select * from commerce_access.start_checkout_dispatch(
           'test'::public.governance_environment, ${world.deploymentId}, ${world.store.issuer},
-          3600000::bigint, true, 300000::bigint, ${buyer.identity.subject},
+          ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+          ${identityDeployment.providerTokenLifetimeMs}::bigint, ${buyer.identity.subject},
           ${buyer.account.id}::uuid, ${checkout}::uuid, ${requestRow.request_id}::uuid,
           ${invocationId}::uuid, ${createHash('sha256').update(`race:${checkout}`).digest('hex')},
           ${policyVersion}, ${Date.now() + 10 * 60_000}::bigint, ${Date.now() + 10_000}::bigint,
@@ -601,7 +606,7 @@ test('the deterministic billing race matrix holds invariants under observed lock
           ? second.store.recordDispatchTransition(context(), {
             checkoutId: checkout, targetState: 'not_dispatched', providerCheckoutRef: null,
           })
-          : second.store.startCheckoutDispatch(buyer, context(), {
+          : second.store.startCheckoutDispatch({ identity: buyer.identity, accountId: buyer.account.id }, context(), {
             checkoutId: checkout, checkoutRequestId: requestRow.request_id, invocationId: randomUUID(),
             operation: 'start', identityPolicyVersion: policyVersion,
             sessionExpiresAtMs: Date.now() + 10 * 60_000, deadlineMs: Date.now() + 10_000,
@@ -615,15 +620,16 @@ test('the deterministic billing race matrix holds invariants under observed lock
         await holder.release()
         await waiting
       }
-      const outcome = (await waiting)?.value
+      const settled = await waiting
       if (dispatchFirst) {
         // The start won: the sweep cannot release the committed uncertainty.
-        assert.deepEqual(outcome, { status: 'provider_unavailable', dispatchState: 'dispatch_started_uncertain' })
+        assert.deepEqual(settled?.value, { status: 'provider_unavailable', dispatchState: 'dispatch_started_uncertain' })
       } else {
         // The expiry won: a start cannot reopen the unfulfilled checkout (the typed
-        // checkout_unavailable denial commits zero start transitions).
-        assert.ok(outcome instanceof CommerceError && outcome.status === 'checkout_unavailable',
-          `expected the typed start denial, received ${JSON.stringify(outcome)}`)
+        // checkout_unavailable denial throws from the store and commits zero start
+        // transitions).
+        assert.ok(settled?.error instanceof CommerceError && settled.error.status === 'checkout_unavailable',
+          `expected the typed start denial, received ${JSON.stringify(settled?.value ?? settled?.error)}`)
         const { rows: [phase] } = await world.admin.db.execute<{ dispatch_state: string }>(sql`
           select dispatch_state from public.checkout_dispatch_state where checkout_id = ${checkout}`)
         assert.equal(phase.dispatch_state, 'not_dispatched')

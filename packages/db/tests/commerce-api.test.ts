@@ -17,7 +17,7 @@ import { privacyPolicyFixture, privacyQualificationFixture } from '../../config/
 import { forwardAuth } from '../../../apps/marketing/src/auth-gateway.ts'
 import { createConfiguredApiServer } from '../../../apps/api/src/runtime-server.ts'
 import { connectDatabase } from '../src/client.ts'
-import { createCommerceStore } from '../src/commerce.ts'
+import { commerceAdmissionErrorMap, CommerceError, createCommerceStore } from '../src/commerce.ts'
 import { createGovernanceAuthorityConnection, createPublicationGovernance } from '../src/governance.ts'
 import { bindGovernanceLogins } from './governance-command-fixture.ts'
 import { bootstrapCommerceDevelopment } from './commerce-development-fixture.ts'
@@ -193,6 +193,9 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
   const commercePolicyFor = (version: string, amountMinor: number) => commercePolicySchema.parse({
     schemaVersion: 1, environment: 'test', version, activeSellerProfileId: supplier.id,
     routes: [route],
+    // Topic 12.3 §3.2 (checkpoint 12.3.2): the published quote policy travels
+    // with the offer projection so the approval digest matches the candidate.
+    checkout: { quoteWindowMinutes: 60 },
     offers: { schemaVersion: 1, version, offers: [offerFor(amountMinor)] },
   })
   let publishedCommerce: ReturnType<typeof commercePolicyFor> | undefined
@@ -368,6 +371,35 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
   await attest(other)
   await accept(other)
 
+  // This fixture's world stays at the 0013 baseline until the 6.6.1 upgrade subtest, so
+  // its admissions drive the prior 16-argument contract (caller-supplied merchant and
+  // expiry) through the restricted commerce login — the same typed-denial surfacing the
+  // historical store performed before checkpoint 12.3.2 replaced the ABI. The replacement
+  // server-derived admission is exercised on the fully migrated world by
+  // commerce-store-entrypoints.test.ts.
+  async function legacyAdmit(person: { account: { id: string }, identity: typeof buyer.identity }, quote: {
+    priceId: string, amountMinor: number, currency?: string, merchantAccountId?: string, expiresAt?: Date
+  }) {
+    const { rows: [row] } = await commerceDb.execute<{
+      outcome: string, checkout_id: string | null, account_id: string | null, expires_at: string | null
+    }>(sql`
+      select * from commerce_access.admit_checkout(
+        'test'::public.governance_environment, ${deploymentId}, ${deployment.issuer},
+        ${identityDeployment.providerMaxSessionAgeMs}::bigint, ${identityDeployment.providerActivityQualified},
+        ${identityDeployment.providerTokenLifetimeMs}::bigint, ${person.identity.subject},
+        ${syntheticMarketA}, 'pass.synthetic', ${person.account.id}::uuid,
+        ${quote.priceId}::uuid, ${randomUUID()}::uuid, ${quote.merchantAccountId ?? merchant.id}::uuid,
+        ${quote.amountMinor}::bigint, ${quote.currency ?? 'CAD'},
+        ${quote.expiresAt ?? sql`clock_timestamp() + interval '10 minutes'`})
+    `)
+    const denial = row?.outcome != null ? commerceAdmissionErrorMap[row.outcome] : undefined
+    if (denial) throw new CommerceError(denial)
+    if (row?.outcome !== 'admitted' || !row.checkout_id || row.account_id !== person.account.id || !row.expires_at) {
+      throw new CommerceError('commerce_unavailable')
+    }
+    return { status: 'admitted' as const, checkoutId: row.checkout_id, expiresAt: new Date(row.expires_at) }
+  }
+
   async function frozenPriceId() {
     const { rows } = await admin.db.execute<{ id: string, amount_minor: string }>(sql`
       select cp.id, cp.amount_minor::text as amount_minor
@@ -416,7 +448,7 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
         e.notice_document_version as notice_version
       from public.policy_acceptance_events e
       where e.account_id = ${buyer.account.id} and e.publication_id is not null
-      order by e.accepted_at desc limit 1
+      order by e.occurred_at desc limit 1
     `)
     const id = randomUUID()
     await admin.db.transaction(async (tx) => {
@@ -447,11 +479,7 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
       (error: unknown) => error instanceof Error && (error as { status?: string }).status === 'pending_checkout',
     )
     await assert.rejects(
-      store.admitCheckout(actor(buyer), context(), {
-        market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: frozen.id,
-        requestId: randomUUID(),
-        quotedAmountMinor: Number(frozen.amount_minor), quotedCurrency: 'CAD',
-      }),
+      legacyAdmit(buyer, { priceId: frozen.id, amountMinor: Number(frozen.amount_minor) }),
       (error: unknown) => error instanceof Error && (error as { status?: string }).status === 'pending_checkout',
     )
   })
@@ -495,6 +523,8 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
         `)
         assert.equal(grant.outcome, 'granted')
         activatedGrant = grant.grant_id
+        // The pre-0014 baseline has no checkout resolution guard yet; the 6.6.1
+        // upgrade subtest below proves the migrated world enforces it.
         await tx.execute(sql`update public.checkouts set state = 'succeeded' where id = ${admitted.checkoutId}`)
       })
       assert.ok(inFlight)
@@ -666,11 +696,7 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     // `other` has a fresh admission; a fixture-owner grant whose 30-day window ends shortly
     // after now exercises the half-open [starts_at, ends_at) boundary through real HTTP.
     const current = await frozenPriceId()
-    const otherAdmission = await store.admitCheckout(actor(other), context(), {
-      market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: current.id,
-      requestId: randomUUID(),
-      quotedAmountMinor: Number(current.amount_minor), quotedCurrency: 'CAD',
-    })
+    const otherAdmission = await legacyAdmit(other, { priceId: current.id, amountMinor: Number(current.amount_minor) })
     const otherPayment = await commitCommerceWitnessPayment(admin.db, merchant.id, otherAdmission.checkoutId,
       other.account, Number(current.amount_minor), `txn-c14a-b-${suffix}`)
     const boundaryGrant = randomUUID()
@@ -714,6 +740,8 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
     assert.deepEqual(await foreignPending.json(), { status: 'access_denied' })
     await admin.db.transaction(async (tx) => {
       await tx.execute(sql`select id from public.accounts where id = ${other.account.id} for update`)
+      // The pre-0014 baseline has no checkout resolution guard yet; the 6.6.1
+      // upgrade subtest below proves the migrated world enforces it.
       await tx.execute(sql`update public.checkouts set state = 'failed' where account_id = ${other.account.id} and state = 'pending'`)
     })
     await assertPassView(otherHeaders, { status: 'no_effective_pass', pendingCheckout: false })
@@ -723,9 +751,13 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
   })
 
   await t.test('6.6.1 upgrades populated 0013 ledgers and exercises real billing SQL under restricted logins', async (subtest) => {
+    // The fixture admits both before the upgrade (0013 baseline: legacy 16-argument
+    // contract) and after it (migrated world: the replacement server-derived ABI).
+    let migrationUpgraded = false
     await verifyBillingMigration(subtest, {
       owner: admin.db, commerce: commerceDb, governance: governanceDb,
-      ownerSettings: { ...settings, connectionUrl: roleUrl(migrationOwner) }, merchantId: merchant.id,
+      ownerSettings: { ...settings, connectionUrl: roleUrl(migrationOwner) },
+      merchantId: merchant.id, deploymentId,
       admit: async () => {
         const [account] = await admin.db.insert(accounts).values({}).returning()
         const identity = { ...buyer.identity, subject: `billing_test_${randomUUID()}` }
@@ -734,14 +766,19 @@ test('12.1.4 API serves the allowlisted public offers projection and the account
         const price = await frozenPriceId()
         await attest(person)
         await accept(person)
-        const checkout = await store.admitCheckout(actor(person), context(), {
-          market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: price.id,
-          requestId: randomUUID(), quotedAmountMinor: Number(price.amount_minor),
-          quotedCurrency: 'CAD',
-        })
+        const checkout = migrationUpgraded
+          ? await store.admitCheckout(actor(person), context(), {
+              market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: price.id,
+              requestId: randomUUID(), quotedAmountMinor: Number(price.amount_minor),
+              quotedCurrency: 'CAD',
+            })
+          : await legacyAdmit(person, { priceId: price.id, amountMinor: Number(price.amount_minor) })
         return { id: checkout.checkoutId, account: account.id, amount: Number(price.amount_minor) }
       },
-      afterUpgrade: () => provisionDodoBinding(admin.db, deploymentId, merchant.id),
+      afterUpgrade: async () => {
+        await provisionDodoBinding(admin.db, deploymentId, merchant.id)
+        migrationUpgraded = true
+      },
       prepareForUpgrade: async () => {
         const view = await (await passRead(buyerHeaders)).json()
         assert.equal(view.status, 'effective')
