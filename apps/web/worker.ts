@@ -13,7 +13,7 @@ import {
   publicLegalProjection,
 } from '@resume-studio/config/projection'
 import { authPresentation } from '@resume-studio/config/auth-presentation'
-import { isAuthShellPath, isWorkspacePath, routes } from '@resume-studio/config/routes'
+import { isAuthShellPath, isCheckoutReturnPath, isWorkspacePath, routes } from '@resume-studio/config/routes'
 
 type Bindings = {
   APP_ENVIRONMENT: string
@@ -141,6 +141,15 @@ export function createWorkspaceWorker(transport: typeof fetch = fetch) {
       if (url.pathname.startsWith(assetPrefix)) {
         url.pathname = url.pathname.slice(routes.workspace.length)
         return env.ASSETS.fetch(new Request(url, { method: request.method }))
+      }
+
+      // Topic 12.3 §6 (checkpoint 12.3.1): the hosted-checkout success/cancel return
+      // destinations are navigation only. The incoming checkout UUID, callback outcome
+      // and any query data carry no authority and are discarded; the browser strips them
+      // from navigation by redirecting to the canonical account-status page. The
+      // redirect performs zero writes, zero settlement and zero grant effects.
+      if (isCheckoutReturnPath(url.pathname)) {
+        return privateResponse(null, 302, new Headers({ location: routes.checkoutStatus }))
       }
 
       // The workspace shell carries no account data. Unsupported candidate and operator routes remain closed.

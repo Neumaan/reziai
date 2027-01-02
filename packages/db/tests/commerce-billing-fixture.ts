@@ -65,6 +65,10 @@ export type BillingWorld = {
   createOwnerStore(): { store: CommerceStore; db: Database }
   createCommerceStore(poolMax?: number): { store: CommerceStore; db: Database }
   governanceDb: Database
+  // #255: the internally-composed restricted publication gateway (governance login
+  // db + authority connection), exposed so staged-key acceptance reuses the exact
+  // fixture composition instead of reconstructing a drifted one.
+  governance: ReturnType<typeof createPublicationGovernance>
   governanceActor(): ReturnType<typeof context> & {
     identity: BillingPerson['identity']; accountId: string; identityPolicyVersion: string; sessionExpiresAt: number
   }
@@ -104,7 +108,7 @@ export type BillingWorld = {
   recordedEventId(receipt: { status: string; eventId: string | null }): string
 }
 
-export async function installBillingWorld(t: TestContext, prefix: string, options: { providerPolicy?: boolean; beforeProviderIngress?: boolean; withoutCredentials?: boolean } = {}): Promise<BillingWorld> {
+export async function installBillingWorld(t: TestContext, prefix: string, options: { providerPolicy?: boolean; beforeProviderIngress?: boolean; withoutCredentials?: boolean; scopedGovernance?: boolean } = {}): Promise<BillingWorld> {
   const { suffix, logins, deploymentId, closers, roleUrl, createLogin, setup, migrationOwner, cluster } =
     commerceDisposableFixture(t, prefix, options.withoutCredentials)
   const migrationOwnerLogin = migrationOwner
@@ -208,19 +212,29 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
   const baseRuntime = verificationRuntimeFixture('test')
   const governancePolicy = {
     schemaVersion: 1 as const, environment: 'test' as const, version: `governance.${prefix}.1`, ownerRoles: ['founder'],
-    roles: [{ id: 'founder', kind: 'founder' as const, permissions: [
-      { action: 'governance.policy.change' as const },
-      { action: 'governance.owner.transfer' as const },
-      { action: 'governance.role.grant' as const, role: 'founder' },
-      { action: 'governance.history.read' as const },
-      { action: 'commerce.seller.transition' as const, section: 'commerce' },
-      ...(['identity', 'presentation', 'privacy', 'eligibility', 'legal', 'commerce'] as const).flatMap((section) => ([
-        { action: 'settings.validate' as const, section },
-        { action: 'settings.publish' as const, section },
-        { action: 'settings.rollback' as const, section },
-        { action: 'settings.history.read' as const, section },
-      ])),
-    ] }],
+    roles: [
+      { id: 'founder', kind: 'founder' as const, permissions: [
+        { action: 'governance.policy.change' as const },
+        { action: 'governance.owner.transfer' as const },
+        { action: 'governance.role.grant' as const, role: 'founder' },
+        { action: 'governance.history.read' as const },
+        { action: 'commerce.seller.transition' as const, section: 'commerce' },
+        ...(['identity', 'presentation', 'privacy', 'eligibility', 'legal', 'commerce'] as const).flatMap((section) => ([
+          { action: 'settings.validate' as const, section },
+          { action: 'settings.publish' as const, section },
+          { action: 'settings.rollback' as const, section },
+          { action: 'settings.history.read' as const, section },
+        ])),
+      ] },
+      ...(options.scopedGovernance ? [
+        { id: 'presentation-operator', kind: 'operator' as const, permissions: [
+          { action: 'settings.validate' as const, section: 'presentation' as const },
+          { action: 'settings.publish' as const, section: 'presentation' as const },
+        ] },
+        { id: 'history-operator', kind: 'operator' as const,
+          permissions: [{ action: 'governance.history.read' as const }] },
+      ] : []),
+    ],
   }
   const evidence = [
     { ...runtimeContext.qualifications![0], source: 'local-publication' },
@@ -759,7 +773,7 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
     // row masked. It reads system views only; no fixture data or runtime
     // authority flows through it.
     observer: cluster.db,
-    store, ownerStore, workerStore, governanceStore, worker,
+    store, ownerStore, workerStore, governanceStore, worker, governance,
     merchantId: merchant.id,
     routeVersionId,
     connect: (group, poolMax) => connect(group as keyof typeof logins, poolMax),
