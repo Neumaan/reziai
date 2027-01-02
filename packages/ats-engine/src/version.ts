@@ -9,7 +9,7 @@
 export const ENGINE_NAME = 'resume-studio-ats' as const
 
 /** Core scoring/parsing code version. Bump on any behavior-affecting change. */
-export const ENGINE_VERSION = '0.3.0-prototype.3' as const
+export const ENGINE_VERSION = '0.3.0-prototype.4' as const
 
 export const TOKENIZER_VERSION = 'unicode-word-regex.2' as const
 

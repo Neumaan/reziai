@@ -1,6 +1,6 @@
 # Mutation verification
 
-The baseline passed 123 tests across 5 suites. 78 of 78 controls failed the named behavioral assertion with the designated diagnostic.
+The baseline passed 125 tests across 5 suites. 80 of 80 controls failed the named behavioral assertion with the designated diagnostic.
 
 Run with `pnpm --filter @resume-studio/ats-engine test:mutations`. The runner checks the structured diagnostic from the one selected test and removes each isolated source copy. Output is deterministic. To refresh this file, redirect the successful output to a temporary file, then replace this report.
 
@@ -84,3 +84,5 @@ Run with `pnpm --filter @resume-studio/ats-engine test:mutations`. The runner ch
 | 76 Evidence traversal bypasses the aggregate meter | match admission meters evidence traversal before reading or parsing records | Killed |
 | 77 Compact dashes hide a technical-subject denial | a compact dash still binds a denial to its technical subject | Killed |
 | 78 A relative clause borrows the main clause actor | explicit subject changes and candidate collaboration preserve attribution | Killed |
+| 79 A coordinated predicate escapes its relative-clause actor | a relative clause keeps its actor across an omitted coordinated subject | Killed |
+| 80 A participial modifier borrows candidate authority | participial attachment to another actor remains unconfirmed | Killed |

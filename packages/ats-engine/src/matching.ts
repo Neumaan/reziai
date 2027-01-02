@@ -40,6 +40,7 @@ const CLAUSE_BOUNDARY = /[;!?\r\n]+|(?<!\b[a-z])\.(?=\s|$)|\b(?:but|however|wher
 const RESUME_DENIAL = /^(?:(?:no|not|never|without|didn't|don't|haven't)\b|(?:did|do|have|had)\s+(?:not|never)\b)/
 const NOMINATIVE_TOPIC = /^(.{1,48}?)(?=\s*(?:[:-]|\s+(?:is|was|were|has|had)\b))/
 const RELATIVE = /\b(?:who|whose|whom|which|where|that)\b/
+const ATTACHED_ACTION = /\b(?:with|alongside|for|by)\s+(?:[\p{L}']+\s+){1,6}(?:using|building|writing|developing|implementing|configuring|maintaining|operating)\b/u
 const INCOMPLETE_DEGREE = /\b(?:coursework|courses?|study|studies|studied|student|all but dissertation|abd|program|enrolled|pursuing|expected|pending|incomplete|unfinished|dropped out|toward|towards|prerequisites?)\b/
 const AWARD = /^(?:(?:successfully|recently|have|had)\s+)*(?:earned|received|have|hold|holds|obtained|completed|was awarded|graduated with)\s+(?:(?:a|an|the|my)\s+)?/
 const FIRST_PERSON = /^(?:(?:i|we)\s+|(?:[\p{L}']+\s+){1,5}and i\s+)/u
@@ -77,6 +78,7 @@ function scopes(text: string): Scope[] {
         candidate = false
       }
       result.push({ clause: clean, candidate, body, inheritedDenial, predicate: action?.[0] ?? (role ? '' : undefined) })
+      if (RELATIVE.test(body)) candidate = false
       inheritedDenial ||= selfDenial
     }
   }
@@ -140,7 +142,8 @@ export function prepareEvidence(units: readonly EvidenceUnit[], policy: Policy, 
         budget.use(clause.length + 1)
         const signals = skills.get(hit.skillId) ?? []
         const precedesPredicate = predicate !== undefined && hit.start < bodyStart + predicate.length
-        const relative = RELATIVE.test(clause.slice(0, hit.start))
+        const prefix = clause.slice(0, hit.start)
+        const relative = RELATIVE.test(prefix) || ATTACHED_ACTION.test(prefix)
         const state = (candidate || unadorned) && !relative ? inheritedDenial ? 'negative' : polarity(clause, hit.start, hit.end) : 'qualified'
         const demonstrated = professional && candidate && predicate !== undefined && !precedesPredicate
         signals.push({ record, clause, polarity: state, demonstrated })

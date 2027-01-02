@@ -222,3 +222,20 @@ test('hard bounds take precedence for oversized malformed input', () => {
   assert.equal(assess(Array(20_001).fill(unreadable), [], limited(1)).readability.withheldReason, 'unassessable-input')
   assert.equal(match(python, Array(501).fill(null), limited(1)).match.withheldReason, 'evidence-oversized')
 })
+
+test('a relative clause keeps its actor across an omitted coordinated subject', () => {
+  const thirdParty = evidence('coordinated', 'I supported a team that built tools and used Python for the application.', { dates: range })
+  assert.notEqual(match(python, [thirdParty]).matches[0]?.status, 'confirmed', 'the relative actor must carry into its coordinated predicate')
+  assert.notEqual(match('5 years of Python required.', [thirdParty]).matches[0]?.status, 'confirmed')
+  const candidate = evidence('explicit', 'I supported a team that built tools, and I used Python for the application.')
+  assert.equal(match(python, [candidate]).matches[0]?.status, 'confirmed')
+})
+
+test('participial attachment to another actor remains unconfirmed', () => {
+  for (const text of ['Worked with coworkers using Python for the application.', 'Built tools for customers developing Python applications.',
+    'Worked alongside coworkers developing applications with Python.']) {
+    assert.notEqual(match(python, [evidence('attached', text)]).matches[0]?.status, 'confirmed',
+      'a participial modifier with an unresolved actor cannot confirm use')
+  }
+  assert.equal(match(python, [evidence('direct', 'Built tools using Python for the application.')]).matches[0]?.status, 'confirmed')
+})

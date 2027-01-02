@@ -271,4 +271,11 @@ export const controls = [
     '(?:who|whose|whom|which|where|that)', '(?:who|whose|whom|which|where)',
     'focused', 'explicit subject changes and candidate collaboration preserve attribution', { message: /I supported a team that used Python/ }),
 
+  control('79 A coordinated predicate escapes its relative-clause actor', 'matching.ts',
+    'if (RELATIVE.test(body)) candidate = false', 'void body',
+    'focused', 'a relative clause keeps its actor across an omitted coordinated subject', { message: /relative actor must carry into its coordinated predicate/ }),
+  control('80 A participial modifier borrows candidate authority', 'matching.ts',
+    ' || ATTACHED_ACTION.test(prefix)', '',
+    'focused', 'participial attachment to another actor remains unconfirmed', { message: /participial modifier with an unresolved actor cannot confirm use/ }),
+
 ]
