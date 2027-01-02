@@ -1,6 +1,10 @@
-export const sections = ['summary', 'experience', 'education', 'projects', 'skills', 'certifications'] as const
+import {
+  activeEditorPolicy, editorSectionIds, type EditorFontFamily, type EditorPaperSizeId,
+  type EditorPolicy, type EditorSectionId, type EditorTemplateId, type EffectiveRenderSettings,
+  type RenderSettings, type RenderSettingsField, type SavedRenderSettings,
+} from '@resume-studio/config/editor-policy'
 
-export type Section = (typeof sections)[number]
+export type Section = EditorSectionId
 export type EntrySection = 'experience' | 'education' | 'projects' | 'certifications'
 export type Bullet = { id: string; text: string }
 export type Entry = {
@@ -12,7 +16,10 @@ export type Entry = {
   bullets: Bullet[]
   evidence?: Bullet[]
 }
-export type Resume = {
+// The candidate's document content. Content validation is independent of the
+// saved layout preferences (`metadata`), so a malformed, missing or null
+// preference object can never cause valid content to be discarded.
+export type ResumeContent = {
   id: string
   title: string
   basics: { name: string; email: string; headline: string; phone: string; location: string; website: string }
@@ -22,16 +29,19 @@ export type Resume = {
   projects: Entry[]
   certifications: Entry[]
   skills: string[]
-  metadata: {
-    template: 'classic' | 'modern'
-    font: 'Lato' | 'Lora'
-    fontSize: number
-    margins: number
-    spacing: number
-    pageSize: 'A4' | 'LETTER'
-    sectionOrder: Section[]
-  }
 }
+// The full stored document: content plus the candidate's saved layout
+// preferences, preserved verbatim as an opaque value (they may be missing,
+// null, scalar, array, malformed, unregistered or out-of-bounds; rendering
+// always resolves them through `resolveEffectiveRenderSettings`, never
+// `metadata` directly). Nothing in the storage lifecycle rewrites them:
+// missing stays missing, null stays null, and every other original value
+// survives restoration and autosave exactly as stored.
+export type Resume = ResumeContent & { metadata: unknown }
+
+// The resume section registry is owned by the shared editor policy contract
+// (RS-009); the editor, preview and restore path consume it from there.
+export const sections: readonly Section[] = editorSectionIds
 
 export const sectionLabels: Record<Section, string> = {
   summary: 'Summary',
@@ -48,16 +58,23 @@ export const createEntry = (): Entry => ({
   id: createId(), title: '', organization: '', dates: '', url: '', bullets: [],
 })
 
-export const defaultSettings: Resume['metadata'] = {
-  template: 'classic',
-  font: 'Lato',
-  fontSize: 11,
-  margins: 47,
-  spacing: 1,
-  pageSize: 'LETTER',
-  sectionOrder: [...sections],
+// New-draft defaults come from the shared typed editor policy contract
+// (RS-009 through RS-003); the editor never defines a second policy source.
+// Every configured `newDraftDefaults` field — including `sectionOrder` —
+// reaches ordinary new-draft creation through this function.
+export function defaultSettingsFor(policy: EditorPolicy): RenderSettings {
+  return {
+    template: policy.newDraftDefaults.template,
+    font: policy.newDraftDefaults.font,
+    fontSize: policy.newDraftDefaults.fontSize,
+    margins: policy.newDraftDefaults.margins,
+    spacing: policy.newDraftDefaults.spacing,
+    pageSize: policy.newDraftDefaults.pageSize,
+    sectionOrder: [...policy.newDraftDefaults.sectionOrder],
+  }
 }
-export function emptyResume(): Resume {
+export const defaultSettings: RenderSettings = defaultSettingsFor(activeEditorPolicy)
+export function emptyResume(policy: EditorPolicy = activeEditorPolicy): Resume {
   return {
     id: createId(),
     title: 'Untitled resume',
@@ -68,13 +85,13 @@ export function emptyResume(): Resume {
     projects: [],
     skills: [],
     certifications: [],
-    metadata: { ...defaultSettings, sectionOrder: [...sections] },
+    metadata: defaultSettingsFor(policy),
   }
 }
 
-export function sampleResume(): Resume {
+export function sampleResume(policy: EditorPolicy = activeEditorPolicy): Resume {
   return {
-    ...emptyResume(),
+    ...emptyResume(policy),
     title: 'Alex Morgan — Product Designer',
     basics: {
       name: 'Alex Morgan',
@@ -115,7 +132,7 @@ export function sampleResume(): Resume {
   }
 }
 
-export function hasContent(resume: Resume, section: Section): boolean {
+export function hasContent(resume: ResumeContent, section: Section): boolean {
   if (section === 'summary') return Boolean(resume.summary.trim())
   if (section === 'skills') return resume.skills.some((skill) => skill.trim())
   return resume[section].some(hasEntryContent)
@@ -155,9 +172,48 @@ export function reorder<T>(array: readonly T[], from: number, to: number): T[] {
   return result
 }
 
-export function resumeText(resume: Resume): string {
+// The design controls read their options, bounds and steps from the shared
+// editor policy contract so a policy change reaches the controls without a
+// second hardcoded source (RS-009 configuration coverage).
+export type DesignControls = {
+  templates: readonly EditorTemplateId[]
+  fonts: readonly EditorFontFamily[]
+  paperSizes: readonly EditorPaperSizeId[]
+  fontSize: { min: number; max: number; step: number }
+  margins: { min: number; max: number; step: number }
+  spacing: { min: number; max: number; step: number }
+}
+
+/**
+ * The saved preferences after ONE explicit design change: an object base
+ * keeps every unrelated saved field verbatim (including invalid ones); a
+ * non-object base starts a fresh preferences object — an explicit candidate
+ * action is the only authorized replacement for unusable stored preferences.
+ */
+export function withSavedPreference(metadata: unknown, name: RenderSettingsField, value: unknown): SavedRenderSettings {
+  const base = typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata)
+    ? { ...(metadata as Record<string, unknown>) }
+    : {}
+  return { ...base, [name]: value }
+}
+
+export function designControlsFor(policy: EditorPolicy): DesignControls {
+  return {
+    templates: [...policy.catalog.templates],
+    fonts: [...policy.catalog.fonts],
+    paperSizes: [...policy.catalog.paperSizes],
+    fontSize: { ...policy.typography.fontSize },
+    margins: { ...policy.typography.margins },
+    spacing: { ...policy.typography.spacing },
+  }
+}
+
+// Plain-text export renders through the effective settings, never the saved
+// preferences directly: the effective section order is a complete, unique
+// permutation, so every section with content appears exactly once.
+export function resumeText(resume: ResumeContent, settings: EffectiveRenderSettings): string {
   const groups = [[resume.basics.name, resume.basics.headline, contactItems(resume.basics).map(({ text }) => text).join(' | ')].filter(Boolean).join('\n')]
-  for (const section of resume.metadata.sectionOrder) {
+  for (const section of settings.sectionOrder) {
     if (!hasContent(resume, section)) continue
     const content = section === 'summary' ? resume.summary.trim()
       : section === 'skills' ? resume.skills.filter((skill) => skill.trim()).join(', ')
