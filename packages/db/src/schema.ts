@@ -709,6 +709,10 @@ export const checkouts = pgTable('checkouts', {
   acceptedDocumentVersions: jsonb('accepted_document_versions').notNull(),
   acceptedNoticeVersion: text('accepted_notice_version'),
   catalogId: uuid('catalog_id').notNull(),
+  // Topic 12.3 §3.3 (checkpoint 12.3.2): the quote provenance pin - the publication
+  // the quote window was derived from, frozen at admission and thereafter
+  // equality-only together with expires_at. Pre-0020 rows keep NULL provenance.
+  quotePublicationId: uuid('quote_publication_id'),
 }, (table) => [
   unique('checkouts_account_request_unique').on(table.accountId, table.requestId),
   unique('checkouts_account_owner_unique').on(table.id, table.accountId),
@@ -722,6 +726,7 @@ export const checkouts = pgTable('checkouts', {
   foreignKey({ name: 'checkouts_acceptance_fk', columns: [table.acceptanceId], foreignColumns: [policyAcceptanceEvents.id] }),
   foreignKey({ name: 'checkouts_policy_publication_fk', columns: [table.policyPublicationId], foreignColumns: [policyBundleSnapshots.publicationId] }),
   foreignKey({ name: 'checkouts_catalog_fk', columns: [table.catalogId], foreignColumns: [catalogVersions.id] }),
+  foreignKey({ name: 'checkouts_quote_publication_fk', columns: [table.quotePublicationId], foreignColumns: [configPublications.id] }),
   index('checkouts_account_idx').on(table.accountId),
   index('checkouts_catalog_price_idx').on(table.catalogPriceId),
   index('checkouts_route_idx').on(table.routeVersionId),
@@ -729,6 +734,7 @@ export const checkouts = pgTable('checkouts', {
   index('checkouts_acceptance_idx').on(table.acceptanceId),
   index('checkouts_policy_publication_idx').on(table.policyPublicationId),
   index('checkouts_catalog_idx').on(table.catalogId),
+  index('checkouts_quote_publication_idx').on(table.quotePublicationId),
   check('checkouts_quote_shape', sql`
     ${table.quotedAmountMinor} > 0
     and ${table.quotedCurrency} ~ '^[A-Z]{3}$'`),
@@ -954,11 +960,51 @@ export const checkoutDispatchState = pgTable('checkout_dispatch_state', {
   providerCheckoutRef: text('provider_checkout_ref'),
   recordedAt: timestamp('recorded_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  // Topic 12.3 §5.1/§5.4 (checkpoint 12.3.2): the authorized-start provenance -
+  // absent at seed, set only by the authorized start transition and thereafter
+  // equality-only, including on the reference transition. Legacy rows preserve
+  // NULL pins and never qualify for the new first-dispatch path.
+  startInvocationId: uuid('start_invocation_id'),
+  startAt: timestamp('start_at', { withTimezone: true }),
+  planDigest: text('plan_digest'),
+  actorIdentityId: uuid('actor_identity_id'),
+  boundDeployment: text('bound_deployment'),
+  startPublicationId: uuid('start_publication_id'),
+  identityPolicyVersion: text('identity_policy_version'),
+  acceptanceEvidenceId: uuid('acceptance_evidence_id'),
+  sessionExpiresAtMs: bigint('session_expires_at_ms', { mode: 'bigint' }),
+  deadlineMs: bigint('deadline_ms', { mode: 'bigint' }),
+  sendBy: timestamp('send_by', { withTimezone: true }),
 }, (table) => [
   check('checkout_dispatch_state_shape', sql`${table.dispatchState} in ('not_dispatched', 'dispatch_started_uncertain', 'dispatched')
     and (${table.dispatchState} = 'dispatched') = (${table.providerCheckoutRef} is not null)
     and (${table.providerCheckoutRef} is null or octet_length(${table.providerCheckoutRef}) between 1 and 256)
     and isfinite(${table.recordedAt}) and isfinite(${table.updatedAt}) and ${table.updatedAt} >= ${table.recordedAt}`),
+  check('checkout_dispatch_start_tuple_shape', sql`
+    (${table.dispatchState} = 'not_dispatched') =
+      (${table.startInvocationId} is null
+        and ${table.startAt} is null
+        and ${table.planDigest} is null
+        and ${table.actorIdentityId} is null
+        and ${table.boundDeployment} is null
+        and ${table.startPublicationId} is null
+        and ${table.identityPolicyVersion} is null
+        and ${table.acceptanceEvidenceId} is null
+        and ${table.sessionExpiresAtMs} is null
+        and ${table.deadlineMs} is null
+        and ${table.sendBy} is null)
+    and (${table.planDigest} is null or ${table.planDigest} ~ '^[0-9a-f]{64}$')
+    and (${table.boundDeployment} is null or btrim(${table.boundDeployment}) <> '')
+    and (${table.identityPolicyVersion} is null
+      or ${table.identityPolicyVersion} ~ '^[a-z0-9][a-z0-9.-]{0,63}$')
+    and (${table.sessionExpiresAtMs} is null or ${table.sessionExpiresAtMs} > 0)
+    and (${table.deadlineMs} is null or ${table.deadlineMs} > 0)
+    and (${table.deadlineMs} is null or ${table.deadlineMs} <= ${table.sessionExpiresAtMs})
+    and (${table.startAt} is null or isfinite(${table.startAt}))
+    and (${table.sendBy} is null or isfinite(${table.sendBy}))`),
+  foreignKey({ name: 'checkout_dispatch_start_actor_fk', columns: [table.actorIdentityId], foreignColumns: [authIdentities.id] }),
+  foreignKey({ name: 'checkout_dispatch_start_publication_fk', columns: [table.startPublicationId], foreignColumns: [configPublications.id] }),
+  foreignKey({ name: 'checkout_dispatch_start_acceptance_fk', columns: [table.acceptanceEvidenceId], foreignColumns: [policyAcceptanceEvents.id] }),
 ])
 
 // Topic 7.8.1. Provisioning and the observation ledger are owner-only.
@@ -1119,4 +1165,55 @@ export const providerDisputeVersions = commerceAccess.table('provider_dispute_ve
     AND ${table.eventType} IN ('dispute.opened', 'dispute.won', 'dispute.lost')
     AND jsonb_typeof(${table.facts}) = 'object' AND octet_length(${table.facts}::text) <= 1024
     AND octet_length(${table.proofDigest}) = 32`),
+])
+
+// Topic 12.3 §5.2 (checkpoint 12.3.2, approved D8): the provenance-only dispatch
+// request record. Insert-only and immutable for the financial evidence retention
+// period; the closed representation stores only the destination base and the
+// fixed derivation inputs. No provider-hosted buyer URL, response body, payment
+// instrument, contact detail, signing material, reusable token, raw claim or
+// arbitrary metadata is stored.
+export const dodoDispatchRequests = commerceAccess.table('dodo_dispatch_requests', {
+  checkoutId: uuid('checkout_id').primaryKey().references(() => checkouts.id),
+  invocationId: uuid('invocation_id').notNull(),
+  startAt: timestamp('start_at', { withTimezone: true }).notNull(),
+  planDigest: text('plan_digest').notNull(),
+  sendBy: timestamp('send_by', { withTimezone: true }).notNull(),
+  deadlineMs: bigint('deadline_ms', { mode: 'bigint' }).notNull(),
+  publicationId: uuid('publication_id').notNull(),
+  bindingGeneration: bigint('binding_generation', { mode: 'bigint' }).notNull(),
+  scopeVersion: integer('scope_version').notNull(),
+  scopeDigest: text('scope_digest').notNull(),
+  encodingVersion: integer('encoding_version').notNull(),
+  providerOrigin: text('provider_origin').notNull(),
+  method: text('method').notNull(),
+  path: text('path').notNull(),
+  idempotencyKey: text('idempotency_key').notNull(),
+  providerProductRef: text('provider_product_ref').notNull(),
+  ttlMinutes: integer('ttl_minutes').notNull(),
+  returnUrlBase: text('return_url_base').notNull(),
+  providerRequestDigest: text('provider_request_digest').notNull(),
+  merchantAccountId: uuid('merchant_account_id').notNull(),
+  recordedAt: timestamp('recorded_at', { withTimezone: true }).notNull(),
+}, (table) => [
+  foreignKey({ name: 'dodo_dispatch_requests_publication_fk', columns: [table.publicationId],
+    foreignColumns: [configPublications.id] }),
+  foreignKey({ name: 'dodo_dispatch_requests_merchant_fk', columns: [table.merchantAccountId],
+    foreignColumns: [paymentMerchantAccounts.id] }),
+  check('dodo_dispatch_requests_shape', sql`
+    ${table.scopeVersion} = 1 and ${table.encodingVersion} = 1
+      and ${table.planDigest} ~ '^[0-9a-f]{64}$' and ${table.scopeDigest} ~ '^[0-9a-f]{64}$'
+      and ${table.providerRequestDigest} ~ '^[0-9a-f]{64}$'
+      and ${table.deadlineMs} > 0 and ${table.bindingGeneration} > 0
+      and ${table.ttlMinutes} between 15 and 1440
+      and ${table.method} = 'POST' and ${table.path} = '/checkouts'
+      and ${table.idempotencyKey} = 'checkout:' || ${table.checkoutId}::text
+      and octet_length(${table.providerProductRef}) between 1 and 256
+      and octet_length(${table.returnUrlBase}) between 1 and 2048
+      and octet_length(${table.providerOrigin}) between 8 and 256
+      and ${table.providerOrigin} like 'https://%'
+      and ${table.returnUrlBase} like 'https://%'
+      and position('?' in ${table.returnUrlBase}) = 0 and position('#' in ${table.returnUrlBase}) = 0
+      and position('@' in ${table.returnUrlBase}) = 0
+      and isfinite(${table.startAt}) and isfinite(${table.sendBy}) and isfinite(${table.recordedAt})`),
 ])

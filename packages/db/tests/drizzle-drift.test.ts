@@ -45,7 +45,9 @@ test('drizzle-kit check passes and unchanged schema generation is a clean no-op'
     const nextFiles = (await readdir(join(tempDir, 'migrations'))).filter((name) => name.endsWith('.sql')).sort()
     assert.equal(nextFiles.length, beforeFiles.length + 1)
     const generatedName = nextFiles.find((name) => !beforeFiles.includes(name))!
-    assert.match(generatedName, /^0020_incremental_probe\.sql$/)
+    // Checkpoint 12.3.2: 0020_checkout_admission_dispatch is the newest journal
+    // entry, so the probe's incremental extension generates the 0021 slot.
+    assert.match(generatedName, /^0021_incremental_probe\.sql$/)
     const generatedSql = await readFile(join(tempDir, 'migrations', generatedName), 'utf8')
     assert.match(generatedSql, /CREATE TABLE "audit_drift_probe"/)
     assert.doesNotMatch(
