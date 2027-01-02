@@ -18,7 +18,7 @@ export type FindingCatalogEntry = {
   readonly meaning: string
 }
 
-export const FINDING_CATALOG: readonly FindingCatalogEntry[] = [
+const ENTRIES: FindingCatalogEntry[] = [
   { code: 'doc.encrypted', title: 'Encrypted document', severity: 'export-blocker', dimension: 'readability', meaning: 'The document cannot be read at all; no assessment can run.' },
   { code: 'doc.no-text', title: 'No selectable text', severity: 'export-blocker', dimension: 'readability', meaning: 'The document has no extractable text (image-only or empty); scoring and parsing cannot run.' },
   { code: 'doc.bounds', title: 'Document exceeds supported bounds', severity: 'high', dimension: 'readability', meaning: 'The document exceeds the configured page or item limits for this profile.' },
@@ -48,6 +48,7 @@ export const FINDING_CATALOG: readonly FindingCatalogEntry[] = [
   { code: 'match.ambiguous', title: 'Unverified requirement evidence', severity: 'medium', dimension: 'match', meaning: 'The only evidence for a requirement is negated, qualified or keyword-stuffed.' },
   { code: 'match.related', title: 'Related (transferable) evidence', severity: 'low', dimension: 'match', meaning: 'Evidence exists in an adjacent area but not for the exact requirement; candidate confirmation is needed.' },
   { code: 'match.stuffing-suspected', title: 'Concentrated keyword matches', severity: 'medium', dimension: 'match', meaning: 'Most matched requirements are supported only by the same dense keyword line.' },
+  { code: 'doc.language', title: 'Writing language coverage unavailable', severity: 'low', dimension: 'quality', meaning: 'The cited original or structured blocks fall outside supported experimental writing coverage.' },
   { code: 'posting.language', title: 'Language coverage unavailable', severity: 'high', dimension: 'match', meaning: 'Posting or evidence text falls outside supported experimental language coverage.' },
   { code: 'match.no-assessable', title: 'No assessable weighted requirements', severity: 'low', dimension: 'match', meaning: 'The posting lacks supported scoring semantics or assessable requirements have zero weight.' },
   { code: 'match.invalid-evidence', title: 'Invalid evidence', severity: 'high', dimension: 'match', meaning: 'Evidence violates the input shape or identity rules.' },
@@ -55,6 +56,8 @@ export const FINDING_CATALOG: readonly FindingCatalogEntry[] = [
   { code: 'export.essential-field-unknown', title: 'Essential field preservation unknown', severity: 'export-blocker', dimension: 'readability', meaning: 'The fixture did not establish exact field preservation.' },
   { code: 'export.essential-field-lost', title: 'Essential field lost in export', severity: 'export-blocker', dimension: 'readability', meaning: 'A field present in the draft was not found in the exported file; affected scores are withheld.' },
 ]
+
+export const FINDING_CATALOG: readonly FindingCatalogEntry[] = Object.freeze(ENTRIES.map((entry) => Object.freeze(entry)))
 
 const CATALOG_INDEX: ReadonlyMap<string, FindingCatalogEntry> = new Map(
   FINDING_CATALOG.map((entry) => [entry.code, entry]),

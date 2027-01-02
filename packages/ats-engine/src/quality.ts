@@ -10,7 +10,7 @@
  * limitation is a zero-deduction withholding condition.
  */
 
-import type { DateRange, EvidenceUnit, ExtractedLine, Finding, LanguageCoverage } from './types.ts'
+import type { CoverageSource, DateRange, EvidenceUnit, ExtractedLine, Finding, LanguageCoverage } from './types.ts'
 import type { SectionCandidate as Section } from './sections.ts'
 import { checkChronology, parseDateRange, type ChronologyIssue } from './dates.ts'
 import { assessBlockLanguage } from './language.ts'
@@ -25,8 +25,7 @@ export type ContentBlock = {
   readonly text: string
   readonly kind: ContentBlockKind
   readonly section: string
-  readonly page: number
-  readonly line: number
+  readonly source: CoverageSource
   readonly dates?: DateRange
   readonly incidental?: boolean
 }
@@ -66,8 +65,7 @@ export function deriveContentBlocks(lines: readonly ExtractedLine[], sections: r
       text: content.replace(/^[-•▪●*·◦o]\s+/, ''),
       kind,
       section: currentSection,
-      page: line.page,
-      line: line.line,
+      source: { kind: 'line', page: line.page, line: line.line },
       dates: isDateLine ? parsed : undefined, incidental,
     })
   }
@@ -85,9 +83,8 @@ export function evidenceToBlocks(units: readonly EvidenceUnit[]): ContentBlock[]
       : unit.kind === 'education-entry' || unit.kind === 'certification-entry' || unit.kind === 'confirmed-fact' ? 'other'
       : 'other',
     section: unit.section,
-    page: 1,
-    line: 0,
-    dates: unit.dates,
+    source: { kind: 'evidence', evidenceId: unit.id },
+    dates: unit.dates ? { ...unit.dates } : undefined,
   }))
 }
 
@@ -124,8 +121,8 @@ function qualityFinding(
   return { code, severity, dimension: 'quality', points, evidence, rationale, guidance, target, requiresConfirmation }
 }
 
-function blockRef(block: ContentBlock): { kind: 'line'; page: number; line: number; excerpt: string } {
-  return { kind: 'line', page: block.page, line: block.line, excerpt: block.text.slice(0, 120) }
+function blockRef(block: ContentBlock): Finding['evidence'][number] {
+  return { ...block.source, excerpt: block.text.slice(0, 120) }
 }
 
 export type QualityCheckOptions = {
@@ -146,17 +143,19 @@ export function assessCoverage(
   languagePolicy: Readonly<{ minBlockTokens: number; englishMinRatio: number; inconclusiveBand: readonly [number, number]; incidentalNonLatinMax: number }>,
   budget?: WorkBudget,
 ): LanguageCoverage {
-  const uncoveredBlocks: Array<{ page: number; line: number; language: string; confidence: number }> = []
+  const uncoveredBlocks: Array<LanguageCoverage['uncoveredBlocks'][number]> = []
   for (const block of blocks) {
     if (block.incidental) continue
-    budget?.use(block.text.length * 2 + 1)
     const verdict = assessBlockLanguage(
       block.text,
       languagePolicy,
-      isTechnicalTerm,
+      isTechnicalTerm, budget,
     )
     if (verdict.verdict !== 'supported') {
-      uncoveredBlocks.push({ page: block.page, line: block.line, language: verdict.language, confidence: verdict.confidence })
+      const language = { language: verdict.language, confidence: verdict.confidence }
+      const source = { ...block.source }
+      if (source.kind === 'line') uncoveredBlocks.push({ ...language, source, page: source.page, line: source.line })
+      else uncoveredBlocks.push({ ...language, source })
     }
   }
   return {

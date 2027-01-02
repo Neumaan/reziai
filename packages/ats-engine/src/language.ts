@@ -1,6 +1,7 @@
 /** Conservative English block eligibility for the experimental profile. */
 
 import { classifyChar, normalizeKey, scriptProfile, tokenize } from './unicode.ts'
+import type { WorkBudget } from './bounds.ts'
 
 export type LanguageVerdict = {
   /** 'en' when confidently English; else a script family label or 'unknown'. */
@@ -22,7 +23,7 @@ const ENGLISH_MARKERS = new Set([
   'led', 'lead', 'leading', 'managed', 'managing', 'built', 'build', 'building', 'designed',
   'design', 'developed', 'developing', 'develop', 'experience', 'experienced', 'years', 'year',
   'skills', 'skill', 'proficient', 'including', 'included', 'include', 'includes', 'across',
-  'using', 'used', 'use', 'new', 'more', 'most', 'other', 'others', 'where', 'when',
+  'using', 'used', 'use', 'new', 'digital', 'accessible', 'experiences', 'more', 'most', 'other', 'others', 'where', 'when',
   'while', 'who', 'what', 'which', 'how', 'all', 'any', 'each', 'than', 'then', 'them', 'its',
   'about', 'into', 'over', 'under', 'after', 'before', 'during', 'within', 'without', 'between',
   'senior', 'junior', 'engineer', 'engineering', 'manager', 'management', 'project', 'projects',
@@ -36,10 +37,17 @@ const ENGLISH_MARKERS = new Set([
   'delivery', 'launch', 'launched', 'shipped', 'shipping', 'grew', 'growth', 'helped', 'helping',
   'requirements', 'required', 'preferred', 'qualifications', 'nice', 'welcome', 'excited', 'must',
   'designer', 'diploma', 'maintain', 'stakeholder', 'expectations', 'training', 'offer', 'employees',
-  'communication', 'strong', 'stuff', 'concurrent', 'consultant', 'expert', 'excited', 'did', 'things', 'computer', 'science', 'state', 'serving', 'requests', 'daily', 'deployed', 'configured', 'review', 'reviews', 'authorized', 'citizen', 'looking', 'tools', 'tests', 'interviews', 'responses',
+  'communication', 'strong', 'stuff', 'concurrent', 'consultant', 'expert', 'excited', 'did', 'things', 'computer', 'science', 'state', 'serving', 'requests', 'daily', 'worked', 'colleague', 'coworker', 'teammate', 'wanted', 'coursework', 'toward', 'completed', 'earned', 'expected', 'dropped', 'graduated', 'hold', 'deployed', 'configured', 'review', 'reviews', 'authorized', 'citizen', 'looking', 'tools', 'tests', 'interviews', 'responses',
   'also', 'but', 'not', 'no', 'nor', 'so', 'if', 'because', 'however', 'through', 'throughout',
 ])
 
+const CLAUSE_BREAK = /[;；]|[!?]+(?=\s|$)|(?<!\b[A-Za-z])\.(?=\s+\p{L})|\s+[—–-]\s+/u
+// A compact set of contrasting function words helps detect a language switch
+// in the middle of a Latin-script sentence. It is deliberately an abstention
+// signal and does not classify the language or exempt a token by itself.
+const CONTRAST_WORDS = new Set(['con', 'los', 'las', 'del', 'para', 'por', 'y', 'también', 'pero',
+  'avec', 'dans', 'pour', 'et', 'les', 'des', 'und', 'für', 'mit', 'das', 'dem', 'oder', 'nicht'])
+const MONTH_YEAR = /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{4}$/
 const INCIDENTAL = /^(?:[\p{N} ./+():-]+|[^\s@]+@[^\s@]+|(?:https?:\/\/|www\.)[^\s]+)$/iu
 
 function supported(confidence = 1): LanguageVerdict {
@@ -62,9 +70,11 @@ export function assessBlockLanguage(
   text: string,
   options: LanguagePolicy,
   exemptChecker: (normalized: string) => boolean = () => false,
+  budget?: WorkBudget,
 ): LanguageVerdict {
+  budget?.use(text.length * 2 + 1)
   const normalized = normalizeKey(text)
-  if (!normalized || INCIDENTAL.test(normalized)) return supported()
+  if (!normalized || INCIDENTAL.test(normalized) || MONTH_YEAR.test(normalized)) return supported()
   const scripts = scriptProfile(normalized)
   let nonLatinLetters = 0
   let topFamily = 'other'
@@ -81,30 +91,40 @@ export function assessBlockLanguage(
   const contactParts = normalized.split(/\s*\|\s*/)
   if (contactParts.length === 2 && /@/.test(contactParts[0]) && INCIDENTAL.test(contactParts[0])
     && /^[\p{L} .'-]{1,48},\s*[a-z]{2,3}$/u.test(contactParts[1])) return supported()
-  const clauses = text.normalize('NFKC').split(/[;；]|[!?]+(?=\s|$)|(?<!\b[A-Za-z])\.(?=\s+\p{L})|\s+[—–]\s+/u)
+  const clauses = text.normalize('NFKC').split(CLAUSE_BREAK)
   if (clauses.length > 1) {
     for (const clause of clauses) {
-      const verdict = assessBlockLanguage(clause, options, exemptChecker)
+      const verdict = assessBlockLanguage(clause, options, exemptChecker, budget)
       if (verdict.verdict !== 'supported') return verdict
     }
     return supported()
   }
-  // Commas also separate lists and names. Assess only substantial runs
-  // independently, then assess the original block for shared context.
+  // Exact registered terms may contain punctuation. Check each list term
+  // as a whole before tokenizing prose or splitting on a delimiter.
+  const terms = normalized.replace(/[.!?]+$/, '').split(/\s*[,|]\s*|\s+\/\s+/)
+  if (terms.every((part) => part && exemptChecker(part))) return supported()
+
+  // Commas also delimit non-prose fragments. Three word-like tokens or an
+  // explicit language-switch signal require a separate coverage decision.
   if (normalized.includes(',')) {
     for (const fragment of normalized.split(',')) {
-      if (tokenize(fragment).filter((token) => token.isWordLike).length < 5) continue
-      const verdict = assessBlockLanguage(fragment, options, exemptChecker)
+      budget?.use(fragment.length + 1)
+      const words = tokenize(fragment).filter((token) => token.isWordLike && /\p{L}/u.test(token.text))
+      if (words.length < 3 && !words.some((word) => CONTRAST_WORDS.has(word.text))) continue
+      const verdict = assessBlockLanguage(fragment, options, exemptChecker, budget)
       if (verdict.verdict !== 'supported') return verdict
     }
   }
-  // Full identifiers and exact lists may be incidental. A taxonomy hit in
-  // prose never exempts the remaining text.
-  if (normalized.split(/\s*[,|/]\s*/).every((part) => part && exemptChecker(part.replace(/[.!?]+$/, '')))) return supported()
   const meaningful = tokenize(normalized).filter((token) => token.isWordLike && /\p{L}/u.test(token.text)
     && !exemptChecker(token.text))
   if (!meaningful.length) {
     return nonLatinLetters === 0 ? supported() : { language: topFamily, confidence: 0, verdict: 'inconclusive' }
+  }
+  let contrast = 0
+  for (const token of meaningful) {
+    if (CONTRAST_WORDS.has(token.text)) contrast += 1
+    else if (ENGLISH_MARKERS.has(token.text)) contrast = 0
+    if (contrast >= 2) return { language: 'unknown', confidence: 0, verdict: 'inconclusive' }
   }
   const englishHits = meaningful.filter((token) => ENGLISH_MARKERS.has(token.text)).length
   const ratio = englishHits / meaningful.length

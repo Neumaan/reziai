@@ -73,18 +73,23 @@ export function segmentPosting(posting: string, maxSegments: number = BOUND_CEIL
     const lineStart = cursor
     const lineEnd = lineStart + line.length
     cursor = lineEnd + (posting[lineEnd] === '\r' && posting[lineEnd + 1] === '\n' ? 2 : posting[lineEnd] === '\n' ? 1 : 0)
-    const trimmed = line.trim()
+    let trimmed = line.trim()
     if (!trimmed) continue
-    const headingKey = normalizeKey(trimmed).replace(/[:•-]+$/, '').trim()
-    if (trimmed.length <= 60 && HEADING_LABELS.has(headingKey)) {
+    const colon = /[:：]/.exec(line)?.index
+    const heading = colon === undefined ? trimmed : line.slice(0, colon)
+    const headingKey = normalizeKey(heading).replace(/[:•-]+$/, '').trim()
+    let withinLine = 0
+    if (heading.length <= 60 && HEADING_LABELS.has(headingKey)) {
       inPreferred = PREFERRED_HEADING_LABELS.has(headingKey)
       inRequirements = !inPreferred && (headingKey !== 'responsibilities' && headingKey !== 'what you\'ll do' && headingKey !== 'duties' && headingKey !== 'the role' && headingKey !== 'about the role')
       inResponsibilities = headingKey === 'responsibilities' || headingKey === 'what you\'ll do' || headingKey === 'duties' || headingKey === 'the role' || headingKey === 'about the role'
-      continue
+      if (colon === undefined) continue
+      withinLine = colon + 1
+      trimmed = line.slice(withinLine).trim()
+      if (!trimmed) continue
     }
     // Sentence-split long lines; keep offsets exact relative to the line.
     const sentences = trimmed.split(/(?<=[.!?])\s+(?=[A-Z])/)
-    let withinLine = 0
     for (const sentence of sentences) {
       const startInLine = line.indexOf(sentence, withinLine)
       if (startInLine < 0) { withinLine += sentence.length + 1; continue }
@@ -112,17 +117,17 @@ function classifyKind(segment: PostingSegment): RequirementKind {
   for (const signal of PREFERRED_SIGNALS) {
     if (lower.includes(signal)) return 'preferred'
   }
-  if (segment.inPreferredSection) return 'preferred'
   for (const signal of MANDATORY_SIGNALS) {
     if (lower.includes(signal)) return 'mandatory'
   }
+  if (segment.inPreferredSection) return 'preferred'
   if (segment.inRequirementsSection) return 'mandatory'
   return 'unlabeled'
 }
 
 const KIND_RANK: Readonly<Record<RequirementKind, number>> = { unlabeled: 0, preferred: 1, mandatory: 2 }
 
-const BENEFIT = /^(?:(?:we|our company)\s+(?:offer|provide|cover|sponsor|pay for)|(?:benefits|perks|training provided))/i
+const BENEFIT = /^(?:(?:we|our company)\s+(?:offer|provide|cover|sponsor|pay for)|(?:benefits|perks|training provided)\b)/i
 
 export function extractRequirements(posting: string): readonly Requirement[] {
   const segments = segmentPosting(posting)
@@ -140,13 +145,13 @@ export function requirementsFromSegments(segments: readonly PostingSegment[], bu
     const benefit = BENEFIT.test(clause)
     const eligibility = ELIGIBILITY_SIGNALS.some((pattern) => pattern.test(segment.text))
     const responsibility = segment.inResponsibilitiesSection || RESPONSIBILITY_OPENERS.test(clause) || IMPERATIVE_VERBS.test(clause)
-    const qualified = benefit || eligibility || responsibility ? { type: 'unsupported' } as const : parseQualification(segment.text)
+    const qualified = benefit || eligibility || responsibility ? { type: 'unsupported' } as const : parseQualification(segment.text, budget)
     const category: RequirementCategory = benefit ? 'benefit' : eligibility ? 'eligibility' : responsibility ? 'responsibility'
       : qualified.type === 'education' ? 'education' : qualified.type === 'experience' || (qualified.type === 'skill' && qualified.minimumMonths !== undefined) ? 'experience'
       : qualified.type === 'skill' ? 'skill' : qualified.type === 'and' || qualified.type === 'or' ? 'compound' : 'other'
     const kind = classifyKind(segment)
     const span = { start: segment.start, end: segment.end }
-    const canonical = qualificationKey(qualified)
+    const canonical = qualificationKey(qualified, budget)
     const existing = canonical ? byCanonical.get(canonical) : undefined
     if (existing !== undefined) {
       const previous = requirements[existing]

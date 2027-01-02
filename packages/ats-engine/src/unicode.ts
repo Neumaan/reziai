@@ -70,7 +70,7 @@ export function classifyChar(char: string): ScriptFamily {
 export function normalizeKey(text: string): string {
   // toLowerCase without a locale argument is deterministic (Default Case
   // Conversion, no host-locale sensitivity) — see research notes.
-  return text.normalize('NFKC').toLowerCase().replace(/[\u2010-\u2015]/g, '-').replace(/\s+/g, ' ').trim()
+  return text.normalize('NFKC').replace(/[\u2018\u2019\u201b\u02bc]/g, "'").toLowerCase().replace(/[\u2010-\u2015]/g, '-').replace(/\s+/g, ' ').trim()
 }
 
 export type ScriptProfile = Readonly<Record<'letters', number>> & { scripts: Map<ScriptFamily, number> }

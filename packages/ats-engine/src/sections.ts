@@ -68,8 +68,10 @@ const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/
 const PHONE_PATTERN = /(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}/
 const LINK_PATTERN = /\b(?:https?:\/\/|www\.)[^\s,;]+|\b[a-z0-9-]+\.(?:com|net|org|io|dev|me|co|ai)\b[^\s,;]*/i
 const LOCATION_PATTERN = /\b([A-Z][a-zA-Z.'-]+(?:\s[A-Z][a-zA-Z.'-]+)*),\s*([A-Z]{2}|[A-Z][a-z]+)\b/
-const COMPACT_EAST_ASIAN = /^[\p{Script=Han}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{M}\s]+$/u
-const NAME_PATTERN = /^\p{L}[\p{L}\p{M}'’.-]*(?:\s+\p{L}[\p{L}\p{M}'’.-]*){0,3}$/u
+// Grammatical cues disqualify a header candidate while the positional and
+// name-shape checks use the same limits regardless of script.
+const HEADER_PROSE = /^(?:i\b|we\b|responsible\b|built\b|managed\b|led\b|developed\b|负责|負責|擅长|擅長|参与|參與|曾任)|\b(?:experience with|responsible for|worked on|speciali[sz]ed in)\b/u
+const NAME_PATTERN = /^\p{L}[\p{L}\p{M}'’.-]*(?:\s+\p{L}[\p{L}\p{M}'’.-]*){0,8}$/u
 
 /** Detect contact fields over the first page's leading lines. */
 export function detectContact(lines: ReadonlyArray<{ page: number; line: number; text: string }>): ContactFields {
@@ -94,8 +96,7 @@ export function detectContact(lines: ReadonlyArray<{ page: number; line: number;
     if (location && !result.location) result.location = { text: location[0], page, line }
     const trimmed = text.trim()
     const candidate = trimmed.split(/\s+\|\s+/, 1)[0]
-    const eastAsianName = COMPACT_EAST_ASIAN.test(candidate)
-    const compact = eastAsianName ? [...candidate.replace(/\s/g, '')].length <= 4 : candidate.length <= 64 && !/[.!?]$/.test(candidate)
+    const compact = [...candidate].length <= 96 && !/[!?]$/.test(candidate) && !HEADER_PROSE.test(normalizeKey(candidate))
     if (line === first?.line && hasNearbyContact && compact && NAME_PATTERN.test(candidate) && !SECTION_LABEL_KEYS.has(normalizeKey(candidate))) {
       result.name = { text: candidate, page, line }
     }

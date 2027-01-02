@@ -297,6 +297,15 @@ export type DimensionScore = {
   readonly deductions: readonly Finding[]
 }
 
+export type CoverageSource =
+  | { readonly kind: 'line'; readonly page: number; readonly line: number }
+  | { readonly kind: 'evidence'; readonly evidenceId: string }
+
+export type UncoveredBlock = { readonly language: string; readonly confidence: number } & (
+  | { readonly source: Extract<CoverageSource, { kind: 'line' }>; readonly page: number; readonly line: number }
+  | { readonly source: Extract<CoverageSource, { kind: 'evidence' }> }
+)
+
 export type LanguageCoverage = {
   /**
    * English coverage verdict for scoring (V1.0 English-only profile).
@@ -304,7 +313,7 @@ export type LanguageCoverage = {
    */
   readonly scoringLanguage: 'english' | 'mixed-with-uncovered' | 'uncovered'
   /** Blocks whose language is unsupported or inconclusive. */
-  readonly uncoveredBlocks: readonly { readonly page: number; readonly line: number; readonly language: string; readonly confidence: number }[]
+  readonly uncoveredBlocks: readonly UncoveredBlock[]
 }
 
 /** Effective engine provenance reported with every assessment. */

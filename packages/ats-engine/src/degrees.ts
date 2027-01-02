@@ -24,10 +24,10 @@ export function degreeRank(text: string): number | undefined {
   return degreeMention(text)?.level
 }
 
-export function degreeMention(text: string): { level: number; end: number } | undefined {
+export function degreeMention(text: string): { level: number; start: number; end: number } | undefined {
   for (const [pattern, level] of DEGREE_PATTERNS) {
     const match = pattern.exec(text)
-    if (match) return { level, end: match.index + match[0].length }
+    if (match) return { level, start: match.index, end: match.index + match[0].length }
   }
   return undefined
 }

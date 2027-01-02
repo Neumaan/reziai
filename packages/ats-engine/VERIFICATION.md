@@ -12,3 +12,18 @@ The independent review blocked PR #261 at `a7ac0863529eb96f1361b1f1b2b86a3c3909a
 | Mutation harness | #01 killed the wrong test and #21 used its title as the reason. | A passing baseline, a single fully anchored mutation in a disposable package, one designated test and its own structured assertion diagnostics. See [MUTATIONS.md](MUTATIONS.md). |
 
 The normal seams under test are the package's `assessDocument` and `assessMatch` entry points. The named tests in the mutation report are part of these behavioral suites. Production ownership and qualification evidence remain with the [RS-003 coverage contract](../../docs/v1.0/CONFIGURATION-COVERAGE.md). The fixture profile and results described here apply only to C-1.
+
+
+## Focused re-review remediation
+
+Reproduced the five remaining findings through public APIs at `ad431824b9e7f56505e9deccdbbb2a4eb33272a391806569f930a2dbe3faeedb`. The initial focused suite had 15 failures and one passing hard-limit control.
+
+| Finding | Blocked-head observation | Regression boundary |
+| --- | --- | --- |
+| Attribution and completion | A colleague's coordinated Python action confirmed skill and five-year duration at 100. Generic experience also credited a colleague's dated bullet. Coursework earned 100 against a degree, and the typographic apostrophe denial did not contradict the positive claim. | Actor inheritance, explicit subject changes, collaboration, dated actor-specific support, completion, and punctuation-equivalent conflicts with original evidence IDs. |
+| Qualification structure | A bare comma list became an OR and scored 100 with Python alone. Repeating an equivalent nested AND reduced the fixture from 50 to 33. | Comma-only conjunction, explicit alternatives, associative and commutative identity, exact original spans, and different duration thresholds. |
+| Eligibility and sources | A Spanish denial received 35 with the skill-entry label, a short Spanish clause scored 93 overall, a longer Japanese name withheld overall, and two structured records reported the same fabricated coordinates. | Identical rules across evidence kinds and sections, clause-level withholding, matched name-script fixtures, and zero-point findings with typed source references. |
+| Isolation | Changing the qualification returned for an unsupported posting changed an identical later assessment from unavailable to 100 under the same provenance. | Fresh results, frozen registries, copied structured dates, and nested mutations between identical public calls. |
+| Work | A one-unit budget read item text 80,000 times while traversing 20,000 blank items before returning empty. | Deterministic debit before item or evidence traversal, hard-limit precedence on oversized malformed input, and metered semantic evaluation and duplicate comparisons. |
+
+The separate public-API adversarial checks exercised actor attribution and role changes, coordinated and relative clauses, unfinished and awarded credentials, Unicode conflicts, all supported separator classes, associative deduplication, evidence-kind and placement invariance, candidate name substitutions, typed source integrity, returned-object mutation, and low-budget traversal. They caught a relative-clause attribution case and compact-dash negation case, both promoted to normal-entry regression tests with discriminating mutations. The standalone adversarial check ran against an isolated package snapshot. This work preserves the independent review and locked-set gates.

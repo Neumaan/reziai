@@ -81,6 +81,8 @@ test('education and experience alternatives use the same qualification expressio
 test('negation applies after the qualification and stops at a new clause', () => {
   const denial = dated('denial', 'Python: no practical experience.', 2016, 2021)
   assert.notEqual(match(python, [denial]).matches[0]?.status, 'confirmed', 'postposed skill negation must block confirmation')
+  const scopedClaim = evidence('scoped-denial', 'Built tools with Python: no practical experience.')
+  assert.notEqual(match(python, [scopedClaim]).matches[0]?.status, 'confirmed', 'postposed skill negation must block a contextual claim')
   assert.notEqual(match('5+ years of Python experience required.', [denial]).matches[0]?.status, 'confirmed')
   assert.notEqual(match('High school diploma required.', [evidence('ed', 'No high school diploma.', { kind: 'education-entry' })]).matches[0]?.status, 'confirmed')
   assert.equal(match(python, [evidence('scope', 'No Java; built Python APIs.')]).matches[0]?.status, 'confirmed')
@@ -203,7 +205,7 @@ test('a reconstructed line cannot exceed the line character ceiling', () => {
 test('near-duplicate comparison observes the work budget', () => {
   const bullets = Array.from({ length: 40 }, (_, n) =>
     `- Built tools for the team with key${n} name${n} case${n} value${n} part${n}.`)
-  const profile = { ...DEVELOPMENT_PROFILE, bounds: { ...DEVELOPMENT_PROFILE.bounds, maxWork: 18_000 } }
+  const profile = { ...DEVELOPMENT_PROFILE, bounds: { ...DEVELOPMENT_PROFILE.bounds, maxWork: 24_000 } }
   const result = doc([...resume, ...bullets], profile)
   assert.equal(result.readability.available, true)
   assert.equal(result.quality.withheldReason, 'work-limit', 'pair comparisons must consume the quality work budget')

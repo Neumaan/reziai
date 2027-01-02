@@ -1,6 +1,6 @@
 # Mutation verification
 
-The baseline passed 106 tests across 4 suites. 62 of 62 controls failed the named behavioral assertion with the designated diagnostic.
+The baseline passed 123 tests across 5 suites. 78 of 78 controls failed the named behavioral assertion with the designated diagnostic.
 
 Run with `pnpm --filter @resume-studio/ats-engine test:mutations`. The runner checks the structured diagnostic from the one selected test and removes each isolated source copy. Output is deterministic. To refresh this file, redirect the successful output to a temporary file, then replace this report.
 
@@ -68,3 +68,19 @@ Run with `pnpm --filter @resume-studio/ats-engine test:mutations`. The runner ch
 | 60 Commas hide unsupported prose | a substantial comma-delimited clause has independent language eligibility | Killed |
 | 61 Structured dates overwrite the cited source dates | cited source dates must agree with structured dates | Killed |
 | 62 Coverage depends on capitalization and em dashes | case and dash separators do not bypass substantive language eligibility | Killed |
+| 63 Coordination invents a candidate subject | an omitted subject preserves third-party attribution | Killed |
+| 64 Generic duration bypasses actor and predicate checks | generic professional experience applies the same attribution rule | Killed |
+| 65 Coursework proves a completed degree | a degree requirement needs evidence of credential completion | Killed |
+| 66 Unicode apostrophes hide contradictory evidence | punctuation normalization preserves negation and the original evidence references | Killed |
+| 67 A bare comma invents alternatives | comma-only skill lists never invent alternative qualifications | Killed |
+| 68 Equivalent associative groups score twice | associative and commutative expressions collapse without losing spans or distinct thresholds | Killed |
+| 69 Skills metadata bypasses language eligibility | an evidence kind never exempts unsupported prose | Killed |
+| 70 A short comma clause bypasses language eligibility | short mixed prose clauses cannot borrow English eligibility | Killed |
+| 71 Name eligibility depends on script and character count | corroborated names preserve eligibility across scripts and length | Killed |
+| 72 Structured language coverage invents document coordinates | uncovered structured blocks identify the actual evidence without document coordinates | Killed |
+| 73 Shared mutable qualification escapes through the public result | public qualification mutation cannot affect later assessments | Killed |
+| 74 Published catalog entries are mutable | nested public results and registries cannot affect subsequent assessments | Killed |
+| 75 Document traversal bypasses the aggregate meter | the aggregate meter rejects collections before traversing low-budget documents | Killed |
+| 76 Evidence traversal bypasses the aggregate meter | match admission meters evidence traversal before reading or parsing records | Killed |
+| 77 Compact dashes hide a technical-subject denial | a compact dash still binds a denial to its technical subject | Killed |
+| 78 A relative clause borrows the main clause actor | explicit subject changes and candidate collaboration preserve attribution | Killed |
