@@ -1,7 +1,8 @@
 import { useRef, useState, type ReactNode } from 'react'
 import { BriefcaseBusiness, ChevronDown, ChevronUp, FileBadge, Folder, GraduationCap, GripVertical, Plus, SlidersHorizontal, Trash2, Type, UserRound, Wrench } from 'lucide-react'
-import { createBullet, createEntry, reorder, sectionLabels, type Entry, type EntrySection, type Resume, type Section } from './document'
-import type { useResumeHistory } from './history'
+import { activeEditorPolicy, type EditorFontFamily, type EditorPaperSizeId, type EditorTemplateId, type EffectiveRenderSettings, type RenderSettingsField } from '@resume-studio/config/editor-policy'
+import { createBullet, createEntry, designControlsFor, reorder, sectionLabels, withSavedPreference, type Entry, type EntrySection, type Resume, type Section } from './document.ts'
+import type { useResumeHistory } from './history.ts'
 
 type Update = ReturnType<typeof useResumeHistory>['update']
 const sectionIcons = { summary: Type, experience: BriefcaseBusiness, education: GraduationCap, projects: Folder, skills: Wrench, certifications: FileBadge }
@@ -97,48 +98,69 @@ function SectionHeader({ icon, label, summary, open, onClick, handle, children }
   </div>
 }
 
-function Design({ resume, update }: { resume: Resume; update: Update }) {
-  const settings = resume.metadata
-  const set = <K extends keyof Resume['metadata']>(name: K, value: Resume['metadata'][K]) =>
-    update((current) => ({ ...current, metadata: { ...current.metadata, [name]: value } }), `design:${name}`)
+const templateLabels: Record<EditorTemplateId, string> = { classic: 'Classic', modern: 'Modern' }
+const paperLabels: Record<EditorPaperSizeId, string> = { LETTER: 'US Letter', A4: 'A4' }
+
+export function Design({ resume, update, settings }: { resume: Resume; update: Update; settings: EffectiveRenderSettings }) {
+  const controls = designControlsFor(activeEditorPolicy)
+  // The controls display the effective settings (policy fallbacks applied) but
+  // write explicit candidate choices into the saved preferences; an automatic
+  // fallback never rewrites what the candidate saved. A no-op action —
+  // re-selecting the value already in effect — writes nothing, so a recovered
+  // fallback can never be persisted as if it were a candidate choice.
+  const set = (name: RenderSettingsField, value: unknown) =>
+    update((current) => (settings as Record<string, unknown>)[name] === value
+      ? current
+      : { ...current, metadata: withSavedPreference(current.metadata, name, value) }, `design:${name}`)
   return <div className="design-options">
     <h2>Template</h2>
-    <div className="template-options">{(['classic', 'modern'] as const).map((template) =>
+    <div className="template-options">{controls.templates.map((template) =>
       <button className={`template-button ${template === settings.template ? 'active' : ''}`} aria-pressed={template === settings.template}
         key={template} onClick={() => set('template', template)}>
         <div className={`template-sheet ${template}`} aria-hidden="true"><b /><span /><i /><span /><span /><i /><span /></div>
-        <span>{template === 'classic' ? 'Classic' : 'Modern'}</span>
+        <span>{templateLabels[template]}</span>
       </button>)}</div>
     <h2>Typography & layout</h2>
     <div className="field-grid">
-      <label className="field"><span>Typeface</span><select value={settings.font} onChange={(event) => set('font', event.target.value as 'Lato' | 'Lora')}>
-        <option value="Lato">Lato</option><option value="Lora">Lora</option>
+      <label className="field"><span>Typeface</span><select value={settings.font} onChange={(event) => set('font', event.target.value as EditorFontFamily)}>
+        {controls.fonts.map((font) => <option key={font} value={font}>{font}</option>)}
       </select></label>
-      <label className="field"><span>Paper size</span><select value={settings.pageSize} onChange={(event) => set('pageSize', event.target.value as 'A4' | 'LETTER')}>
-        <option value="LETTER">US Letter</option><option value="A4">A4</option>
+      <label className="field"><span>Paper size</span><select value={settings.pageSize} onChange={(event) => set('pageSize', event.target.value as EditorPaperSizeId)}>
+        {controls.paperSizes.map((paper) => <option key={paper} value={paper}>{paperLabels[paper]}</option>)}
       </select></label>
     </div>
     <label className="range-field"><span>Font size <strong>{settings.fontSize} pt</strong></span>
-      <input aria-label="Font size" type="range" min={8.5} max={15} step={0.5} value={settings.fontSize} onChange={(event) => set('fontSize', +event.target.value)} />
+      <input aria-label="Font size" type="range" min={controls.fontSize.min} max={controls.fontSize.max} step={controls.fontSize.step}
+        value={settings.fontSize} onChange={(event) => set('fontSize', +event.target.value)} />
     </label>
     <label className="range-field"><span>Page margins <strong>{settings.margins} pt</strong></span>
-      <input aria-label="Page margins" type="range" min={24} max={72} value={settings.margins} onChange={(event) => set('margins', +event.target.value)} />
+      <input aria-label="Page margins" type="range" min={controls.margins.min} max={controls.margins.max} step={controls.margins.step}
+        value={settings.margins} onChange={(event) => set('margins', +event.target.value)} />
     </label>
     <label className="range-field"><span>Spacing <strong>{Math.round(settings.spacing * 100)}%</strong></span>
-      <input aria-label="Spacing" type="range" min={0.75} max={1.45} step={0.05} value={settings.spacing} onChange={(event) => set('spacing', +event.target.value)} />
+      <input aria-label="Spacing" type="range" min={controls.spacing.min} max={controls.spacing.max} step={controls.spacing.step}
+        value={settings.spacing} onChange={(event) => set('spacing', +event.target.value)} />
     </label>
   </div>
 }
 
-export function Editor({ resume, update }: { resume: Resume; update: Update }) {
+export function Editor({ resume, update, settings }: { resume: Resume; update: Update; settings: EffectiveRenderSettings }) {
   const [tab, setTab] = useState<'content' | 'design'>('content')
   const [expanded, setExpanded] = useState<string[]>(['experience'])
   const [dropTarget, setDropTarget] = useState<Section>()
   const dragging = useRef<Section>(undefined)
   const toggle = (section: string) => setExpanded((current) => current.includes(section) ? current.filter((item) => item !== section) : [...current, section])
-  const pushSection = (from: number, to: number) => update((current) => from === to ? current : ({
-    ...current, metadata: { ...current.metadata, sectionOrder: reorder(current.metadata.sectionOrder, from, to) },
-  }))
+  // A reorder is a real design change only when it moves a section inside the
+  // order; boundary moves (Alt+Up on the first section, drops past the ends)
+  // are no-ops that must not persist the recovered order as a saved choice.
+  const pushSection = (from: number, to: number) => update((current) => {
+    const order = settings.sectionOrder
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from === to
+      || from < 0 || to < 0 || from >= order.length || to >= order.length) return current
+    return {
+      ...current, metadata: withSavedPreference(current.metadata, 'sectionOrder', reorder(order, from, to)),
+    }
+  })
   const endDrag = () => { dragging.current = undefined; setDropTarget(undefined) }
 
   return <section className="editor-panel" aria-label="Resume editor">
@@ -147,7 +169,7 @@ export function Editor({ resume, update }: { resume: Resume; update: Update }) {
       <button className={tab === 'design' ? 'active' : ''} aria-pressed={tab === 'design'} onClick={() => setTab('design')}><SlidersHorizontal size={15} /> Design</button>
     </div>
     <div className="editor-scroll">
-      {tab === 'design' ? <Design resume={resume} update={update} /> : <div className="sections">
+      {tab === 'design' ? <Design resume={resume} update={update} settings={settings} /> : <div className="sections">
         <div className="section-card basics-card">
           <SectionHeader icon={<UserRound size={16} />} label="Personal details" summary={resume.basics.name} open={expanded.includes('contact')} onClick={() => toggle('contact')} />
           {expanded.includes('contact') && <div className="section-body fields">
@@ -160,7 +182,7 @@ export function Editor({ resume, update }: { resume: Resume; update: Update }) {
           </div>}
         </div>
         <div className="section-list-heading"><h2>Resume sections</h2></div>
-        {resume.metadata.sectionOrder.map((section, index, order) => {
+        {settings.sectionOrder.map((section, index, order) => {
           const Icon = sectionIcons[section]
           const open = expanded.includes(section)
           const count = section === 'summary' ? 0 : resume[section].length
