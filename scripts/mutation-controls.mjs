@@ -347,16 +347,19 @@ const controls = [
     assertion: 'the advisory quote serves only the closed projection',
   },
   {
-    // Topic 12.3 §2.7 (checkpoint 12.3.2): removing the single in-flight pass skip
-    // lets concurrent wakes overlap. The busy-skip acceptance is the designated
-    // assertion.
-    name: '12.3.2 V11 expiry sweep busy-skip removed',
-    file: expirySweep, tests: ['tests/commerce-expiry-sweep.test.ts'],
+    // Topic 12.3 §2.7 (checkpoint 12.3.2, V11): broadening the bounded selector to
+    // uncertain rows lets the sweep attempt the guarded not_dispatched transition
+    // on a dispatch_started_uncertain checkout. The never-selected acceptance is
+    // the designated assertion. (The busy-skip counterfactual hangs the stub
+    // harness rather than failing an assertion, so the in-flight discipline stays
+    // a positive test assertion.)
+    name: '12.3.2 V11 expiry selector broadened to uncertain rows',
+    file: migration20, tests: ['tests/commerce-expiry-sweep.test.ts'], pattern: 'never selected',
     edits: [[
-      "    if (stopped || inFlightPass) return undefined",
-      "    if (stopped) return undefined",
+      "    AND d.dispatch_state = 'not_dispatched'\n",
+      '',
     ]],
-    assertion: 'A second wake while the first pass holds the single in-flight slot skips',
+    assertion: 'the bounded selector never selects a live, uncertain, dispatched or paid row',
   },
   {
     // Topic 12.3 §1.3 (checkpoint 12.3.2): removing the pre-start rechecked-expiry

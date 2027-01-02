@@ -201,7 +201,7 @@ test('the bounded expiry sweep resolves abandoned undispatched checkouts on the 
     const paidCheckout = await world.insertCheckout(paid, { expiresAt: expiredAt() })
     await seedPaymentRow(paidCheckout, paid.account, `txn-sweep-paid-${world.suffix}`)
     const result = await sweepFor().wake()
-    assert.equal(result?.selected, 0)
+    assert.equal(result?.selected, 0, 'the bounded selector never selects a live, uncertain, dispatched or paid row')
     assert.equal(result?.unfulfilled, 0)
     assert.equal(await dispatchState(uncertainCheckout), 'dispatch_started_uncertain')
     assert.equal(await dispatchState(dispatchedCheckout), 'dispatched')
