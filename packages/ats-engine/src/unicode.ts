@@ -91,7 +91,7 @@ export function scriptProfile(text: string): ScriptProfile {
 
 export type Token = { readonly text: string; readonly isWordLike: boolean }
 
-const WORD_PATTERN = /[\p{L}\p{N}][\p{L}\p{N}\p{M}'’-]*|[^\s\p{L}\p{N}]+/gu
+const WORD_PATTERN = /[\p{L}\p{N}][\p{L}\p{N}\p{M}'’‘ʼ\p{Pd}]*|[^\s\p{L}\p{N}]+/gu
 
 /**
  * Deterministic word tokenization — the single qualified implementation

@@ -17,9 +17,33 @@ const MONTHS: ReadonlyMap<string, number> = new Map([
 ])
 
 /** Resolve a month name or abbreviation token to its number. */
-function monthToken(token: string): number | undefined {
+export function monthToken(token: string): number | undefined {
   const key = token.toLowerCase().replace(/\.$/, '')
   return MONTHS.get(key) ?? MONTHS.get(key.slice(0, 3)) ?? (key === 'sept' ? 9 : undefined)
+}
+
+/**
+ * Report whether `text` contains an ongoing range marker ("- Present") or a
+ * date strictly after `now` (or an unmonth-qualified year equal to `now.year`
+ * when `allowCurrentYearWithoutMonth` is false). Deterministic against `now`.
+ */
+export function hasFutureOrOngoingDate(
+  text: string,
+  now: { readonly year: number; readonly month: number },
+  allowCurrentYearWithoutMonth = false,
+): boolean {
+  if (/(?:-|–|—|\bto\b)\s*(?:present|current|now)\b/i.test(text)) return true
+  const pattern = new RegExp(`(?:${MONTH_GROUP}\\s+)?\\b(19\\d{2}|20\\d{2}|21\\d{2})\\b`, 'gi')
+  for (const match of text.matchAll(pattern)) {
+    const month = match[1] ? monthToken(match[1]) : undefined
+    const year = Number(match[2])
+    if (year > now.year) return true
+    if (year === now.year) {
+      if (month !== undefined && month > now.month) return true
+      if (month === undefined && !allowCurrentYearWithoutMonth) return true
+    }
+  }
+  return false
 }
 
 const MONTH_GROUP = String.raw`((?:jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)[a-z]*)\.?`

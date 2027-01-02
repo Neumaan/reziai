@@ -1,6 +1,7 @@
 /** Conservative English block eligibility for the experimental profile. */
 
 import { classifyChar, normalizeKey, scriptProfile, tokenize } from './unicode.ts'
+import { parseDateRange } from './dates.ts'
 import type { WorkBudget } from './bounds.ts'
 
 export type LanguageVerdict = {
@@ -37,11 +38,10 @@ const ENGLISH_MARKERS = new Set([
   'delivery', 'launch', 'launched', 'shipped', 'shipping', 'grew', 'growth', 'helped', 'helping',
   'requirements', 'required', 'preferred', 'qualifications', 'nice', 'welcome', 'excited', 'must',
   'designer', 'diploma', 'maintain', 'stakeholder', 'expectations', 'training', 'offer', 'employees',
-  'communication', 'strong', 'stuff', 'concurrent', 'consultant', 'expert', 'excited', 'did', 'things', 'computer', 'science', 'state', 'serving', 'requests', 'daily', 'worked', 'colleague', 'coworker', 'teammate', 'wanted', 'coursework', 'toward', 'completed', 'earned', 'expected', 'dropped', 'graduated', 'hold', 'deployed', 'configured', 'review', 'reviews', 'authorized', 'citizen', 'looking', 'tools', 'tests', 'interviews', 'responses',
+  'communication', 'strong', 'stuff', 'concurrent', 'consultant', 'expert', 'did', 'things', 'computer', 'science', 'state', 'serving', 'requests', 'daily', 'colleague', 'coworker', 'teammate', 'wanted', 'coursework', 'toward', 'completed', 'earned', 'conferred', 'awarded', 'may', 'expected', 'dropped', 'graduated', 'hold', 'deployed', 'configured', 'review', 'reviews', 'authorized', 'citizen', 'looking', 'tools', 'tests', 'interviews', 'responses',
   'also', 'but', 'not', 'no', 'nor', 'so', 'if', 'because', 'however', 'through', 'throughout',
 ])
 
-const CLAUSE_BREAK = /[;；]|[!?]+(?=\s|$)|(?<!\b[A-Za-z])\.(?=\s+\p{L})|\s+[—–-]\s+/u
 // A compact set of contrasting function words helps detect a language switch
 // in the middle of a Latin-script sentence. It is deliberately an abstention
 // signal and does not classify the language or exempt a token by itself.
@@ -49,9 +49,77 @@ const CONTRAST_WORDS = new Set(['con', 'los', 'las', 'del', 'para', 'por', 'y', 
   'avec', 'dans', 'pour', 'et', 'les', 'des', 'und', 'für', 'mit', 'das', 'dem', 'oder', 'nicht'])
 const MONTH_YEAR = /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{4}$/
 const INCIDENTAL = /^(?:[\p{N} ./+():-]+|[^\s@]+@[^\s@]+|(?:https?:\/\/|www\.)[^\s]+)$/iu
+const HEADER_ENTITY = /^[\p{Lu}][\p{L}\p{M}'’‘ʼ\p{Pd}.]*(?:\s+(?:[\p{Lu}][\p{L}\p{M}'’‘ʼ\p{Pd}.]*|&)){0,2}$/u
 
 function supported(confidence = 1): LanguageVerdict {
   return { language: 'en', confidence, verdict: 'supported' }
+}
+
+function stripTrailingSentencePunct(value: string): string {
+  let end = value.length
+  while (end > 0 && '.!?'.includes(value[end - 1])) end -= 1
+  return value.slice(0, end)
+}
+
+/**
+ * Deterministic single-pass O(n) clause splitter. Avoids backtracking regexes
+ * on long whitespace or punctuation runs while handling pipes, spaced slashes,
+ * dashes, semicolons, exclamation/question marks, and sentence periods.
+ */
+export function splitClauses(raw: string): string[] {
+  const s = raw.normalize('NFKC').replace(/\s+/g, ' ').trim()
+  if (!s) return []
+  const clauses: string[] = []
+  let start = 0
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (ch === ';' || ch === '；' || ch === '|' || ch === '—') {
+      clauses.push(s.slice(start, i))
+      start = i + 1
+      continue
+    }
+    if (ch === '!' || ch === '?' || ch === '！' || ch === '？') {
+      clauses.push(s.slice(start, i))
+      while (i + 1 < s.length && '!?！？'.includes(s[i + 1])) i += 1
+      start = i + 1
+      continue
+    }
+    if ((ch === '–' || ch === '-' || ch === '/') && i > 0 && s[i - 1] === ' ' && i + 1 < s.length && s[i + 1] === ' ') {
+      clauses.push(s.slice(start, i - 1))
+      start = i + 2
+      i += 1
+      continue
+    }
+    if (ch === '/' && i >= 3 && i + 3 < s.length && /\p{L}{3}/u.test(s.slice(i - 3, i)) && /\p{L}{3}/u.test(s.slice(i + 1, i + 4))) {
+      let wordStart = i - 1
+      while (wordStart >= 0 && s[wordStart] !== ' ' && i - wordStart <= 48) wordStart -= 1
+      const token = s.slice(wordStart + 1, i)
+      if (!/[@:]|\b(?:https?|www)\b/i.test(token)) {
+        clauses.push(s.slice(start, i))
+        start = i + 1
+        continue
+      }
+    }
+    if (ch === '–' && i > 0 && i + 1 < s.length && /\p{L}/u.test(s[i - 1]) && /\p{L}/u.test(s[i + 1])) {
+      clauses.push(s.slice(start, i))
+      start = i + 1
+      continue
+    }
+    if (ch === '.' && i + 2 < s.length && s[i + 1] === ' ' && /\p{L}/u.test(s[i + 2])) {
+      let wordStart = i - 1
+      while (wordStart >= 0 && s[wordStart] !== ' ' && i - wordStart <= 48) wordStart -= 1
+      const token = s.slice(wordStart + 1, i)
+      const isAbbreviation = /^(?:[A-Za-z](?:\.[A-Za-z])*|[Pp]h\.?[Dd]|[Ss]t|[Dd]r|[Mm]rs?|[Jj]r|[Ss]r)$/.test(token)
+      const isDomainLike = /[@/]|\b(?:https?|www)\b/i.test(token)
+      if (!isAbbreviation && !isDomainLike) {
+        clauses.push(s.slice(start, i))
+        start = i + 2
+        i += 1
+      }
+    }
+  }
+  if (start <= s.length) clauses.push(s.slice(start))
+  return clauses.map((part) => part.trim()).filter(Boolean)
 }
 
 export type LanguagePolicy = Readonly<{
@@ -91,26 +159,40 @@ export function assessBlockLanguage(
   const contactParts = normalized.split(/\s*\|\s*/)
   if (contactParts.length === 2 && /@/.test(contactParts[0]) && INCIDENTAL.test(contactParts[0])
     && /^[\p{L} .'-]{1,48},\s*[a-z]{2,3}$/u.test(contactParts[1])) return supported()
-  const clauses = text.normalize('NFKC').split(CLAUSE_BREAK)
+  // Exact registered terms may contain punctuation. Check each list term
+  // as a whole before splitting clauses or tokenizing prose.
+  const terms = stripTrailingSentencePunct(normalized).split(/\s*[,|]\s*|\s+\/\s+/)
+  if (terms.every((part) => part && exemptChecker(part))) return supported()
+
+  const clauses = splitClauses(text)
   if (clauses.length > 1) {
-    for (const clause of clauses) {
-      const verdict = assessBlockLanguage(clause, options, exemptChecker, budget)
-      if (verdict.verdict !== 'supported') return verdict
+    const pipeHeaderWithDates = text.includes('|') && text.split(/\s*\|\s*/).some((part) => !('reason' in parseDateRange(part.trim())))
+    const verdicts = clauses.map((clause) => ({ clause, verdict: assessBlockLanguage(clause, options, exemptChecker, budget) }))
+    const hasSupported = verdicts.some(({ verdict }) => verdict.verdict === 'supported')
+    for (const { clause, verdict } of verdicts) {
+      if (verdict.verdict === 'supported') continue
+      if (pipeHeaderWithDates && hasSupported && HEADER_ENTITY.test(clause)
+        && !clause.toLowerCase().split(/\s+/).some((word) => CONTRAST_WORDS.has(word))) {
+        continue
+      }
+      return verdict
     }
     return supported()
   }
-  // Exact registered terms may contain punctuation. Check each list term
-  // as a whole before tokenizing prose or splitting on a delimiter.
-  const terms = normalized.replace(/[.!?]+$/, '').split(/\s*[,|]\s*|\s+\/\s+/)
-  if (terms.every((part) => part && exemptChecker(part))) return supported()
 
-  // Commas also delimit non-prose fragments. Three word-like tokens or an
-  // explicit language-switch signal require a separate coverage decision.
+  // Commas also delimit non-prose fragments. Three word-like tokens, a contrast
+  // word, or two non-technical non-English words require independent coverage.
   if (normalized.includes(',')) {
     for (const fragment of normalized.split(',')) {
       budget?.use(fragment.length + 1)
       const words = tokenize(fragment).filter((token) => token.isWordLike && /\p{L}/u.test(token.text))
-      if (words.length < 3 && !words.some((word) => CONTRAST_WORDS.has(word.text))) continue
+      const nonTech = words.filter((word) => !exemptChecker(word.text))
+      if (words.length < 3 && !words.some((word) => CONTRAST_WORDS.has(word.text))) {
+        if (nonTech.length === 2 && !nonTech.some((word) => ENGLISH_MARKERS.has(word.text))) {
+          return { language: 'unknown', confidence: 0, verdict: 'inconclusive' }
+        }
+        continue
+      }
       const verdict = assessBlockLanguage(fragment, options, exemptChecker, budget)
       if (verdict.verdict !== 'supported') return verdict
     }

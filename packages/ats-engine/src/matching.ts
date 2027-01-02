@@ -5,7 +5,7 @@ import type {
 import { findSkillMentions, isTechnicalTerm, SKILL_ENTRIES, skillById } from './taxonomy.ts'
 import { normalizeKey } from './unicode.ts'
 import { degreeMention, degreeName } from './degrees.ts'
-import { totalMonthsMerged } from './dates.ts'
+import { hasFutureOrOngoingDate, totalMonthsMerged } from './dates.ts'
 import type { WorkBudget } from './bounds.ts'
 
 type Policy = ScoringProfile['match']
@@ -27,23 +27,26 @@ type Match = {
   readonly skillId?: string
 }
 
-const NEGATION = /\b(?:no|not|never|without|neither|lacks?|lacking|none|didn't|don't|doesn't|haven't|hasn't|cannot|can't)\b/
-const QUALIFICATION = /\b(?:limited|basic|beginner|familiar with|exposure to|aware of|learning|currently enrolled|in progress|pursuing|candidate for|expected|plan(?:s|ned|ning)? to|a plan to|a proposal to|intend(?:s|ed)? to|asked (?:us|me) to|requested (?:us|me) to|wanted (?:us|me) to|would (?:use|build|implement)|will (?:complete|earn|graduate|be (?:completed|awarded)))\b/
-const AFTER_NEGATION = /^(?:\s*[:,–—-]\s*|\s+)(?:(?:i |we )?(?:have |had |was |were |is |are |am |do |did |has )?)(?:no\b|not\b(?! only\b)|never\b|none\b|without\b)/
-const AFTER_QUALIFICATION = /^(?:\s*[:,–—-]\s*|\s+)(?:(?:experience|proficiency|knowledge)\s+)?(?:is |was )?(?:in progress|pending|expected|incomplete|unfinished|candidate|coursework only|limited|basic|reading only)\b/
+const NEGATION = /\b(?:no|not|never|without|neither|lacks?|lacking|none|didn't|don't|doesn't|haven't|hasn't|cannot|can't|rather than|instead of)\b/
+const QUALIFICATION = /\b(?:limited|basic|beginner|familiar with|exposure to|aware of|learning|currently enrolled|in progress|pursuing|candidate for|expected|anticipated|projected|scheduled|forthcoming|prospective|plan(?:s|ned|ning)? to|a plan to|a proposal to|intend(?:s|ed)? to|asked (?:us|me) to|requested (?:us|me) to|wanted (?:us|me) to|would (?:use|build|implement)|will (?:complete|earn|graduate|be (?:completed|awarded|conferred|granted)))\b/
+const AFTER_NEGATION = /^(?:\s*[:–—-]\s*|\s+(?:(?:i |we )?(?:have |had |was |were |is |are |am |do |did |has )?)(?:no\b|not\b(?! only\b)|never\b|none\b))/
+const AFTER_QUALIFICATION = /^(?:\s*[:–—-]\s*|\s+)(?:(?:experience|proficiency|knowledge)\s+)?(?:is |was )?(?:in progress|pending|expected|incomplete|unfinished|candidate|coursework only|limited|basic|reading only)\b/
 const ACTION = /^(?:(?:also|then|recently|successfully|previously|directly|personally|have|had)\s+)*(?:built|designed|used|ran|developed|deployed|implemented|improved|created|configured|worked|managed|led|tested|maintained|shipped|automated|operated|wrote|analyzed|debugged|migrated|supported|applied|demonstrated|collaborated|contributed|completed|earned|graduated|received)\b/
 const ROLE = /^(?:(?:concurrent|senior|junior|lead|staff|principal|freelance|part-time)\s+)*(?:\S+\s+){0,2}(?:engineer|developer|consultant|analyst|designer|manager|administrator)\b(?!\s+(?:job|application|candidate|opening|vacancy)\b)/
 const COORDINATED = new RegExp(
-  String.raw`(?:,|\band\b|\bthen\b|\s+-\s+)\s*(?=(?:(?:i|we|he|she|they|my|our|the|another)\b|(?:[\p{L}']+\s+){0,4}${ACTION.source.slice(1)}))`, 'u',
+  String.raw`(?:,|\band\b|\bthen\b|\s+-\s+)\s*(?=(?:(?:i|we|he|she|they|my|our|the|another)\b|(?:[\p{L}']+\s+){0,4}${ACTION.source.slice(1)}|(?:[\p{L}'./+-]+\s+){1,4}(?:is|are|was|were|has|have|had)\b))`, 'u',
 )
-const CLAUSE_BOUNDARY = /[;!?\r\n]+|(?<!\b[a-z])\.(?=\s|$)|\b(?:but|however|whereas|although|instead)\b/
-const RESUME_DENIAL = /^(?:(?:no|not|never|without|didn't|don't|haven't)\b|(?:did|do|have|had)\s+(?:not|never)\b)/
+const CLAUSE_BOUNDARY = /[;!?\r\n]+|(?<!\b[a-z])\.(?=\s|$)|\b(?:but|however|whereas|although|though|instead(?!\s+of\b)|because|unless|until|whenever|wherever)\b|\b(?:while|when|where|before|after)\b(?!\s+(?:using|building|writing|developing|implementing|configuring|maintaining|operating|deploying|testing|running|designing|migrating|analyzing|debugging|shipping|creating|working)\b)|\bsince\b(?=\s+(?:i|we|he|she|they|my|our|the|a|an|his|her|their|another)\b)/
+const CONTRASTIVE_NEGATION = /,\s*(?=(?:not|never|nor)\b(?!\s+only\b))|(?:,\s*)?(?=\b(?:without|rather than|instead of)\b)|\(\s*(?=(?:not|never)\b(?!\s+only\b))/
+const RESUME_DENIAL = /^(?:(?:no|not|never|without|didn't|don't|haven't|rather than|instead of)\b|(?:did|do|have|had)\s+(?:not|never)\b)/
 const NOMINATIVE_TOPIC = /^(.{1,48}?)(?=\s*(?:[:-]|\s+(?:is|was|were|has|had)\b))/
 const RELATIVE = /\b(?:who|whose|whom|which|where|that)\b/
-const ATTACHED_ACTION = /\b(?:with|alongside|for|by)\s+(?:[\p{L}']+\s+){1,6}(?:using|building|writing|developing|implementing|configuring|maintaining|operating)\b/u
-const INCOMPLETE_DEGREE = /\b(?:coursework|courses?|study|studies|studied|student|all but dissertation|abd|program|enrolled|pursuing|expected|pending|incomplete|unfinished|dropped out|toward|towards|prerequisites?)\b/
-const AWARD = /^(?:(?:successfully|recently|have|had)\s+)*(?:earned|received|have|hold|holds|obtained|completed|was awarded|graduated with)\s+(?:(?:a|an|the|my)\s+)?/
+const ATTACHED_ACTION = /\b(?:with|alongside|for|by|under|supporting|mentoring|leading|helping|assisting|managing|supervising|managed|supervised|led|directed|oversaw|mentored|trained|guided|coached|supported|assisted|helped|coordinated)\s+(?:[\p{L}']+\s+){1,6}(?:using|building|writing|developing|implementing|configuring|maintaining|operating|learning|studying|working)\b/u
+const OBJECT_INFINITIVE = /\b(?:led|lead|leading|asked|told|mentored|trained|guided|helped|enabled|allowed|encouraged|directed|hired|instructed|persuaded|required|requiring|wanted|expected|needed|forced|advised|coached|empowered|invited)\s+(?:[\p{L}']+\s+){1,5}to\s+(?:use|build|write|develop|implement|configure|maintain|operate|adopt|learn|run|deploy|master|study)\b/u
+const INCOMPLETE_DEGREE = /\b(?:coursework|courses?|study|studies|studied|studying|student|attending|attended|all but dissertation|abd|program|enrolled|pursuing|expected|anticipated|projected|scheduled|forthcoming|prospective|pending|incomplete|unfinished|dropped out|withdrew|withdrawal|toward|towards|prerequisites?|equivalent|training|accepted|admitted|transferred|candidate|ongoing|in progress|graduating|class of)\b|\bto be (?:conferred|awarded|completed|granted)\b/
+const AWARD = /^(?:(?:successfully|recently|have|had)\s+)*(?:earned|received|have|hold|holds|obtained|completed|conferred|was awarded|graduated with)\s+(?:(?:a|an|the|my)\s+)?/
 const FIRST_PERSON = /^(?:(?:i|we)\s+|(?:[\p{L}']+\s+){1,5}and i\s+)/u
+const SUBORDINATE_PARTICIPLE = /\b(?:while|when|before|after)\s+(?:using|building|writing|developing|implementing|configuring|maintaining|operating|deploying|testing|running|designing|migrating|analyzing|debugging|shipping|creating|working)\b/
 
 type Scope = { readonly clause: string; readonly candidate: boolean; readonly body: string; readonly inheritedDenial: boolean; readonly predicate?: string }
 
@@ -59,27 +62,36 @@ function scopes(text: string): Scope[] {
   for (const sentence of normalized.split(CLAUSE_BOUNDARY)) {
     let inheritedDenial = false
     for (const clause of sentence.split(COORDINATED)) {
-      const clean = clause.trim().replace(/^[-•]\s*/, '')
-      if (!clean) continue
-      const first = FIRST_PERSON.exec(clean)
-      const body = first ? clean.slice(first[0].length) : clean
-      const action = ACTION.exec(body)
-      const explicitOther = /^(?:he|she|they|my|our|the|a|an|his|her|their|another)\b/.test(body)
-      const role = !explicitOther && ROLE.test(body) && (
-        /^(?:(?:concurrent|senior|junior|lead|staff|principal|freelance|part-time|software|data|backend|frontend|cloud|systems|platform|product)\s+)*(?:engineer|developer|consultant|analyst|designer|manager|administrator)\b/.test(body)
-        || findSkillMentions(body).some((hit) => /^(?:(?:concurrent|senior|junior|lead|staff|principal|freelance|part-time)\s+)*$/.test(body.slice(0, hit.start)))
-      )
-      const topic = NOMINATIVE_TOPIC.exec(body)?.[1]
-      const selfDenial = RESUME_DENIAL.test(body) || (!!topic && isTechnicalTerm(topic.trim()) && NEGATION.test(body))
-      if (first) {
-        candidate = true
-        inheritedDenial = false
-      } else if (explicitOther || (!action && !role && !selfDenial && degreeMention(body)?.start !== 0)) {
-        candidate = false
+      const subclauses = clause.split(CONTRASTIVE_NEGATION)
+      for (let index = 0; index < subclauses.length; index++) {
+        const contrastive = index > 0
+        const clean = subclauses[index].trim().replace(/^[-•]\s*/, '')
+        if (!clean) continue
+        if (contrastive) {
+          result.push({ clause: clean, candidate, body: clean, inheritedDenial: false, predicate: undefined })
+          continue
+        }
+        const first = FIRST_PERSON.exec(clean)
+        const body = first ? clean.slice(first[0].length) : clean
+        const subParticiple = SUBORDINATE_PARTICIPLE.test(body)
+        const action = ACTION.exec(body)
+        const explicitOther = /^(?:he|she|they|my|our|the|a|an|his|her|their|another)\b/.test(body)
+        const role = !explicitOther && ROLE.test(body) && (
+          /^(?:(?:concurrent|senior|junior|lead|staff|principal|freelance|part-time|software|data|backend|frontend|cloud|systems|platform|product)\s+)*(?:engineer|developer|consultant|analyst|designer|manager|administrator)\b/.test(body)
+          || findSkillMentions(body).some((hit) => /^(?:(?:concurrent|senior|junior|lead|staff|principal|freelance|part-time)\s+)*$/.test(body.slice(0, hit.start)))
+        )
+        const topic = NOMINATIVE_TOPIC.exec(body)?.[1]
+        const selfDenial = RESUME_DENIAL.test(body) || (!!topic && isTechnicalTerm(topic.trim()) && NEGATION.test(body))
+        if (first) {
+          candidate = true
+          inheritedDenial = false
+        } else if (!subParticiple && (explicitOther || (!action && !role && !selfDenial && degreeMention(body)?.start !== 0))) {
+          candidate = false
+        }
+        result.push({ clause: clean, candidate, body, inheritedDenial, predicate: action?.[0] ?? (role || subParticiple ? '' : undefined) })
+        if (RELATIVE.test(body)) candidate = false
+        inheritedDenial ||= selfDenial
       }
-      result.push({ clause: clean, candidate, body, inheritedDenial, predicate: action?.[0] ?? (role ? '' : undefined) })
-      if (RELATIVE.test(body)) candidate = false
-      inheritedDenial ||= selfDenial
     }
   }
   return result
@@ -113,7 +125,12 @@ function quote(record: EvidenceRecord): string {
   return `${label} "${record.unit.text.trim().slice(0, 100)}"`
 }
 
-export function prepareEvidence(units: readonly EvidenceUnit[], policy: Policy, budget: WorkBudget): EvidenceIndex {
+export function prepareEvidence(
+  units: readonly EvidenceUnit[],
+  policy: Policy,
+  budget: WorkBudget,
+  now?: { readonly year: number; readonly month: number },
+): EvidenceIndex {
   const skills = new Map<string, Signal[]>()
   const degrees: DegreeSignal[] = []
   const datedClaims: EvidenceRecord[] = []
@@ -135,7 +152,9 @@ export function prepareEvidence(units: readonly EvidenceUnit[], policy: Policy, 
       datedClaims.push(record)
     }
     for (const { clause, candidate, body, predicate, inheritedDenial, hits } of occurrences) {
-      const unadorned = clause.replace(/[.!?]+$/, '').split(/\s*[,|]\s*|\s+\/\s+/)
+      let rawClause = clause
+      while (rawClause.length > 0 && '.!?'.includes(rawClause[rawClause.length - 1])) rawClause = rawClause.slice(0, -1)
+      const unadorned = rawClause.split(/\s*[,|]\s*|\s+\/\s+/)
         .every(isTechnicalTerm)
       const bodyStart = clause.length - body.length
       for (const hit of hits) {
@@ -143,7 +162,7 @@ export function prepareEvidence(units: readonly EvidenceUnit[], policy: Policy, 
         const signals = skills.get(hit.skillId) ?? []
         const precedesPredicate = predicate !== undefined && hit.start < bodyStart + predicate.length
         const prefix = clause.slice(0, hit.start)
-        const relative = RELATIVE.test(prefix) || ATTACHED_ACTION.test(prefix)
+        const relative = RELATIVE.test(prefix) || ATTACHED_ACTION.test(prefix) || OBJECT_INFINITIVE.test(prefix)
         const state = (candidate || unadorned) && !relative ? inheritedDenial ? 'negative' : polarity(clause, hit.start, hit.end) : 'qualified'
         const demonstrated = professional && candidate && predicate !== undefined && !precedesPredicate
         signals.push({ record, clause, polarity: state, demonstrated })
@@ -157,13 +176,22 @@ export function prepareEvidence(units: readonly EvidenceUnit[], policy: Policy, 
       const award = AWARD.exec(body)
       const suppliedCredential = unit.kind === 'education-entry' && !before.trim() && !ACTION.test(after.trim())
       const explicitCompletion = !!award && award[0].length === degree.start
+      const futureUnitDate = now !== undefined && unit.dates !== undefined && (
+        Boolean(unit.dates.present)
+        || (unit.dates.endYear !== undefined && (unit.dates.endYear > now.year || (unit.dates.endYear === now.year && (unit.dates.endMonth ?? (explicitCompletion ? 1 : 12)) > now.month)))
+        || (unit.dates.startYear !== undefined && unit.dates.endYear === undefined && (unit.dates.startYear > now.year || (unit.dates.startYear === now.year && (unit.dates.startMonth ?? 12) > now.month)))
+      )
+      const futureTextDate = now !== undefined && hasFutureOrOngoingDate(body, now, explicitCompletion)
       const completed = (suppliedCredential || explicitCompletion) && !INCOMPLETE_DEGREE.test(body)
-        && !QUALIFICATION.test(body) && !/\b(?:will|would|could|might|hope|plan|pending)\b/.test(body)
+        && !QUALIFICATION.test(body) && !/\b(?:will|would|could|might|hope|hopes|hoping|plan|plans|planned|planning|pending|expect|expects|expecting)\b/.test(body)
+        && !futureUnitDate && !futureTextDate
       const state = !candidate || RELATIVE.test(before) ? 'qualified'
         : polarity(body, degree.start, degree.end) === 'negative' || NEGATION.test(after) ? 'negative'
         : completed ? 'affirmative' : 'qualified'
       const field = after.trim().replace(/^(?:degree|diploma)\b\s*/, '')
-        .replace(/^(?:in|of)\s+/, '').split(/[,|()]|\b(?:and|or|from|at|with|will|was|is|completed|earned)\b/)[0]
+        .replace(/^(?:in|of)\s+/, '')
+        .replace(/\s+(?:in\s+)?(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+)?\d{4}\b.*$/, '')
+        .split(/[,|()]|\b(?:and|or|from|at|with|will|was|is|completed|earned|conferred|expected|to)\b/)[0]
         .trim().replace(/[.!?]+$/, '')
       degrees.push({ record, clause, level: degree.level, field, polarity: state, demonstrated: completed })
     }

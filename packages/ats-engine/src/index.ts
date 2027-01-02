@@ -155,7 +155,7 @@ export function assessDocument(input: AssessDocumentInput, supplied: ScoringProf
     }
     budget.sort(document.items.length)
     for (const item of document.items) budget.use(item.text.length + 2)
-    readability = checkReadability(document, profile.readability, input.inapplicableSections, profile.bounds.maxLineChars)
+    readability = checkReadability(document, profile.readability, input.inapplicableSections, profile.bounds.maxLineChars, input.expected?.name?.value)
   } catch (error) {
     if (!(error instanceof WorkLimitError)) throw error
     return withheldDocument(profile, 'work-limit', [documentLimit()])
@@ -284,7 +284,8 @@ export function assessMatch(input: AssessMatchInput, supplied: ScoringProfile = 
       return withheldMatch(profile, 'work-limit', 'The posting exceeds the experimental segment limit.')
     }
     for (const segment of segments) {
-      const line = segment.text.replace(/^[-•▪●*·◦]\s+|^\d+[.)]\s+/, '').replace(/[.!?]+$/, '')
+      let line = segment.text.replace(/^[-•▪●*·◦]\s+|^\d+[.)]\s+/, '')
+      while (line.length > 0 && '.!?'.includes(line[line.length - 1])) line = line.slice(0, -1)
       const verdict = assessBlockLanguage(line, profile.language, isTechnicalTerm, budget)
       if (verdict.verdict !== 'supported') {
         return withheldMatch(profile, 'language-coverage', 'A source posting block lacks supported English coverage.', [], [],
@@ -303,7 +304,7 @@ export function assessMatch(input: AssessMatchInput, supplied: ScoringProfile = 
       }
     }
     const requirements = requirementsFromSegments(segments, budget)
-    const evidenceIndex = prepareEvidence(orderedEvidence, profile.match, budget)
+    const evidenceIndex = prepareEvidence(orderedEvidence, profile.match, budget, now)
     const matches = requirements.map((requirement) => matchRequirement(requirement, evidenceIndex, profile.match, now, budget))
     budget.use(requirements.length + matches.length + 1)
     const match = scoreMatch({ requirements, matches, weights: profile.match })

@@ -104,6 +104,7 @@ export function checkReadability(
   weights: Readonly<Record<string, number>>,
   inapplicableSections: ReadonlySet<string> = new Set(),
   maxLineChars?: number,
+  expectedName?: string,
 ): ReadabilityCheckResult {
   const findings: Finding[] = []
   const { metadata } = document
@@ -128,7 +129,7 @@ export function checkReadability(
   const deduct = (code: string) => weights[code]
 
   // --- Contact field detection (field-detection rubric row) ---
-  const contact = detectContact(lines)
+  const contact = detectContact(lines, expectedName)
   if (!contact.email) {
     findings.push(finding('contact.email-missing', 'high', deduct('contact.email-missing'),
       'No email address was detected in the document header area.', [],

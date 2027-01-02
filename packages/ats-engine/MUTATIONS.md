@@ -1,6 +1,6 @@
 # Mutation verification
 
-The baseline passed 125 tests across 5 suites. 80 of 80 controls failed the named behavioral assertion with the designated diagnostic.
+The baseline passed 139 tests across 6 suites. 88 of 88 controls failed the named behavioral assertion with the designated diagnostic.
 
 Run with `pnpm --filter @resume-studio/ats-engine test:mutations`. The runner checks the structured diagnostic from the one selected test and removes each isolated source copy. Output is deterministic. To refresh this file, redirect the successful output to a temporary file, then replace this report.
 
@@ -86,3 +86,11 @@ Run with `pnpm --filter @resume-studio/ats-engine test:mutations`. The runner ch
 | 78 A relative clause borrows the main clause actor | explicit subject changes and candidate collaboration preserve attribution | Killed |
 | 79 A coordinated predicate escapes its relative-clause actor | a relative clause keeps its actor across an omitted coordinated subject | Killed |
 | 80 A participial modifier borrows candidate authority | participial attachment to another actor remains unconfirmed | Killed |
+| 81 Subordinate while actor boundary removed | subordinate clauses with different actors cannot confirm candidate skills | Killed |
+| 82 Contrastive negation leaks onto preceding skill | local contrastive negation targets only its operand and preserves candidate duration | Killed |
+| 83 Future credential date check removed | prospective and future-dated credentials do not confirm completion at reference date | Killed |
+| 84 Bottom-up canonicalization skips inner collapse before outer flatten | bottom-up canonicalization collapses nested equivalence without inflating weight | Killed |
+| 85 Header prose exempted as personal name | header prose is not exempted as a personal name without explicit identity | Killed |
+| 86 Pipe separator bypasses language eligibility | pipe and slash separators enforce independent clause language eligibility | Killed |
+| 87 Unicode non-breaking hyphen rejected in personal names | Unicode name punctuation and combining marks preserve scoring eligibility | Killed |
+| 88 Clause scanning skips fast linear split and reintroduces backtracking | clause scanning and work accounting scale linearly across long inputs | Killed |

@@ -71,10 +71,53 @@ const LOCATION_PATTERN = /\b([A-Z][a-zA-Z.'-]+(?:\s[A-Z][a-zA-Z.'-]+)*),\s*([A-Z
 // Grammatical cues disqualify a header candidate while the positional and
 // name-shape checks use the same limits regardless of script.
 const HEADER_PROSE = /^(?:i\b|we\b|responsible\b|built\b|managed\b|led\b|developed\b|负责|負責|擅长|擅長|参与|參與|曾任)|\b(?:experience with|responsible for|worked on|speciali[sz]ed in)\b/u
-const NAME_PATTERN = /^\p{L}[\p{L}\p{M}'’.-]*(?:\s+\p{L}[\p{L}\p{M}'’.-]*){0,8}$/u
+const NAME_PATTERN = /^\p{L}[\p{L}\p{M}'’‘ʼ\p{Pd}.]*(?:\s+\p{L}[\p{L}\p{M}'’‘ʼ\p{Pd}.]*){0,8}$/u
+const NAME_PARTICLES = new Set([
+  'de', 'del', 'la', 'da', 'do', 'dos', 'das', 'di', 'du', 'des', 'le',
+  'el', 'al', 'ben', 'bin', 'bint', 'ibn', 'van', 'von', 'der', 'den',
+  'ter', 'ten', 'af', 'av', 'zu', 'zum', 'zur',
+])
+const NAME_SUFFIX = /^(?:jr|sr|ii|iii|iv|ph\.?d|m\.?d)\.?$/i
+
+function isReliableNameShape(candidate: string): boolean {
+  if (!NAME_PATTERN.test(candidate)) return false
+  const words = candidate.split(/\s+/)
+  const last = words[words.length - 1]
+  // Reject sentence-final periods on non-initials/non-suffixes.
+  if (/[.。،؛!?]$/.test(candidate) && !(last.length <= 2 && /^\p{L}\.$/u.test(last)) && !NAME_SUFFIX.test(last)) {
+    return false
+  }
+  const hasCased = /\p{Lu}|\p{Ll}/u.test(candidate)
+  if (hasCased) {
+    if (words.length < 2 || words.length > 6) return false
+    let capitalized = 0
+    let particles = 0
+    for (let i = 0; i < words.length; i++) {
+      const word = words[i]
+      if (/^\p{Lu}/u.test(word)) {
+        capitalized += 1
+      } else if (i > 0 && i < words.length - 1 && NAME_PARTICLES.has(normalizeKey(word))) {
+        particles += 1
+      } else {
+        return false
+      }
+    }
+    return capitalized >= 2 && particles <= 2
+  }
+  // Uncased scripts (Han, Kana, Hangul, Arabic, Hebrew, Indic, Thai).
+  const nonSpaceChars = [...candidate.replace(/\s+/g, '')].length
+  const isCjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(candidate)
+  if (isCjk) {
+    return words.length === 1 ? nonSpaceChars >= 2 && nonSpaceChars <= 4 : words.length <= 3 && nonSpaceChars <= 12
+  }
+  return words.length >= 2 && words.length <= 6 && nonSpaceChars <= 36
+}
 
 /** Detect contact fields over the first page's leading lines. */
-export function detectContact(lines: ReadonlyArray<{ page: number; line: number; text: string }>): ContactFields {
+export function detectContact(
+  lines: ReadonlyArray<{ page: number; line: number; text: string }>,
+  expectedName?: string,
+): ContactFields {
   const result: {
     name?: { text: string; page: number; line: number }
     email?: { text: string; page: number; line: number }
@@ -84,20 +127,24 @@ export function detectContact(lines: ReadonlyArray<{ page: number; line: number;
   } = { links: [] }
   const leading = lines.filter(({ page }) => page === 1).slice(0, 8)
   const first = leading[0]
-  const hasNearbyContact = leading.slice(1, 5).some(({ text }) => EMAIL_PATTERN.test(text) || PHONE_PATTERN.test(text))
+  const hasNearbyContact = leading.slice(1, 5).some(({ text }) =>
+    (text.includes('@') && EMAIL_PATTERN.test(text)) || (/\d/.test(text) && PHONE_PATTERN.test(text)))
+  const expectedKey = expectedName && expectedName.trim() ? normalizeKey(expectedName) : undefined
   for (const { page, line, text } of leading) {
-    const email = EMAIL_PATTERN.exec(text)
+    const email = text.includes('@') ? EMAIL_PATTERN.exec(text) : null
     if (email && !result.email) result.email = { text: email[0], page, line }
-    const phone = PHONE_PATTERN.exec(text)
+    const phone = /\d/.test(text) ? PHONE_PATTERN.exec(text) : null
     if (phone && !result.phone) result.phone = { text: phone[0], page, line }
-    const link = LINK_PATTERN.exec(text)
+    const link = text.includes('.') ? LINK_PATTERN.exec(text) : null
     if (link) result.links.push({ text: link[0], page, line })
-    const location = LOCATION_PATTERN.exec(text)
+    const location = text.includes(',') && text.length <= 512 ? LOCATION_PATTERN.exec(text) : null
     if (location && !result.location) result.location = { text: location[0], page, line }
     const trimmed = text.trim()
     const candidate = trimmed.split(/\s+\|\s+/, 1)[0]
-    const compact = [...candidate].length <= 96 && !/[!?]$/.test(candidate) && !HEADER_PROSE.test(normalizeKey(candidate))
-    if (line === first?.line && hasNearbyContact && compact && NAME_PATTERN.test(candidate) && !SECTION_LABEL_KEYS.has(normalizeKey(candidate))) {
+    const compact = [...candidate].length <= 96
+    const explicitMatch = expectedKey !== undefined && normalizeKey(candidate) === expectedKey
+    if (line === first?.line && hasNearbyContact && compact && !SECTION_LABEL_KEYS.has(normalizeKey(candidate))
+      && (explicitMatch || (!/[!?]$/.test(candidate) && !HEADER_PROSE.test(normalizeKey(candidate)) && isReliableNameShape(candidate)))) {
       result.name = { text: candidate, page, line }
     }
   }

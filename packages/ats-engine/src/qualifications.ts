@@ -12,13 +12,22 @@ const MAX_DEPTH = 5
 const MAX_NODES = 24
 const DURATION = /^(\d{1,2})\+?\s*(?:-\s*(\d{1,2})\+?\s*)?years?\s*(?:of\s+|in\s+|with\s+)?\s*/i
 const WRAPPER = /^(?:(?:must have|must possess|you must have|minimum of|at least|experience (?:in|with)|proficiency (?:in|with)|proficient in|knowledge of|strong|working knowledge of|looking for|familiarity with)\s+)+/
-const SUFFIX = /(?:\s+(?:is |are )?(?:required|essential|preferred|desired|a plus|is a bonus|nice to have))+$/
+const SUFFIX_ONCE = /\s+(?:is |are )?(?:required|essential|preferred|desired|a plus|is a bonus|nice to have)$/
 const TRAILING_EXPERIENCE = /\s+(?:professional |practical |hands-on |development )?experience$/
 const SKILL_MODIFIERS = /^(?:practical |hands-on |professional )?(?:(?:experience|skills|proficiency)(?:\s+(?:in|with))?)?$/
 const UNSUPPORTED_WORDING = /\b(?:not|no|without|except|unless|excluded|optional|equivalent|and\/or|including|such as)\b|[?:;&]/
 
 function trimWrappers(source: string): string {
-  return source.trim().replace(/[.!\s]+$/, '').replace(WRAPPER, '').replace(SUFFIX, '').trim()
+  let s = source.trim()
+  while (s.length > 0 && '.! '.includes(s[s.length - 1])) s = s.slice(0, -1)
+  s = s.replace(WRAPPER, '')
+  for (let steps = 0; steps < 8; steps++) {
+    const tail = s.slice(-64)
+    const match = SUFFIX_ONCE.exec(tail)
+    if (!match) break
+    s = s.slice(0, s.length - (tail.length - match.index)).trimEnd()
+  }
+  return s.trim()
 }
 
 export function parseQualification(text: string, budget?: WorkBudget): Qualification {
@@ -96,29 +105,75 @@ export function parseQualification(text: string, budget?: WorkBudget): Qualifica
     }
     return { type: 'skill', skillId: hit.skillId, minimumMonths: minimum }
   }
-  return parse(source, undefined, 0)
+  return canonicalizeQualification(parse(source, undefined, 0), budget)
 }
 
-/** Identity of grammar-supported requirements only. Commutative groups canonicalize. */
-export function qualificationKey(value: Qualification, budget?: WorkBudget): string {
+type CanonicalNode = {
+  readonly node: Qualification
+  readonly key: string
+  readonly flatChildren?: readonly CanonicalNode[]
+}
+
+function canonicalizeInternal(value: Qualification, budget?: WorkBudget): CanonicalNode {
   budget?.use(1)
   switch (value.type) {
-    case 'skill': return JSON.stringify(['skill', value.skillId, value.minimumMonths ?? 0])
-    case 'education': return JSON.stringify(['education', value.level, value.field ?? ''])
-    case 'experience': return JSON.stringify(['experience', value.minimumMonths])
+    case 'skill': {
+      const node: Qualification = value.minimumMonths === undefined
+        ? { type: 'skill', skillId: value.skillId }
+        : { type: 'skill', skillId: value.skillId, minimumMonths: value.minimumMonths }
+      return { node, key: JSON.stringify(['skill', value.skillId, value.minimumMonths ?? 0]) }
+    }
+    case 'education': {
+      const node: Qualification = value.field === undefined
+        ? { type: 'education', level: value.level }
+        : { type: 'education', level: value.level, field: value.field }
+      return { node, key: JSON.stringify(['education', value.level, value.field ?? '']) }
+    }
+    case 'experience': {
+      const node: Qualification = { type: 'experience', minimumMonths: value.minimumMonths }
+      return { node, key: JSON.stringify(['experience', value.minimumMonths]) }
+    }
+    case 'unsupported':
+      return { node: unsupported(), key: '' }
     case 'and':
     case 'or': {
-      const childKeys: string[] = []
-      function collect(child: Qualification): void {
+      const normalized = value.children.map((child) => canonicalizeInternal(child, budget))
+      if (normalized.some((child) => child.node.type === 'unsupported')) {
+        return { node: unsupported(), key: '' }
+      }
+      const flattened: CanonicalNode[] = []
+      function collect(entry: CanonicalNode): void {
+        const child = entry.node
         if ((child.type === 'and' || child.type === 'or') && child.type === value.type) {
           budget?.use(1)
-          child.children.forEach(collect)
-        } else childKeys.push(qualificationKey(child, budget))
+          for (const grand of entry.flatChildren ?? []) flattened.push(grand)
+        } else {
+          flattened.push(entry)
+        }
       }
-      value.children.forEach(collect)
-      const children = [...new Set(childKeys)].sort()
-      return children.length === 1 ? children[0] : JSON.stringify([value.type, children])
+      normalized.forEach(collect)
+      const unique = new Map<string, CanonicalNode>()
+      for (const entry of flattened) {
+        if (!unique.has(entry.key)) unique.set(entry.key, entry)
+      }
+      const ordered = [...unique.values()].sort((left, right) =>
+        left.key < right.key ? -1 : left.key > right.key ? 1 : 0)
+      if (ordered.length === 1) return ordered[0]
+      return {
+        node: { type: value.type, children: ordered.map((entry) => entry.node) },
+        key: JSON.stringify([value.type, ordered.map((entry) => entry.key)]),
+        flatChildren: ordered,
+      }
     }
-    case 'unsupported': return ''
   }
+}
+
+/** Bottom-up canonicalization of supported qualification trees (O(N log N), N <= MAX_NODES). */
+export function canonicalizeQualification(value: Qualification, budget?: WorkBudget): Qualification {
+  return canonicalizeInternal(value, budget).node
+}
+
+/** Identity of grammar-supported requirements only. Commutative groups canonicalize bottom-up. */
+export function qualificationKey(value: Qualification, budget?: WorkBudget): string {
+  return canonicalizeInternal(value, budget).key
 }
