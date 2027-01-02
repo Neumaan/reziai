@@ -147,6 +147,7 @@ test('account pass-status read serves the approved shape with typed denials and 
       // Mirrors commerce_access.read_pass_status: the covering grant belongs to one account.
       return actor.accountId === accountId ? pass : { status: 'no_effective_pass' as const, pendingCheckout: false }
     },
+    async readCheckoutStatus() { assert.fail('not under test') },
     async readPublicRoutes() { return { status: 'unavailable' as const } },
   }
 
@@ -251,6 +252,185 @@ test('account pass-status read serves the approved shape with typed denials and 
   assert.doesNotMatch(serialized, /baa57201|3f9d8c22|SYNTH-AA|user_|pass\.synthetic/)
 })
 
+test('account checkout-status read projects the closed S1–S7 buyer vocabulary with polling and typed denials', async (t) => {
+  type SelectedView = Extract<import('@resume-studio/db/commerce').AccountCheckoutStatusView, { status: 'selected' }>
+  let view: import('@resume-studio/db/commerce').AccountCheckoutStatusView = { status: 'no_checkout' }
+  let failWith: 'none' | 'access_denied' | 'commerce_unavailable' | 'invalid_request' | 'domain' = 'none'
+  let resolvedActor: { accountId: string, subject: string } | undefined
+  let readinessChecks = 0
+  const reports: Array<{ outcome: string, environment: string, trace: string }> = []
+
+  const clerk = createClerkVerifier(deployment, async (url) => {
+    const id = new URL(String(url)).pathname.split('/').at(-1)!
+    return Response.json(providerSession({
+      id,
+      user_id: id === 'sess_fixtureB' ? 'user_candidateB' : 'user_candidateA',
+    }))
+  })
+  const authDeps = {
+    deployment,
+    clerk,
+    store: {
+      resolve: async (identity: { subject: string }) => ({
+        status: 'verified' as const,
+        accountId: identity.subject === 'user_candidateB' ? otherAccountId : accountId,
+      }),
+      provision: async () => { assert.fail('commerce routes must not provision') },
+    },
+    limiter: {
+      reserve: async () => () => undefined,
+    },
+    runtimeContext,
+    currentRuntime: () => verificationRuntimeFixture('test'),
+    report: (event: (typeof reports)[number]) => reports.push(event),
+  }
+
+  const selected = (fields: Partial<SelectedView>): SelectedView => ({
+    status: 'selected',
+    selection: 'unresolved',
+    checkoutState: 'pending',
+    dispatchState: 'not_dispatched',
+    paymentStatus: null,
+    expiresAt: '2027-01-01T12:00:00.000Z',
+    purchasedTerms,
+    pendingCheckout: true,
+    effectivePassForSelectedCheckout: false,
+    polling: null,
+    ...fields,
+  })
+
+  const commerce = {
+    environment: 'test' as const,
+    issuer: deployment.issuer,
+    async checkReadiness() { readinessChecks++ },
+    async readCheckoutStatus(actor: { accountId: string, identity: { subject: string } }) {
+      resolvedActor = { accountId: actor.accountId, subject: actor.identity.subject }
+      if (failWith === 'access_denied') throw new CommerceError('access_denied')
+      if (failWith === 'commerce_unavailable') throw new CommerceError('commerce_unavailable')
+      if (failWith === 'invalid_request') throw new CommerceError('invalid_request')
+      if (failWith === 'domain') throw new ProtectedDomainError('conflict', 'checkout_conflict', 409)
+      return actor.accountId === accountId ? view : { status: 'no_checkout' as const }
+    },
+    async readPassStatus() { assert.fail('not under test') },
+    async readPublicRoutes() { return { status: 'unavailable' as const } },
+  }
+
+  const { app } = createApi(
+    fixtureBindings,
+    async () => {},
+    authDeps,
+    undefined,
+    undefined,
+    undefined,
+    { commerce },
+  )
+  await app.ready()
+  t.after(() => app.close())
+  assert.equal(readinessChecks, 1)
+
+  const read = (token = tokenA, url: string = routes.apiCheckoutStatus) =>
+    app.inject({ method: 'GET', url, headers: { ...headers, cookie: `__session=${token}` } })
+
+  // No checkout: the account read with nothing to report.
+  const none = await read()
+  assert.equal(none.statusCode, 200)
+  assert.deepEqual(none.json(), { status: 'no_checkout' })
+  assert.equal(none.headers['cache-control'], 'no-store')
+  assert.equal(none.headers['x-robots-tag'], 'noindex, nofollow')
+  assert.ok(none.headers['content-security-policy'])
+
+  // The closed S1–S7/S5′ projection from the durable fields (§1.1 mapping rules):
+  // S1 preparing, S2 completing verification, S3 awaiting confirmation, S4 payment
+  // received, S5 completed, S5′ active, S6 refunded, S7 timed out. A disputed purchase
+  // reports the durable disposition without asserting dispute semantics.
+  const cases: Array<[Partial<SelectedView>, import('@resume-studio/api-contract/commerce').CheckoutStatusState]> = [
+    [{ dispatchState: 'not_dispatched' }, 'pending_preparing'],
+    [{ dispatchState: 'dispatch_started_uncertain' }, 'pending_completing_verification'],
+    [{ dispatchState: 'dispatched' }, 'pending_awaiting_confirmation'],
+    [{ dispatchState: 'dispatched', paymentStatus: 'requires_resolution' }, 'pending_payment_received'],
+    [{ checkoutState: 'resolved', dispatchState: 'dispatched', paymentStatus: 'settled', selection: 'latest_closed', pendingCheckout: false }, 'completed'],
+    [{ checkoutState: 'resolved', dispatchState: 'dispatched', paymentStatus: 'settled', selection: 'latest_closed', pendingCheckout: false, effectivePassForSelectedCheckout: true }, 'active'],
+    [{ checkoutState: 'resolved', dispatchState: 'dispatched', paymentStatus: 'refunded', selection: 'latest_closed', pendingCheckout: false }, 'refunded'],
+    [{ checkoutState: 'unfulfilled', selection: 'latest_closed', pendingCheckout: false }, 'timed_out'],
+    [{ checkoutState: 'resolved', dispatchState: 'dispatched', paymentStatus: 'disputed', selection: 'latest_closed', pendingCheckout: false }, 'completed'],
+  ]
+  for (const [{ ...fields }, state] of cases) {
+    view = selected(fields)
+    const response = await read()
+    assert.equal(response.statusCode, 200, state)
+    assert.equal(response.json().status, 'selected')
+    assert.equal(response.json().state, state, JSON.stringify(response.json()))
+    assert.deepEqual(Object.keys(response.json()).sort(), ['checkoutLifecycle', 'dispatchPhase', 'effectivePassForSelectedCheckout',
+      'expiresAt', 'paymentDisposition', 'pendingCheckout', 'purchasedTerms', 'selection', 'state', 'status'])
+  }
+
+  // The optional polling projection is present only when the validated policy supplied it.
+  view = selected({ polling: { initialMs: 1000, maxDelayMs: 30000, maxDurationMs: 120000 } })
+  const polling = (await read()).json()
+  assert.deepEqual(polling.polling, { initialMs: 1000, maxDelayMs: 30000, maxDurationMs: 120000 })
+
+  // §3.6 cross-field ordering at the API boundary: a malformed polling combination
+  // (initial above the delay cap) is rejected by the contract parse and fails closed
+  // with the typed denial — none of the malformed projection's fields leak.
+  view = selected({ polling: { initialMs: 30000, maxDelayMs: 1000, maxDurationMs: 120000 } })
+  const crossField = await read()
+  assert.equal(crossField.statusCode, 503)
+  assert.deepEqual(Object.keys(crossField.json()), ['status', 'trace'])
+  assert.equal((crossField.json() as { status: string }).status, 'commerce_unavailable')
+  view = selected({ polling: { initialMs: 2000, maxDelayMs: 30000, maxDurationMs: 1000 } })
+  const crossFieldDuration = await read()
+  assert.equal(crossFieldDuration.statusCode, 503)
+  assert.equal((crossFieldDuration.json() as { status: string }).status, 'commerce_unavailable')
+
+  // Cross-account isolation: a different authenticated account resolves its own read.
+  const other = await read(tokenB)
+  assert.equal(other.statusCode, 200)
+  assert.deepEqual(other.json(), { status: 'no_checkout' })
+  assert.deepEqual(resolvedActor, { accountId: otherAccountId, subject: 'user_candidateB' })
+
+  // Ownership denial: typed access_denied with zero status fields.
+  failWith = 'access_denied'
+  const denied = await read()
+  assert.equal(denied.statusCode, 403)
+  assert.deepEqual(denied.json(), { status: 'access_denied' })
+
+  // Infrastructure failure: commerce_unavailable redacted to the request trace (F-02).
+  failWith = 'commerce_unavailable'
+  const unavailable = await read()
+  assert.equal(unavailable.statusCode, 503)
+  assert.equal(unavailable.json().status, 'commerce_unavailable')
+  assert.ok(unavailable.json().trace)
+
+  failWith = 'invalid_request'
+  assert.equal((await read()).statusCode, 400)
+  failWith = 'domain'
+  const unexpected = await read()
+  assert.equal(unexpected.statusCode, 503)
+  assert.equal(unexpected.json().status, 'unavailable')
+  assert.ok(unexpected.json().trace)
+  failWith = 'none'
+
+  // Strict input discipline: the read accepts no parameters at all (§6).
+  assert.equal((await read(tokenA, `${routes.apiCheckoutStatus}?checkout=${randomUUID()}`)).statusCode, 400)
+  assert.equal((await read(tokenA, `${routes.apiCheckoutStatus}?outcome=success`)).statusCode, 400)
+  assert.equal((await read(tokenA, `${routes.apiCheckoutStatus}?unknown=1`)).statusCode, 400)
+
+  // Gateway classification: auth-gated, no mutation surface (§6).
+  const { cookie: _session, ...gatewayHeaders } = headers
+  assert.equal((await app.inject({ method: 'GET', url: routes.apiCheckoutStatus, headers: gatewayHeaders })).statusCode, 401)
+  assert.equal((await app.inject({
+    method: 'GET', url: routes.apiCheckoutStatus,
+    headers: { ...headers, [authIngress.gateway]: 'forged' },
+  })).statusCode, 403)
+  assert.equal((await app.inject({ method: 'POST', url: routes.apiCheckoutStatus, headers })).statusCode, 404)
+  assert.equal((await app.inject({ method: 'DELETE', url: routes.apiCheckoutStatus, headers })).statusCode, 404)
+
+  // Telemetry carries outcomes only — no account, checkout, provider or subject identifiers.
+  assert.ok(reports.length > 0)
+  const serialized = JSON.stringify(reports)
+  assert.doesNotMatch(serialized, /baa57201|3f9d8c22|user_|pass\.synthetic/)
+})
+
 test('commerce HTTP composition fails closed on deployment mismatch and missing identity', async () => {
   const clerk = createClerkVerifier(deployment, async () => Response.json(providerSession()))
   const authDeps = {
@@ -270,6 +450,7 @@ test('commerce HTTP composition fails closed on deployment mismatch and missing 
     issuer: 'https://foreign.example',
     checkReadiness: async () => {},
     readPassStatus: async () => assert.fail('must not be reached'),
+    readCheckoutStatus: async () => assert.fail('must not be reached'),
     readPublicRoutes: async () => ({ status: 'unavailable' as const }),
   }
   assert.throws(() => createApi(fixtureBindings, async () => {}, authDeps, undefined, undefined, undefined, { commerce }),
@@ -279,5 +460,6 @@ test('commerce HTTP composition fails closed on deployment mismatch and missing 
   const bare = createApi(fixtureBindings, async () => {})
   await bare.app.ready()
   assert.equal((await bare.app.inject({ method: 'GET', url: routes.apiPassStatus, headers })).statusCode, 404)
+  assert.equal((await bare.app.inject({ method: 'GET', url: routes.apiCheckoutStatus, headers })).statusCode, 404)
   await bare.app.close()
 })

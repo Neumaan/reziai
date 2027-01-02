@@ -13,7 +13,282 @@ const migration14 = 'packages/db/migrations/0014_billing_event_integrity.sql'
 const migration16 = 'packages/db/migrations/0016_fence_deferred_billing_claims.sql'
 const migration17 = 'packages/db/migrations/0017_provider_ingress.sql'
 const migration18 = 'packages/db/migrations/0018_dodo_comparison_session.sql'
+const migration19 = 'packages/db/migrations/0019_checkout_status.sql'
 const controls = [
+  ...[
+    ['duplicate polling timer replacement removed',
+      '    clearTimer()\n    paused = false\n    const handle = clock.setTimer(() => {',
+      '    paused = false\n    const handle = clock.setTimer(() => {',
+      'manual recheck while an automatic timeout is pending must leave exactly one live timer'],
+    ['quote expiry omitted at timer fire',
+      'if (wallExpired || firedAt >= quoteStopAt', 'if (firedAt >= quoteStopAt',
+      'a pending timer must not read at or after quote expiry'],
+    ['visit deadline omitted at timer fire',
+      ' || firedAt >= visit.stopAt', '',
+      'automatic reads stop at exact visit deadline equality'],
+    ['armed quote bound omitted at timer fire',
+      ' || firedAt >= quoteStopAt', '',
+      'wall-clock rollback does not permit a late automatic read'],
+    ['armed quote equality permits a recheck',
+      'firedAt >= quoteStopAt', 'firedAt > quoteStopAt',
+      'automatic reads stop at exact monotonic quote equality'],
+    ['wall-clock expiry is forgotten on manual refresh',
+      '      if (wallExpired) visit.quote = { expiresAt, stopAt: Math.min(quoteStopAt, firedAt) }\n', '',
+      'an already observed quote expiry cannot be undone by a manual refresh'],
+    ['manual refresh replaces the same quote bound',
+      '    const stopAt = visit.quote?.expiresAt === expiresAt\n      ? Math.min(visit.quote.stopAt, observed)\n      : observed',
+      '    const stopAt = observed',
+      'a manual response does not extend the original monotonic quote deadline'],
+    ['stop resets the original visit budget',
+      '    visit.stopped = true\n  }',
+      '    visit.stopped = true\n    visit.startedAt = undefined\n    visit.stopAt = Infinity\n  }',
+      'a manual response cannot renew an already exhausted visit'],
+    ['automatic request may preempt a manual GET',
+      "    if (kind === 'automatic' && serving) return\n", '',
+      'an automatic read must not start while a manual GET is in flight'],
+    ['stale generation may replace the current timer',
+      '    if (!isLive(generation)) return\n    if (view.status',
+      '    if (view.status',
+      'a stale response does not disturb the live schedule'],
+    ['a restored policy extends a tighter deadline',
+      '    visit.stopAt = Math.min(visit.stopAt, visit.startedAt + polling.maxDurationMs)',
+      '    visit.stopAt = visit.startedAt + polling.maxDurationMs',
+      'a restored policy may not extend a tighter visit deadline'],
+    ['stale request completion clears manual ownership',
+      '    if (request?.signal !== signal) return false\n',
+      '',
+      'a stale completion does not release the current GET'],
+  ].map(([name, before, after, assertion]) => ({
+    name: `P1-1 ${name}`,
+    file: 'apps/web/src/checkout-polling.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[before, after]],
+    assertion,
+  })),
+  ...[
+    ['revalidation forgets the original quote bound', 'checkout-polling.ts',
+      '    if (visit.quote) observeQuote(visit.quote.expiresAt)\n    // P2: an interrupted in-flight automatic read left no pending timer. Restore the',
+      '    if (visit.quote) {\n      const { expiresAt } = visit.quote\n      visit.quote = undefined\n      observeQuote(expiresAt)\n    }\n    // P2: an interrupted in-flight automatic read left no pending timer. Restore the',
+      'wall-clock rollback and revalidation cannot extend the monotonic quote deadline'],
+    ['revalidation renews the original visit budget', 'checkout-polling.ts',
+      '    if (visit.quote) observeQuote(visit.quote.expiresAt)\n    // P2: an interrupted in-flight automatic read left no pending timer. Restore the',
+      '    visit.startedAt = undefined\n    visit.stopAt = Infinity\n    if (visit.quote) observeQuote(visit.quote.expiresAt)\n    // P2: an interrupted in-flight automatic read left no pending timer. Restore the',
+      'revalidation does not renew the visit deadline'],
+    ['revalidation discards terminal status', 'checkout-visit.ts',
+      "  if (visit.state?.kind === 'view') {",
+      "  if (visit.polling.stopped) return 'load'\n  if (visit.state?.kind === 'view') {",
+      'a retained terminal view must not trigger an automatic load'],
+  ].map(([name, file, before, after, assertion]) => ({
+    name: `P1 auth ${name}`,
+    file: `apps/web/src/${file}`,
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[before, after]],
+    assertion,
+  })),
+  {
+    // The lower bound keeps the authoritative captured instant. Only the upper
+    // bound samples the same advancing fixture clock a second time.
+    name: 'P1-2 pass coverage uses separate clock instants',
+    file: migration19,
+    tests: ['tests/checkout-status-reader.test.ts'],
+    edits: [[
+      "      AND g.starts_at <= read_at AND read_at < g.ends_at\n",
+      "      AND g.starts_at <= read_at AND clock_timestamp() < g.ends_at\n",
+    ]],
+    assertion: 'the restricted reader uses the first instant even if a second evaluation would cross the end',
+  },
+  {
+    name: 'Polling projection casts validated decimals directly from text',
+    file: migration19,
+    tests: ['tests/checkout-status-publication.test.ts'],
+    edits: [[
+      "'initialMs')::numeric::int,",
+      "'initialMs')::int,",
+    ]],
+    assertion: 'a published exact-integral polling value must survive the restricted status read',
+  },
+  {
+    name: 'Polling ingress draft rounds JSON before validation',
+    file: 'packages/config/src/draft.ts',
+    tests: ['tests/checkout-status-publication.test.ts'],
+    edits: [['  const draft = parseDraft(json, true)', '  const draft = parseDraft(json)']],
+    assertion: 'governance draft rejects a near-integer before it rounds',
+  },
+  {
+    name: 'Polling ingress publish accepts a rounded JSON token',
+    file: 'packages/db/src/governance.ts',
+    tests: ['tests/checkout-status-publication.test.ts'],
+    edits: [['        requireCondition(decoded.exact, \'invalid_request\')\n', '']],
+    assertion: 'governance publish rejects a near-integer before it rounds',
+  },
+  {
+    name: 'Polling ingress draft loses recognized commerce section',
+    file: 'packages/config/src/draft.ts',
+    tests: ['tests/checkout-status-publication.test.ts'],
+    edits: [[
+      'export function draftSections(json: string): readonly PolicySection[] | undefined {\n  const { proposal } = parseDraft(json)',
+      'export function draftSections(json: string): readonly PolicySection[] | undefined {\n  const { proposal, inexactPolling } = parseDraft(json, true)\n  if (proposal?.success && proposal.data.changes.some(change => tokenFindings(change, inexactPolling).length)) return undefined',
+    ]],
+    assertion: 'recognized commerce retains its typed draft validation result',
+  },
+  {
+    name: 'Polling ingress draft reveals findings before section authorization',
+    file: 'packages/db/src/governance.ts',
+    tests: ['tests/checkout-status-publication.test.ts'],
+    edits: [["        assertSettingsScope(state, action, sections)\n        // Draft validation",
+      "        // Draft validation"]],
+    assertion: 'draft checks commerce section scope before numeric findings',
+  },
+  {
+    name: 'Polling ingress publish rejects numbers before section authorization',
+    file: 'packages/db/src/governance.ts',
+    tests: ['tests/checkout-status-publication.test.ts'],
+    edits: [[
+      "        assertSettingsScope(state, action, sections)\n        requireCondition(decoded.exact, 'invalid_request')",
+      "        requireCondition(decoded.exact, 'invalid_request')\n        assertSettingsScope(state, action, sections)",
+    ]],
+    assertion: 'publish checks commerce section scope before numeric rejection',
+  },
+  {
+    name: 'Polling ingress invalid number impersonates exact replay',
+    file: 'packages/db/src/governance.ts',
+    tests: ['tests/checkout-status-publication.test.ts'],
+    edits: [["        if (decoded.exact) {", "        {"]],
+    assertion: 'an inexact request cannot replay the exact command receipt',
+  },
+  {
+    // P1 (third-round review): removing the initial-read recovery decision lets a
+    // visit mounted while hidden strand in loading — becoming visible performs no
+    // read. The hidden-mounted restore regression detects it deterministically.
+    name: 'P1 initial-read recovery omitted',
+    file: 'apps/web/src/checkout-visit.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      "  if (visit.state === undefined) return 'load'\n",
+      '',
+    ]],
+    assertion: 'becoming visible triggers the eligible initial read',
+  },
+  {
+    // P2 (third-round review): removing the interrupted-read re-arm leaves a
+    // revalidation-interrupted automatic GET with no continuation.
+    name: 'P2 lost continuation after interruption',
+    file: 'apps/web/src/checkout-polling.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      "    if (visit.dueAt === undefined && visit.nextDelayMs !== undefined && !visit.stopped) {\n      visit.dueAt = clock.elapsed() + visit.nextDelayMs\n    }\n",
+      '',
+    ]],
+    assertion: 'the interrupted read re-arms one continuation',
+  },
+  {
+    // P2 (third-round review): reverting the active-status projection to the retained
+    // backoff cursor makes the UI claim automatic rechecks with nothing running —
+    // the exact reported inconsistency.
+    name: 'P2 active status reports the backoff cursor',
+    file: 'apps/web/src/checkout-polling.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      '    active: () => !paused && !visit.stopped && (timer !== undefined || readKind === \'automatic\'),',
+      '    active: () => !paused && !visit.stopped && visit.nextDelayMs !== undefined,',
+    ]],
+    assertion: 'no live continuation immediately after remount',
+  },
+  {
+    // P2 (third-round review): a re-arm that resets the visit budget would renew the
+    // deadline through the interruption recovery path.
+    name: 'P2 re-arm renews the visit deadline',
+    file: 'apps/web/src/checkout-polling.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      '      visit.dueAt = clock.elapsed() + visit.nextDelayMs',
+      '      visit.startedAt = clock.elapsed()\n      visit.stopAt = Infinity\n      visit.dueAt = clock.elapsed() + visit.nextDelayMs',
+    ]],
+    assertion: 'the re-armed read respects the original visit deadline',
+  },
+  {
+    // P1 (follow-up): blocking the automatic read on any held request — including an
+    // aborted-but-unsettled one — strands the initial read across rapid visibility
+    // restoration. The rapid-restore regression detects it at the designated assert.
+    name: 'P1 rapid restore cannot re-acquire the canceled initial read',
+    file: 'apps/web/src/checkout-polling.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      "    const serving = request !== undefined && !request.signal.aborted\n    if (kind === 'automatic' && serving) return\n",
+      "    const serving = request !== undefined && !request.signal.aborted\n    if (kind === 'automatic' && request) return\n",
+    ]],
+    assertion: 'a rapid restore re-acquires the initial read before the canceled one settles',
+  },
+  {
+    // P2 (follow-up): a natural cutoff that does not notify the renderer leaves the
+    // polling marker claiming automatic rechecks with no timer and no in-flight read.
+    name: 'P2 natural cutoff omits the renderer notification',
+    file: 'apps/web/src/checkout-polling.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      "      if (wallExpired || firedAt >= quoteStopAt || firedAt >= visit.stopAt || dueAt >= cutoff) {\n        stop()\n        // Natural cutoff ends the continuation with no response settling and no\n        // visibility event: without notifying the renderer the polling marker keeps\n        // claiming active rechecks with no timer and no in-flight read.\n        onContinuationChange?.()\n        return\n      }\n",
+      "      if (wallExpired || firedAt >= quoteStopAt || firedAt >= visit.stopAt || dueAt >= cutoff) {\n        stop()\n        return\n      }\n",
+    ]],
+    assertion: 'natural cutoff notifies the renderer exactly once without unrelated renders',
+  },
+  {
+    // Consolidation (adversarial review): downgrading the visibility-loss discard to a
+    // cancel-only concealment would let a later show re-arm the automatic schedule —
+    // the approved §3.6 stop rule requires the discard severity to stay distinct from
+    // the revalidation concealment.
+    name: 'visibility loss conceals instead of discards',
+    file: 'apps/web/src/checkout-visit.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      "  if (!visible) {\n    // The approved visibility-loss stop rule: discard, not conceal — a later show\n    // restores no automatic schedule (unlike the revalidation unmount's concealment).\n    polling.stop()\n    polling.cancel()\n    return 'discard'\n  }\n",
+      "  if (!visible) {\n    polling.cancel()\n    return 'discard'\n  }\n",
+    ]],
+    assertion: 'visibility loss keeps the automatic schedule discarded',
+  },
+  {
+    // Fifth-round review: no-op the visit-level visibility-loss observation so a
+    // concealed schedule survives hide/show pairs during an authentication
+    // revalidation window, where the mounted screen's listener is gone and only
+    // the auth shell's visit-level observation discards.
+    name: 'visibility loss during revalidation is not observed',
+    file: 'apps/web/src/checkout-visit.ts',
+    tests: ['../../apps/web/tests/checkout-polling.test.ts'],
+    edits: [[
+      "export function discardCheckoutVisitSchedule(visit: CheckoutVisit): void {\n  visit.polling.stopped = true\n  visit.polling.dueAt = undefined\n  visit.polling.nextDelayMs = undefined\n}\n",
+      "export function discardCheckoutVisitSchedule(visit: CheckoutVisit): void {\n  void visit\n}\n",
+    ]],
+    assertion: 'visibility loss during revalidation keeps the concealed schedule discarded',
+  },
+  {
+    // V22 (Topic 12.3 §3.4/§3.6, checkpoint #255): removing only the 0019
+    // key-presence rejection lets a changed-commerce publish carrying either
+    // deferred 0020-only key commit. The changed-commerce acceptance's first
+    // case (commerce.checkout = {"quoteWindowMinutes":60}) is the designated
+    // assertion: the publication succeeds, so the expected rejection is
+    // missing and the durable state advances.
+    name: 'V22 staged-key rejection removed',
+    file: migration19, tests: ['tests/checkout-status-publication.test.ts'],
+    edits: [[
+      "    IF (settings->'commerce') ? 'checkout' OR (settings->'commerce') ? 'checkoutExpirySweep' THEN\n      RAISE EXCEPTION 'Deferred checkout policy keys are unavailable' USING ERRCODE = '55000';\n    END IF;\n",
+      '',
+    ]],
+    assertion: 'checkout = {"quoteWindowMinutes":60}',
+  },
+  {
+    // V22 counterfactual (Topic 12.3 §7.2, checkpoint #255): removing only the
+    // unconditional retained-commerce call in 0017 check_publication_sections
+    // lets an otherwise valid unrelated-section publish carry the seeded
+    // forbidden active commerce forward. The §7.2 durable-state acceptance is
+    // the designated assertion: the retained-commerce publish succeeds, so the
+    // expected rejection is missing and the durable state advances.
+    name: 'V22 unconditional retained-commerce validation removed',
+    file: migration17, tests: ['tests/checkout-status-publication.test.ts'],
+    edits: [[
+      "    PERFORM governance_access.check_candidate_routes(env, deployment, settings);\n",
+      '',
+    ]],
+    assertion: 'the retained-commerce publish commits a forbidden commerce key',
+  },
   {
     name: 'Denial payload validation', file: commerce,
     edits: [[

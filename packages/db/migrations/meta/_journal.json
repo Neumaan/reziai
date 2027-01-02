@@ -134,6 +134,13 @@
       "when": 1798660426189,
       "tag": "0018_dodo_comparison_session",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1798660427189,
+      "tag": "0019_checkout_status",
+      "breakpoints": true
     }
   ]
 }
