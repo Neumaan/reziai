@@ -1,251 +1,475 @@
 // RS-009 E1 remediation — discriminating mutation controls.
 //
-// Executes the ten mandatory mutation controls from the independent review of
-// PR #260. Each control:
-//   1. starts from a passing baseline (the full targeted suites below),
-//   2. applies exactly one textual mutation to the committed implementation,
-//   3. runs the designated regression test and requires it to FAIL for the
-//      expected reason,
-//   4. restores the original file with git and verifies the tree is clean.
+// Executes the mutation controls mandated by the independent reviews of
+// PR #260: the ten original control objectives from the first review plus
+// eleven controls covering the second review's findings.
 //
-// Compilation failures and unrelated failures are not counted as behavioral
-// evidence: every control names the designated test and the expected failure
-// reason, and the harness reports the actual failing reason it observed.
+// Harness guarantees (second-review repair):
+//   1. A passing unmodified baseline runs first (prototype + config suites).
+//   2. Each control applies exactly ONE textual mutation to the committed
+//      implementation and changes exactly ONE intended invariant.
+//   3. The designated behavioral test executes in an ISOLATED, DISPOSABLE GIT
+//      WORKTREE — the main working tree is never mutated, and cleanup is
+//      verified after every control.
+//   4. The control passes only when the designated test FAILS AT THE ACTUAL
+//      INTENDED ASSERTION: the harness parses the node:test TAP output and
+//      requires (a) the designated test to be among the failing tests, (b)
+//      the failure to be an ERR_ASSERTION whose diagnostic contains the
+//      expected assertion message, (c) the expected message NOT to be a
+//      substring of the test title (no title matching), and (d) no module
+//      compilation or load errors anywhere in the output. Compilation
+//      errors, unrelated exceptions and wrong-reason failures are rejected.
+//   5. The worktree is removed and `git worktree list` is verified clean.
 //
 // Usage (from the repository root, with a clean working tree):
 //   BROWSER_BIN=/path/to/chrome node scripts/e1-mutation-controls.mjs
-// BROWSER_BIN is only required for control 6, whose designated regression is
-// the real-Chromium normal-entry test; the hosted CI environment provides its
-// standard browser. Controls never touch the commercial track's
-// scripts/mutation-controls.mjs or scripts/verify-browser.mjs.
+// BROWSER_BIN is required for the three browser-designated controls
+// (6, 13, 20); the hosted CI environment provides its standard browser.
+// Controls never touch the commercial track's scripts/mutation-controls.mjs
+// or scripts/verify-browser.mjs.
 import { execFileSync, spawnSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 const repo = new URL('..', import.meta.url).pathname
-const prototypeDir = `${repo}apps/web/prototype`
-const configDir = `${repo}packages/config`
+const prototypeDir = 'apps/web/prototype'
+const configDir = 'packages/config'
 const browserBin = process.env.BROWSER_BIN
-
 const nodeFlags = ['--experimental-strip-types', '--disable-warning=ExperimentalWarning']
+const moduleErrorPattern = /Error \[ERR_MODULE_NOT_FOUND\]|SyntaxError \[|ERR_INVALID_TYPESCRIPT_SYNTAX|ERR_UNKNOWN_MODULE_FORMAT|ERR_MODULE_NOT_FOUND/
 
 function run(command, cwd, env = {}) {
-  return spawnSync(command.args[0], command.args.slice(1), { cwd, env: { ...process.env, ...env }, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
+  return spawnSync(command.args[0], command.args.slice(1), { cwd, env: { ...process.env, ...env }, encoding: 'utf8', maxBuffer: 96 * 1024 * 1024 })
 }
 
 function gitStatus() {
   return execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' })
 }
 
-function applyMutation(file, replacements) {
-  let content = readFileSync(file, 'utf8')
+function worktreeList() {
+  return execFileSync('git', ['worktree', 'list'], { cwd: repo, encoding: 'utf8' })
+}
+
+// ---- isolated worktree management -----------------------------------------
+function createWorktree() {
+  const dir = mkdtempSync(join(tmpdir(), 'reziai-mutation-'))
+  execFileSync('git', ['worktree', 'add', '--detach', dir, 'HEAD'], { cwd: repo, encoding: 'utf8' })
+  // The workspace's installed dependencies are shared read-only through the
+  // package-level node_modules symlinks; the mutated sources live in the
+  // worktree itself.
+  for (const packagePath of ['', prototypeDir, configDir]) {
+    const source = join(repo, packagePath, 'node_modules')
+    const target = join(dir, packagePath, 'node_modules')
+    try {
+      execFileSync('ln', ['-s', source, target], { encoding: 'utf8' })
+    } catch {
+      // The root node_modules link target may already exist in the checkout.
+    }
+  }
+  return dir
+}
+
+function removeWorktree(dir) {
+  try {
+    execFileSync('git', ['worktree', 'remove', '--force', dir], { cwd: repo, encoding: 'utf8', stdio: 'ignore' })
+  } catch {
+    rmSync(dir, { recursive: true, force: true })
+    try { execFileSync('git', ['worktree', 'prune'], { cwd: repo, encoding: 'utf8', stdio: 'ignore' }) } catch { /* none */ }
+  }
+}
+
+function applyMutation(root, file, replacements) {
+  const path = join(root, file)
+  let content = readFileSync(path, 'utf8')
   for (const { find, replace } of replacements) {
     if (!content.includes(find)) {
-      throw new Error(`mutation anchor not found in ${file}: ${JSON.stringify(find.slice(0, 80))}`)
+      throw new Error(`mutation anchor not found in ${file}: ${JSON.stringify(find.slice(0, 90))}`)
+    }
+    if (content.split(find).length > 2) {
+      throw new Error(`mutation anchor is not unique in ${file}: ${JSON.stringify(find.slice(0, 90))}`)
     }
     content = content.replace(find, replace)
   }
-  writeFileSync(file, content)
+  writeFileSync(path, content)
 }
 
-function restore(file) {
-  execFileSync('git', ['checkout', '--', file], { cwd: repo })
+// ---- TAP failure diagnostics ----------------------------------------------
+function parseTapFailures(tap) {
+  const failures = []
+  const lines = tap.split('\n')
+  for (let index = 0; index < lines.length; index += 1) {
+    const match = lines[index].match(/^not ok \d+ - (.+)$/)
+    if (!match) continue
+    const block = []
+    for (let next = index + 1; next < lines.length; next += 1) {
+      if (/^(not )?ok \d+ |^# |^1\.\.\d/.test(lines[next])) break
+      block.push(lines[next])
+    }
+    failures.push({ name: match[1], block: block.join('\n') })
+  }
+  return failures
 }
 
+function controlPasses({ output, designatedName, expectedReason }) {
+  // Compilation or module-load failures are never behavioral evidence.
+  if (moduleErrorPattern.test(output)) {
+    return { pass: false, detail: 'the run failed to load or compile (module/syntax error), which is not behavioral evidence' }
+  }
+  const failures = parseTapFailures(output)
+  if (failures.length === 0) {
+    return { pass: false, detail: 'no failing test was reported at all' }
+  }
+  const designated = failures.find((failure) => failure.name.includes(designatedName))
+  if (!designated) {
+    return { pass: false, detail: `the designated test "${designatedName}" did not fail (failing: ${failures.map((f) => f.name.slice(0, 40)).join(' | ')})` }
+  }
+  if (!designated.block.includes('ERR_ASSERTION')) {
+    return { pass: false, detail: `the designated test failed without an assertion diagnostic (wrong-reason failure): ${designated.block.split('\n').filter((line) => line.includes('error') || line.includes('code')).join(' | ').slice(0, 160)}` }
+  }
+  if (!designated.block.includes(expectedReason)) {
+    return { pass: false, detail: `the designated test failed at a different assertion than the intended one; expected the diagnostic to contain "${expectedReason}"` }
+  }
+  if (designatedName.includes(expectedReason)) {
+    return { pass: false, detail: 'the expected reason is a substring of the designated test title (title matching is not accepted)' }
+  }
+  return { pass: true, detail: `failed at the intended assertion: "${expectedReason}"` }
+}
+
+// ---- designated test commands ----------------------------------------------
 const protoTest = (testFile, namePattern, env = {}) => ({
-  command: { args: ['node', ...nodeFlags, '--test', '--test-name-pattern', namePattern, `tests/${testFile}`] },
-  cwd: prototypeDir,
+  name: namePattern,
+  cwdRelative: prototypeDir,
+  command: { args: ['node', ...nodeFlags, '--test', '--test-reporter=tap', '--test-name-pattern', namePattern, `tests/${testFile}`] },
   env,
 })
 const configTest = (namePattern) => ({
-  command: { args: ['node', ...nodeFlags, '--test', '--test-name-pattern', namePattern, 'tests/editor-policy.test.ts'] },
-  cwd: configDir,
+  name: namePattern,
+  cwdRelative: configDir,
+  command: { args: ['node', ...nodeFlags, '--test', '--test-reporter=tap', '--test-name-pattern', namePattern, 'tests/editor-policy.test.ts'] },
   env: {},
 })
+const browserTest = () => ({
+  cwdRelative: prototypeDir,
+  command: { args: ['node', ...nodeFlags, '--test', '--test-reporter=tap', 'tests/browser.test.ts'] },
+  env: browserBin ? { BROWSER_BIN: browserBin } : {},
+})
 
+// ---- the controls -----------------------------------------------------------
+// Each entry names: the single mutated file, the exact one-invariant mutation,
+// the designated behavioral test, and the expected assertion diagnostic.
 const controls = [
   {
     id: 1,
-    mutation: 'Empty/disconnect the Design catalog from its policy source',
+    mutation: 'Disconnect the Design catalog from its policy source',
     file: 'apps/web/prototype/src/Editor.tsx',
-    apply: () => applyMutation(`${repo}apps/web/prototype/src/Editor.tsx`, [{
+    apply: () => [{
       find: '  const controls = designControlsFor(activeEditorPolicy)',
       replace: '  const controls = { templates: [], fonts: [], paperSizes: [], fontSize: { min: 8.5, max: 15, step: 0.5, default: 11 }, margins: { min: 24, max: 72, step: 1, default: 47 }, spacing: { min: 0.75, max: 1.45, step: 0.05, default: 1 } } as ReturnType<typeof designControlsFor> // mutation 1',
-    }]),
+    }],
     designated: protoTest('editor.test.ts', 'the design panel renders its catalog and bounds'),
     expectedReason: 'the Classic template renders from the policy catalog',
   },
   {
     id: 2,
-    mutation: 'Bypass effective-settings recovery during history restoration',
+    mutation: 'Bypass verbatim saved-preference recovery during history restoration',
     file: 'apps/web/prototype/src/history.ts',
-    apply: () => applyMutation(`${repo}apps/web/prototype/src/history.ts`, [{
-      find: '  const resume: Resume = content\n    ? { ...content, metadata: savedRenderSettings((record.resume as Resume).metadata) }\n    : sampleResume()',
-      replace: '  const resume: Resume = content\n    ? { ...content, metadata: null } // mutation 2: bypass saved-preference recovery\n    : sampleResume()',
-    }]),
+    apply: () => [{
+      find: `  const metadata = source && typeof source === 'object' && !Array.isArray(source)
+    ? (source as { metadata?: unknown }).metadata
+    : undefined`,
+      replace: `  const metadata = null as unknown // mutation 2: saved preferences are not preserved verbatim`,
+    }],
     designated: protoTest('history.test.ts', 'valid content with invalid layout preferences preserves the preferences verbatim'),
     expectedReason: 'saved preferences are preserved exactly, not rewritten',
   },
   {
     id: 3,
-    mutation: 'Reintroduce destructive draft replacement on malformed metadata',
+    mutation: 'Reintroduce destructive draft replacement on a malformed field',
     file: 'apps/web/prototype/src/history.ts',
-    apply: () => applyMutation(`${repo}apps/web/prototype/src/history.ts`, [{
-      find: "  if (!resume.basics || typeof resume.title !== 'string' || typeof resume.id !== 'string') return false",
-      replace: "  if (!resume.basics || !resume.metadata || typeof resume.title !== 'string' || typeof resume.id !== 'string') return false // mutation 3",
-    }]),
-    designated: protoTest('history.test.ts', 'the destructive-restoration scenario from the independent review is corrected'),
-    expectedReason: 'an intact draft with null saved metadata must not fall back to the sample',
+    apply: () => [{
+      find: `  const losses: string[] = []
+  const content: ResumeContent = {`,
+      replace: `  const losses: string[] = []
+  if (typeof source.summary !== 'string') return { content: null, losses } // mutation 3: one malformed field discards the whole draft
+  const content: ResumeContent = {`,
+    }],
+    designated: protoTest('history.test.ts', 'damaged current content recovers field by field: a malformed field never discards unrelated valid sections'),
+    expectedReason: 'valid basics survive a malformed summary',
   },
   {
     id: 4,
-    mutation: 'Silently persist fallback settings over original candidate choices',
+    mutation: 'Silently persist fallback default settings over original candidate choices',
     file: 'apps/web/prototype/src/history.ts',
-    apply: () => applyMutation(`${repo}apps/web/prototype/src/history.ts`, [
+    apply: () => [
       {
-        find: "import { createId, emptyResume, sampleResume, type Resume, type ResumeContent } from './document.ts'",
-        replace: "import { createId, defaultSettings, emptyResume, sampleResume, type Resume, type ResumeContent } from './document.ts'",
+        find: `import { createId, emptyResume, sampleResume, withSavedPreference, type Resume, type ResumeContent, type Entry, type Bullet } from './document.ts'`,
+        replace: `import { createId, defaultSettings, emptyResume, sampleResume, withSavedPreference, type Resume, type ResumeContent, type Entry, type Bullet } from './document.ts'`,
       },
       {
-        find: '  return { resume: history.resume, versions: history.versions, generation: history.generation }',
-        replace: '  return { resume: { ...history.resume, metadata: defaultSettings }, versions: history.versions, generation: history.generation } // mutation 4',
+        find: `  return { resume: history.resume, versions: history.versions, generation: history.generation }`,
+        replace: `  return { resume: { ...history.resume, metadata: defaultSettings }, versions: history.versions, generation: history.generation } // mutation 4`,
       },
-    ]),
-    designated: protoTest('history.test.ts', 'repeated reopening never mutates stored data'),
-    expectedReason: 'never mutates stored data',
+    ],
+    designated: protoTest('history.test.ts', 'explicit candidate edits update saved preferences while automatic fallbacks never write'),
+    expectedReason: 'autosave persists the explicit choice, never substituted defaults',
   },
   {
     id: 5,
     mutation: 'Disable adaptive fitting',
     file: 'apps/web/prototype/src/render-pipeline.ts',
-    apply: () => applyMutation(`${repo}apps/web/prototype/src/render-pipeline.ts`, [{
-      find: '  const scales = onePage ? policy.onePageFit.scaleLadder : [1]',
-      replace: '  const scales = [1] // mutation 5: adaptive fitting disabled',
-    }]),
+    apply: () => [{
+      find: `  const scales = (onePage ? policy.onePageFit.scaleLadder : [1] as const).slice(0, maxFitScaleRungs)`,
+      replace: `  const scales = [1] as const // mutation 5: adaptive fitting disabled`,
+    }],
     designated: protoTest('render.test.ts', 'adaptive fitting selects a condensed rung'),
     expectedReason: 'the fitted document fits on one page',
   },
   {
     id: 6,
-    mutation: 'Generate PDF bytes from raw settings while recording normalized inputs',
+    mutation: 'Generate PDF bytes from raw saved settings while recording the authoritative inputs (fit loop and disposal intact)',
     file: 'apps/web/prototype/src/pdf.tsx',
-    apply: () => applyMutation(`${repo}apps/web/prototype/src/pdf.tsx`, [
-      {
-        find: "import {\n  activeEditorPolicy, resolveEffectiveRenderSettings,\n  type EffectiveRenderSettings, type RenderInputs,\n} from '@resume-studio/config/editor-policy'",
-        replace: "import {\n  activeEditorPolicy, renderInputsFor, resolveEffectiveRenderSettings,\n  type EffectiveRenderSettings, type RenderInputs,\n} from '@resume-studio/config/editor-policy'",
-      },
-      {
-      find: `  const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
-  const { output, settings, fitScale, inputs } = await renderWithAdaptiveFit({
-    base,
-    policy: activeEditorPolicy,
-    onePage,
-    isCurrent,
-    generate: async (attemptSettings) => {
-      // Retain the source bytes for download while PDF.js transfers its own buffer.
-      const blob = await pdf(<ResumePDF resume={resume} settings={attemptSettings} />).toBlob()
-      const document = await getDocument({ data: await blob.arrayBuffer() }).promise
-      if (!isCurrent()) {
-        await document.loadingTask.destroy()
-        throw new Error('Preview superseded')
-      }
-      return { pages: document.numPages, blob, pdf: document }
-    },
-  })
-  return { resume, settings, blob: output.blob, pdf: output.pdf, fitScale, inputs }`,
-      replace: `  const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
-  // mutation 6: generate bytes from the raw saved preferences while recording
-  // the resolved inputs — the reviewed P1-2 defect. The null-tolerant fallback
-  // mirrors what the pre-remediation renderer accepted.
-  const blob = await pdf(<ResumePDF resume={resume} settings={(resume.metadata ?? {}) as never} />).toBlob()
-  const document = await getDocument({ data: await blob.arrayBuffer() }).promise
-  return { resume, settings: base, blob, pdf: document, fitScale: 1, inputs: renderInputsFor(base, activeEditorPolicy) }`,
-      },
-    ]),
-    designated: protoTest('browser.test.ts', '.*', browserBin ? { BROWSER_BIN: browserBin } : {}),
+    apply: () => [{
+      find: `      const blob = await pdf(<ResumePDF resume={resume} settings={attemptSettings} />).toBlob()`,
+      replace: `      const blob = await pdf(<ResumePDF resume={resume} settings={(resume.metadata ?? {}) as never} />).toBlob() // mutation 6`,
+    }],
+    designated: { ...browserTest(), name: 'prototype browser regressions through the real application' },
     expectedReason: 'must appear exactly once as a rendered section heading',
     requiresBrowser: true,
   },
   {
     id: 7,
-    mutation: 'Remove effective section-order validation',
+    mutation: 'Remove the unique-section check from permutation validation',
     file: 'packages/config/src/editor-policy.ts',
-    apply: () => applyMutation(`${repo}packages/config/src/editor-policy.ts`, [{
-      find: `function recoveredOrder(value: unknown, policy: EditorPolicy): { value: EditorSectionId[]; adjustment?: RenderSettingsAdjustment } {
-  const isValid = Array.isArray(value) && value.every((id) => typeof id === 'string') && isPermutation(value as string[], policy.sections.ids)
-  if (isValid) return { value: [...(value as EditorSectionId[])] }`,
-      replace: `function recoveredOrder(value: unknown, policy: EditorPolicy): { value: EditorSectionId[]; adjustment?: RenderSettingsAdjustment } {
-  // mutation 7: accept any string array as an effective section order.
-  if (Array.isArray(value) && value.every((id) => typeof id === 'string')) return { value: [...(value as EditorSectionId[])] }`,
-    }]),
+    apply: () => [{
+      find: `function isPermutation(candidate: readonly string[], reference: readonly string[]): boolean {
+  return candidate.length === reference.length && unique(candidate) && reference.every((id) => candidate.includes(id))
+}`,
+      replace: `function isPermutation(candidate: readonly string[], reference: readonly string[]): boolean {
+  return candidate.length === reference.length && reference.every((id) => candidate.includes(id)) // mutation 7: duplicates accepted
+}`,
+    }],
     designated: configTest('resolution resets unregistered identifiers and invalid section orders'),
-    expectedReason: 'complete, unique permutation',
+    expectedReason: 'a duplicated order is not a permutation and resets to the complete unique default',
   },
   {
     id: 8,
-    mutation: 'Remove renderer-safe geometry validation',
+    mutation: 'Remove renderer-unit (twips) geometry validation from the policy boundary',
     file: 'packages/config/src/editor-policy.ts',
-    apply: () => applyMutation(`${repo}packages/config/src/editor-policy.ts`, [{
-      find: `  for (const paperSize of policy.catalog.paperSizes) {
-    const dimensions = editorPaperDimensions[paperSize]
-    const usableWidth = dimensions.width - 2 * policy.typography.margins.max
-    const usableHeight = dimensions.height - 2 * policy.typography.margins.max
-    if (usableWidth <= 0 || usableHeight <= 0) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['typography', 'margins', 'max'],
-        message: \`Margin maximum \${policy.typography.margins.max}pt leaves a non-positive usable area on \${paperSize} (\${usableWidth}pt x \${usableHeight}pt); every registered paper size must keep positive usable dimensions\`,
-      })
-    }
-  }`,
-      replace: '  // mutation 8: cross-field geometry validation removed.',
-    }]),
+    apply: () => [{
+      find: `    if (usableWidth <= 0 || usableHeight <= 0 || usableWidthTwips <= 0 || usableHeightTwips <= 0) {`,
+      replace: `    if (usableWidth <= 0 || usableHeight <= 0) { // mutation 8: twips geometry removed`,
+    }],
     designated: configTest('policy geometry validation keeps positive usable dimensions'),
-    expectedReason: 'a 460pt margin maximum must be rejected',
+    expectedReason: 'a 305.99pt margin maximum must be rejected (zero usable twips width after conversion)',
   },
   {
     id: 9,
-    mutation: 'Remove the fit-attempt bound',
+    mutation: 'Remove the fit-attempt bound from the policy schema',
     file: 'packages/config/src/editor-policy.ts',
-    apply: () => applyMutation(`${repo}packages/config/src/editor-policy.ts`, [{
-      find: 'const scaleLadderSchema = z.array(z.number().finite().positive().max(1)).min(1).max(maxFitScaleRungs).superRefine((ladder, ctx) => {',
-      replace: 'const scaleLadderSchema = z.array(z.number().finite().positive().max(1)).min(1).superRefine((ladder, ctx) => { // mutation 9',
-    }]),
+    apply: () => [{
+      find: `const scaleLadderSchema = z.array(z.number().finite().positive().max(1)).min(1).max(maxFitScaleRungs).superRefine((ladder, ctx) => {`,
+      replace: `const scaleLadderSchema = z.array(z.number().finite().positive().max(1)).min(1).superRefine((ladder, ctx) => { // mutation 9`,
+    }],
     designated: configTest('adaptive-fit work is bounded'),
-    expectedReason: 'a 2,000-rung fit ladder must be rejected',
+    expectedReason: 'a 2,000-rung fit ladder must be rejected as excessive fitting work',
   },
   {
     id: 10,
     mutation: 'Ignore the configured new-draft section order',
     file: 'apps/web/prototype/src/document.ts',
-    apply: () => applyMutation(`${repo}apps/web/prototype/src/document.ts`, [{
-      find: '    sectionOrder: [...policy.newDraftDefaults.sectionOrder],\n  }\n}\nexport const defaultSettings: RenderSettings = defaultSettingsFor(activeEditorPolicy)',
-      replace: '    sectionOrder: [...policy.sections.defaultOrder], // mutation 10\n  }\n}\nexport const defaultSettings: RenderSettings = defaultSettingsFor(activeEditorPolicy)',
-    }]),
+    apply: () => [{
+      find: `    sectionOrder: [...policy.newDraftDefaults.sectionOrder],
+  }
+}
+export const defaultSettings: RenderSettings = defaultSettingsFor(activeEditorPolicy)`,
+      replace: `    sectionOrder: [...policy.sections.defaultOrder], // mutation 10
+  }
+}
+export const defaultSettings: RenderSettings = defaultSettingsFor(activeEditorPolicy)`,
+    }],
     designated: protoTest('editor.test.ts', 'a schema-valid change to newDraftDefaults.sectionOrder reaches'),
     expectedReason: 'defaultSettingsFor consumes the configured new-draft section order',
   },
+  // ---- second-remediation controls -----------------------------------------
+  {
+    id: 11,
+    mutation: 'Treat a storage read failure as confirmed absence',
+    file: 'apps/web/prototype/src/history.ts',
+    apply: () => [{
+      find: `    raw = storage.getItem(key) ?? 'null'
+  } catch {
+    return { read: { status: 'unreadable' }, tombstones: emptyTombstones(), fenced: false }
+  }`,
+      replace: `    raw = storage.getItem(key) ?? 'null'
+  } catch {
+    return { read: { status: 'absent' }, tombstones: emptyTombstones(), fenced: false } // mutation 11
+  }`,
+    }],
+    designated: protoTest('storage.test.ts', 'a storage-access failure is unreadable and blocks persistence'),
+    expectedReason: 'a failed read fails closed',
+  },
+  {
+    id: 12,
+    mutation: 'Initialize the sample workspace over unrecoverable existing data',
+    file: 'apps/web/prototype/src/history.ts',
+    apply: () => [{
+      find: `    return { resume: emptyResume(), undo: [], redo: [], versions: [], persistence: { mode: 'blocked', reason: 'unrecoverable' } }`,
+      replace: `    return { resume: sampleResume(), undo: [], redo: [], versions: [], persistence: { mode: 'blocked', reason: 'unrecoverable' } } // mutation 12`,
+    }],
+    designated: protoTest('storage.test.ts', 'invalid JSON, non-objects and unrecognized shapes are unrecoverable, never absent'),
+    expectedReason: 'the workspace is empty, never the sample',
+  },
+  {
+    id: 13,
+    mutation: 'Disable the stale-generation deletion fence on the write path',
+    file: 'apps/web/prototype/src/history.ts',
+    apply: () => [{
+      find: `        if (isDeadWorkspace(state.generation, state.resume.id, tombstones)) {`,
+      replace: `        if (false && isDeadWorkspace(state.generation, state.resume.id, tombstones)) { // mutation 13`,
+    }],
+    designated: { ...browserTest(), name: 'prototype browser regressions through the real application' },
+    expectedReason: 'the stale save wrote nothing: its lineage is dead',
+    requiresBrowser: true,
+  },
+  {
+    id: 14,
+    mutation: 'Skip disposal of rejected render attempts',
+    file: 'apps/web/prototype/src/render-pipeline.ts',
+    apply: () => [{
+      find: `    await dispose?.(output)`,
+      replace: `    await Promise.resolve() // mutation 14: rejected attempts are never released`,
+    }],
+    designated: protoTest('render.test.ts', 'full ladder exhaustion releases all rejected attempts and returns the final rung'),
+    expectedReason: 'every rejected rung of the exhausted ladder was released exactly once',
+  },
+  {
+    id: 15,
+    mutation: 'Remove renderer-unit geometry validation from standalone evidence',
+    file: 'packages/config/src/editor-policy.ts',
+    apply: () => [{
+      find: `      if (usableWidthTwips <= 0 || usableHeightTwips <= 0) {`,
+      replace: `      if (false) { // mutation 15: renderer-unit (twips) geometry validation removed`,
+    }],
+    designated: configTest('standalone render-input evidence enforces renderer-safe geometry and numerics without a policy'),
+    expectedReason: 'standalone evidence must reject zero-usable-twips Letter geometry',
+  },
+  {
+    id: 16,
+    mutation: 'Remove the safe numeric measure bounds',
+    file: 'packages/config/src/editor-policy.ts',
+    apply: () => [{
+      find: `export function isSafeRendererMeasure(value: number): boolean {
+  if (!Number.isFinite(value)) return false`,
+      replace: `export function isSafeRendererMeasure(value: number): boolean {
+  return true // mutation 16: safe numeric bounds removed
+  if (!Number.isFinite(value)) return false`,
+    }],
+    designated: configTest('renderer-numeric safety: overflowing typography is rejected at the schema'),
+    expectedReason: 'a font size whose converted measure is not a safe integer must be rejected by the settings schema',
+  },
+  {
+    id: 17,
+    mutation: 'Allow mutation of resolved effective settings (drop the runtime freeze)',
+    file: 'packages/config/src/editor-policy.ts',
+    apply: () => [{
+      find: `  return { settings: deepFreeze(validated), adjustments }`,
+      replace: `  return { settings: validated, adjustments } // mutation 17: resolved settings stay mutable`,
+    }],
+    designated: configTest('validated policies and resolved settings are runtime-immutable'),
+    expectedReason: 'mutation target: the resolved section order cannot be mutated in place',
+  },
+  {
+    id: 18,
+    mutation: 'Bypass the execution-time fit-attempt bound',
+    file: 'apps/web/prototype/src/render-pipeline.ts',
+    apply: () => [{
+      find: `  const scales = (onePage ? policy.onePageFit.scaleLadder : [1] as const).slice(0, maxFitScaleRungs)`,
+      replace: `  const scales = onePage ? policy.onePageFit.scaleLadder : ([1] as const) // mutation 18: execution bound removed`,
+    }],
+    designated: protoTest('render.test.ts', 'the fit ladder is capped at the execution boundary regardless of the supplied policy'),
+    expectedReason: 'a 40-rung ladder must be capped at the execution boundary',
+  },
+  {
+    id: 19,
+    mutation: 'Normalize saved metadata to null during autosave',
+    file: 'apps/web/prototype/src/history.ts',
+    apply: () => [{
+      find: `  return { resume: history.resume, versions: history.versions, generation: history.generation }`,
+      replace: `  return { resume: { ...history.resume, metadata: typeof history.resume.metadata === 'object' && history.resume.metadata !== null ? history.resume.metadata : null }, versions: history.versions, generation: history.generation } // mutation 19`,
+    }],
+    designated: protoTest('history.test.ts', 'saved preferences of every original shape are preserved VERBATIM through restoration and autosave'),
+    expectedReason: 'is preserved verbatim, never normalized to null',
+  },
+  {
+    id: 20,
+    mutation: 'Persist boundary no-op reorder actions again',
+    file: 'apps/web/prototype/src/Editor.tsx',
+    apply: () => [{
+      find: `    if (!Number.isInteger(from) || !Number.isInteger(to) || from === to
+      || from < 0 || to < 0 || from >= order.length || to >= order.length) return current`,
+      replace: `    if (from === to) return current // mutation 20: boundary no-ops fall through again`,
+    }],
+    designated: { ...browserTest(), name: 'prototype browser regressions through the real application' },
+    expectedReason: 'Alt+Up on the first section persists nothing despite no movement',
+    requiresBrowser: true,
+  },
+  {
+    id: 21,
+    mutation: 'Share live references across history snapshots (drop the isolation copies)',
+    file: 'apps/web/prototype/src/history.ts',
+    apply: () => [{
+      find: `  const before = cloneResume(state.resume)
+  const changed = change(state.resume)
+  if (changed === state.resume) return state
+  const resume = cloneResume(changed)`,
+      replace: `  const before = state.resume // mutation 21: no snapshot isolation
+  const changed = change(state.resume)
+  if (changed === state.resume) return state
+  const resume = changed`,
+    }],
+    designated: protoTest('history.test.ts', 'an in-place history callback cannot mutate named snapshots or undo entries'),
+    expectedReason: 'mutation target: the named snapshot is isolated from in-place mutation',
+  },
 ]
 
-// ---- baseline ----
+// ---- self-checks ------------------------------------------------------------
+for (const control of controls) {
+  if (control.designated.name?.includes(control.expectedReason)) {
+    console.error(`Control ${control.id} expected reason is a substring of its designated test title — refusing to run a title-matching control.`)
+    process.exit(1)
+  }
+}
+
+// ---- baseline ---------------------------------------------------------------
 if (gitStatus() !== '') {
   console.error('Refusing to run mutation controls on a dirty working tree (restore reliability).')
   process.exit(1)
 }
-
-const baselines = [
-  { label: 'prototype suite', ...protoTest('*.test.ts', '.*') },
-  { label: 'config editor-policy suite', ...configTest('.*') },
-]
-for (const baseline of baselines) {
-  const result = run(baseline.command, baseline.cwd, baseline.env)
-  if (result.status !== 0) {
-    console.error(`BASELINE FAILED: ${baseline.label}\n${result.stdout}\n${result.stderr}`)
-    process.exit(1)
+const baselineWorktree = createWorktree()
+let baselineOk = true
+try {
+  for (const baseline of [
+    { label: 'prototype suite', ...protoTest('*.test.ts', '.*') },
+    { label: 'config editor-policy suite', ...configTest('.*') },
+  ]) {
+    if (baseline.label === 'prototype suite' && !browserBin) {
+      console.log(`baseline NOTE: prototype suite runs without BROWSER_BIN; the browser suite skips loudly (hosted CI runs it with its standard browser)`)
+    }
+    const result = run(baseline.command, join(baselineWorktree, baseline.cwdRelative), baseline.env)
+    if (result.status !== 0) {
+      console.error(`BASELINE FAILED: ${baseline.label}\n${result.stdout}\n${result.stderr}`)
+      baselineOk = false
+      break
+    }
+    console.log(`baseline PASS: ${baseline.label}`)
   }
-  console.log(`baseline PASS: ${baseline.label}`)
+} finally {
+  removeWorktree(baselineWorktree)
 }
+if (!baselineOk) process.exit(1)
 
-// ---- controls ----
+// ---- controls ----------------------------------------------------------------
 const outcomes = []
 for (const control of controls) {
   if (control.requiresBrowser && !browserBin) {
@@ -253,32 +477,31 @@ for (const control of controls) {
     console.log(`SKIP  control ${control.id}: ${control.mutation} (no BROWSER_BIN; run in an environment with a Chromium binary)`)
     continue
   }
+  let worktree
   let status = 'UNEXPECTED'
   let detail = ''
   try {
-    control.apply()
-    const result = run(control.designated.command, control.designated.cwd, control.designated.env)
+    worktree = createWorktree()
+    applyMutation(worktree, control.file, control.apply())
+    const designated = control.designated
+    const result = run(designated.command, join(worktree, designated.cwdRelative), designated.env)
     const output = `${result.stdout}\n${result.stderr}`
-    if (result.status !== 0 && output.includes(control.expectedReason)) {
-      status = 'PASS'
-      detail = `designated test failed for the expected reason: "${control.expectedReason}"`
-    } else if (result.status === 0) {
+    if (result.status === 0) {
       status = 'FAIL'
       detail = 'the designated regression test still passed under the mutation (insufficient coverage)'
     } else {
-      status = 'FAIL'
-      const failingReason = output.split('\n').filter((line) => /AssertionError|Error:/.test(line)).slice(0, 2).join(' | ')
-      detail = `the mutation failed the suite for a different reason: ${failingReason}`
+      const verdict = controlPasses({ output, designatedName: designated.name, expectedReason: control.expectedReason })
+      status = verdict.pass ? 'PASS' : 'FAIL'
+      detail = verdict.detail
     }
   } catch (error) {
     status = 'FAIL'
     detail = `mutation harness error: ${error instanceof Error ? error.message : String(error)}`
   } finally {
-    restore(control.file)
-    if (gitStatus() !== '') {
-      outcomes.push({ id: control.id, status: 'FAIL', detail: 'restore left a dirty tree' })
-      console.log(`FAIL  control ${control.id}: restore verification failed`)
-      continue
+    if (worktree) removeWorktree(worktree)
+    if (!worktreeList().includes(repo) || worktreeList().split('\n').length > 2) {
+      status = 'FAIL'
+      detail = `worktree cleanup verification failed:\n${worktreeList()}`
     }
   }
   outcomes.push({ id: control.id, status, detail })

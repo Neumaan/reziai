@@ -264,7 +264,7 @@ test('explicit candidate edits update saved preferences while automatic fallback
   assert.equal((state.resume.metadata as Record<string, unknown>).template, 'elegant', 'unrelated invalid saved fields are untouched by an explicit edit')
   // Autosave persists the explicit choice.
   const payload = JSON.parse(JSON.stringify(workspaceForStorage(state as never))) as { resume: Resume }
-  assert.equal((payload.resume.metadata as Record<string, unknown>).fontSize, 12.5)
+  assert.equal((payload.resume.metadata as Record<string, unknown>).fontSize, 12.5, 'autosave persists the explicit choice, never substituted defaults')
 })
 
 test('undo, redo and version restoration preserve saved preferences and remain reversible', () => {

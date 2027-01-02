@@ -257,6 +257,15 @@ test('resolution resets unregistered identifiers and invalid section orders to p
     pageSize: 'FOLIO',
     sectionOrder: ['summary', 'summary', 'skills'],
   }, defaultEditorPolicy)
+  // A complete-length order with a duplicate (and a missing section) is only
+  // distinguishable from a valid permutation by the uniqueness check — the
+  // exact second-review mutation target.
+  const duplicate = resolveEffectiveRenderSettings({
+    sectionOrder: ['summary', 'summary', 'education', 'projects', 'skills', 'certifications'],
+  }, defaultEditorPolicy)
+  assert.deepEqual(duplicate.settings.sectionOrder, [...defaultEditorPolicy.sections.defaultOrder],
+    'mutation target: a duplicated order is not a permutation and resets to the complete unique default')
+  assert.ok(duplicate.adjustments.some(({ field, reason }) => field === 'sectionOrder' && reason === 'malformed'))
   assert.equal(settings.template, defaultEditorPolicy.newDraftDefaults.template)
   assert.equal(settings.font, defaultEditorPolicy.newDraftDefaults.font)
   assert.equal(settings.pageSize, defaultEditorPolicy.newDraftDefaults.pageSize)
