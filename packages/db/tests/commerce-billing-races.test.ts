@@ -879,8 +879,11 @@ test('the deterministic billing race matrix holds invariants under observed lock
     }
 
     // (1) The revocation commits first under #2: the waiter's post-wait identity
-    // recheck denies access_denied before any tuple comparison - even with a
-    // mismatched amount that would otherwise be the conflict.
+    // recheck denies access_denied before any tuple comparison - never the
+    // conflict its mismatched replay of an existing row would otherwise produce,
+    // and never a receipt.
+    const committedRequestId = randomUUID()
+    await world.store.admitCheckout(actor(revokedBuyer), context(), { ...tuple, requestId: committedRequestId })
     const revoker = await holdBillingTransaction(world.admin.db, async (tx) => {
       await tx.execute(sql`select id from public.accounts where id = ${revokedBuyer.account.id} for update`)
       await tx.execute(sql`update public.auth_identities set revoked_at = clock_timestamp()
@@ -889,15 +892,16 @@ test('the deterministic billing race matrix holds invariants under observed lock
     const waiter = world.createCommerceStore(1)
     const waiterPid = await backendPid(waiter.db)
     const deniedAttempt = attempt(waiter.store.admitCheckout(actor(revokedBuyer), context(), {
-      ...tuple, requestId: randomUUID(), quotedAmountMinor: tuple.quotedAmountMinor + 1,
+      ...tuple, requestId: committedRequestId, quotedAmountMinor: tuple.quotedAmountMinor + 1,
     }))
     await waitForBlocker(observe, waiterPid, revoker.pid)
     await revoker.release()
     const denied = await deniedAttempt
     assert.ok(denied.error instanceof CommerceError && denied.error.status === 'access_denied',
-      `the revoked identity denies with zero fields, received ${JSON.stringify(denied)}`)
+      'the revoked identity denies with the zero-field access_denied after the wait')
     assert.equal((await world.admin.db.execute<{ count: number }>(sql`
-      select count(*)::int as count from public.checkouts where account_id = ${revokedBuyer.account.id}`)).rows[0].count, 0)
+      select count(*)::int as count from public.checkouts where account_id = ${revokedBuyer.account.id}`)).rows[0].count, 1,
+      'the conflicting replay of a revoked identity commits zero rows')
 
     // (2) The admission commits first: the receipt stands, and the terminal
     // revocation turns the exact replay into the same zero-field access_denied -
