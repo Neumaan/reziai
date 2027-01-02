@@ -33,7 +33,11 @@ which are updated only through the established post-merge closure pull requests.
   `71fbb54af4f32e4bfc01e715db668c45347b96774768e0a6399bb7b1128b9105`
   (PR #258 merge head) with hosted verification CI run
   [53104798107](https://github.com/Neumaan/reziai/actions/runs/53104798107)
-  (`verify` → success, completed 2027-01-01T07:14:17Z).
+  (`verify` → success, completed 2027-01-01T07:14:17Z). Superseded by the reviewer-confirmed
+  integration baseline
+  `a3312ccd9c5881b6e57de03ae26bc6ae324069aa3d72a338fd6d6a02e15b72b0`
+  (merged PR #259), incorporated into the editor branch by a true merge for
+  the second remediation round.
 - Editor feature branches must start from the latest accepted baseline with successful
   hosted verification, never from an unmerged commercial-track PR head.
 
@@ -108,6 +112,40 @@ focused review-gated PR → stop at independent review and the merge gate.
   in the UI (deterministic, content-preserving, recorded as recoverable findings);
   surfacing them in the editor is future RS-008/RS-009 work. Editor publication through
   the operator settings path (coverage-row acceptance) is E2.
+- Second independent-review remediation (GPT-6.2 Solution review of `ed6316f`,
+  verdict BLOCK with three P1 and three P2 findings, resolved on the same branch
+  after incorporating baseline `a3312cc` / merged PR #259): non-destructive
+  storage lifecycle (five-way read classification, field-by-field content
+  recovery that never fabricates sample content, a safe-recovery slot
+  preserving the exact original bytes before any automatic write, blocked
+  persistence with explicit retry/replacement/deletion); authoritative
+  deletion fencing for browser storage (tombstone fence written before the
+  content-free marker, generation + content-identifier matching at read and
+  write time, Web Locks serialization when available, fail-closed deletion,
+  fresh generations for every post-deletion workspace); explicit adaptive-fit
+  resource ownership (rejected attempts released exactly once, the selected
+  attempt owned by its consumer, generator-owned failure cleanup, measured
+  zero cumulative PDF.js worker growth in real Chromium); one authoritative
+  renderer-safe geometry and numeric contract (shared pt/twips conversions,
+  positive usable area in points AND twips, positive safe-integer 32-bit
+  measures, policy/schema/assert/generator enforcement, byte-verified Word
+  XML with no Infinity/NaN and no zero usable width); runtime-immutable
+  validated objects with execution-time fit bounds (deep-frozen
+  policies/settings/records, the ladder capped at the execution boundary,
+  validation before every renderer invocation, evidence and bytes sharing one
+  frozen snapshot); verbatim saved preferences and isolated history
+  (missing/null/scalar/array metadata preserved exactly, deep-copied
+  undo/redo/version/restore boundaries, no-op design actions persisting
+  nothing). Remediation evidence: pre-fix reproductions of all six findings
+  (node + real Chromium + DOCX byte probes), 91 prototype node tests + 24
+  config tests + 19 real-Chromium normal-entry scenarios in the default
+  hosted path, 21/21 discriminating mutation controls with TAP
+  assertion-diagnostic matching in isolated installed worktrees, a mandatory
+  adversarial self-review whose three material findings (retry-path quarantine
+  asymmetry, evidence/bytes disagreement under a mutating impostor, harness
+  cleanup-gate false negative) are fixed and regression-covered, and the full
+  local verification battery — all recorded in
+  `docs/editor/E1-SECOND-REMEDIATION.md`.
 
 ## 6. Recovery protocol
 
