@@ -8,8 +8,10 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.ts",
-    "test:mutations": "node mutations/run.mjs"
+    "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.ts && node --disable-warning=ExperimentalWarning bench/run.ts --check",
+    "test:mutations": "node mutations/run.mjs",
+    "bench": "node --disable-warning=ExperimentalWarning bench/run.ts",
+    "bench:check": "node --disable-warning=ExperimentalWarning bench/run.ts --check"
   },
   "devDependencies": {
     "@types/node": "22.20.8",

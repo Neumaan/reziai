@@ -1,6 +1,6 @@
 # Mutation verification
 
-The baseline passed 141 tests across 6 suites. 90 of 90 controls failed the named behavioral assertion with the designated diagnostic.
+The baseline passed 154 tests across 7 suites. 100 of 100 controls failed the named behavioral assertion with the designated diagnostic.
 
 Run with `pnpm --filter @resume-studio/ats-engine test:mutations`. The runner checks the structured diagnostic from the one selected test and removes each isolated source copy. Output is deterministic. To refresh this file, redirect the successful output to a temporary file, then replace this report.
 
@@ -93,6 +93,16 @@ Run with `pnpm --filter @resume-studio/ats-engine test:mutations`. The runner ch
 | 85 Header prose exempted as personal name | header prose is not exempted as a personal name without explicit identity | Killed |
 | 86 Pipe separator bypasses language eligibility | pipe and slash separators enforce independent clause language eligibility | Killed |
 | 87 Unicode non-breaking hyphen rejected in personal names | Unicode name punctuation and combining marks preserve scoring eligibility | Killed |
-| 88 Clause scanning skips fast linear split and reintroduces backtracking | clause scanning and work accounting scale linearly across long inputs | Killed |
+| 88 Posting admission charges quadratic work instead of linear | clause scanning and work accounting scale linearly across long inputs | Killed |
 | 89 Direct language assessment enables document pipe-header exemption | structured evidence never inherits document pipe-header exemptions | Killed |
 | 90 Structured evidence blocks in document coverage inherit pipe-header exemption | structured evidence with pipe-header shape withholds document quality with exact evidenceId | Killed |
+| 91 Work measurement relaxes exactness | measured work is exact: one unit below the limit withholds | Killed |
+| 92 Measurement changes assessment policy | work measurement leaves assessment semantics unchanged | Killed |
+| 93 Scaling bound check removed | deterministic scaling verification detects quadratic growth | Killed |
+| 94 Fixture governance drops the synthetic declaration | fixture corpus governance invariants hold | Killed |
+| 95 Empty metric categories report a misleading zero rate | empty metric categories report null rate with explicit denominators | Killed |
+| 96 Provenance comparison ignores the corpus version | provenance comparison refuses incompatible versions | Killed |
+| 97 Baseline gate tolerates unexplained work overruns | baseline gate detects work-budget and complexity regressions | Killed |
+| 98 Metric regressions concealed by the gate | baseline gate detects metric regressions and never rewrites the baseline | Killed |
+| 99 Scaling ladders stop graduating by doubling | committed scaling ladders stay linear within the doubling bound | Killed |
+| 100 Baseline gate ignores unexplained work loss | baseline gate detects work-budget and complexity regressions | Killed |
