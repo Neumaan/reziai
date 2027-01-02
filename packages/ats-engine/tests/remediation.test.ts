@@ -416,3 +416,19 @@ test('cited source dates must agree with structured dates', () => {
   assert.equal(match('5+ years of Python experience required.', units).match.withheldReason, 'invalid-evidence',
     'structured years cannot overwrite the cited source range')
 })
+
+test('case and dash separators do not bypass substantive language eligibility', () => {
+  const english = 'Built tools for the new teams in the company and improved the process'
+  for (const [separator, prose] of [
+    ['. ', 'supervisé campañas públicas y mejoré ventas.'],
+    [' — ', 'Supervisé campañas públicas y mejoré ventas.'],
+    [' — ', 'supervisé campañas públicas y mejoré ventas.'],
+    [' – ', 'supervisé campañas públicas y mejoré ventas.'],
+  ]) {
+    const text = english + separator + prose
+    const assessment = doc([...resume, text])
+    assert.equal(assessment.quality.withheldReason, 'language-coverage', 'spelling case and dash separators must not change coverage')
+    assert.equal(assessment.readability.available, true)
+    assert.equal(match(python, [evidence('mixed', text)]).match.withheldReason, 'language-coverage')
+  }
+})

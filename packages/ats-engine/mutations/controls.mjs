@@ -170,7 +170,7 @@ export const controls = [
     'void lineChars',
     'remediation', 'a reconstructed line cannot exceed the line character ceiling', { message: /splitting text into items must not bypass/ }),
   control('50 Unicode script and sentence coverage pooled', 'language.ts',
-    "text.normalize('NFKC').split(/[;；]|[!?]+(?=\\s|$)|(?<!\\b[A-Za-z])\\.(?=\\s+\\p{Lu})/u)", 'normalized.split(/[;；]/)',
+    "text.normalize('NFKC').split(/[;；]|[!?]+(?=\\s|$)|(?<!\\b[A-Za-z])\\.(?=\\s+\\p{L})|\\s+[—–]\\s+/u)", 'normalized.split(/[;；]/)',
     'remediation', 'a substantive second sentence cannot borrow English coverage from the first', { message: /mixed prose sentences require their own coverage/ }),
   control('51 Over-count input gets inspected', 'bounds.ts',
     "if (document.items.length > limits.maxItems) return 'unassessable-input'",
@@ -208,5 +208,10 @@ export const controls = [
   control('61 Structured dates overwrite the cited source dates', 'bounds.ts',
     '    && sameSourceDates(range)', '',
     'remediation', 'cited source dates must agree with structured dates', { message: /structured years cannot overwrite the cited source range/ }),
+
+  control('62 Coverage depends on capitalization and em dashes', 'language.ts',
+    "split(/[;；]|[!?]+(?=\\s|$)|(?<!\\b[A-Za-z])\\.(?=\\s+\\p{L})|\\s+[—–]\\s+/u)",
+    "split(/[;；]|[!?]+(?=\\s|$)|(?<!\\b[A-Za-z])\\.(?=\\s+\\p{Lu})/u)",
+    'remediation', 'case and dash separators do not bypass substantive language eligibility', { message: /spelling case and dash separators must not change coverage/ }),
 
 ]

@@ -81,7 +81,7 @@ export function assessBlockLanguage(
   const contactParts = normalized.split(/\s*\|\s*/)
   if (contactParts.length === 2 && /@/.test(contactParts[0]) && INCIDENTAL.test(contactParts[0])
     && /^[\p{L} .'-]{1,48},\s*[a-z]{2,3}$/u.test(contactParts[1])) return supported()
-  const clauses = text.normalize('NFKC').split(/[;；]|[!?]+(?=\s|$)|(?<!\b[A-Za-z])\.(?=\s+\p{Lu})/u)
+  const clauses = text.normalize('NFKC').split(/[;；]|[!?]+(?=\s|$)|(?<!\b[A-Za-z])\.(?=\s+\p{L})|\s+[—–]\s+/u)
   if (clauses.length > 1) {
     for (const clause of clauses) {
       const verdict = assessBlockLanguage(clause, options, exemptChecker)

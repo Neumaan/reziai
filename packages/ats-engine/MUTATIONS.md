@@ -1,6 +1,6 @@
 # Mutation verification
 
-The baseline passed 105 tests across 4 suites. 61 of 61 controls failed the named behavioral assertion with the designated diagnostic.
+The baseline passed 106 tests across 4 suites. 62 of 62 controls failed the named behavioral assertion with the designated diagnostic.
 
 Run with `pnpm --filter @resume-studio/ats-engine test:mutations`. The runner checks the structured diagnostic from the one selected test and removes each isolated source copy. Output is deterministic. To refresh this file, redirect the successful output to a temporary file, then replace this report.
 
@@ -67,3 +67,4 @@ Run with `pnpm --filter @resume-studio/ats-engine test:mutations`. The runner ch
 | 59 Another actor’s work demonstrates the candidate’s skill | a colleague’s use does not demonstrate the candidate’s skill | Killed |
 | 60 Commas hide unsupported prose | a substantial comma-delimited clause has independent language eligibility | Killed |
 | 61 Structured dates overwrite the cited source dates | cited source dates must agree with structured dates | Killed |
+| 62 Coverage depends on capitalization and em dashes | case and dash separators do not bypass substantive language eligibility | Killed |
