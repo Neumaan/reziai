@@ -223,7 +223,7 @@ const controls = [
       },
       {
         find: `      settings.sectionOrder.filter((section) => hasContent(resume, section)).map((section) =>`,
-        replace: `      ;([...editorSectionIds] as typeof settings.sectionOrder).filter((section) => hasContent(resume, section)).map((section) => // mutation 5`,
+        replace: `      ([...editorSectionIds] as typeof settings.sectionOrder).filter((section) => hasContent(resume, section)).map((section) => // mutation 5`,
       },
     ],
     designated: packageTest('parity.test.ts', 'PDF/DOCX parity matrix'),
@@ -245,20 +245,8 @@ const controls = [
     mutation: 'Render the PDF from the caller\'s content reference instead of the validated snapshot',
     file: 'packages/document-render/src/render.ts',
     apply: () => [{
-      find: `  const element = createElement(ResumePDF, { resume: snapshot, settings: attempt }) as ReactElement<DocumentProps>
-  const blob = await pdf(element).toBlob()
-  return { blob, inputs: record }
-}
-
-/**
- * Generate the resume PDF from renderer-safe effective settings.`,
-      replace: `  const element = createElement(ResumePDF, { resume: content as never, settings: attempt }) as ReactElement<DocumentProps> // mutation 7: render the caller's reference
-  const blob = await pdf(element).toBlob()
-  return { blob, inputs: record }
-}
-
-/**
- * Generate the resume PDF from renderer-safe effective settings.`,
+      find: `  const element = createElement(ResumePDF, { resume: snapshot, settings: attempt }) as ReactElement<DocumentProps>`,
+      replace: `  const element = createElement(ResumePDF, { resume: content as never, settings: attempt }) as ReactElement<DocumentProps> // mutation 7: render the caller's reference`,
     }],
     designated: packageTest('render.test.ts', 'the PDF bytes carry the validated content snapshot, not the caller\'s document'),
     expectedReason: 'the PDF text carries the validated content snapshot',
