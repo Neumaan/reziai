@@ -1,26 +1,10 @@
-/**
- * Layer C — job requirement extraction from a pasted posting.
- *
- * Approved behavior (RS-012) plus the independent-review corrections:
- * - Present source spans and editable requirements; distinguish required and
- *   preferred where supported. Headings are recognized by EXACT normalized
- *   label equality only — a content line like "Must have Python" is never
- *   swallowed as a heading.
- * - Never invent requirements or qualifications: education levels come from
- *   word-boundary-anchored degree phrases only (no "systems" → masters).
- * - Equivalent duplicate requirements merge into one canonical requirement
- *   with the strongest applicable priority, so repeating a covered
- *   requirement cannot inflate the match score.
- * - Boilerplate and unclassifiable segments are presented with
- *   `assessable: false` and never scored; with no assessable requirements the
- *   caller withholds the match score.
- * - Treat the posting as untrusted input: bounded size, no telemetry.
- */
+/** Traceable extraction of a deliberately limited posting grammar. */
 
 import type { Requirement, RequirementCategory, RequirementKind } from './types.ts'
 import { findSkillMentions } from './taxonomy.ts'
 import { normalizeKey } from './unicode.ts'
-import { degreeRank } from './degrees.ts'
+import { parseQualification, qualificationKey } from './qualifications.ts'
+import type { WorkBudget } from './bounds.ts'
 
 const MANDATORY_SIGNALS = [
   'required', 'must have', 'must be', 'you must', 'minimum of', 'at least', 'needs to have',
@@ -31,7 +15,6 @@ const PREFERRED_SIGNALS = [
   'ideally', 'desired', 'advantageous', 'not required', 'optional',
 ]
 
-const EXPERIENCE_PATTERN = /(\d{1,2})\+?\s*(?:-\s*\d{1,2}\+?\s*)?years?(?:\s+of\s+experience)?/i
 
 const ELIGIBILITY_SIGNALS = [
   /authori[sz]ed\s+to\s+work/i, /work\s+(?:authorization|permit)/i, /visa\s+sponsor/i,
@@ -53,13 +36,13 @@ const IMPERATIVE_VERBS = /^(?:manage|lead|build|develop|drive|own|partner|design
 const HEADING_LABELS = new Set([
   'requirements', 'qualifications', 'what you\'ll need', 'who you are', 'about you',
   'what we\'re looking for', 'your profile', 'preferred qualifications', 'nice to have',
-  'nice-to-have', 'bonus', 'bonus points', 'desired', 'skills', 'experience',
+  'nice-to-have', 'bonus', 'bonus points', 'desired', 'preferred', 'skills', 'experience',
   'responsibilities', 'what you\'ll do', 'the role', 'about the role', 'duties',
   'must haves', 'minimum qualifications', 'basic qualifications',
 ])
 
 const PREFERRED_HEADING_LABELS = new Set([
-  'preferred qualifications', 'nice to have', 'nice-to-have', 'bonus', 'bonus points', 'desired',
+  'preferred qualifications', 'nice to have', 'nice-to-have', 'bonus', 'bonus points', 'desired', 'preferred',
 ])
 
 export type PostingSegment = {
@@ -91,7 +74,7 @@ export function segmentPosting(posting: string): PostingSegment[] {
     cursor = lineEnd + (posting[lineEnd] === '\r' && posting[lineEnd + 1] === '\n' ? 2 : posting[lineEnd] === '\n' ? 1 : 0)
     const trimmed = line.trim()
     if (!trimmed) continue
-    const headingKey = normalizeKey(trimmed).replace(/[:•]+$/, '').trim()
+    const headingKey = normalizeKey(trimmed).replace(/[:•-]+$/, '').trim()
     if (trimmed.length <= 60 && HEADING_LABELS.has(headingKey)) {
       inPreferred = PREFERRED_HEADING_LABELS.has(headingKey)
       inRequirements = !inPreferred && (headingKey !== 'responsibilities' && headingKey !== 'what you\'ll do' && headingKey !== 'duties' && headingKey !== 'the role' && headingKey !== 'about the role')
@@ -137,88 +120,47 @@ function classifyKind(segment: PostingSegment): RequirementKind {
 
 const KIND_RANK: Readonly<Record<RequirementKind, number>> = { unlabeled: 0, preferred: 1, mandatory: 2 }
 
-function classifyCategory(segment: PostingSegment, skillIds: readonly string[], experienceYears: boolean, educationLevel: string | undefined, eligibility: boolean): { category: RequirementCategory; ambiguous: boolean } {
-  if (eligibility) return { category: 'eligibility', ambiguous: false }
-  if (educationLevel) return { category: 'education', ambiguous: false }
-  if (experienceYears) return { category: 'experience', ambiguous: false }
-  // Posting bullets keep their verbatim "- " marker; strip it for verb detection.
-  const clause = segment.text.replace(/^\s*(?:[-•▪●*·]|\d+[.)])\s*/, '')
-  if (skillIds.length > 0) {
-    if (segment.inRequirementsSection || segment.inPreferredSection) return { category: 'skill', ambiguous: false }
-    if (RESPONSIBILITY_OPENERS.test(clause) || IMPERATIVE_VERBS.test(clause)) return { category: 'responsibility', ambiguous: false }
-    return { category: 'skill', ambiguous: !segment.inRequirementsSection }
-  }
-  if (RESPONSIBILITY_OPENERS.test(clause) || IMPERATIVE_VERBS.test(clause) || segment.inResponsibilitiesSection) {
-    return { category: 'responsibility', ambiguous: false }
-  }
-  return { category: 'other', ambiguous: true }
-}
+const BENEFIT = /^(?:(?:we|our company)\s+(?:offer|provide|cover|sponsor|pay for)|(?:benefits|perks|training provided))/i
 
-/** Canonical identity for requirement deduplication. */
-function canonicalKey(text: string): string {
-  return normalizeKey(text.replace(/^\s*(?:[-•▪●*·]|\d+[.)])\s*/, ''))
-}
-
-/**
- * Extract requirements from a posting. Deterministic, span-traceable and
- * conservative: segments that carry no recognizable requirement signal are
- * emitted as ambiguous, non-assessable 'other' entries so the UI can present
- * them for candidate review instead of silently dropping or scoring them.
- * Equivalent duplicates merge to the strongest applicable priority.
- */
-export function extractRequirements(posting: string): readonly Requirement[] {
-  if (!posting.trim()) return []
+export function extractRequirements(posting: string, budget?: WorkBudget): readonly Requirement[] {
   const requirements: Requirement[] = []
   const byCanonical = new Map<string, number>()
-  let counter = 0
+  const spansByIndex: Array<Requirement['span'][]> = []
   for (const segment of segmentPosting(posting)) {
-    const skillHits = findSkillMentions(segment.text)
-    const experience = EXPERIENCE_PATTERN.exec(segment.text)
-    const educationRank = degreeRank(segment.text)
-    const educationLevel = educationRank === undefined ? undefined : ({ 5: 'doctorate', 4: 'masters', 3: 'bachelors', 2: 'associates', 1: 'high-school' } as const)[educationRank as 1 | 2 | 3 | 4 | 5]
+    budget?.use(segment.text.length * 3 + 1)
+    const clause = segment.text.replace(/^[-•▪●*·◦]\s+|^\d+[.)]\s+/, '')
+    const skillIds = [...new Set(findSkillMentions(segment.text).map((hit) => hit.skillId))]
+    const benefit = BENEFIT.test(clause)
     const eligibility = ELIGIBILITY_SIGNALS.some((pattern) => pattern.test(segment.text))
-    const { category, ambiguous } = classifyCategory(segment, skillHits.map((hit) => hit.skillId), Boolean(experience), educationLevel, eligibility)
-    const assessable = skillHits.length > 0 || Boolean(experience) || educationLevel !== undefined || eligibility || category === 'responsibility'
-    // Company-marketing boilerplate: long prose with no requirement signal at
-    // all is dropped outright rather than presented.
-    const looksLikeBullet = /^\s*[-•▪●*·]|\d+[.)]\s/.test(segment.text)
-    if (!assessable && ambiguous && !looksLikeBullet && !segment.inRequirementsSection && !segment.inPreferredSection
-      && !segment.inResponsibilitiesSection && segment.text.length > 200) {
-      continue
-    }
-    const skillIds = [...new Set(skillHits.map((hit) => hit.skillId))]
+    const responsibility = segment.inResponsibilitiesSection || RESPONSIBILITY_OPENERS.test(clause) || IMPERATIVE_VERBS.test(clause)
+    const qualified = benefit || eligibility || responsibility ? { type: 'unsupported' } as const : parseQualification(segment.text)
+    const category: RequirementCategory = benefit ? 'benefit' : eligibility ? 'eligibility' : responsibility ? 'responsibility'
+      : qualified.type === 'education' ? 'education' : qualified.type === 'experience' || (qualified.type === 'skill' && qualified.minimumMonths !== undefined) ? 'experience'
+      : qualified.type === 'skill' ? 'skill' : qualified.type === 'and' || qualified.type === 'or' ? 'compound' : 'other'
     const kind = classifyKind(segment)
-    const canonical = canonicalKey(segment.text)
-    const existing = byCanonical.get(canonical)
+    const span = { start: segment.start, end: segment.end }
+    const canonical = qualificationKey(qualified)
+    const existing = canonical ? byCanonical.get(canonical) : undefined
     if (existing !== undefined) {
-      // Equivalent duplicate: merge, keep the strongest applicable priority
-      // and the union of referenced skills (review finding: duplicates must
-      // not multiply weight and inflate the score).
       const previous = requirements[existing]
-      const strongest: RequirementKind = KIND_RANK[kind] > KIND_RANK[previous.kind] ? kind : previous.kind
+      const stronger = KIND_RANK[kind] > KIND_RANK[previous.kind]
       requirements[existing] = {
-        ...previous,
-        kind: strongest,
-        skillIds: [...new Set([...previous.skillIds, ...skillIds])],
-        experienceYears: previous.experienceYears ?? (experience ? { min: Number(experience[1]) } : undefined),
-        educationLevel: previous.educationLevel ?? educationLevel,
-        ambiguous: previous.ambiguous || ambiguous,
-        assessable: previous.assessable || assessable,
+        ...previous, kind: stronger ? kind : previous.kind,
+        text: stronger ? segment.text : previous.text, span: stronger ? span : previous.span,
       }
+      spansByIndex[existing].push(span)
       continue
     }
-    byCanonical.set(canonical, requirements.length)
+    if (canonical) byCanonical.set(canonical, requirements.length)
+    const years = qualified.type === 'skill' || qualified.type === 'experience' ? qualified.minimumMonths : undefined
+    const educationLevel = qualified.type === 'education' ? ['high-school', 'associates', 'bachelors', 'masters', 'doctorate'][qualified.level - 1] : undefined
+    const sourceSpans = [span]
+    spansByIndex.push(sourceSpans)
     requirements.push({
-      id: `req-${counter += 1}`,
-      category,
-      kind,
-      text: segment.text,
-      span: { start: segment.start, end: segment.end },
-      skillIds,
-      experienceYears: experience ? { min: Number(experience[1]) } : undefined,
-      educationLevel,
-      ambiguous,
-      assessable,
+      id: `req-${requirements.length + 1}`, category, kind, text: segment.text,
+      span, sourceSpans, skillIds, qualification: qualified,
+      experienceYears: years === undefined ? undefined : { min: years / 12 }, educationLevel,
+      ambiguous: qualified.type === 'unsupported', assessable: qualified.type !== 'unsupported',
     })
   }
   return requirements

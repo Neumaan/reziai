@@ -1,33 +1,6 @@
-/**
- * Deterministic language detection for the V1.0 English-only scoring profile.
- *
- * Approved behavior (RS-007 Q18, PRD "Scoring language coverage"):
- * - Detect language deterministically at section and block level.
- * - For unsupported or inconclusive substantive content, identify the block
- *   and withhold each affected score — including the overall score.
- * - Apply zero coverage penalty (a coverage limitation is not a deduction).
- * - Proper and company names, technical words, certifications and incidental
- *   phrases are exempt.
- * - Candidate language hints cannot change the score.
- *
- * Method (deterministic, offline, versioned as `script-heuristic.2`):
- * 1. Script classification first: a block whose non-Latin letters exceed the
- *    configured incidental maximum is substantive non-English content and is
- *    NEVER exempted by the short-block rule (independent review finding:
- *    short substantive Chinese blocks must not be classified as English).
- *    1–3 non-Latin letters are treated as incidental (names, identifiers).
- * 2. For Latin blocks: common-English word coverage ratio over word-like
- *    tokens, after removing exempt tokens (taxonomy hits, obvious proper
- *    nouns/acronyms, numbers).
- * 3. Confidence is the ratio itself; a band around the threshold is
- *    "inconclusive" (withhold, zero penalty).
- *
- * Tokenization uses the single fixed regex tokenizer (unicode.ts), so
- * verdicts are identical across execution environments under the same
- * reported tokenizer version.
- */
+/** Conservative English block eligibility for the experimental profile. */
 
-import { classifyChar, normalizeKey, NON_LATIN_FAMILIES, scriptProfile, tokenize } from './unicode.ts'
+import { classifyChar, normalizeKey, scriptProfile, tokenize } from './unicode.ts'
 
 export type LanguageVerdict = {
   /** 'en' when confidently English; else a script family label or 'unknown'. */
@@ -61,19 +34,16 @@ const ENGLISH_MARKERS = new Set([
   'application', 'applications', 'system', 'systems', 'process', 'processes', 'support',
   'supported', 'supporting', 'collaboration', 'collaborated', 'partner', 'partners', 'delivered',
   'delivery', 'launch', 'launched', 'shipped', 'shipping', 'grew', 'growth', 'helped', 'helping',
+  'requirements', 'required', 'preferred', 'qualifications', 'nice', 'welcome', 'excited', 'must',
+  'designer', 'diploma', 'maintain', 'stakeholder', 'expectations', 'training', 'offer', 'employees',
+  'communication', 'strong', 'stuff', 'concurrent', 'consultant', 'expert', 'excited', 'did', 'things', 'computer', 'science', 'state', 'serving', 'requests', 'daily', 'deployed', 'configured', 'review', 'reviews', 'authorized', 'citizen', 'looking', 'tools', 'tests', 'interviews', 'responses',
   'also', 'but', 'not', 'no', 'nor', 'so', 'if', 'because', 'however', 'through', 'throughout',
 ])
 
-/** Is this token exempt from language coverage (RS-007 Q18 exemptions)? */
-function isExemptToken(token: string, exemptChecker: (normalized: string) => boolean): boolean {
-  const normalized = normalizeKey(token)
-  if (!normalized) return true
-  if (/^\d+([.,:/-]\d+)*$/.test(normalized)) return true
-  // Acronyms and capitalized proper/company names: no lowercase letters at all
-  // (e.g. "AWS", "GmbH", CJK names). The caller also passes taxonomy/technical hits.
-  if (/^[^\p{Ll}]+$/u.test(normalized)) return true
-  if (exemptChecker(normalized)) return true
-  return false
+const INCIDENTAL = /^(?:[\p{N} ./+():-]+|[^\s@]+@[^\s@]+|(?:https?:\/\/|www\.)[^\s]+)$/iu
+
+function supported(confidence = 1): LanguageVerdict {
+  return { language: 'en', confidence, verdict: 'supported' }
 }
 
 export type LanguagePolicy = Readonly<{
@@ -93,38 +63,48 @@ export function assessBlockLanguage(
   options: LanguagePolicy,
   exemptChecker: (normalized: string) => boolean = () => false,
 ): LanguageVerdict {
-  // 1. Script check FIRST: substantive non-Latin content is never exempted by
-  //    the short-block rule (independent review finding).
-  const profile = scriptProfile(text)
+  const normalized = normalizeKey(text)
+  if (!normalized || INCIDENTAL.test(normalized)) return supported()
+  const scripts = scriptProfile(normalized)
   let nonLatinLetters = 0
   let topFamily = 'other'
   let topCount = 0
-  for (const [family, count] of profile.scripts) {
-    if (NON_LATIN_FAMILIES.has(family)) {
-      nonLatinLetters += count
-      if (count > topCount) { topCount = count; topFamily = family }
-    }
+  for (const [family, count] of scripts.scripts) {
+    if (family === 'latin') continue
+    nonLatinLetters += count
+    if (count > topCount) { topCount = count; topFamily = family }
   }
+
   if (nonLatinLetters > options.incidentalNonLatinMax) {
-    return { language: topFamily, confidence: nonLatinLetters / (profile.letters || 1), verdict: 'unsupported' }
+    return { language: topFamily, confidence: nonLatinLetters / (scripts.letters || 1), verdict: 'unsupported' }
   }
-  const tokens = tokenize(normalizeKey(text)).filter((token) => token.isWordLike)
-  const meaningful = tokens.filter((token) => !isExemptToken(token.text, exemptChecker))
-  if (meaningful.length < options.minBlockTokens) {
-    return { language: 'en', confidence: 1, verdict: 'supported' }
+  const contactParts = normalized.split(/\s*\|\s*/)
+  if (contactParts.length === 2 && /@/.test(contactParts[0]) && INCIDENTAL.test(contactParts[0])
+    && /^[\p{L} .'-]{1,48},\s*[a-z]{2,3}$/u.test(contactParts[1])) return supported()
+  const clauses = normalized.split(/[;；]/)
+  if (clauses.length > 1) {
+    for (const clause of clauses) {
+      const verdict = assessBlockLanguage(clause, options, exemptChecker)
+      if (verdict.verdict !== 'supported') return verdict
+    }
+    return supported()
   }
-  let englishHits = 0
-  for (const token of meaningful) {
-    if (ENGLISH_MARKERS.has(token.text)) englishHits += 1
+  // Full identifiers and exact lists may be incidental. A taxonomy hit in
+  // prose never exempts the remaining text.
+  if (normalized.split(/\s*[,|/]\s*/).every((part) => part && exemptChecker(part.replace(/[.!?]+$/, '')))) return supported()
+  const meaningful = tokenize(normalized).filter((token) => token.isWordLike && /\p{L}/u.test(token.text)
+    && !exemptChecker(token.text))
+  if (!meaningful.length) {
+    return nonLatinLetters === 0 ? supported() : { language: topFamily, confidence: 0, verdict: 'inconclusive' }
   }
+  const englishHits = meaningful.filter((token) => ENGLISH_MARKERS.has(token.text)).length
   const ratio = englishHits / meaningful.length
-  if (ratio >= options.englishMinRatio) {
-    return { language: 'en', confidence: ratio, verdict: 'supported' }
-  }
-  if (ratio >= options.inconclusiveBand[0]) {
+  const longBlock = meaningful.length >= options.minBlockTokens
+  const minimum = longBlock ? options.englishMinRatio : options.inconclusiveBand[1]
+  if (englishHits > 0 && ratio >= minimum && (nonLatinLetters === 0 || englishHits >= 2)) return supported(ratio)
+  if (ratio >= options.inconclusiveBand[0] || !longBlock) {
     return { language: 'unknown', confidence: ratio, verdict: 'inconclusive' }
   }
-  // Confidently not English but Latin script (Spanish/French/German/...).
   return { language: 'latin-non-english', confidence: 1 - ratio, verdict: 'unsupported' }
 }
 

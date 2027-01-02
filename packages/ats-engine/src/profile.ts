@@ -1,122 +1,153 @@
-/**
- * Scoring-profile validation. Profiles are untrusted configuration: every
- * value used in scoring is checked here before any assessment runs. Invalid
- * profiles are rejected with a typed error listing the exact issues; the
- * engine never silently clamps invalid values into apparently valid results.
- */
-
+/** Validated, immutable experimental profile boundary. */
 import type { ScoringProfile } from './types.ts'
+import { ENGINE_VERSION, LANGUAGE_DETECTOR_VERSION, TAXONOMY_VERSION, TOKENIZER_VERSION } from './version.ts'
 
-/** Typed rejection for an invalid scoring profile. */
 export class ProfileValidationError extends Error {
   readonly issues: readonly string[]
   constructor(issues: readonly string[]) {
-    super(`invalid scoring profile: ${issues.join('; ')}`)
+    super(`invalid scoring profile: ${issues.join(', ')}`)
     this.name = 'ProfileValidationError'
     this.issues = issues
   }
 }
 
-function requireNonNegative(name: string, value: number, issues: string[]): void {
-  if (!Number.isFinite(value) || value < 0) issues.push(`${name} must be a finite non-negative number`)
+// Technical ceilings on selectable development budgets. An individual
+// charge is bounded by these before it can drive a scan or an allocation.
+export const BOUND_CEILINGS = {
+  maxItems: 20_000, maxItemChars: 2_048, maxDocumentChars: 120_000, maxLineChars: 4_096,
+  maxPages: 24, maxPostingChars: 40_000, maxEvidenceUnits: 500, maxEvidenceUnitChars: 2_048,
+  maxEvidenceChars: 100_000, maxRequirements: 200, maxWork: 2_000_000,
+} as const satisfies Record<keyof ScoringProfile['bounds'], number>
+
+const READABILITY_CODES = ['contact.email-missing', 'contact.phone-missing', 'section.missing',
+  'section.summary-late', 'order.column-interleave', 'glyphs.suspicious', 'text.duplicated', 'text.header-footer-repeat'] as const
+const QUALITY_CODES = ['summary.missing', 'bullets.weak-openers', 'bullets.too-long',
+  'bullets.low-quantification', 'bullets.repeated-words', 'bullets.duplicate', 'dates.impossible-range',
+  'dates.future-start', 'dates.inconsistent-formats', 'content.keyword-stuffing', 'entries.thin'] as const
+type Data = Record<string, unknown>
+
+function closed(value: unknown, keys: readonly string[], path: string): Data {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)
+    || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
+    throw new ProfileValidationError([`${path} must be a data object`])
+  }
+  const ownKeys = Reflect.ownKeys(value)
+  if (ownKeys.length !== keys.length || ownKeys.some((key) => typeof key !== 'string' || !keys.includes(key))) {
+    throw new ProfileValidationError([`${path} requires exactly: ${keys.join(', ')}`])
+  }
+  const data: Data = Object.create(null)
+  for (const key of keys) {
+    const property = Object.getOwnPropertyDescriptor(value, key)
+    if (!property || !('value' in property)) throw new ProfileValidationError([`${path}.${key} must be a data property`])
+    data[key] = property.value
+  }
+  return data
 }
 
-function requireUnit(name: string, value: number, issues: string[]): void {
-  if (!Number.isFinite(value) || value < 0 || value > 1) issues.push(`${name} must be a finite number in [0, 1]`)
+function bounded(value: unknown, min: number, max: number, path: string, integer = false): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max
+    || (integer && !Number.isSafeInteger(value))) {
+    throw new ProfileValidationError([`${path} requires ${integer ? 'an integer' : 'a finite number'} in [${min}, ${max}]`])
+  }
+  return value === 0 ? 0 : value
 }
 
-function requirePositiveInt(name: string, value: number, issues: string[]): void {
-  if (!Number.isSafeInteger(value) || value < 1) issues.push(`${name} must be a positive integer`)
+function weights<Key extends string>(value: unknown, keys: readonly Key[], path: string, max: number): Readonly<Record<Key, number>> {
+  const data = closed(value, keys, path)
+  return Object.freeze(Object.fromEntries(keys.map((key) => [key, bounded(data[key], 0, max, `${path}.${key}`)]))) as Record<Key, number>
 }
 
-/** Validate a scoring profile; returns the list of issues (empty when valid). */
-export function validateProfile(profile: ScoringProfile): string[] {
-  const issues: string[] = []
-  if (!profile || typeof profile !== 'object') return ['profile must be an object']
-  if (typeof profile.id !== 'string' || profile.id.trim() === '') issues.push('id must be a non-empty string')
-  if (typeof profile.version !== 'string' || profile.version.trim() === '') issues.push('version must be a non-empty string')
-  if (profile.audience !== 'public' && profile.audience !== 'paid') issues.push('audience must be "public" or "paid"')
-  if (typeof profile.experimental !== 'boolean') issues.push('experimental must be a boolean')
-  const bounds = profile.bounds
-  if (!bounds || typeof bounds !== 'object') {
-    issues.push('bounds must be an object')
-  } else {
-    requirePositiveInt('bounds.maxItems', bounds.maxItems, issues)
-    requirePositiveInt('bounds.maxPages', bounds.maxPages, issues)
-    requirePositiveInt('bounds.maxPostingChars', bounds.maxPostingChars, issues)
-    requirePositiveInt('bounds.maxEvidenceUnits', bounds.maxEvidenceUnits, issues)
-    requirePositiveInt('bounds.maxRequirements', bounds.maxRequirements, issues)
+function label(value: unknown, path: string): string {
+  if (typeof value !== 'string' || value.length > 100 || !value.trim()) {
+    throw new ProfileValidationError([`${path} requires 1–100 characters`])
   }
-  const readability = profile.readability
-  if (!readability || typeof readability !== 'object') {
-    issues.push('readability weights must be an object')
-  } else {
-    for (const [code, points] of Object.entries(readability)) {
-      if (!Number.isFinite(points) || points < 0) issues.push(`readability.${code} must be a finite non-negative number`)
-    }
-  }
-  const quality = profile.quality
-  if (!quality || typeof quality !== 'object') {
-    issues.push('quality policy must be an object')
-  } else {
-    for (const [code, points] of Object.entries(quality.weights ?? {})) {
-      if (!Number.isFinite(points) || points < 0) issues.push(`quality.weights.${code} must be a finite non-negative number`)
-    }
-    requirePositiveInt('quality.maxBulletWords', quality.maxBulletWords, issues)
-    requireUnit('quality.minQuantifiedRatio', quality.minQuantifiedRatio, issues)
-    requireUnit('quality.repeatedWordRatio', quality.repeatedWordRatio, issues)
-    if (!Number.isFinite(quality.nearDuplicateThreshold) || quality.nearDuplicateThreshold <= 0 || quality.nearDuplicateThreshold > 1) {
-      issues.push('quality.nearDuplicateThreshold must be a finite number in (0, 1]')
-    }
-  }
-  const language = profile.language
-  if (!language || typeof language !== 'object') {
-    issues.push('language policy must be an object')
-  } else {
-    if (language.scoringTarget !== 'en') issues.push('language.scoringTarget must be "en" for the V1.0 English-only profile')
-    requirePositiveInt('language.minBlockTokens', language.minBlockTokens, issues)
-    requireUnit('language.englishMinRatio', language.englishMinRatio, issues)
-    const [low, high] = language.inconclusiveBand ?? []
-    if (!Number.isFinite(low) || !Number.isFinite(high) || low <= 0 || low >= high || high > language.englishMinRatio) {
-      issues.push('language.inconclusiveBand must satisfy 0 < band[0] < band[1] <= englishMinRatio')
-    }
-    if (!Number.isSafeInteger(language.incidentalNonLatinMax) || language.incidentalNonLatinMax < 0) {
-      issues.push('language.incidentalNonLatinMax must be a non-negative integer')
-    }
-  }
-  const match = profile.match
-  if (!match || typeof match !== 'object') {
-    issues.push('match policy must be an object')
-  } else {
-    requireNonNegative('match.mandatoryWeight', match.mandatoryWeight, issues)
-    requireNonNegative('match.preferredWeight', match.preferredWeight, issues)
-    requireNonNegative('match.unlabeledWeight', match.unlabeledWeight, issues)
-    if (match.mandatoryWeight < match.preferredWeight) issues.push('match.mandatoryWeight must be >= match.preferredWeight')
-    for (const status of ['confirmed', 'related', 'ambiguous', 'missing'] as const) {
-      requireUnit(`match.statusCredit.${status}`, match.statusCredit?.[status], issues)
-    }
-    for (const strength of ['demonstrated', 'listed', 'mentioned'] as const) {
-      requireUnit(`match.strengthFactor.${strength}`, match.strengthFactor?.[strength], issues)
-    }
-    requirePositiveInt('match.stuffingUnitSkillThreshold', match.stuffingUnitSkillThreshold, issues)
-    if (!Number.isFinite(match.stuffingSuspicionRatio) || match.stuffingSuspicionRatio <= 0 || match.stuffingSuspicionRatio >= 1) {
-      issues.push('match.stuffingSuspicionRatio must be a finite number in (0, 1)')
-    }
-  }
-  const overall = profile.overall
-  if (!overall || typeof overall !== 'object') {
-    issues.push('overall policy must be an object')
-  } else {
-    requireNonNegative('overall.readabilityWeight', overall.readabilityWeight, issues)
-    requireNonNegative('overall.qualityWeight', overall.qualityWeight, issues)
-    const sum = overall.readabilityWeight + overall.qualityWeight
-    if (Number.isFinite(sum) && Math.abs(sum - 1) > 1e-9) issues.push('overall weights must sum to 1')
-  }
-  return issues
+  return value
 }
 
-/** Reject an invalid profile with a typed error; valid profiles pass through. */
-export function assertValidProfile(profile: ScoringProfile): void {
-  const issues = validateProfile(profile)
-  if (issues.length > 0) throw new ProfileValidationError(issues)
+export function resolveProfile(input: unknown): ScoringProfile {
+  const schema = closed(input, ['id', 'version', 'audience', 'experimental', 'bounds', 'readability', 'quality', 'language', 'match', 'overall'], 'profile')
+  const { audience, experimental } = schema
+  if ((audience !== 'public' && audience !== 'paid') || experimental !== true) {
+    throw new ProfileValidationError(['profile requires a known audience and experimental: true'])
+  }
+  const boundKeys = Object.keys(BOUND_CEILINGS) as (keyof typeof BOUND_CEILINGS)[]
+  const limits = closed(schema.bounds, boundKeys, 'bounds')
+  const bounds = Object.freeze(Object.fromEntries(boundKeys.map((key) =>
+    [key, bounded(limits[key], 1, BOUND_CEILINGS[key], `bounds.${key}`, true)]))) as ScoringProfile['bounds']
+
+  // At most 100 per deduction and at most 100 per requirement. The admitted
+  // numbers of findings and requirements keep sums far below safe limits.
+  const readability = weights(schema.readability, READABILITY_CODES, 'readability', 100)
+  const quality = closed(schema.quality, ['weights', 'maxBulletWords', 'minQuantifiedRatio', 'repeatedWordRatio', 'nearDuplicateThreshold'], 'quality')
+  const nearDuplicateThreshold = bounded(quality.nearDuplicateThreshold, Number.EPSILON, 1, 'quality.nearDuplicateThreshold')
+
+  const language = closed(schema.language, ['scoringTarget', 'minBlockTokens', 'englishMinRatio', 'inconclusiveBand', 'incidentalNonLatinMax'], 'language')
+  if (language.scoringTarget !== 'en') throw new ProfileValidationError(['language.scoringTarget must be en'])
+  const englishMinRatio = bounded(language.englishMinRatio, Number.EPSILON, 1, 'language.englishMinRatio')
+  const band = language.inconclusiveBand
+  if (!Array.isArray(band) || Reflect.ownKeys(band).length !== 3 || band.length !== 2) {
+    throw new ProfileValidationError(['language.inconclusiveBand must contain exactly two numbers'])
+  }
+  const entries = Object.getOwnPropertyDescriptors(band)
+  const inconclusiveLow = bounded(entries[0]?.value, Number.EPSILON, englishMinRatio, 'language.inconclusiveBand[0]')
+  const inconclusiveHigh = bounded(entries[1]?.value, Number.EPSILON, englishMinRatio, 'language.inconclusiveBand[1]')
+  if (inconclusiveHigh <= inconclusiveLow) throw new ProfileValidationError(['language.inconclusiveBand must increase'])
+
+  const match = closed(schema.match, ['mandatoryWeight', 'preferredWeight', 'unlabeledWeight', 'statusCredit', 'strengthFactor',
+    'stuffingUnitSkillThreshold', 'stuffingSuspicionRatio'], 'match')
+  const mandatoryWeight = bounded(match.mandatoryWeight, 0, 100, 'match.mandatoryWeight')
+  const preferredWeight = bounded(match.preferredWeight, 0, 100, 'match.preferredWeight')
+  const statusCredit = weights(match.statusCredit, ['confirmed', 'related', 'ambiguous', 'missing'], 'match.statusCredit', 1)
+  const strengthFactor = weights(match.strengthFactor, ['demonstrated', 'listed', 'mentioned'], 'match.strengthFactor', 1)
+  if (mandatoryWeight < preferredWeight) throw new ProfileValidationError(['match.mandatoryWeight must be at least preferredWeight'])
+  if (statusCredit.confirmed < statusCredit.related
+    || statusCredit.related < statusCredit.ambiguous || statusCredit.missing !== 0
+    || strengthFactor.demonstrated < strengthFactor.listed || strengthFactor.listed < strengthFactor.mentioned) {
+    throw new ProfileValidationError(['match credits must preserve support ordering'])
+  }
+  const overall = weights(schema.overall, ['readabilityWeight', 'qualityWeight'], 'overall', 1)
+  if (Math.abs(overall.readabilityWeight + overall.qualityWeight - 1) > 1e-9) {
+    throw new ProfileValidationError(['overall weights must sum to 1'])
+  }
+
+  return Object.freeze({
+    id: label(schema.id, 'id'), version: label(schema.version, 'version'), audience, experimental, bounds, readability,
+    quality: Object.freeze({
+      weights: weights(quality.weights, QUALITY_CODES, 'quality.weights', 100),
+      maxBulletWords: bounded(quality.maxBulletWords, 1, 512, 'quality.maxBulletWords', true),
+      minQuantifiedRatio: bounded(quality.minQuantifiedRatio, 0, 1, 'quality.minQuantifiedRatio'),
+      repeatedWordRatio: bounded(quality.repeatedWordRatio, 0, 1, 'quality.repeatedWordRatio'),
+      nearDuplicateThreshold,
+    }),
+    language: Object.freeze({
+      scoringTarget: 'en', englishMinRatio,
+      minBlockTokens: bounded(language.minBlockTokens, 1, 32, 'language.minBlockTokens', true),
+      inconclusiveBand: Object.freeze([inconclusiveLow, inconclusiveHigh] as const),
+      incidentalNonLatinMax: bounded(language.incidentalNonLatinMax, 0, 3, 'language.incidentalNonLatinMax', true),
+    }),
+    match: Object.freeze({
+      mandatoryWeight, preferredWeight,
+      unlabeledWeight: bounded(match.unlabeledWeight, 0, 100, 'match.unlabeledWeight'),
+      statusCredit, strengthFactor,
+      stuffingUnitSkillThreshold: bounded(match.stuffingUnitSkillThreshold, 2, 100, 'match.stuffingUnitSkillThreshold', true),
+      stuffingSuspicionRatio: bounded(match.stuffingSuspicionRatio, Number.EPSILON, 1 - Number.EPSILON, 'match.stuffingSuspicionRatio'),
+    }),
+    overall,
+  })
+}
+
+/** Resolve first. Serialize the fixed schema order without a lossy hash. */
+export function effectiveProfileIdentity(profile: ScoringProfile): string {
+  const { id: _id, version: _version, ...effective } = profile
+  return JSON.stringify([1, ENGINE_VERSION, LANGUAGE_DETECTOR_VERSION, TOKENIZER_VERSION, TAXONOMY_VERSION, effective])
+}
+
+export function validateProfile(profile: unknown): string[] {
+  try {
+    resolveProfile(profile)
+    return []
+  } catch (error) {
+    if (error instanceof ProfileValidationError) return [...error.issues]
+    throw error
+  }
 }

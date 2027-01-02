@@ -9,12 +9,7 @@
  * - Script classification uses the Unicode script property ranges needed by
  *   the approved V1.0 multilingual export matrix (Extended Latin, Greek,
  *   Cyrillic, Arabic, Hebrew, Devanagari, Bengali, Thai, Han, Kana, Hangul).
- * - Tokenization is a SINGLE fixed regular-expression implementation
- *   (UAX #29-style boundaries) used identically in every execution
- *   environment. Intl.Segmenter is deliberately NOT used: environments that
- *   ship it and environments that do not must never produce different
- *   scores under the same reported provenance (TOKENIZER_VERSION pins the
- *   qualified implementation; versioned in version.ts).
+ * - A fixed Unicode-property regex segments words in every environment.
  */
 
 /** Unicode script families the engine distinguishes. */
@@ -48,7 +43,7 @@ const SCRIPT_RANGES: ReadonlyArray<readonly [number, number, ScriptFamily]> = [
   [0x900, 0x97f, 'devanagari'],
   [0x980, 0x9ff, 'bengali'],
   [0xe00, 0xe7f, 'thai'],
-  [0x4e00, 0x9fff, 'han'], [0x3400, 0x4dbf, 'han'], [0xf900, 0xfaff, 'han'],
+  [0x4e00, 0x9fff, 'han'], [0x20000, 0x323af, 'han'], [0x3400, 0x4dbf, 'han'], [0xf900, 0xfaff, 'han'],
   [0x3040, 0x30ff, 'kana'],
   [0x1100, 0x11ff, 'hangul'], [0x3130, 0x318f, 'hangul'], [0xac00, 0xd7af, 'hangul'],
 ]
@@ -85,6 +80,7 @@ export function scriptProfile(text: string): ScriptProfile {
   const scripts = new Map<ScriptFamily, number>()
   let letters = 0
   for (const char of text) {
+    if (!/\p{L}/u.test(char)) continue
     const family = classifyChar(char)
     if (family === 'whitespace' || family === 'punctuation' || family === 'symbols' || family === 'digits') continue
     letters += 1
@@ -95,7 +91,7 @@ export function scriptProfile(text: string): ScriptProfile {
 
 export type Token = { readonly text: string; readonly isWordLike: boolean }
 
-const WORD_PATTERN = /[\p{L}\p{N}][\p{L}\p{N}'’-]*|\S+/gu
+const WORD_PATTERN = /[\p{L}\p{N}][\p{L}\p{N}\p{M}'’-]*|[^\s\p{L}\p{N}]+/gu
 
 /**
  * Deterministic word tokenization — the single qualified implementation

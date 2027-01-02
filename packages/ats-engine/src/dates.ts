@@ -96,16 +96,13 @@ export function checkChronology(ranges: readonly DateRange[], now: { year: numbe
  * Present-ending open ranges are capped at the supplied `now`.
  */
 export function totalMonthsMerged(ranges: readonly DateRange[], now: { year: number; month: number }): number {
-  const intervals = ranges
-    .filter((range) => range.startYear !== undefined)
-    .map((range) => {
-      const start = range.startYear! * 12 + (range.startMonth ?? 1)
-      const end = range.present
-        ? now.year * 12 + now.month
-        : range.endYear !== undefined ? range.endYear * 12 + (range.endMonth ?? 12) : start
-      return { start, end: Math.max(start, end) }
-    })
-    .sort((left, right) => left.start - right.start)
+  const asOf = now.year * 12 + now.month
+  const intervals = ranges.flatMap((range) => {
+    if (range.startYear === undefined || (!range.present && range.endYear === undefined)) return []
+    const start = range.startYear * 12 + (range.startMonth ?? 1)
+    const end = range.present ? asOf : Math.min(asOf, range.endYear! * 12 + (range.endMonth ?? 12))
+    return start <= end ? [{ start, end }] : []
+  }).sort((left, right) => left.start - right.start)
   let total = 0
   let current: { start: number; end: number } | undefined
   for (const interval of intervals) {

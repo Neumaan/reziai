@@ -25,7 +25,7 @@ export const FINDING_CATALOG: readonly FindingCatalogEntry[] = [
   { code: 'posting.bounds', title: 'Posting exceeds supported bounds', severity: 'high', dimension: 'match', meaning: 'The posting exceeds the configured size or requirement limits for this profile.' },
   { code: 'contact.email-missing', title: 'Email not found', severity: 'high', dimension: 'readability', meaning: 'No email address was detected in the header area.' },
   { code: 'contact.phone-missing', title: 'Phone not found', severity: 'medium', dimension: 'readability', meaning: 'No phone number was detected in the header area.' },
-  { code: 'contact.name-missing', title: 'Name not found', severity: 'high', dimension: 'readability', meaning: 'No candidate name was detected at the top of the document.' },
+  { code: 'contact.name-missing', title: 'Name presence uncertain', severity: 'low', dimension: 'readability', meaning: 'The extracted header could not reliably establish whether a name is present.' },
   { code: 'section.missing', title: 'Standard section heading missing', severity: 'medium', dimension: 'readability', meaning: 'A core section heading was not recognized.' },
   { code: 'section.summary-late', title: 'Summary after content sections', severity: 'low', dimension: 'readability', meaning: 'A summary heading appears after other content sections.' },
   { code: 'order.column-interleave', title: 'Multi-column text interleaving', severity: 'high', dimension: 'readability', meaning: 'Side-by-side text runs merge into unreadable lines when extracted.' },
@@ -48,7 +48,11 @@ export const FINDING_CATALOG: readonly FindingCatalogEntry[] = [
   { code: 'match.ambiguous', title: 'Unverified requirement evidence', severity: 'medium', dimension: 'match', meaning: 'The only evidence for a requirement is negated, qualified or keyword-stuffed.' },
   { code: 'match.related', title: 'Related (transferable) evidence', severity: 'low', dimension: 'match', meaning: 'Evidence exists in an adjacent area but not for the exact requirement; candidate confirmation is needed.' },
   { code: 'match.stuffing-suspected', title: 'Concentrated keyword matches', severity: 'medium', dimension: 'match', meaning: 'Most matched requirements are supported only by the same dense keyword line.' },
-  { code: 'export.essential-field-loss', title: 'Essential field lost in export', severity: 'export-blocker', dimension: 'readability', meaning: 'A field present in the draft was not found in the exported file; affected scores are withheld.' },
+  { code: 'posting.language', title: 'Language coverage unavailable', severity: 'high', dimension: 'match', meaning: 'Posting or evidence text falls outside supported experimental language coverage.' },
+  { code: 'match.invalid-evidence', title: 'Invalid evidence', severity: 'high', dimension: 'match', meaning: 'Evidence violates the input shape or identity rules.' },
+  { code: 'match.evidence-bounds', title: 'Evidence exceeds supported bounds', severity: 'high', dimension: 'match', meaning: 'Evidence exceeds the experimental character or unit limit.' },
+  { code: 'export.essential-field-unknown', title: 'Essential field preservation unknown', severity: 'export-blocker', dimension: 'readability', meaning: 'The fixture did not establish exact field preservation.' },
+  { code: 'export.essential-field-lost', title: 'Essential field lost in export', severity: 'export-blocker', dimension: 'readability', meaning: 'A field present in the draft was not found in the exported file; affected scores are withheld.' },
 ]
 
 const CATALOG_INDEX: ReadonlyMap<string, FindingCatalogEntry> = new Map(

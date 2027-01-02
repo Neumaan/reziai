@@ -26,6 +26,7 @@ import type {
   DimensionScore, Finding, Requirement, RequirementMatch, ScoringProfile,
 } from './types.ts'
 import { severityRank } from './findings.ts'
+import { matchCredit } from './matching.ts'
 
 /**
  * Deduplicate overlapping findings: same code + same evidence location + same
@@ -124,14 +125,14 @@ export function scoreMatch(inputs: MatchScoreInputs): DimensionScore {
       : requirement.kind === 'preferred' ? weights.preferredWeight
       : weights.unlabeledWeight
     const match = byRequirement.get(requirement.id)
-    if (!match || match.status === 'missing') continue
-    const statusCredit: number = weights.statusCredit[match.status]
-    const strength = match.evidenceStrength ? weights.strengthFactor[match.evidenceStrength] : 1
-    earned += weight * statusCredit * strength
+    if (!match) continue
+    earned += (weight / total) * matchCredit(weights, match.status, match.evidenceStrength)
   }
-  const score = boundedScore((earned / total) * 100)
+  const score = boundedScore(earned * 100)
   const findings: Finding[] = []
+  const assessableIds = new Set(assessable.map((requirement) => requirement.id))
   for (const match of matches) {
+    if (!assessableIds.has(match.requirementId)) continue
     if (match.status === 'missing') {
       const requirement = requirements.find((candidate) => candidate.id === match.requirementId)
       const code = requirement?.kind === 'preferred' ? 'match.missing-preferred' : 'match.missing-mandatory'
@@ -163,37 +164,20 @@ export function scoreMatch(inputs: MatchScoreInputs): DimensionScore {
   return { dimension: 'match', available: true, score, deductions: findings }
 }
 
-/**
- * Stuffing suspicion: what fraction of non-missing matched requirements are
- * supported only by the same single dense evidence line? Emits a finding so
- * the score explanation stays honest about concentrated keyword evidence.
- */
-export function stuffingFinding(
-  requirements: readonly Requirement[], matches: readonly RequirementMatch[],
-  suspicionRatio: number,
-): Finding | undefined {
-  const supportCounts = new Map<string, number>()
-  let matched = 0
-  for (const match of matches) {
-    if (match.status === 'missing' || match.evidenceIds.length === 0) continue
-    matched += 1
-    for (const evidenceId of match.evidenceIds) {
-      supportCounts.set(evidenceId, (supportCounts.get(evidenceId) ?? 0) + 1)
-    }
+/** Report concentration only when the cited unit actually hits the density rule. */
+export function stuffingFinding(matches: readonly RequirementMatch[], stuffedIds: ReadonlySet<string>, ratio: number): Finding | undefined {
+  const supported = matches.filter((match) => match.status !== 'missing' && match.evidenceIds.length === 1)
+  if (supported.length < 2) return
+  const counts = new Map<string, number>()
+  for (const match of supported) {
+    const id = match.evidenceIds[0]
+    if (stuffedIds.has(id)) counts.set(id, (counts.get(id) ?? 0) + 1)
   }
-  if (matched === 0) return undefined
-  const densest = Math.max(0, ...supportCounts.values())
-  if (densest / matched > suspicionRatio) {
-    const [evidenceId] = [...supportCounts.entries()].sort((left, right) => right[1] - left[1])[0]
-    const example = matches.find((match) => match.evidenceIds.includes(evidenceId))
-    const requirement = requirements.find((candidate) => candidate.id === example?.requirementId)
-    return {
-      code: 'match.stuffing-suspected', severity: 'medium', dimension: 'match', points: 0,
-      evidence: example ? [{ kind: 'evidence', evidenceId, excerpt: '' }, { kind: 'requirement', requirementId: example.requirementId, excerpt: requirement?.text.slice(0, 120) ?? '' }] : [],
-      rationale: `${densest} of ${matched} matched requirements are supported only by the same single dense line. Matches concentrated in one keyword block are weaker than distributed evidence.`,
-      guidance: 'Distribute real supporting evidence across experience bullets rather than one keyword list.',
-      target: { type: 'bullet' },
-    }
-  }
-  return undefined
+  const [id, count] = [...counts.entries()].sort(([leftId, left], [rightId, right]) =>
+    right - left || (leftId < rightId ? -1 : 1))[0] ?? ['', 0]
+  if (count < 2 || count / supported.length <= ratio) return
+  return { code: 'match.stuffing-suspected', severity: 'medium', dimension: 'match', points: 0,
+    evidence: [{ kind: 'evidence', evidenceId: id, excerpt: '' }],
+    rationale: `One dense keyword unit is the sole cited input for ${count} qualifications.`,
+    guidance: 'Show concrete examples of each qualification you actually used.' }
 }

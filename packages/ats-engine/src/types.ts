@@ -18,17 +18,12 @@
 // ---------------------------------------------------------------------------
 
 /**
- * Where a piece of evidence comes from and how much authority it carries:
- * - `mention`: the term appears (e.g. a skills-list line) — never confirms.
- * - `claim`: the resume states it in contextual content (bullets) — the
- *   normal demonstration tier for matching purposes.
- * - `attested-fact`: the candidate explicitly attested the fact (RS-011);
- *   candidate attestation is NOT independent verification and rationale text
- *   must say "candidate-attested".
- * - `verified-fact`: independently verified (e.g. a future GitHub-confirmed
- *   evidence path) — the only tier that may be called "verified".
+ * Source descriptors on the input. Fact labels are untrusted fixture metadata.
+ * C-1 derives match support only from the supplied resume text.
  */
 export type Provenance = 'mention' | 'claim' | 'attested-fact' | 'verified-fact'
+
+export type EvidenceSupport = 'textual-mention' | 'resume-claim' | 'unverified-fixture-label'
 
 // ---------------------------------------------------------------------------
 // Layer A input — what an extraction adapter (PDF.js / DOCX reader) produces.
@@ -136,7 +131,7 @@ export type EvidenceKind =
   | 'certification-entry'
   | 'confirmed-fact'
 
-/** One candidate-approved piece of resume content used as matching evidence. */
+/** One unit of supplied text. This type grants no fact or approval authority. */
 export type EvidenceUnit = {
   readonly id: string
   readonly text: string
@@ -148,8 +143,7 @@ export type EvidenceUnit = {
   /** Date range attached to the entry, when parsed. */
   readonly dates?: DateRange
   /**
-   * Provenance tier (RS-011). Defaults to `claim` for contextual content and
-   * `mention` for skills-list entries; explicit facts should state theirs.
+   * Caller annotation. Attestation and verification labels remain unverified.
    */
   readonly provenance?: Provenance
 }
@@ -176,7 +170,18 @@ export type RequirementCategory =
   | 'education'
   | 'responsibility'
   | 'eligibility'
+  | 'benefit'
+  | 'compound'
   | 'other'
+
+export type Qualification =
+  | { readonly type: 'skill'; readonly skillId: string; readonly minimumMonths?: number }
+  | { readonly type: 'experience'; readonly minimumMonths: number }
+  | { readonly type: 'education'; readonly level: number; readonly field?: string }
+  | { readonly type: 'and' | 'or'; readonly children: readonly Qualification[] }
+  | { readonly type: 'unsupported' }
+
+export type PostingSpan = { readonly start: number; readonly end: number }
 
 /** One requirement extracted from a posting, traceable to its source text. */
 export type Requirement = {
@@ -187,7 +192,10 @@ export type Requirement = {
   /** Full clause text, exactly as it appears in the posting. */
   readonly text: string
   /** Character offsets into the original posting text (traceability). */
-  readonly span: { readonly start: number; readonly end: number }
+  readonly span: PostingSpan
+  /** Every original span merged into this requirement, in posting order. */
+  readonly sourceSpans: readonly PostingSpan[]
+  readonly qualification: Qualification
   /** Taxonomy skill ids referenced by the requirement. */
   readonly skillIds: readonly string[]
   /** Parsed minimum years of experience, when present. */
@@ -197,9 +205,7 @@ export type Requirement = {
   /** The extractor could not confidently classify this segment. */
   readonly ambiguous: boolean
   /**
-   * True when the requirement carries assessable evidence signal (skills,
-   * duration, education, eligibility or a responsibility clause). Boilerplate
-   * and unclassifiable segments are presented but never scored.
+   * Whether the qualification has supported, unambiguous scoring semantics.
    */
   readonly assessable: boolean
 }
@@ -224,6 +230,8 @@ export type RequirementMatch = {
   /** Ids of evidence units supporting the status (empty for `missing`). */
   readonly evidenceIds: readonly string[]
   readonly evidenceStrength?: EvidenceStrength
+  /** Source class of every cited unit, in evidence ID order. */
+  readonly evidenceSupport?: readonly { readonly id: string; readonly source: EvidenceSupport }[]
   /** Deterministic human-readable rationale referencing concrete spans. */
   readonly rationale: string
   readonly skillId?: string
@@ -243,6 +251,8 @@ export type WithheldReason =
   | 'unsupported-format'
   | 'evidence-oversized'
   | 'posting-oversized'
+  | 'work-limit'
+  | 'invalid-evidence'
 
 export type FindingSeverity = 'export-blocker' | 'high' | 'medium' | 'low'
 
@@ -309,6 +319,7 @@ export type EngineProvenance = {
     readonly version: string
     readonly audience: 'public' | 'paid'
     readonly experimental: boolean
+    readonly effectiveIdentity: string
   }>
 }
 
@@ -364,9 +375,15 @@ export type ScoringProfile = {
   readonly experimental: boolean
   readonly bounds: Readonly<{
     readonly maxItems: number
+    readonly maxItemChars: number
+    readonly maxDocumentChars: number
+    readonly maxLineChars: number
     readonly maxPages: number
     readonly maxPostingChars: number
     readonly maxEvidenceUnits: number
+    readonly maxEvidenceUnitChars: number
+    readonly maxEvidenceChars: number
+    readonly maxWork: number
     readonly maxRequirements: number
   }>
   readonly readability: Readonly<Record<string, number>>

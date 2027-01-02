@@ -1,3 +1,4 @@
+import { WorkLimitError } from './bounds.ts'
 /**
  * Layer A — document readability checks over the actual extracted document.
  *
@@ -21,7 +22,7 @@ const LINE_TOLERANCE = 3.5
  * PDF.js line reconstruction (`inspection.ts`) so dev fixtures stay
  * representative.
  */
-export function reconstructLines(document: ExtractedDocument): ExtractedLine[] {
+export function reconstructLines(document: ExtractedDocument, maxLineChars?: number): ExtractedLine[] {
   type PositionedItem = { item: ExtractedDocument['items'][number]; index: number }
   const pages = new Map<number, PositionedItem[]>()
   for (const [index, item] of document.items.entries()) {
@@ -35,12 +36,14 @@ export function reconstructLines(document: ExtractedDocument): ExtractedLine[] {
       .sort((left, right) => right.item.y - left.item.y || left.item.x - right.item.x)
     let bucket: PositionedItem[] = []
     let bucketY: number | undefined
+    let line = 0
+    let lineChars = 0
     const flush = () => {
       if (bucket.length) {
         const ordered = bucket.slice().sort((left, right) => left.item.x - right.item.x)
         lines.push({
           page,
-          line: lines.filter((existing) => existing.page === page).length,
+          line: line++,
           text: ordered.map(({ item }) => item.text).join(' ').trim(),
           itemIndices: ordered.map(({ index }) => index),
           y: ordered[0].item.y,
@@ -48,16 +51,18 @@ export function reconstructLines(document: ExtractedDocument): ExtractedLine[] {
         })
       }
       bucket = []
+      lineChars = 0
     }
     for (const positioned of items) {
       if (bucketY === undefined || Math.abs(positioned.item.y - bucketY) <= LINE_TOLERANCE) {
-        bucket.push(positioned)
         bucketY = bucketY ?? positioned.item.y
       } else {
         flush()
         bucketY = positioned.item.y
-        bucket.push(positioned)
       }
+      lineChars += positioned.item.text.length + (bucket.length ? 1 : 0)
+      if (maxLineChars !== undefined && lineChars > maxLineChars) throw new WorkLimitError('reconstructed line exceeds character limit')
+      bucket.push(positioned)
     }
     flush()
   }
@@ -98,10 +103,11 @@ export function checkReadability(
   document: ExtractedDocument,
   weights: Readonly<Record<string, number>>,
   inapplicableSections: ReadonlySet<string> = new Set(),
+  maxLineChars?: number,
 ): ReadabilityCheckResult {
   const findings: Finding[] = []
   const { metadata } = document
-  const lines = reconstructLines(document)
+  const lines = reconstructLines(document, maxLineChars)
 
   // --- Withholding conditions (no score, still explained) ---
   if (metadata.encrypted) {
@@ -119,26 +125,26 @@ export function checkReadability(
     }
   }
 
-  const deduct = (code: string, defaultPoints: number) => weights[code] ?? defaultPoints
+  const deduct = (code: string) => weights[code]
 
   // --- Contact field detection (field-detection rubric row) ---
   const contact = detectContact(lines)
   if (!contact.email) {
-    findings.push(finding('contact.email-missing', 'high', deduct('contact.email-missing', 8),
+    findings.push(finding('contact.email-missing', 'high', deduct('contact.email-missing'),
       'No email address was detected in the document header area.', [],
       'Add a professional email address in the contact block so recruiters and parsers can reach you.',
       { type: 'contact', locator: 'email' }))
   }
   if (!contact.phone) {
-    findings.push(finding('contact.phone-missing', 'medium', deduct('contact.phone-missing', 4),
+    findings.push(finding('contact.phone-missing', 'medium', deduct('contact.phone-missing'),
       'No phone number was detected in the document header area.', [],
       'Add a phone number if you want recruiters to call you; some application workflows expect one.',
       { type: 'contact', locator: 'phone' }))
   }
   if (!contact.name) {
-    findings.push(finding('contact.name-missing', 'high', deduct('contact.name-missing', 10),
-      'No candidate name was detected at the top of the document.', [],
-      'Put your full name as the first line of the resume.',
+    findings.push(finding('contact.name-missing', 'low', 0,
+      'Name presence could not be determined from the extracted header.', [],
+      'Check the name in the extracted header.',
       { type: 'contact', locator: 'name' }))
   }
 
@@ -150,7 +156,7 @@ export function checkReadability(
   ]
   for (const [key, label] of coreSections) {
     if (!recognized.has(key) && !inapplicableSections.has(key)) {
-      findings.push(finding('section.missing', 'medium', deduct('section.missing', 5),
+      findings.push(finding('section.missing', 'medium', deduct('section.missing'),
         `No recognizable ${label} section heading was found. Extraction tools rely on standard headings to map your content.`,
         [],
         `Use a standard heading like "${label[0].toUpperCase()}${label.slice(1)}" so the section is reliably recognized.`,
@@ -158,10 +164,11 @@ export function checkReadability(
     }
   }
   const order = sections.filter((section) => section.section !== 'unknown').map((section) => section.section)
+  const firstSummary = order.indexOf('summary')
   for (let index = 1; index < order.length; index += 1) {
-    if (order[index] === 'summary' && order[index - 1] !== 'summary' && order.indexOf('summary') < index) {
+    if (order[index] === 'summary' && order[index - 1] !== 'summary' && firstSummary < index) {
       // Summary appearing after other sections is unusual but not always wrong; measured note only.
-      findings.push(finding('section.summary-late', 'low', deduct('section.summary-late', 2),
+      findings.push(finding('section.summary-late', 'low', deduct('section.summary-late'),
         'A summary heading appears after other content sections.', [],
         'Most parsers and readers expect the summary near the top of the resume.',
         { type: 'section', locator: 'summary' }))
@@ -184,7 +191,7 @@ export function checkReadability(
   }
   if (interleaved >= 4) {
     const affected = lines.filter((line) => line.itemIndices.length > 1).slice(0, 3).map(lineRef)
-    findings.push(finding('order.column-interleave', 'high', deduct('order.column-interleave', 12),
+    findings.push(finding('order.column-interleave', 'high', deduct('order.column-interleave'),
       `The extracted text interleaves ${interleaved} side-by-side text runs. Multi-column layouts can merge into unreadable lines when parsed.`,
       affected,
       'Use a single-column layout, or verify the extracted text at the top of this report reads correctly.',
@@ -194,7 +201,7 @@ export function checkReadability(
   // --- Unsupported glyphs ---
   const glyphHits = lines.filter((line) => suspiciousGlyphCount(line.text) > 0)
   if (glyphHits.length > 0) {
-    findings.push(finding('glyphs.suspicious', 'medium', Math.min(deduct('glyphs.suspicious', 6), 10),
+    findings.push(finding('glyphs.suspicious', 'medium', Math.min(deduct('glyphs.suspicious'), 10),
       `${glyphHits.length} line(s) contain replacement, private-use or zero-width characters, which usually means the font is not embedded or the encoding is broken.`,
       glyphHits.slice(0, 5).map(lineRef),
       'Embed the fonts in your PDF export and avoid icon fonts for essential content.',
@@ -213,7 +220,7 @@ export function checkReadability(
   }
   if (duplicateLines > 0) {
     const examples = lines.filter((line) => normalizeKey(line.text).length > 20 && seen.get(normalizeKey(line.text)) !== line.line).slice(0, 4).map(lineRef)
-    findings.push(finding('text.duplicated', 'high', Math.min(deduct('text.duplicated', 10) + duplicateLines, 20),
+    findings.push(finding('text.duplicated', 'high', Math.min(deduct('text.duplicated') + duplicateLines, 20),
       `${duplicateLines} long line(s) are exact duplicates of earlier lines. Duplicated text may be hidden layers or repeated content and pollutes keyword parsing.`,
       examples,
       'Remove duplicated text layers from the document (common with some template exporters).',
@@ -221,16 +228,19 @@ export function checkReadability(
   }
 
   // --- Header/footer repetition ---
-  const pageFooters = new Map<string, number>()
+  const pageFooters = new Map<string, Set<number>>()
+  const actualPageCount = new Set(lines.map((line) => line.page)).size
   for (const line of lines) {
     if (line.text.length > 0 && line.text.length <= 30) {
       const key = `${normalizeKey(line.text)}@${Math.round(line.y / 10)}`
-      pageFooters.set(key, (pageFooters.get(key) ?? 0) + 1)
+      const pages = pageFooters.get(key) ?? new Set<number>()
+      pages.add(line.page)
+      pageFooters.set(key, pages)
     }
   }
-  const repeatedFooters = [...pageFooters.values()].filter((count) => count >= Math.max(2, Math.ceil(metadata.pageCount / 2))).length
-  if (repeatedFooters > 0 && metadata.pageCount > 1) {
-    findings.push(finding('text.header-footer-repeat', 'low', deduct('text.header-footer-repeat', 0),
+  const repeatedFooters = [...pageFooters.values()].filter((pages) => pages.size >= Math.max(2, Math.ceil(actualPageCount / 2))).length
+  if (repeatedFooters > 0 && actualPageCount > 1) {
+    findings.push(finding('text.header-footer-repeat', 'low', deduct('text.header-footer-repeat'),
       'Repeating header/footer text was detected across pages. Some parsers ingest it into your content; page numbers and headers are otherwise harmless.',
       [], undefined, undefined))
   }

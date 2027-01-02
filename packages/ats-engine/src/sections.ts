@@ -68,7 +68,7 @@ const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/
 const PHONE_PATTERN = /(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}/
 const LINK_PATTERN = /\b(?:https?:\/\/|www\.)[^\s,;]+|\b[a-z0-9-]+\.(?:com|net|org|io|dev|me|co|ai)\b[^\s,;]*/i
 const LOCATION_PATTERN = /\b([A-Z][a-zA-Z.'-]+(?:\s[A-Z][a-zA-Z.'-]+)*),\s*([A-Z]{2}|[A-Z][a-z]+)\b/
-const NAME_PATTERN = /^[A-ZÀ-Ž][a-zA-ZÀ-ž'’-]*(?:\s+[A-ZÀ-Ž][a-zA-ZÀ-ž'’-]*){1,3}$/
+const NAME_PATTERN = /^\p{L}[\p{L}\p{M}'’.-]*(?:\s+\p{L}[\p{L}\p{M}'’.-]*){0,3}$/u
 
 /** Detect contact fields over the first page's leading lines. */
 export function detectContact(lines: ReadonlyArray<{ page: number; line: number; text: string }>): ContactFields {
@@ -80,6 +80,8 @@ export function detectContact(lines: ReadonlyArray<{ page: number; line: number;
     links: { text: string; page: number; line: number }[]
   } = { links: [] }
   const leading = lines.filter(({ page }) => page === 1).slice(0, 8)
+  const first = leading[0]
+  const hasNearbyContact = leading.slice(1, 5).some(({ text }) => EMAIL_PATTERN.test(text) || PHONE_PATTERN.test(text))
   for (const { page, line, text } of leading) {
     const email = EMAIL_PATTERN.exec(text)
     if (email && !result.email) result.email = { text: email[0], page, line }
@@ -90,7 +92,7 @@ export function detectContact(lines: ReadonlyArray<{ page: number; line: number;
     const location = LOCATION_PATTERN.exec(text)
     if (location && !result.location) result.location = { text: location[0], page, line }
     const trimmed = text.trim()
-    if (!result.name && NAME_PATTERN.test(trimmed) && !SECTION_LABEL_KEYS.has(normalizeKey(trimmed))) {
+    if (line === first?.line && hasNearbyContact && trimmed.length <= 64 && NAME_PATTERN.test(trimmed) && !SECTION_LABEL_KEYS.has(normalizeKey(trimmed))) {
       result.name = { text: trimmed, page, line }
     }
   }

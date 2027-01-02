@@ -33,6 +33,8 @@ export type SkillEntry = {
 }
 
 export type TaxonomyHit = {
+  readonly start: number
+  readonly end: number
   readonly skillId: string
   /** The surface form actually found. */
   readonly surface: string
@@ -193,59 +195,35 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-/**
- * Find every taxonomy hit in `text`, deterministic and order-stable.
- * Matching rules:
- * - Word-boundary regex over the NFKC-normalized text with boundaries that
- *   keep `C++`, `C#` and `.NET` intact (symbol characters are boundaries).
- * - Longest surface form wins when aliases overlap.
- * - Context-required aliases (e.g. `R`, `Go`) only match with a context hint
- *   token in the same text.
- */
+/** Match offsets refer to the normalized lookup text, never the original span. */
+const ALIAS_PATTERNS = [
+  ...[...ALIAS_INDEX].sort(([left], [right]) => right.length - left.length)
+    .map(([alias, skill]) => ({ alias, skill, contextMatch: false })),
+  ...[...CONTEXT_ALIASES].map(([alias, skill]) => ({ alias, skill, contextMatch: true })),
+].map((entry) => ({
+  ...entry,
+  pattern: new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExp(entry.alias)}(?![\\p{L}\\p{N}_])`, 'gu'),
+}))
+
 export function findSkillMentions(text: string): TaxonomyHit[] {
   const normalized = normalizeKey(text)
-  if (!normalized) return []
   const hits: TaxonomyHit[] = []
-  const claimed: Array<{ start: number; end: number }> = []
-  const aliasesByLength = [...ALIAS_INDEX.keys()].sort((left, right) => right.length - left.length)
-  for (const alias of aliasesByLength) {
-    const skill = ALIAS_INDEX.get(alias)
-    if (!skill) continue
-    const escaped = escapeRegExp(alias)
-    // Symbol-bearing aliases (c++, c#, .net) need exact boundaries; plain word
-    // aliases get word boundaries. Hyphens/spaces unify via normalizeKey.
-    const pattern = /[/&+]/.test(alias)
-      ? new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, 'gu')
-      : new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?=$|[^\\p{L}\\p{N}_])`, 'gu')
+  const claimed = new Uint8Array(normalized.length)
+  for (const { alias, skill, contextMatch, pattern } of ALIAS_PATTERNS) {
     for (const match of normalized.matchAll(pattern)) {
-      const start = match.index ?? 0
+      const start = match.index
       const end = start + match[0].length
-      const overlaps = claimed.some((range) => start < range.end && end > range.start)
-      if (overlaps) continue
-      claimed.push({ start, end })
-      hits.push({ skillId: skill.id, surface: match[0], normalized: alias, contextMatch: false })
-    }
-  }
-  for (const [alias, skill] of CONTEXT_ALIASES) {
-    const escaped = escapeRegExp(alias)
-    const pattern = new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?=$|[^\\p{L}\\p{N}_])`, 'gu')
-    for (const match of normalized.matchAll(pattern)) {
-      const start = match.index ?? 0
-      const end = start + match[0].length
-      if (claimed.some((range) => start < range.end && end > range.start)) continue
-      // Ambiguous alias: require a context hint within the surrounding text.
-      const before = normalized.slice(Math.max(0, start - 40), start)
-      const after = normalized.slice(end, end + 40)
-      const contextWindow = `${before} ${after}`
-      if (!CONTEXT_HINTS.has(contextWindow.trim())) {
-        const hasHint = contextWindow.split(/[^a-z0-9]+/).some((token) => CONTEXT_HINTS.has(token))
-        if (!hasHint) continue
+      if (claimed.subarray(start, end).includes(1)) continue
+      if (contextMatch) {
+        const before = normalized.slice(Math.max(0, start - 40), start)
+        const after = normalized.slice(end, end + 40)
+        if (!`${before} ${after}`.split(/[^a-z0-9]+/).some((token) => CONTEXT_HINTS.has(token))) continue
       }
-      claimed.push({ start, end })
-      hits.push({ skillId: skill.id, surface: match[0], normalized: alias, contextMatch: true })
+      claimed.fill(1, start, end)
+      hits.push({ start, end, skillId: skill.id, surface: match[0], normalized: alias, contextMatch })
     }
   }
-  return hits.sort((left, right) => left.normalized.localeCompare(right.normalized, 'en'))
+  return hits.sort((left, right) => left.start - right.start)
 }
 
 /** Resolve a single phrase to a skill id (posting-side requirement linking). */

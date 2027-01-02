@@ -64,27 +64,27 @@ test('skills-list mention is not confirmed evidence', () => {
   assert.ok(match?.rationale.includes('keyword mention'), 'the rationale must name the weaker evidence tier')
 })
 
-test('attested fact rationale distinguishes candidate attestation from verification', () => {
+test('attested fact rationale distinguishes unverified labels from authority', () => {
   const result = assessMatch({
     posting: 'Requirements:\n- Python required.',
-    evidence: [fact('f1', 'Candidate attests Python certification earned in 2024.', 'attested-fact')],
+    evidence: [fact('f1', 'Candidate has Python certification earned in 2024.', 'attested-fact')],
     now,
   })
   const { match } = statusFor(result, 'Python')
-  assert.equal(match?.status, 'confirmed')
-  assert.ok(match?.rationale.includes('candidate-attested fact'), 'attestation must be labeled as candidate-attested')
+  assert.notEqual(match?.status, 'confirmed')
+  assert.ok(match?.rationale.includes('unverified fixture label'), 'attestation metadata must stay an unverified fixture label')
   assert.ok(!match?.rationale.includes('independently verified'), 'attestation must never be presented as independent verification')
 })
 
-test('verified fact provenance is recorded when supplied', () => {
+test('verified fact labels remain unverified fixture metadata', () => {
   const result = assessMatch({
     posting: 'Requirements:\n- Python required.',
-    evidence: [fact('f1', 'Independently confirmed Python project contributions.', 'verified-fact')],
+    evidence: [fact('f1', 'Built Python projects for customers.', 'verified-fact')],
     now,
   })
   const { match } = statusFor(result, 'Python')
-  assert.equal(match?.status, 'confirmed')
-  assert.ok(match?.rationale.includes('independently verified fact'))
+  assert.notEqual(match?.status, 'confirmed')
+  assert.deepEqual(match?.evidenceSupport, [{ id: 'f1', source: 'unverified-fixture-label' }])
 })
 
 test('negated dated claim does not satisfy duration matching', () => {
@@ -255,7 +255,7 @@ test('all confirmed matches produce 100 and all missing produce 0', () => {
 
 test('repeated keyword in the resume does not change the score', () => {
   const once = [bullet('b1', 'Built services in TypeScript and TypeScript APIs.')]
-  const twice = [bullet('b1', 'TypeScript. TypeScript. TypeScript. TypeScript. TypeScript.')]
+  const twice = [bullet('b1', 'Built services in TypeScript and TypeScript APIs. TypeScript. TypeScript. TypeScript.')]
   const posting = 'Requirements:\n- TypeScript required.'
   const a = assessMatch({ posting, evidence: once, now })
   const b = assessMatch({ posting, evidence: twice, now })

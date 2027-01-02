@@ -212,7 +212,7 @@ test('language: hyphenated and full-width text handled deterministically', () =>
 
 test('provenance: tokenizer and profile identity are recorded per assessment', () => {
   const assessment = assessDocument({ document: doc(CLEAN_LINES), now }, DEVELOPMENT_PROFILE)
-  assert.equal(assessment.engine.tokenizer, 'uax29-regex.1')
+  assert.equal(assessment.engine.tokenizer, 'unicode-word-regex.2')
   assert.equal(assessment.engine.profile.id, DEVELOPMENT_PROFILE.id)
   assert.equal(assessment.engine.profile.version, DEVELOPMENT_PROFILE.version)
   const alt: ScoringProfile = { ...DEVELOPMENT_PROFILE, id: 'alt-profile-v9', version: '9.9.9-alt' }

@@ -1,43 +1,17 @@
-/**
- * Public API of the isolated ATS engine prototype.
- *
- * INTEGRATION GATES (do not bypass):
- * - This package is an isolated prototype (checkpoint C-1). It is NOT wired
- *   to any production route, browser surface, entitlement or export path.
- * - Final scoring weights and the frozen rubric require product-owner
- *   approval after the independent 60-case validation protocol.
- * - Production integration must go through the RS-003 configuration
- *   contract (versioned profile → typed policy) and the review-gated PR
- *   process; see README.md.
- *
- * Input trust rules enforced here (independent-review findings):
- * - Profiles are validated first (profile.ts); invalid profiles raise
- *   ProfileValidationError — never silently clamped.
- * - Actual collection sizes are authoritative: caller-reported metadata
- *   counts never decide bounds or emptiness.
- * - Bounds are enforced BEFORE expensive line reconstruction.
- * - Language coverage always evaluates the ORIGINAL extracted content,
- *   regardless of whether structured evidence is supplied, empty or
- *   incomplete; evidence blocks are added to, never substituted for, the
- *   extraction.
- * - Essential-field preservation uses explicit validation verdicts; the
- *   engine never infers authoritative preservation from the presence of a
- *   field-shaped string. Synthetic extraction comparison in this prototype
- *   does NOT implement RS-017 — authoritative production validation compares
- *   the actual exported bytes against the synced revision, current
- *   confirmed facts and applicable validated digest.
- */
+/** Public entry points for the isolated experimental ATS engine. */
 
 import type {
   DocumentAssessment, EvidenceUnit, ExpectedFields, ExtractedDocument, Finding, MatchAssessment,
   Requirement, RequirementMatch, ScoringProfile, WithheldReason,
 } from './types.ts'
-import { assertValidProfile } from './profile.ts'
-import { ProfileValidationError } from './profile.ts'
+import { effectiveProfileIdentity, resolveProfile } from './profile.ts'
+import { WorkBudget, WorkLimitError, documentIssue, evidenceIssue, validNow } from './bounds.ts'
+import { assessBlockLanguage } from './language.ts'
+import { isTechnicalTerm } from './taxonomy.ts'
 import { checkReadability } from './readability.ts'
-import { checkQuality, deriveContentBlocks, assessCoverage, evidenceToBlocks, type ContentBlock } from './quality.ts'
-import { extractRequirements } from './requirements.ts'
-import { matchRequirement } from './matching.ts'
+import { checkQuality, deriveContentBlocks, assessCoverage, evidenceToBlocks } from './quality.ts'
+import { extractRequirements, segmentPosting } from './requirements.ts'
+import { matchRequirement, prepareEvidence } from './matching.ts'
 import { orderFindings, overallScore, scoreDimension, scoreMatch, stuffingFinding } from './scoring.ts'
 import { ENGINE_NAME, ENGINE_VERSION, LANGUAGE_DETECTOR_VERSION, TAXONOMY_VERSION, TOKENIZER_VERSION } from './version.ts'
 
@@ -48,14 +22,18 @@ import { ENGINE_NAME, ENGINE_VERSION, LANGUAGE_DETECTOR_VERSION, TAXONOMY_VERSIO
  * on independent validation (RS-007 launch gate). This profile is the single
  * source of every threshold — no fallback weights exist elsewhere.
  */
-export const DEVELOPMENT_PROFILE: ScoringProfile = {
+export const DEVELOPMENT_PROFILE: ScoringProfile = resolveProfile({
   id: 'dev-english-v0',
-  version: '0.2.0-exp.1',
+  version: '0.3.0-exp.1',
   audience: 'public',
   experimental: true,
-  bounds: { maxItems: 20000, maxPages: 4, maxPostingChars: 40000, maxEvidenceUnits: 500, maxRequirements: 200 },
+  bounds: {
+    maxItems: 20_000, maxItemChars: 2_048, maxDocumentChars: 100_000, maxLineChars: 4_096,
+    maxPages: 4, maxPostingChars: 40_000, maxEvidenceUnits: 500, maxEvidenceUnitChars: 2_048,
+    maxEvidenceChars: 64_000, maxRequirements: 200, maxWork: 650_000,
+  },
   readability: {
-    'contact.email-missing': 8, 'contact.phone-missing': 4, 'contact.name-missing': 10,
+    'contact.email-missing': 8, 'contact.phone-missing': 4,
     'section.missing': 5, 'section.summary-late': 2, 'order.column-interleave': 12,
     'glyphs.suspicious': 6, 'text.duplicated': 10, 'text.header-footer-repeat': 0,
   },
@@ -79,7 +57,7 @@ export const DEVELOPMENT_PROFILE: ScoringProfile = {
     stuffingUnitSkillThreshold: 5, stuffingSuspicionRatio: 0.6,
   },
   overall: { readabilityWeight: 0.7, qualityWeight: 0.3 },
-}
+})
 
 /** Effective engine provenance for the supplied profile (never a fixed constant). */
 function engineProvenance(profile: ScoringProfile) {
@@ -89,7 +67,8 @@ function engineProvenance(profile: ScoringProfile) {
     detector: LANGUAGE_DETECTOR_VERSION,
     tokenizer: TOKENIZER_VERSION,
     taxonomy: TAXONOMY_VERSION,
-    profile: { id: profile.id, version: profile.version, audience: profile.audience, experimental: profile.experimental },
+    profile: { id: profile.id, version: profile.version, audience: profile.audience, experimental: profile.experimental,
+      effectiveIdentity: effectiveProfileIdentity(profile) },
   }
 }
 
@@ -124,7 +103,7 @@ function withheldDocument(
     readability: { dimension: 'readability', available: false, withheldReason: reason, deductions: findings },
     quality: { dimension: 'quality', available: false, withheldReason: reason, deductions: findings },
     findings: orderFindings(findings),
-    language: { scoringLanguage: 'english', uncoveredBlocks: [] },
+    language: { scoringLanguage: 'uncovered', uncoveredBlocks: [] },
     lines,
   }
 }
@@ -147,71 +126,76 @@ function fieldFinding(field: string, verdict: 'lost' | 'replaced' | 'unknown'): 
  * Full document assessment (Layers A + B + E + F).
  * Pure: same input + same profile → identical output.
  */
-export function assessDocument(input: AssessDocumentInput, profile: ScoringProfile = DEVELOPMENT_PROFILE): DocumentAssessment {
-  assertValidProfile(profile)
+export function assessDocument(input: AssessDocumentInput, supplied: ScoringProfile = DEVELOPMENT_PROFILE): DocumentAssessment {
+  const profile = resolveProfile(supplied)
   const { document, now } = input
-  const inapplicable = input.inapplicableSections ?? new Set<string>()
-  // Actual collection sizes are authoritative; reported metadata is advisory.
-  const actualPages = new Set(document.items.map((item) => item.page)).size
-  if (document.metadata.encrypted) {
+  const budget = new WorkBudget(profile.bounds.maxWork)
+  if (document?.metadata?.encrypted === true) {
     return withheldDocument(profile, 'unassessable-input', [{
       code: 'doc.encrypted', severity: 'export-blocker', dimension: 'readability', points: 0,
       evidence: [], rationale: 'The document is encrypted, so no text can be extracted or assessed.',
     }])
   }
-  if (document.items.length === 0) {
-    const reason: WithheldReason = document.metadata.imageOnly ? 'unassessable-input' : 'empty-input'
-    return withheldDocument(profile, reason, [{
+  const issue = documentIssue(document, profile.bounds)
+  if (issue === 'empty-input' || document?.metadata?.imageOnly === true) {
+    return withheldDocument(profile, document.metadata.imageOnly ? 'unassessable-input' : 'empty-input', [{
       code: 'doc.no-text', severity: 'export-blocker', dimension: 'readability', points: 0,
-      evidence: [], rationale: 'No selectable text was found. The file may be image-only; text extraction and scoring cannot run.',
+      evidence: [], rationale: 'No assessable selectable text was found.',
     }])
   }
-  if (document.items.length > profile.bounds.maxItems || actualPages > profile.bounds.maxPages) {
-    return withheldDocument(profile, 'unassessable-input', [{
-      code: 'doc.bounds', severity: 'high', dimension: 'readability', points: 0,
-      evidence: [], rationale: `The document exceeds the supported bounds (${document.items.length} items across ${actualPages} page(s); limits ${profile.bounds.maxItems} items / ${profile.bounds.maxPages} pages).`,
-    }])
+  if (issue || !validNow(now)) return withheldDocument(profile, 'unassessable-input', [documentLimit()])
+  let readability: ReturnType<typeof checkReadability>
+  try {
+    for (const item of document.items) budget.use(item.text.length + 2)
+    readability = checkReadability(document, profile.readability, input.inapplicableSections, profile.bounds.maxLineChars)
+  } catch (error) {
+    if (!(error instanceof WorkLimitError)) throw error
+    return withheldDocument(profile, 'work-limit', [documentLimit()])
   }
-
-  const readability = checkReadability(document, profile.readability, inapplicable)
   const lines = readability.lines
-
-  const evidenceUnits = input.evidence ?? []
-  const evidenceOk = evidenceUnits.length <= profile.bounds.maxEvidenceUnits
-  const evidenceBlocks = evidenceOk ? evidenceToBlocks(evidenceUnits) : []
+  const evidenceUnits = input.evidence === undefined ? [] : input.evidence
+  const evidenceProblem = evidenceIssue(evidenceUnits, profile.bounds)
+  const evidenceBlocks = evidenceProblem ? [] : evidenceToBlocks(evidenceUnits)
 
   // Essential-field preservation (RS-014): explicit verdicts only.
   const fieldFindings: Finding[] = []
-  for (const [field, entry] of Object.entries(input.expected ?? {})) {
-    if (!entry || typeof entry.value !== 'string') continue
+  for (const field of ['name', 'email', 'phone', 'location', 'headline', 'experience', 'education', 'skills'] as const) {
+    if (!input.expected || !Object.hasOwn(input.expected, field)) continue
+    const entry = input.expected[field]
+    if (!entry || typeof entry.value !== 'string' || entry.value.length > profile.bounds.maxItemChars) {
+      fieldFindings.push(fieldFinding(field, 'unknown'))
+      continue
+    }
     const verdict = entry.verdict ?? 'unknown'
     if (verdict === 'preserved') continue
     fieldFindings.push(fieldFinding(field, verdict === 'lost' || verdict === 'replaced' ? verdict : 'unknown'))
   }
   const preservationIssue = fieldFindings.length > 0
 
-  // Language coverage ALWAYS includes the original extracted content;
-  // evidence blocks are added, never substituted (review finding).
-  const derivedBlocks = deriveContentBlocks(lines, readability.sections)
-  const coverageBlocks: ContentBlock[] = [...derivedBlocks, ...evidenceBlocks]
-  const language = assessCoverage(coverageBlocks, profile.language)
+  // Coverage starts with the positioned original. Structured blocks can add
+  // coverage constraints and never hide blocks in the extraction.
+  let language: DocumentAssessment['language'] = { scoringLanguage: 'uncovered', uncoveredBlocks: [] }
+  let qualityWithheld: WithheldReason | undefined = evidenceProblem
+  let qualityFindings: readonly Finding[] = []
+  const notices: Finding[] = []
+  try {
+    const derivedBlocks = deriveContentBlocks(lines, readability.sections, readability.contact.name)
+    language = assessCoverage([...derivedBlocks, ...evidenceBlocks], profile.language, budget)
+    qualityWithheld ??= language.scoringLanguage !== 'english' ? 'language-coverage' : readability.withheld
+    if (!qualityWithheld) {
+      qualityFindings = checkQuality(evidenceBlocks.length ? evidenceBlocks : derivedBlocks,
+        { ...profile.quality, stuffingUnitSkillThreshold: profile.match.stuffingUnitSkillThreshold }, now, budget)
+    }
+  } catch (error) {
+    if (!(error instanceof WorkLimitError)) throw error
+    qualityWithheld = 'work-limit'
+    notices.push({ ...documentLimit(), dimension: 'quality' })
+  }
 
-  const readabilityWithheld = readability.withheld
-  const languageWithheld = language.scoringLanguage !== 'english'
-  const qualityWithheld = !evidenceOk ? ('evidence-oversized' as WithheldReason)
-    : languageWithheld ? ('language-coverage' as WithheldReason)
-    : readabilityWithheld
-
-  const qualityFindings = qualityWithheld ? [] : checkQuality(
-    evidenceOk && evidenceBlocks.length > 0 ? evidenceBlocks : derivedBlocks,
-    { ...profile.quality, stuffingUnitSkillThreshold: profile.match.stuffingUnitSkillThreshold },
-    now,
-  )
-
-  const allFindings = orderFindings([...readability.findings, ...qualityFindings, ...fieldFindings])
+  const allFindings = orderFindings([...readability.findings, ...qualityFindings, ...fieldFindings, ...notices])
   // Language coverage withholds quality and overall only; technical
   // readability stays visible when independently supported (RS-007 Q18).
-  const finalWithheld: WithheldReason | undefined = preservationIssue ? 'essential-field-loss' : readabilityWithheld
+  const finalWithheld: WithheldReason | undefined = preservationIssue ? 'essential-field-loss' : readability.withheld
 
   const readabilityScore: DocumentAssessment['readability'] = finalWithheld
     ? { dimension: 'readability', available: false, withheldReason: finalWithheld, deductions: readability.findings }
@@ -242,47 +226,74 @@ export type AssessMatchInput = {
   readonly now: { readonly year: number; readonly month: number }
 }
 
-function withheldMatch(profile: ScoringProfile, reason: WithheldReason, rationale: string, requirements: readonly Requirement[] = [], matches: readonly RequirementMatch[] = []): MatchAssessment {
+function withheldMatch(profile: ScoringProfile, reason: WithheldReason, rationale: string, requirements: readonly Requirement[] = [], matches: readonly RequirementMatch[] = [], evidence: Finding['evidence'] = []): MatchAssessment {
   return {
     engine: engineProvenance(profile),
     requirements,
     matches,
     match: { dimension: 'match', available: false, withheldReason: reason, deductions: [] },
     findings: [{
-      code: reason === 'posting-oversized' ? 'posting.bounds' : 'doc.bounds', severity: 'high', dimension: 'match', points: 0,
-      evidence: [], rationale, guidance: 'Reduce the posting to its requirement sections and paste again.',
+      code: reason === 'language-coverage' ? 'posting.language' : reason === 'invalid-evidence' ? 'match.invalid-evidence'
+        : reason === 'evidence-oversized' ? 'match.evidence-bounds' : 'posting.bounds',
+      severity: 'high', dimension: 'match', points: 0, evidence, rationale,
     }],
   }
 }
 
-/** Full job-match assessment (Layers C + D + E + F). Pure. */
-export function assessMatch(input: AssessMatchInput, profile: ScoringProfile = DEVELOPMENT_PROFILE): MatchAssessment {
-  assertValidProfile(profile)
-  const posting = input.posting
-  if (!posting.trim()) {
-    return withheldMatch(profile, 'empty-input', 'The posting is empty; no requirements can be extracted and the match score is withheld.')
+function documentLimit(): Finding {
+  return { code: 'doc.bounds', severity: 'high', dimension: 'readability', points: 0, evidence: [],
+    rationale: 'The extraction exceeds the supported experimental bounds or contains invalid positioned items.' }
+}
+
+export function assessMatch(input: AssessMatchInput, supplied: ScoringProfile = DEVELOPMENT_PROFILE): MatchAssessment {
+  const profile = resolveProfile(supplied)
+  const { posting, evidence, now } = input
+  if (typeof posting !== 'string' || !validNow(now)) {
+    return withheldMatch(profile, 'unassessable-input', 'The posting or assessment date is invalid.')
   }
   if (posting.length > profile.bounds.maxPostingChars) {
-    return withheldMatch(profile, 'posting-oversized', `The posting exceeds the supported size (${posting.length} characters; limit ${profile.bounds.maxPostingChars}).`)
+    return withheldMatch(profile, 'posting-oversized', 'The posting exceeds the experimental character limit.')
   }
-  if (input.evidence.length > profile.bounds.maxEvidenceUnits) {
-    return withheldMatch(profile, 'evidence-oversized', `The evidence set exceeds the supported size (${input.evidence.length} units; limit ${profile.bounds.maxEvidenceUnits}).`)
-  }
-  const requirements = extractRequirements(posting)
-  if (requirements.length > profile.bounds.maxRequirements) {
-    return withheldMatch(profile, 'unassessable-input', `The posting produced more than the supported number of distinct requirements (${requirements.length}; limit ${profile.bounds.maxRequirements}).`, requirements)
-  }
-  const matches = requirements.map((requirement) =>
-    matchRequirement(requirement, input.evidence, { stuffingUnitSkillThreshold: profile.match.stuffingUnitSkillThreshold }, input.now))
-  const match = scoreMatch({ requirements, matches, weights: profile.match })
-  const stuffing = stuffingFinding(requirements, matches, profile.match.stuffingSuspicionRatio)
-  const findings = orderFindings([...match.deductions, ...(stuffing ? [stuffing] : [])])
-  return {
-    engine: engineProvenance(profile),
-    requirements,
-    matches,
-    match: { ...match, deductions: findings.filter((finding) => finding.dimension === 'match') },
-    findings,
+  if (!posting.trim()) return withheldMatch(profile, 'empty-input', 'The posting has no extractable requirements.')
+  const issue = evidenceIssue(evidence, profile.bounds)
+  if (issue) return withheldMatch(profile, issue, 'Evidence must use unique identifiers, supported data shapes, and bounded text.')
+
+  const budget = new WorkBudget(profile.bounds.maxWork)
+  try {
+    budget.use(posting.length)
+    const segments = segmentPosting(posting)
+    if (segments.length > profile.bounds.maxRequirements) {
+      return withheldMatch(profile, 'work-limit', 'The posting exceeds the experimental segment limit.')
+    }
+    for (const segment of segments) {
+      budget.use(segment.text.length * 2 + 1)
+      const line = segment.text.replace(/^[-•▪●*·◦]\s+|^\d+[.)]\s+/, '').replace(/[.!?]+$/, '')
+      const verdict = assessBlockLanguage(line, profile.language, isTechnicalTerm)
+      if (verdict.verdict !== 'supported') {
+        return withheldMatch(profile, 'language-coverage', 'A source posting block lacks supported English coverage.', [], [],
+          [{ kind: 'span', start: segment.start, end: segment.end, excerpt: segment.text.slice(0, 120) }])
+      }
+    }
+    // Unsupported prose in the evidence must not be interpreted by English
+    // negation or qualification rules. Structured metadata cannot override it.
+    for (const unit of evidence) {
+      budget.use(unit.text.length * 2 + 1)
+      const verdict = assessBlockLanguage(unit.text, profile.language, isTechnicalTerm)
+      if (verdict.verdict === 'unsupported' || (verdict.verdict === 'inconclusive' && unit.kind !== 'skill-entry')) {
+        return withheldMatch(profile, 'language-coverage', 'A resume evidence block lacks supported English coverage.', [], [],
+          [{ kind: 'evidence', evidenceId: unit.id, excerpt: unit.text.slice(0, 120) }])
+      }
+    }
+    const requirements = extractRequirements(posting, budget)
+    const evidenceIndex = prepareEvidence(evidence, profile.match, budget)
+    const matches = requirements.map((requirement) => matchRequirement(requirement, evidenceIndex, profile.match, now, budget))
+    const match = scoreMatch({ requirements, matches, weights: profile.match })
+    const stuffing = stuffingFinding(matches, evidenceIndex.stuffedIds, profile.match.stuffingSuspicionRatio)
+    const findings = orderFindings([...match.deductions, ...(stuffing ? [stuffing] : [])])
+    return { engine: engineProvenance(profile), requirements, matches, match: { ...match, deductions: findings }, findings }
+  } catch (error) {
+    if (!(error instanceof WorkLimitError)) throw error
+    return withheldMatch(profile, 'work-limit', 'The assessment exceeded its experimental computation budget.')
   }
 }
 

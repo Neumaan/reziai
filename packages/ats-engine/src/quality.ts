@@ -14,7 +14,8 @@ import type { DateRange, EvidenceUnit, ExtractedLine, Finding, LanguageCoverage 
 import type { SectionCandidate as Section } from './sections.ts'
 import { checkChronology, parseDateRange, type ChronologyIssue } from './dates.ts'
 import { assessBlockLanguage } from './language.ts'
-import { findSkillMentions } from './taxonomy.ts'
+import { findSkillMentions, isTechnicalTerm } from './taxonomy.ts'
+import type { WorkBudget } from './bounds.ts'
 import { normalizeKey, wordTokens } from './unicode.ts'
 
 export type ContentBlockKind = 'bullet' | 'paragraph' | 'skill-list' | 'entry-header' | 'other'
@@ -27,6 +28,7 @@ export type ContentBlock = {
   readonly page: number
   readonly line: number
   readonly dates?: DateRange
+  readonly incidental?: boolean
 }
 
 /**
@@ -34,11 +36,12 @@ export type ContentBlock = {
  * (no structured resume available): map lines to sections, mark bullet-like
  * lines, parse entry date ranges.
  */
-export function deriveContentBlocks(lines: readonly ExtractedLine[], sections: readonly Section[]): ContentBlock[] {
+export function deriveContentBlocks(lines: readonly ExtractedLine[], sections: readonly Section[], name?: { readonly page: number; readonly line: number }): ContentBlock[] {
   const sorted = sections.slice().sort((left, right) => left.page - right.page || left.line - right.line)
   const blocks: ContentBlock[] = []
   let currentSection = 'header'
   let lineIndex = 0
+  const headings = new Set(sections.map(({ page, line }) => `${page}:${line}`))
   for (const line of lines) {
     while (lineIndex < sorted.length && (sorted[lineIndex].page < line.page
       || (sorted[lineIndex].page === line.page && sorted[lineIndex].line <= line.line))) {
@@ -50,6 +53,7 @@ export function deriveContentBlocks(lines: readonly ExtractedLine[], sections: r
     const bulletLike = /^[-•▪●*·◦o]\s+/.test(trimmed)
     const parsed = parseDateRange(trimmed)
     const isDateLine = !('reason' in parsed)
+    const incidental = headings.has(`${line.page}:${line.line}`) || (name?.page === line.page && name.line === line.line)
     const kind: ContentBlockKind = bulletLike && !isDateLine ? 'bullet'
       : isDateLine ? 'entry-header'
       : currentSection === 'skills' ? 'skill-list'
@@ -62,7 +66,7 @@ export function deriveContentBlocks(lines: readonly ExtractedLine[], sections: r
       section: currentSection,
       page: line.page,
       line: line.line,
-      dates: isDateLine ? parsed : undefined,
+      dates: isDateLine ? parsed : undefined, incidental,
     })
   }
   return blocks
@@ -138,14 +142,16 @@ export type QualityCheckOptions = {
 export function assessCoverage(
   blocks: readonly ContentBlock[],
   languagePolicy: Readonly<{ minBlockTokens: number; englishMinRatio: number; inconclusiveBand: readonly [number, number]; incidentalNonLatinMax: number }>,
+  budget?: WorkBudget,
 ): LanguageCoverage {
   const uncoveredBlocks: Array<{ page: number; line: number; language: string; confidence: number }> = []
   for (const block of blocks) {
-    if (block.kind === 'skill-list' || block.kind === 'entry-header') continue
+    if (block.incidental) continue
+    budget?.use(block.text.length * 2 + 1)
     const verdict = assessBlockLanguage(
       block.text,
       languagePolicy,
-      (normalized) => findSkillMentions(normalized).length > 0,
+      isTechnicalTerm,
     )
     if (verdict.verdict !== 'supported') {
       uncoveredBlocks.push({ page: block.page, line: block.line, language: verdict.language, confidence: verdict.confidence })
@@ -158,16 +164,17 @@ export function assessCoverage(
 }
 
 /** Run Layer B checks over content blocks. */
-export function checkQuality(blocks: readonly ContentBlock[], options: QualityCheckOptions, now: { year: number; month: number }): readonly Finding[] {
+export function checkQuality(blocks: readonly ContentBlock[], options: QualityCheckOptions, now: { year: number; month: number }, budget: WorkBudget): readonly Finding[] {
   const findings: Finding[] = []
-  const deduct = (code: string, fallback: number) => options.weights[code] ?? fallback
+  const deduct = (code: string) => options.weights[code]
+  for (const block of blocks) budget.use(block.text.length * 3 + 1)
   const bullets = blocks.filter((block) => block.kind === 'bullet')
   const substantive = blocks.filter((block) => block.kind === 'bullet' || block.kind === 'paragraph')
   const evidenceRef = (block: ContentBlock) => blockRef(block)
 
   // --- Summary presence (content completeness) ---
   if (!blocks.some((block) => block.section === 'summary' && block.text.trim())) {
-    findings.push(qualityFinding('summary.missing', 'low', deduct('summary.missing', 4),
+    findings.push(qualityFinding('summary.missing', 'low', deduct('summary.missing'),
       'No summary section was found. A summary gives readers and parsers an immediate picture of your profile.',
       [], 'Add a 2–3 sentence summary of your role, strengths and domain.',
       { type: 'summary' }))
@@ -180,7 +187,7 @@ export function checkQuality(blocks: readonly ContentBlock[], options: QualityCh
     return WEAK_OPENERS.includes(first) || WEAK_OPENERS.includes(firstTwo)
   })
   if (bullets.length > 0 && weakBullets.length / Math.max(1, bullets.length) > 0.3) {
-    findings.push(qualityFinding('bullets.weak-openers', 'medium', deduct('bullets.weak-openers', 6),
+    findings.push(qualityFinding('bullets.weak-openers', 'medium', deduct('bullets.weak-openers'),
       `${weakBullets.length} of ${bullets.length} bullet(s) open with a passive or weak verb (for example "worked on" or "responsible for"). Strong, specific action verbs communicate ownership.`,
       weakBullets.slice(0, 5).map(evidenceRef),
       'Rewrite to lead with a specific action you owned, such as "Designed", "Led" or "Reduced".',
@@ -190,7 +197,7 @@ export function checkQuality(blocks: readonly ContentBlock[], options: QualityCh
   // --- Excessive bullet length ---
   const longBullets = bullets.filter((bullet) => wordTokens(bullet.text).length > options.maxBulletWords)
   if (bullets.length > 0 && longBullets.length > 0) {
-    findings.push(qualityFinding('bullets.too-long', 'low', Math.min(deduct('bullets.too-long', 2) + longBullets.length - 1, 8),
+    findings.push(qualityFinding('bullets.too-long', 'low', Math.min(deduct('bullets.too-long') + longBullets.length - 1, 8),
       `${longBullets.length} bullet(s) exceed ${options.maxBulletWords} words. Very long bullets are hard to scan.`,
       longBullets.slice(0, 5).map(evidenceRef),
       `Split the bullet or trim detail so each stays under ${options.maxBulletWords} words.`,
@@ -201,7 +208,7 @@ export function checkQuality(blocks: readonly ContentBlock[], options: QualityCh
   const quantified = bullets.filter((bullet) => hasOutcomeNumber(bullet.text))
   const ratio = bullets.length ? quantified.length / bullets.length : 0
   if (bullets.length >= 3 && ratio < options.minQuantifiedRatio) {
-    findings.push(qualityFinding('bullets.low-quantification', 'medium', deduct('bullets.low-quantification', 6),
+    findings.push(qualityFinding('bullets.low-quantification', 'medium', deduct('bullets.low-quantification'),
       `Only ${quantified.length} of ${bullets.length} bullet(s) tie work to a measurable outcome (count, percentage, scale or time). Outcome numbers make achievements concrete and verifiable.`,
       bullets.filter((bullet) => !hasOutcomeNumber(bullet.text)).slice(0, 5).map(evidenceRef),
       'Where you know the real number, add the scale or result (for example users, percent, revenue, latency). Ask yourself what changed because of this work.',
@@ -218,29 +225,43 @@ export function checkQuality(blocks: readonly ContentBlock[], options: QualityCh
   }
   const repeated = [...wordCounts.entries()].filter(([token, count]) => count / Math.max(1, bullets.length) > options.repeatedWordRatio && count >= 3)
   if (repeated.length > 0 && bullets.length >= 3) {
-    findings.push(qualityFinding('bullets.repeated-words', 'low', Math.min(deduct('bullets.repeated-words', 3), 6),
+    findings.push(qualityFinding('bullets.repeated-words', 'low', Math.min(deduct('bullets.repeated-words'), 6),
       `Words repeated across most bullets: ${repeated.slice(0, 5).map(([token, count]) => `"${token}" (${count}×)`).join(', ')}. Repetition weakens the impact of every statement.`,
       [], 'Vary your vocabulary or consolidate repeated detail into a single, stronger statement.',
       { type: 'bullet' }))
   }
 
   // --- Duplicate and near-duplicate bullets ---
-  const bulletSets = bullets.map((bullet) => ({ bullet, tokens: new Set(wordTokens(bullet.text)) }))
+  const representatives = new Map<string, Array<ReadonlySet<string>>>()
+  const exact = new Map<string, Set<string>>()
   const nearDuplicates: ContentBlock[] = []
-  for (let left = 0; left < bulletSets.length; left += 1) {
-    for (let right = left + 1; right < bulletSets.length; right += 1) {
-      const first = bulletSets[left]
-      const second = bulletSets[right]
-      if (first.bullet.id === second.bullet.id) continue
-      if (first.bullet.section !== second.bullet.section) continue
-      if (first.tokens.size === 0 || second.tokens.size === 0) continue
-      if (jaccard(first.tokens, second.tokens) >= options.nearDuplicateThreshold) {
-        nearDuplicates.push(second.bullet)
+  for (const bullet of bullets) {
+    const tokens = new Set(wordTokens(bullet.text))
+    if (!tokens.size) continue
+    const previous = representatives.get(bullet.section) ?? []
+    const seen = exact.get(bullet.section) ?? new Set<string>()
+    const normalized = normalizeKey(bullet.text)
+    let duplicate = seen.has(normalized)
+    if (!duplicate) {
+      for (const candidate of previous) {
+        budget.use(tokens.size + candidate.size + 1)
+        if (Math.min(tokens.size, candidate.size) / Math.max(tokens.size, candidate.size) >= options.nearDuplicateThreshold
+          && jaccard(tokens, candidate) >= options.nearDuplicateThreshold) {
+          duplicate = true
+          break
+        }
       }
+    }
+    seen.add(normalized)
+    exact.set(bullet.section, seen)
+    if (duplicate) nearDuplicates.push(bullet)
+    else {
+      previous.push(tokens)
+      representatives.set(bullet.section, previous)
     }
   }
   if (nearDuplicates.length > 0) {
-    findings.push(qualityFinding('bullets.duplicate', 'medium', Math.min(deduct('bullets.duplicate', 4) + 2 * (nearDuplicates.length - 1), 10),
+    findings.push(qualityFinding('bullets.duplicate', 'medium', Math.min(deduct('bullets.duplicate') + 2 * (nearDuplicates.length - 1), 10),
       `${nearDuplicates.length} bullet(s) are exact or near duplicates of earlier bullets. Duplicate content adds length without adding evidence.`,
       nearDuplicates.slice(0, 4).map(evidenceRef),
       'Merge duplicated bullets into one strong statement, or differentiate them with distinct outcomes.',
@@ -253,17 +274,17 @@ export function checkQuality(blocks: readonly ContentBlock[], options: QualityCh
   const chronologyIssues: ChronologyIssue[] = checkChronology(ranges, now)
   for (const issue of chronologyIssues) {
     if (issue.kind === 'impossible-range') {
-      findings.push(qualityFinding('dates.impossible-range', 'medium', deduct('dates.impossible-range', 5),
+      findings.push(qualityFinding('dates.impossible-range', 'medium', deduct('dates.impossible-range'),
         `A date range ends before it starts ("${issue.raw}"). Parsers and readers flag impossible chronology.`,
         [], 'Fix the end date of this entry.',
         { type: 'dates' }))
     } else if (issue.kind === 'future-start') {
-      findings.push(qualityFinding('dates.future-start', 'medium', deduct('dates.future-start', 5),
+      findings.push(qualityFinding('dates.future-start', 'medium', deduct('dates.future-start'),
         `An entry starts in the future ("${issue.raw}").`,
         [], 'Correct the start date.',
         { type: 'dates' }))
     } else if (issue.kind === 'inconsistent-formats') {
-      findings.push(qualityFinding('dates.inconsistent-formats', 'low', deduct('dates.inconsistent-formats', 3),
+      findings.push(qualityFinding('dates.inconsistent-formats', 'low', deduct('dates.inconsistent-formats'),
         'Date formats are mixed (some entries use month-year, others year-only). Consistent formats parse more reliably.',
         [], 'Use one date format across all entries.',
         { type: 'dates' }))
@@ -273,7 +294,7 @@ export function checkQuality(blocks: readonly ContentBlock[], options: QualityCh
   // --- Keyword stuffing (content quality side) ---
   const stuffed = bullets.filter((bullet) => new Set(findSkillMentions(bullet.text).map((hit) => hit.skillId)).size >= options.stuffingUnitSkillThreshold)
   if (stuffed.length > 0) {
-    findings.push(qualityFinding('content.keyword-stuffing', 'medium', Math.min(deduct('content.keyword-stuffing', 5) + 3 * (stuffed.length - 1), 12),
+    findings.push(qualityFinding('content.keyword-stuffing', 'medium', Math.min(deduct('content.keyword-stuffing') + 3 * (stuffed.length - 1), 12),
       `${stuffed.length} bullet(s) pack ${options.stuffingUnitSkillThreshold}+ different skills into a single line. Lists of uncontextualized keywords read as stuffing and do not demonstrate experience with each skill.`,
       stuffed.slice(0, 4).map(evidenceRef),
       'Keep skill lists in the skills section; in bullets, show how you used one or two skills to achieve something.',
@@ -286,7 +307,7 @@ export function checkQuality(blocks: readonly ContentBlock[], options: QualityCh
     const sectionsWithBullets = new Set(bullets.map((bullet) => bullet.section))
     const unsupported = entryHeaders.filter((header) => !sectionsWithBullets.has(header.section))
     if (unsupported.length > 0 && bullets.length > 0) {
-      findings.push(qualityFinding('entries.thin', 'low', Math.min(deduct('entries.thin', 2), 6),
+      findings.push(qualityFinding('entries.thin', 'low', Math.min(deduct('entries.thin'), 6),
         `${unsupported.length} dated entry/entries have no bullet content detected. Empty entries read as gaps rather than experience.`,
         unsupported.slice(0, 4).map(evidenceRef),
         'Add 2–4 bullets per entry describing what you did and achieved.',
