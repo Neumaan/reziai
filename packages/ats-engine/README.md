@@ -29,16 +29,27 @@ Profile bounds are tunable experimental inputs beneath fixed implementation ceil
 
 ```sh
 pnpm --filter @resume-studio/ats-engine typecheck
-pnpm --filter @resume-studio/ats-engine test
-pnpm --filter @resume-studio/ats-engine test:mutations
+pnpm --filter @resume-studio/ats-engine test            # behavioral suites + deterministic benchmark gate
+pnpm --filter @resume-studio/ats-engine test:mutations  # 100 discriminating mutation controls
+pnpm --filter @resume-studio/ats-engine bench           # full benchmark incl. supplementary timings
+pnpm --filter @resume-studio/ats-engine bench:check    # deterministic gate only (no timings)
 ```
 
-See [checkpoint evidence](VERIFICATION.md) and [mutation results](MUTATIONS.md).
+See [checkpoint evidence](VERIFICATION.md), [mutation results](MUTATIONS.md) and the committed [benchmark baseline](bench/baseline.json).
+
+## C-2 benchmark and evaluation infrastructure (development-only)
+
+- **Work measurement is black-box and exact.** The engine already threads a deterministic `WorkBudget` whose units are charged before real work (characters scanned, sorts, comparisons, semantic evaluations). `src/evaluation.ts` recovers the exact charged count for one assessment by binary-searching the smallest `maxWork` that completes without the `work-limit` withheld reason. No engine code is instrumented, no global state exists, and assessment results are provably unchanged (equivalence test + mutation control 92).
+- **Deterministic complexity verification.** Seven committed scaling ladders (`bench/ladders.ts`: document 100→1600 items, five adversarial posting shapes 4k→32k chars, evidence 50→400 units) measure consumed units at doubling sizes; consecutive ratios must stay within the quasilinear bound (2.6). Quadratic growth is detected deterministically (control 93), and a committed quadratic-charging mutation in the posting path is killed by the converted stabilization test (control 88). The former wall-clock complexity assertions — unstable under parallel CPU contention — are replaced; wall-clock remains supplementary benchmark evidence only.
+- **Supplementary timing evidence.** Wall-clock median/quartiles/p95 and throughput per fixture are reported by `bench` under `supplementary` with environment metadata. They never gate and must never be cited as hosted latency, production capacity or scoring accuracy.
+- **Synthetic fixture corpus.** `fixtures/corpus.ts` (version `dev-synthetic.1`, 49 fixtures) covers all seven mandated categories including every approved script family. Every fixture declares itself synthetic with no real candidate data and no locked evaluation material; expectations are synthetic expected behavior, NOT independently established ground truth.
+- **Metrics and provenance.** Expected-versus-observed outcome points per fixture with explicit per-category denominators; empty categories report `null`, never a misleading percentage. Full provenance (engine, tokenizer, detector, taxonomy, corpus, experimental profile identity) is embedded in every artifact and cross-provenance comparisons are refused.
+- **Regression gate.** `bench/baseline.json` pins provenance, per-fixture work units, expectation outcomes and ladders. `bench:check` (part of `pnpm test`) fails on unexplained work drift (±10%), metric regressions, complexity breaches, corpus/baseline mismatch or provenance mismatch. **Baseline updates are an explicit reviewed procedure:** `bench --update-baseline` prints the full change list first and never runs automatically; a refresh over failing behavior exits non-zero. Machine-dependent timing is structurally excluded from the baseline.
 
 ## Checkpoint dependencies
 
 - **C-1** · Isolated experimental engine, subject to exact-head independent acceptance and product-owner merge approval.
-- **C-2** · Development-only fixture corpus, reproducible benchmarks and evaluation infrastructure after authorized C-1 merge.
+- **C-2** · Implemented (this checkpoint): development-only fixture corpus, reproducible benchmarks, deterministic complexity verification and evaluation infrastructure. Benchmarks measure synthetic local evidence only.
 - **C-3** · Coordinated RS-003 scoring-profile integration after commercial topic 10.2 approval.
 - **C-4a** · Independently qualified extraction adapters for PDF.js worker output and bounded DOCX reads.
 - **C-4b** · Product wiring after applicable approvals. Approved RS-007 describes a free checker. Any change to public-versus-paid policy requires an approved product decision.

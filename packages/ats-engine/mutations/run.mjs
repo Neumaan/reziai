@@ -27,8 +27,8 @@ const findings = []
 for (const control of controls) {
   const temp = mkdtempSync(join(tmpdir(), 'ats-c1-mutation-'))
   try {
-    for (const entry of ['src', 'tests', 'package.json']) cpSync(join(pkg, entry), join(temp, entry), { recursive: true })
-    const path = join(temp, 'src', control.file)
+    for (const entry of ['src', 'tests', 'bench', 'fixtures', 'package.json']) cpSync(join(pkg, entry), join(temp, entry), { recursive: true })
+    const path = /^(?:src|tests|bench|fixtures)[\\/]/.test(control.file) ? join(temp, control.file) : join(temp, 'src', control.file)
     const original = readFileSync(path, 'utf8')
     if (original.split(control.anchor).length !== 2) throw new Error('mutation anchor must occur exactly once')
     writeFileSync(path, original.replace(control.anchor, () => control.replacement))

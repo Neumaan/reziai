@@ -1,0 +1,793 @@
+{
+  "provenance": {
+    "name": "resume-studio-ats",
+    "engine": "0.3.0-prototype.6",
+    "tokenizer": "unicode-word-regex.2",
+    "detector": "english-block-heuristic.7",
+    "taxonomy": "curated-seed.2",
+    "fixtureCorpus": "dev-synthetic.1",
+    "profile": {
+      "id": "dev-english-v0",
+      "version": "0.3.0-exp.2",
+      "audience": "public",
+      "experimental": true,
+      "effectiveIdentity": "[1,\"0.3.0-prototype.6\",\"english-block-heuristic.7\",\"unicode-word-regex.2\",\"curated-seed.2\",{\"audience\":\"public\",\"experimental\":true,\"bounds\":{\"maxItems\":20000,\"maxItemChars\":2048,\"maxDocumentChars\":100000,\"maxLineChars\":4096,\"maxPages\":4,\"maxPostingChars\":40000,\"maxEvidenceUnits\":500,\"maxEvidenceUnitChars\":2048,\"maxEvidenceChars\":64000,\"maxRequirements\":200,\"maxWork\":650000},\"readability\":{\"contact.email-missing\":8,\"contact.phone-missing\":4,\"section.missing\":5,\"section.summary-late\":2,\"order.column-interleave\":12,\"glyphs.suspicious\":6,\"text.duplicated\":10,\"text.header-footer-repeat\":0},\"quality\":{\"weights\":{\"summary.missing\":4,\"bullets.weak-openers\":6,\"bullets.too-long\":2,\"bullets.low-quantification\":6,\"bullets.repeated-words\":3,\"bullets.duplicate\":4,\"dates.impossible-range\":5,\"dates.future-start\":5,\"dates.inconsistent-formats\":3,\"content.keyword-stuffing\":5,\"entries.thin\":2},\"maxBulletWords\":32,\"minQuantifiedRatio\":0.4,\"repeatedWordRatio\":0.6,\"nearDuplicateThreshold\":0.8},\"language\":{\"scoringTarget\":\"en\",\"englishMinRatio\":0.28,\"minBlockTokens\":12,\"inconclusiveBand\":[0.2,0.28],\"incidentalNonLatinMax\":3},\"match\":{\"mandatoryWeight\":3,\"preferredWeight\":1,\"unlabeledWeight\":2,\"statusCredit\":{\"confirmed\":1,\"related\":0.5,\"ambiguous\":0.25,\"missing\":0},\"strengthFactor\":{\"demonstrated\":1,\"listed\":0.7,\"mentioned\":0.4},\"stuffingUnitSkillThreshold\":5,\"stuffingSuspicionRatio\":0.6},\"overall\":{\"readabilityWeight\":0.7,\"qualityWeight\":0.3}}]"
+    }
+  },
+  "work": [
+    {
+      "fixtureId": "ds-duplicate-bullets",
+      "units": 1740
+    },
+    {
+      "fixtureId": "ds-repeated-requirement-score",
+      "units": 552
+    },
+    {
+      "fixtureId": "ds-single-requirement-score",
+      "units": 400
+    },
+    {
+      "fixtureId": "ds-stuffed-bullet-ambiguous",
+      "units": 2400
+    },
+    {
+      "fixtureId": "ds-stuffing-suspicion-finding",
+      "units": 2095
+    },
+    {
+      "fixtureId": "ec-and-partial-evidence",
+      "units": 921
+    },
+    {
+      "fixtureId": "ec-boilerplate-withholds",
+      "units": 542
+    },
+    {
+      "fixtureId": "ec-duplicate-strongest-priority",
+      "units": 430
+    },
+    {
+      "fixtureId": "ec-must-have-requirement",
+      "units": 628
+    },
+    {
+      "fixtureId": "ec-or-alternative",
+      "units": 968
+    },
+    {
+      "fixtureId": "ec-unclear-mixed-connectors",
+      "units": 741
+    },
+    {
+      "fixtureId": "lw-arabic",
+      "units": 1318
+    },
+    {
+      "fixtureId": "lw-bengali",
+      "units": 1278
+    },
+    {
+      "fixtureId": "lw-cyrillic",
+      "units": 1308
+    },
+    {
+      "fixtureId": "lw-devanagari",
+      "units": 1343
+    },
+    {
+      "fixtureId": "lw-english-control",
+      "units": 1356
+    },
+    {
+      "fixtureId": "lw-greek",
+      "units": 1313
+    },
+    {
+      "fixtureId": "lw-han-simplified",
+      "units": 1038
+    },
+    {
+      "fixtureId": "lw-han-traditional",
+      "units": 1048
+    },
+    {
+      "fixtureId": "lw-hangul",
+      "units": 1088
+    },
+    {
+      "fixtureId": "lw-hebrew",
+      "units": 1298
+    },
+    {
+      "fixtureId": "lw-kana",
+      "units": 1093
+    },
+    {
+      "fixtureId": "lw-latin-non-english",
+      "units": 1318
+    },
+    {
+      "fixtureId": "lw-posting-unsupported",
+      "units": 229
+    },
+    {
+      "fixtureId": "lw-thai",
+      "units": 1313
+    },
+    {
+      "fixtureId": "mo-empty-document",
+      "units": 1
+    },
+    {
+      "fixtureId": "mo-encrypted-document",
+      "units": 1
+    },
+    {
+      "fixtureId": "mo-invalid-evidence",
+      "units": 37
+    },
+    {
+      "fixtureId": "mo-oversized-evidence",
+      "units": 1
+    },
+    {
+      "fixtureId": "mo-oversized-items",
+      "units": 1
+    },
+    {
+      "fixtureId": "mo-oversized-posting",
+      "units": 1
+    },
+    {
+      "fixtureId": "na-colleague-attribution",
+      "units": 671
+    },
+    {
+      "fixtureId": "na-contrastive-local",
+      "units": 764
+    },
+    {
+      "fixtureId": "na-future-credential",
+      "units": 999
+    },
+    {
+      "fixtureId": "na-negated-degree",
+      "units": 783
+    },
+    {
+      "fixtureId": "na-negated-duration",
+      "units": 891
+    },
+    {
+      "fixtureId": "na-subordinate-actor",
+      "units": 708
+    },
+    {
+      "fixtureId": "pd-attested-fact-label",
+      "units": 701
+    },
+    {
+      "fixtureId": "pd-concurrent-counted-once",
+      "units": 1051
+    },
+    {
+      "fixtureId": "pd-listed-mention",
+      "units": 266
+    },
+    {
+      "fixtureId": "pd-overlap-counted-once",
+      "units": 1204
+    },
+    {
+      "fixtureId": "pd-related-not-confirmed",
+      "units": 829
+    },
+    {
+      "fixtureId": "pd-verified-fact-label",
+      "units": 863
+    },
+    {
+      "fixtureId": "rp-clean-all-available",
+      "units": 1356
+    },
+    {
+      "fixtureId": "rp-email-replaced",
+      "units": 183
+    },
+    {
+      "fixtureId": "rp-mononym-preserved",
+      "units": 1335
+    },
+    {
+      "fixtureId": "rp-multiple-fields-lost",
+      "units": 395
+    },
+    {
+      "fixtureId": "rp-name-lost",
+      "units": 395
+    },
+    {
+      "fixtureId": "rp-phone-unknown",
+      "units": 395
+    }
+  ],
+  "expectations": {
+    "rp-clean-all-available": [
+      {
+        "expectation": "readability available=true",
+        "met": true
+      },
+      {
+        "expectation": "quality available=true",
+        "met": true
+      },
+      {
+        "expectation": "overall available=true",
+        "met": true
+      }
+    ],
+    "rp-name-lost": [
+      {
+        "expectation": "overall available=false",
+        "met": true
+      },
+      {
+        "expectation": "finding export.essential-field-lost@name present",
+        "met": true
+      }
+    ],
+    "rp-email-replaced": [
+      {
+        "expectation": "overall available=false",
+        "met": true
+      },
+      {
+        "expectation": "finding export.essential-field-lost@email present",
+        "met": true
+      }
+    ],
+    "rp-phone-unknown": [
+      {
+        "expectation": "overall available=false",
+        "met": true
+      },
+      {
+        "expectation": "finding export.essential-field-unknown@phone present",
+        "met": true
+      }
+    ],
+    "rp-multiple-fields-lost": [
+      {
+        "expectation": "finding export.essential-field-lost@name present",
+        "met": true
+      },
+      {
+        "expectation": "finding export.essential-field-lost@email present",
+        "met": true
+      },
+      {
+        "expectation": "finding export.essential-field-lost@phone present",
+        "met": true
+      }
+    ],
+    "rp-mononym-preserved": [
+      {
+        "expectation": "quality available=true",
+        "met": true
+      },
+      {
+        "expectation": "overall available=true",
+        "met": true
+      }
+    ],
+    "ec-and-partial-evidence": [
+      {
+        "expectation": "status of \"Python and Kubernetes\" = missing",
+        "met": true
+      }
+    ],
+    "ec-or-alternative": [
+      {
+        "expectation": "status of \"Python or Kubernetes\" = confirmed",
+        "met": true
+      }
+    ],
+    "ec-unclear-mixed-connectors": [
+      {
+        "expectation": "status of \"Python, Kubernetes\" = ambiguous",
+        "met": true
+      }
+    ],
+    "ec-must-have-requirement": [
+      {
+        "expectation": "status of \"Must have Python\" = confirmed",
+        "met": true
+      }
+    ],
+    "ec-boilerplate-withholds": [
+      {
+        "expectation": "match available=false (unassessable-input)",
+        "met": true
+      }
+    ],
+    "ec-duplicate-strongest-priority": [
+      {
+        "expectation": "status of \"Python\" = confirmed",
+        "met": true
+      }
+    ],
+    "na-subordinate-actor": [
+      {
+        "expectation": "status of \"Python\" = ambiguous",
+        "met": true
+      }
+    ],
+    "na-contrastive-local": [
+      {
+        "expectation": "status of \"Python required\" = confirmed",
+        "met": true
+      },
+      {
+        "expectation": "status of \"Docker required\" = ambiguous",
+        "met": true
+      }
+    ],
+    "na-negated-duration": [
+      {
+        "expectation": "status of \"Kubernetes\" = missing",
+        "met": true
+      }
+    ],
+    "na-colleague-attribution": [
+      {
+        "expectation": "status of \"Python\" = ambiguous",
+        "met": true
+      }
+    ],
+    "na-future-credential": [
+      {
+        "expectation": "status of \"Master's degree\" = ambiguous",
+        "met": true
+      }
+    ],
+    "na-negated-degree": [
+      {
+        "expectation": "status of \"Master's degree\" = missing",
+        "met": true
+      }
+    ],
+    "pd-attested-fact-label": [
+      {
+        "expectation": "status of \"Python\" = ambiguous",
+        "met": true
+      },
+      {
+        "expectation": "rationale of \"Python\" includes \"unverified fixture label\"",
+        "met": true
+      }
+    ],
+    "pd-verified-fact-label": [
+      {
+        "expectation": "status of \"Python\" = ambiguous",
+        "met": true
+      },
+      {
+        "expectation": "rationale of \"Python\" includes \"unverified fixture label\"",
+        "met": true
+      }
+    ],
+    "pd-listed-mention": [
+      {
+        "expectation": "status of \"Python\" = related",
+        "met": true
+      },
+      {
+        "expectation": "rationale of \"Python\" includes \"keyword mention\"",
+        "met": true
+      }
+    ],
+    "pd-overlap-counted-once": [
+      {
+        "expectation": "rationale of \"React\" includes \"about 5 year\"",
+        "met": true
+      }
+    ],
+    "pd-concurrent-counted-once": [
+      {
+        "expectation": "rationale of \"React\" includes \"about 5 year\"",
+        "met": true
+      }
+    ],
+    "pd-related-not-confirmed": [
+      {
+        "expectation": "status of \"Power BI\" = related",
+        "met": true
+      }
+    ],
+    "ds-repeated-requirement-score": [
+      {
+        "expectation": "match score = 100",
+        "met": true
+      }
+    ],
+    "ds-single-requirement-score": [
+      {
+        "expectation": "match score = 100",
+        "met": true
+      }
+    ],
+    "ds-stuffed-bullet-ambiguous": [
+      {
+        "expectation": "status of \"JavaScript\" = ambiguous",
+        "met": true
+      }
+    ],
+    "ds-stuffing-suspicion-finding": [
+      {
+        "expectation": "finding match.stuffing-suspected present",
+        "met": true
+      },
+      {
+        "expectation": "status of \"JavaScript\" = ambiguous",
+        "met": true
+      }
+    ],
+    "ds-duplicate-bullets": [
+      {
+        "expectation": "finding bullets.duplicate present",
+        "met": true
+      }
+    ],
+    "lw-greek": [
+      {
+        "expectation": "quality available=false (language-coverage)",
+        "met": true
+      },
+      {
+        "expectation": "readability available=true",
+        "met": true
+      }
+    ],
+    "lw-cyrillic": [
+      {
+        "expectation": "quality available=false (language-coverage)",
+        "met": true
+      },
+      {
+        "expectation": "readability available=true",
+        "met": true
+      }
+    ],
+    "lw-arabic": [
+      {
+        "expectation": "quality available=false (language-coverage)",
+        "met": true
+      },
+      {
+        "expectation": "readability available=true",
+        "met": true
+      }
+    ],
+    "lw-hebrew": [
+      {
+        "expectation": "quality available=false (language-coverage)",
+        "met": true
+      },
+      {
+        "expectation": "readability available=true",
+        "met": true
+      }
+    ],
+    "lw-devanagari": [
+      {
+        "expectation": "quality available=false (language-coverage)",
+        "met": true
+      },
+      {
+        "expectation": "readability available=true",
+        "met": true
+      }
+    ],
+    "lw-bengali": [
+      {
+        "expectation": "quality available=false (language-coverage)",
+        "met": true
+      },
+      {
+        "expectation": "readability available=true",
+        "met": true
+      }
+    ],
+    "lw-thai": [
+      {
+        "expectation": "quality available=false (language-coverage)",
+        "met": true
+      },
+      {
+        "expectation": "readability available=true",
+        "met": true
+      }
+    ],
+    "lw-han-simplified": [
+      {
+        "expectation": "quality available=false (language-coverage)",
+        "met": true
+      },
+      {
+        "expectation": "readability available=true",
+        "met": true
+      }
+    ],
+    "lw-han-traditional": [
+      {
+        "expectation": "quality available=false (language-coverage)",
+        "met": true
+      },
+      {
+        "expectation": "readability available=true",
+        "met": true
+      }
+    ],
+    "lw-kana": [
+      {
+        "expectation": "quality available=false (language-coverage)",
+        "met": true
+      },
+      {
+        "expectation": "readability available=true",
+        "met": true
+      }
+    ],
+    "lw-hangul": [
+      {
+        "expectation": "quality available=false (language-coverage)",
+        "met": true
+      },
+      {
+        "expectation": "readability available=true",
+        "met": true
+      }
+    ],
+    "lw-latin-non-english": [
+      {
+        "expectation": "quality available=false (language-coverage)",
+        "met": true
+      },
+      {
+        "expectation": "readability available=true",
+        "met": true
+      }
+    ],
+    "lw-english-control": [
+      {
+        "expectation": "quality available=true",
+        "met": true
+      }
+    ],
+    "lw-posting-unsupported": [
+      {
+        "expectation": "match available=false (language-coverage)",
+        "met": true
+      }
+    ],
+    "mo-empty-document": [
+      {
+        "expectation": "readability available=false (empty-input)",
+        "met": true
+      }
+    ],
+    "mo-encrypted-document": [
+      {
+        "expectation": "readability available=false (unassessable-input)",
+        "met": true
+      }
+    ],
+    "mo-oversized-items": [
+      {
+        "expectation": "readability available=false (unassessable-input)",
+        "met": true
+      }
+    ],
+    "mo-oversized-evidence": [
+      {
+        "expectation": "match available=false (evidence-oversized)",
+        "met": true
+      }
+    ],
+    "mo-oversized-posting": [
+      {
+        "expectation": "match available=false (posting-oversized)",
+        "met": true
+      }
+    ],
+    "mo-invalid-evidence": [
+      {
+        "expectation": "match available=false (invalid-evidence)",
+        "met": true
+      }
+    ]
+  },
+  "scaling": [
+    {
+      "ladder": [
+        {
+          "label": "document-100-items",
+          "size": 100,
+          "units": 49540
+        },
+        {
+          "label": "document-200-items",
+          "size": 200,
+          "units": 101087
+        },
+        {
+          "label": "document-400-items",
+          "size": 400,
+          "units": 201943
+        },
+        {
+          "label": "document-800-items",
+          "size": 800,
+          "units": 401370
+        },
+        {
+          "label": "document-1600-items",
+          "size": 1600,
+          "units": 800868
+        }
+      ],
+      "maxRatio": 2.6
+    },
+    {
+      "ladder": [
+        {
+          "label": "posting-spaces-4000",
+          "size": 4000,
+          "units": 32147
+        },
+        {
+          "label": "posting-spaces-8000",
+          "size": 8000,
+          "units": 64147
+        },
+        {
+          "label": "posting-spaces-16000",
+          "size": 16000,
+          "units": 128147
+        },
+        {
+          "label": "posting-spaces-32000",
+          "size": 32000,
+          "units": 256147
+        }
+      ],
+      "maxRatio": 2.6
+    },
+    {
+      "ladder": [
+        {
+          "label": "posting-bangs-4000",
+          "size": 4000,
+          "units": 32080
+        },
+        {
+          "label": "posting-bangs-8000",
+          "size": 8000,
+          "units": 64080
+        },
+        {
+          "label": "posting-bangs-16000",
+          "size": 16000,
+          "units": 128080
+        },
+        {
+          "label": "posting-bangs-32000",
+          "size": 32000,
+          "units": 256080
+        }
+      ],
+      "maxRatio": 2.6
+    },
+    {
+      "ladder": [
+        {
+          "label": "posting-suffixes-4000",
+          "size": 4000,
+          "units": 31986
+        },
+        {
+          "label": "posting-suffixes-8000",
+          "size": 8000,
+          "units": 63954
+        },
+        {
+          "label": "posting-suffixes-16000",
+          "size": 16000,
+          "units": 127962
+        },
+        {
+          "label": "posting-suffixes-32000",
+          "size": 32000,
+          "units": 255978
+        }
+      ],
+      "maxRatio": 2.6
+    },
+    {
+      "ladder": [
+        {
+          "label": "posting-commas-4000",
+          "size": 4000,
+          "units": 36141
+        },
+        {
+          "label": "posting-commas-8000",
+          "size": 8000,
+          "units": 72141
+        },
+        {
+          "label": "posting-commas-16000",
+          "size": 16000,
+          "units": 144141
+        },
+        {
+          "label": "posting-commas-32000",
+          "size": 32000,
+          "units": 288141
+        }
+      ],
+      "maxRatio": 2.6
+    },
+    {
+      "ladder": [
+        {
+          "label": "posting-tokens-4000",
+          "size": 4000,
+          "units": 31970
+        },
+        {
+          "label": "posting-tokens-8000",
+          "size": 8000,
+          "units": 63938
+        },
+        {
+          "label": "posting-tokens-16000",
+          "size": 16000,
+          "units": 127946
+        },
+        {
+          "label": "posting-tokens-32000",
+          "size": 32000,
+          "units": 255962
+        }
+      ],
+      "maxRatio": 2.6
+    },
+    {
+      "ladder": [
+        {
+          "label": "evidence-50-units",
+          "size": 50,
+          "units": 34738
+        },
+        {
+          "label": "evidence-100-units",
+          "size": 100,
+          "units": 69037
+        },
+        {
+          "label": "evidence-200-units",
+          "size": 200,
+          "units": 137753
+        },
+        {
+          "label": "evidence-400-units",
+          "size": 400,
+          "units": 275358
+        }
+      ],
+      "maxRatio": 2.6
+    }
+  ]
+}

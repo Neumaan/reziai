@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { performance } from 'node:perf_hooks'
 import { test } from 'node:test'
 import {
   assessDocument, assessMatch, DEVELOPMENT_PROFILE, extractRequirements, parseDateRange,
 } from '../src/index.ts'
+import { consumedUnitsMatch } from '../src/evaluation.ts'
 import type { DateRange, EvidenceUnit, ExtractedItem, ScoringProfile } from '../src/types.ts'
 
 const now = { year: 2027, month: 1 }
@@ -111,25 +111,32 @@ test('Unicode name punctuation and combining marks preserve scoring eligibility'
 })
 
 test('clause scanning and work accounting scale linearly across long inputs', () => {
-  const timings: number[] = []
   for (const size of [4_000, 10_000, 20_000, 39_900]) {
     const posting = 'Python' + ' '.repeat(size) + 'required.'
     const limited: ScoringProfile = {
       ...DEVELOPMENT_PROFILE,
       bounds: { ...DEVELOPMENT_PROFILE.bounds, maxWork: 4 * posting.length + 1 },
     }
-    const start = performance.now()
     const result = match(posting, [], now, limited)
-    timings.push(performance.now() - start)
     assert.equal(result.match.withheldReason, 'work-limit')
     // Deterministic linear-budget sufficiency: 12 * length always completes without hitting work-limit.
     const sufficient: ScoringProfile = {
       ...DEVELOPMENT_PROFILE,
       bounds: { ...DEVELOPMENT_PROFILE.bounds, maxWork: 12 * posting.length },
     }
-    assert.equal(match(posting, [], now, sufficient).match.available, true)
+    assert.equal(match(posting, [], now, sufficient).match.available, true,
+      'deterministic linear-budget sufficiency must hold for adversarial postings')
   }
-  assert.ok(timings[3] < 100, `expected linear O(n) execution under 100ms, got ${timings[3].toFixed(1)}ms`)
+  // Deterministic complexity verification (replaces the former wall-clock
+  // assertion, which was unstable under parallel CPU contention): the exact
+  // charged work units grow linearly with posting length. Wall-clock stays
+  // available as supplementary benchmark evidence only (bench/run.ts).
+  const consumedAt = (size: number) => consumedUnitsMatch({ posting: 'Python' + ' '.repeat(size) + 'required.', evidence: [], now })
+  const small = consumedAt(4_000)
+  const large = consumedAt(39_900)
+  assert.ok(small !== null && large !== null, 'work measurement must complete within the validated ceiling')
+  assert.ok(large <= 40 * 39_900, 'posting work must stay linear in input length')
+  assert.ok(large / small <= 12, 'tenfold input growth must not multiply work beyond linear growth')
 })
 
 // ---------------------------------------------------------------------------
@@ -278,15 +285,14 @@ test('input-size and work-budget scaling across adversarial shapes', () => {
     ['tokens', (n) => 'react to '.repeat(Math.floor(n / 9))],
   ]
   for (const [label, build] of shapes) {
-    const durations: number[] = []
     for (const size of [4_000, 10_000, 20_000, 39_900]) {
       const posting = build(size)
-      const t0 = performance.now()
       const res = match(posting, [])
-      durations.push(performance.now() - t0)
       assert.ok(res.engine.profile.effectiveIdentity.length > 0)
+      const units = consumedUnitsMatch({ posting, evidence: [], now })
+      assert.ok(units !== null, `${label} work measurement must complete within the validated ceiling at ${size}`)
+      assert.ok(units <= 40 * posting.length, `${label} work must stay linear at ${size} characters`)
     }
-    assert.ok(durations[3] < 150, `${label} took ${durations[3].toFixed(1)}ms at 39.9k chars`)
   }
 })
 
