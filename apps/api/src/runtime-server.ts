@@ -190,7 +190,8 @@ export async function createConfiguredApiServer(bindings: unknown, options: Serv
           // fixture identity (the verifier of this environment runs as this service user);
           // the hardened distinct-uid production composition stays behind the closed
           // external qualification gates. Without the socket binding the dispatch route
-          // simply does not register — the expiry pass and every read stay available.
+          // answers with the deterministic pre-start checkout_unavailable refusal — the
+          // expiry pass and every read stay available.
           const socketDirectory = readVerifierSocketDirectory({
             COMMERCE_VERIFIER_SOCKET_DIR: (bindings as Record<string, unknown> | null)?.COMMERCE_VERIFIER_SOCKET_DIR,
           })
