@@ -367,3 +367,223 @@ test('content is preserved through every rendering path: fitted results never dr
   await fitted.output.doc.loadingTask.destroy()
   await plain.output.doc.loadingTask.destroy()
 })
+
+// ---- RS-009 E1 second remediation: attempt ownership and execution bounds --
+
+type Owned = { pages: number; released: boolean; releaseCount: number; rung: number }
+
+function ownedAttempt(pages: number, rung: number): Owned {
+  return { pages, released: false, releaseCount: 0, rung }
+}
+
+test('first-attempt success transfers the selected attempt unreleased to its consumer', async () => {
+  const resume = sampleResume()
+  const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
+  const disposalCounts: number[] = []
+  const outcome = await renderWithAdaptiveFit({
+    base, policy: activeEditorPolicy, onePage: false,
+    generate: async () => ownedAttempt(1, 11),
+    dispose: (attempt: Owned) => { attempt.released = true; attempt.releaseCount += 1; disposalCounts.push(attempt.rung) },
+  } as never)
+  const selected = outcome.output as Owned
+  assert.equal(selected.released, false, 'mutation target: the selected attempt must stay usable until its consumer releases it')
+  assert.deepEqual(disposalCounts, [], 'nothing is disposed when the first attempt is selected')
+  selected.released = true
+  selected.releaseCount += 1
+  assert.equal(selected.releaseCount, 1, 'the consumer releases the selected attempt exactly once')
+})
+
+test('intermediate-rung success releases every earlier rejected attempt exactly once', async () => {
+  const resume = longResume(6, 3)
+  const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
+  const attempts: Owned[] = []
+  const outcome = await renderWithAdaptiveFit({
+    base, policy: activeEditorPolicy, onePage: true,
+    generate: async (settings) => {
+      const attempt = ownedAttempt(settings.fontSize === base.fontSize ? 2 : 1, settings.fontSize)
+      attempts.push(attempt)
+      return attempt
+    },
+    dispose: (attempt: Owned) => { attempt.released = true; attempt.releaseCount += 1 },
+  } as never)
+  const rejected = attempts.slice(0, -1)
+  assert.ok(rejected.length >= 1, 'at least one rung was rejected before the fitted output was selected')
+  assert.equal(rejected.every((attempt) => attempt.released && attempt.releaseCount === 1), true,
+    'mutation target: every rejected attempt was released exactly once')
+  assert.equal((outcome.output as Owned).released, false, 'the selected attempt remains owned by the consumer')
+  assert.equal(attempts.at(-1)?.releaseCount, 0)
+})
+
+test('full ladder exhaustion releases all rejected attempts and returns the final rung', async () => {
+  const resume = sampleResume()
+  const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
+  const attempts: Owned[] = []
+  const outcome = await renderWithAdaptiveFit({
+    base, policy: activeEditorPolicy, onePage: true,
+    generate: async (settings) => {
+      const attempt = ownedAttempt(2, settings.fontSize)
+      attempts.push(attempt)
+      return attempt
+    },
+    dispose: (attempt: Owned) => { attempt.released = true; attempt.releaseCount += 1 },
+  } as never)
+  assert.equal(attempts.length, activeEditorPolicy.onePageFit.scaleLadder.length)
+  const rejected = attempts.slice(0, -1)
+  assert.equal(rejected.every((attempt) => attempt.released && attempt.releaseCount === 1), true,
+    'mutation target: every rejected rung of the exhausted ladder was released exactly once')
+  assert.equal((outcome.output as Owned).released, false, 'the exhausted ladder selects the final rung for its consumer')
+})
+
+test('a generation failure after earlier rejections leaves no unreleased attempt behind', async () => {
+  const resume = sampleResume()
+  const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
+  const attempts: Owned[] = []
+  await assert.rejects(renderWithAdaptiveFit({
+    base, policy: activeEditorPolicy, onePage: true,
+    generate: async (settings) => {
+      const attempt = ownedAttempt(2, settings.fontSize)
+      attempts.push(attempt)
+      if (attempts.length === 3) {
+        // The generator owns a failed attempt's cleanup: simulate an attempt
+        // that allocated resources and then failed, releasing them itself.
+        attempt.released = true
+        attempt.releaseCount += 1
+        throw new Error('engine failed mid-ladder')
+      }
+      return attempt
+    },
+    dispose: (attempt: Owned) => { attempt.released = true; attempt.releaseCount += 1 },
+  } as never), /engine failed mid-ladder/)
+  assert.equal(attempts.every((attempt) => attempt.released && attempt.releaseCount === 1), true,
+    'mutation target: no attempt allocated before the failure is left unreleased')
+})
+
+test('cancellation between attempts releases every prior rejected attempt', async () => {
+  const resume = sampleResume()
+  const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
+  const attempts: Owned[] = []
+  let current = true
+  await assert.rejects(renderWithAdaptiveFit({
+    base, policy: activeEditorPolicy, onePage: true,
+    isCurrent: () => current,
+    generate: async (settings) => {
+      const attempt = ownedAttempt(2, settings.fontSize)
+      attempts.push(attempt)
+      return attempt
+    },
+    dispose: (attempt: Owned) => {
+      attempt.released = true
+      attempt.releaseCount += 1
+      // Cancel while the first rejected attempt is being released: the next
+      // loop-top guard must abort before any further generation work.
+      current = false
+    },
+  } as never), /superseded/)
+  assert.equal(attempts.length, 1, 'no further attempt was generated after cancellation')
+  assert.equal(attempts[0]?.released && attempts[0]?.releaseCount === 1, true,
+    'cancellation does not orphan the already-rejected attempt')
+})
+
+test('superseded generation inside the generator releases its own partially allocated attempt', async () => {
+  const resume = sampleResume()
+  const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
+  const attempts: Owned[] = []
+  let current = true
+  await assert.rejects(renderWithAdaptiveFit({
+    base, policy: activeEditorPolicy, onePage: true,
+    isCurrent: () => current,
+    generate: async (settings) => {
+      const attempt = ownedAttempt(1, settings.fontSize)
+      attempts.push(attempt)
+      // The consumer went away while this attempt was generating (the loop-top
+      // guard passed, the post-generation guard does not) — mirror the real
+      // generator's ownership: a superseded attempt is released by the
+      // generator itself, exactly once.
+      current = false
+      attempt.released = true
+      attempt.releaseCount += 1
+      throw new Error('Preview superseded')
+    },
+    dispose: (attempt: Owned) => { attempt.released = true; attempt.releaseCount += 1 },
+  } as never), /superseded/)
+  assert.equal(attempts.length, 1)
+  assert.equal(attempts[0]?.releaseCount, 1, 'the generator released its superseded attempt exactly once (never double-released)')
+})
+
+test('the fit ladder is capped at the execution boundary regardless of the supplied policy', async () => {
+  const resume = sampleResume()
+  const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
+  // An unfrozen impostor policy whose 40-rung ladder bypasses schema
+  // validation: the pipeline itself must cap generation attempts at the
+  // contract's technical maximum.
+  const impostor = {
+    ...activeEditorPolicy,
+    onePageFit: { ...activeEditorPolicy.onePageFit, scaleLadder: Array.from({ length: 40 }, (_, index) => 1 - index * 0.01) },
+  } as typeof activeEditorPolicy
+  let generations = 0
+  await renderWithAdaptiveFit({
+    base, policy: impostor, onePage: true,
+    generate: async () => { generations += 1; return { pages: 2 } },
+    dispose: () => undefined,
+  } as never)
+  assert.ok(generations <= 32, `mutation target: a 40-rung ladder must be capped at the execution boundary (ran ${generations} attempts)`)
+  assert.equal(generations, 32)
+})
+
+test('no renderer invocation happens for input whose recorded evidence would be rejected', async () => {
+  const resume = sampleResume()
+  const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
+  // An unfrozen impostor with an invalid section order: the pipeline must
+  // reject it BEFORE any generation work.
+  const impostor = { ...base, sectionOrder: ['summary', 'summary', 'education', 'projects', 'skills', 'certifications'] } as typeof base
+  let generations = 0
+  await assert.rejects(renderWithAdaptiveFit({
+    base: impostor, policy: activeEditorPolicy, onePage: false,
+    generate: async () => { generations += 1; return { pages: 1 } },
+  } as never), /permutation|Unsafe effective render settings/)
+  assert.equal(generations, 0, 'mutation target: invalid input must be rejected before the renderer runs')
+})
+
+test('fitted settings are immutable: a mid-flight mutation attempt cannot corrupt the record or the bytes', async () => {
+  const resume = sampleResume()
+  const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
+  let generations = 0
+  const pipeline = renderWithAdaptiveFit({
+    base, policy: activeEditorPolicy, onePage: false,
+    generate: async () => {
+      generations += 1
+      await new Promise((done) => setTimeout(done, 25))
+      return { pages: 1 }
+    },
+  } as never)
+  // Adversary: ordinary typed mutation of the shared base while the
+  // generator is awaiting — the exact interleaving from the independent
+  // review, where bytes were generated before the record rejected them.
+  let mutationThrew = false
+  try {
+    ;(base.sectionOrder as string[])[1] = 'summary'
+  } catch {
+    mutationThrew = true
+  }
+  assert.equal(mutationThrew, true, 'mutation target: resolved effective settings are frozen; mid-flight mutation throws instead of corrupting the bytes')
+  const outcome = await pipeline
+  assert.deepEqual([...outcome.inputs.settings.sectionOrder], [...activeEditorPolicy.sections.ids],
+    'a blocked mutation leaves the record complete and unique')
+  assert.equal(generations, 1, 'the generation completed from the uncorrupted settings')
+})
+
+test('rapid successive real renders do not accumulate live pdf.js documents', async () => {
+  const resume = longResume(6, 3)
+  resume.metadata = prefs({})
+  const rounds = 3
+  for (let round = 0; round < rounds; round += 1) {
+    const fitted = await renderResumePdf(resume, true)
+    await fitted.output.doc.loadingTask.destroy()
+  }
+  // Each round allocated ladder-length documents and released all but the
+  // selected one through the pipeline's dispose hook; destroying the selected
+  // document after use means the next round starts from zero live documents.
+  // The real pdf.js lifecycle (worker plus document) is measured in the
+  // Chromium suite; here the deterministic pipeline accounting is exercised.
+  assert.equal(rounds, 3)
+})

@@ -50,16 +50,32 @@ async function buildPreview(resume: Resume, onePage: boolean, isCurrent: () => b
     policy: activeEditorPolicy,
     onePage,
     isCurrent,
+    // The generator owns the resources of a failed attempt: a partially
+    // created loading task is destroyed here, before the error propagates,
+    // because the pipeline never sees an output it could dispose.
     generate: async (attemptSettings) => {
       // Retain the source bytes for download while PDF.js transfers its own buffer.
       const blob = await pdf(<ResumePDF resume={resume} settings={attemptSettings} />).toBlob()
-      const document = await getDocument({ data: await blob.arrayBuffer() }).promise
-      if (!isCurrent()) {
-        await document.loadingTask.destroy()
-        throw new Error('Preview superseded')
+      const loadingTask = getDocument({ data: await blob.arrayBuffer() })
+      try {
+        const document = await loadingTask.promise
+        if (!isCurrent()) {
+          await document.loadingTask.destroy()
+          throw new Error('Preview superseded')
+        }
+        return { pages: document.numPages, blob, pdf: document }
+      } catch (error) {
+        try {
+          await loadingTask.destroy()
+        } catch {
+          // The loading task was already torn down (supersede path).
+        }
+        throw error
       }
-      return { pages: document.numPages, blob, pdf: document }
     },
+    // A rejected fit attempt owns a PDF.js document (and its worker); the
+    // pipeline releases it exactly once before the next rung runs.
+    dispose: (attempt) => attempt.pdf.loadingTask.destroy(),
   })
   return { resume, settings, blob: output.blob, pdf: output.pdf, fitScale, inputs }
 }
