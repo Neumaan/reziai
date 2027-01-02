@@ -81,13 +81,22 @@ export function assessBlockLanguage(
   const contactParts = normalized.split(/\s*\|\s*/)
   if (contactParts.length === 2 && /@/.test(contactParts[0]) && INCIDENTAL.test(contactParts[0])
     && /^[\p{L} .'-]{1,48},\s*[a-z]{2,3}$/u.test(contactParts[1])) return supported()
-  const clauses = text.normalize('NFKC').split(/[;；]|(?<!\b[A-Za-z])\.(?=\s+\p{Lu})/u)
+  const clauses = text.normalize('NFKC').split(/[;；]|[!?]+(?=\s|$)|(?<!\b[A-Za-z])\.(?=\s+\p{Lu})/u)
   if (clauses.length > 1) {
     for (const clause of clauses) {
       const verdict = assessBlockLanguage(clause, options, exemptChecker)
       if (verdict.verdict !== 'supported') return verdict
     }
     return supported()
+  }
+  // Commas also separate lists and names. Assess only substantial runs
+  // independently, then assess the original block for shared context.
+  if (normalized.includes(',')) {
+    for (const fragment of normalized.split(',')) {
+      if (tokenize(fragment).filter((token) => token.isWordLike).length < 5) continue
+      const verdict = assessBlockLanguage(fragment, options, exemptChecker)
+      if (verdict.verdict !== 'supported') return verdict
+    }
   }
   // Full identifiers and exact lists may be incidental. A taxonomy hit in
   // prose never exempts the remaining text.

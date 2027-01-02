@@ -28,10 +28,11 @@ type Match = {
 }
 
 const NEGATION = /\b(?:no|not|never|without|neither|lacks?|lacking|none|didn't|don't|doesn't|haven't|hasn't|cannot|can't)\b/
-const QUALIFICATION = /\b(?:limited|basic|beginner|familiar with|exposure to|aware of|learning|currently enrolled|in progress|pursuing|candidate for|expected|plan(?:s|ned|ning)? to|a plan to|a proposal to|intend(?:s|ed)? to|will (?:complete|earn|graduate|be (?:completed|awarded)))\b/
+const QUALIFICATION = /\b(?:limited|basic|beginner|familiar with|exposure to|aware of|learning|currently enrolled|in progress|pursuing|candidate for|expected|plan(?:s|ned|ning)? to|a plan to|a proposal to|intend(?:s|ed)? to|asked (?:us|me) to|requested (?:us|me) to|would (?:use|build|implement)|will (?:complete|earn|graduate|be (?:completed|awarded)))\b/
 const AFTER_NEGATION = /^(?:\s*[:,–—-]\s*|\s+)(?:(?:i |we )?(?:have |had |was |were |is |are |am |do |did |has )?)(?:no\b|not\b(?! only\b)|never\b|none\b|without\b)/
 const AFTER_QUALIFICATION = /^(?:\s*[:,–—-]\s*|\s+)(?:(?:experience|proficiency|knowledge)\s+)?(?:is |was )?(?:in progress|pending|expected|incomplete|unfinished|candidate|coursework only|limited|basic|reading only)\b/
 const CLAIM_CONTEXT = /\b(?:built|designed|used|ran|developed|deployed|implemented|improved|created|configured|worked|managed|led|tested|maintained|shipped|automated|operated|wrote|analyzed|debugged|migrated|supported|applied|demonstrated|completed|earned|graduated|received|experience|engineer|developer|consultant|analyst|designer|manager|administrator)\b/i
+const OTHER_ACTOR = /\b(?:(?:another|other)\s+\p{L}+(?:\s+\p{L}+)?|(?:our|the|a|my)\s+(?:team|teammate|colleague|coworker|vendor)s?|they|he|she|who)\s+(?:(?:has|have|had|did|does|is|was|never|not|to)\s+)*(?:used|use|built|build|designed|deployed|worked|developed|implemented|maintained|managed|led|administered|configured|earned|completed)\b/u
 const CLAUSE_BOUNDARY = /[;!?\r\n]+|(?<!\b[a-z])\.(?=\s|$)|\b(?:but|however|whereas|although|instead)\b|(?:,|\band)\s+(?:(?:i|we|they)\s+)?(?=(?:built|designed|used|ran|developed|deployed|implemented|created|worked|managed|led|have)\b)/
 
 function compareIds(left: string, right: string): number {
@@ -81,14 +82,16 @@ export function prepareEvidence(units: readonly EvidenceUnit[], policy: Policy, 
     for (const { clause, hits } of occurrences) {
       for (const hit of hits) {
         const signals = skills.get(hit.skillId) ?? []
-        signals.push({ record, clause, polarity: polarity(clause, hit.start, hit.end) })
+        const precedent = clause.slice(Math.max(0, hit.start - 120), hit.start)
+        const state = OTHER_ACTOR.test(precedent) ? 'qualified' : polarity(clause, hit.start, hit.end)
+        signals.push({ record, clause, polarity: state })
         skills.set(hit.skillId, signals)
       }
       if (unit.kind !== 'education-entry' && unit.kind !== 'bullet' && unit.kind !== 'project-bullet' && unit.kind !== 'confirmed-fact') continue
       const degree = degreeMention(clause)
       if (degree) {
         const clean = clause.replace(/\bnot only\b/g, '')
-        const state = NEGATION.test(clean) ? 'negative' : QUALIFICATION.test(clean) || /\b(?:incomplete|unfinished|pending|coursework only)\b/.test(clean)
+        const state = OTHER_ACTOR.test(clean) ? 'qualified' : NEGATION.test(clean) ? 'negative' : QUALIFICATION.test(clean) || /\b(?:incomplete|unfinished|pending|coursework only)\b/.test(clean)
           ? 'qualified' : 'affirmative'
         const field = clause.slice(degree.end).trim().replace(/^(?:degree|diploma)\b\s*/, '')
           .replace(/^(?:in|of)\s+/, '').split(/[,|]|\b(?:and|or|from|at|with|will|was|is|completed|earned)\b/)[0].trim()

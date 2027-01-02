@@ -170,7 +170,7 @@ export const controls = [
     'void lineChars',
     'remediation', 'a reconstructed line cannot exceed the line character ceiling', { message: /splitting text into items must not bypass/ }),
   control('50 Unicode script and sentence coverage pooled', 'language.ts',
-    "text.normalize('NFKC').split(/[;；]|(?<!\\b[A-Za-z])\\.(?=\\s+\\p{Lu})/u)", 'normalized.split(/[;；]/)',
+    "text.normalize('NFKC').split(/[;；]|[!?]+(?=\\s|$)|(?<!\\b[A-Za-z])\\.(?=\\s+\\p{Lu})/u)", 'normalized.split(/[;；]/)',
     'remediation', 'a substantive second sentence cannot borrow English coverage from the first', { message: /mixed prose sentences require their own coverage/ }),
   control('51 Over-count input gets inspected', 'bounds.ts',
     "if (document.items.length > limits.maxItems) return 'unassessable-input'",
@@ -187,7 +187,7 @@ export const controls = [
     'remediation', 'a specific degree field and completion must be evidenced by that degree', { message: /unrelated coursework cannot supply the degree field/ }),
   control('55 Contradictory dates admitted', 'bounds.ts',
     '    && !(range.present && (range.endYear !== undefined || range.endMonth !== undefined))', '',
-    'remediation', 'contradictory present and fixed-end dates are inadmissible', { message: /present and a fixed ending cannot both authorize/ }),
+    'remediation', 'contradictory present and fixed-end dates are inadmissible', { message: /present and a fixed end month cannot coexist/ }),
   control('56 Duplicate input segments bypass the admission budget', 'index.ts',
     'if (segments.length > profile.bounds.maxRequirements) {', 'if (false) {',
     'remediation', 'posting segment limits apply before duplicate collapse', { message: /duplicate input segments still consume admission budget/ }),
@@ -197,5 +197,16 @@ export const controls = [
   control('58 Post-admission profile mutation changes scoring', 'index.ts',
     'scoreMatch({ requirements, matches, weights: profile.match })', 'scoreMatch({ requirements, matches, weights: supplied.match })',
     'remediation', 'accepted profiles are snapshotted before inspecting assessment inputs', { message: /in-flight assessment must use its admitted profile snapshot/ }),
+
+  control('59 Another actor’s work demonstrates the candidate’s skill', 'matching.ts',
+    "OTHER_ACTOR.test(precedent) ? 'qualified' : polarity(clause, hit.start, hit.end)", "polarity(clause, hit.start, hit.end)",
+    'remediation', 'a colleague’s use does not demonstrate the candidate’s skill', { message: /another actor cannot demonstrate candidate use/ }),
+  control('60 Commas hide unsupported prose', 'language.ts',
+    "if (normalized.includes(',')) {", 'if (false) {',
+    'remediation', 'a substantial comma-delimited clause has independent language eligibility', { message: /a comma cannot hide an unsupported substantive clause/ }),
+
+  control('61 Structured dates overwrite the cited source dates', 'bounds.ts',
+    '    && sameSourceDates(range)', '',
+    'remediation', 'cited source dates must agree with structured dates', { message: /structured years cannot overwrite the cited source range/ }),
 
 ]

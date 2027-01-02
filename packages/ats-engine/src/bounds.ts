@@ -1,3 +1,4 @@
+import { parseDateRange } from './dates.ts'
 import type { DateRange, EvidenceUnit, ExtractedDocument, ScoringProfile } from './types.ts'
 
 type Limits = ScoringProfile['bounds']
@@ -54,6 +55,13 @@ function validMonth(month: unknown): month is number {
   return typeof month === 'number' && Number.isInteger(month) && month >= 1 && month <= 12
 }
 
+function sameSourceDates(range: DateRange): boolean {
+  const source = parseDateRange(range.raw)
+  return !('reason' in source) && source.startYear === range.startYear && source.endYear === range.endYear
+    && (source.startMonth ?? 1) === (range.startMonth ?? 1) && (source.endMonth ?? 12) === (range.endMonth ?? 12)
+    && Boolean(source.present) === Boolean(range.present)
+}
+
 function validDate(range: DateRange): boolean {
   return !!range && typeof range === 'object' && typeof range.raw === 'string' && range.raw.length <= 256
     && (range.present === undefined || typeof range.present === 'boolean')
@@ -62,6 +70,7 @@ function validDate(range: DateRange): boolean {
     && (range.endYear === undefined || validYear(range.endYear))
     && (range.startMonth === undefined || validMonth(range.startMonth))
     && (range.endMonth === undefined || validMonth(range.endMonth))
+    && sameSourceDates(range)
 }
 
 export function evidenceIssue(evidence: readonly EvidenceUnit[], limits: Limits): AdmissionIssue | undefined {

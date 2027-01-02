@@ -283,9 +283,11 @@ test('a specific degree field and completion must be evidenced by that degree', 
 })
 
 test('a substantive second sentence cannot borrow English coverage from the first', () => {
-  const text = 'Built tools for the new teams in the company and improved the process. Supervisé campañas públicas y mejoré ventas.'
-  assert.equal(doc([...resume, text]).quality.withheldReason, 'language-coverage', 'mixed prose sentences require their own coverage')
-  assert.equal(match(python, [evidence('mixed', text)]).match.withheldReason, 'language-coverage')
+  for (const separator of ['.', '?', '!']) {
+    const text = `Built tools for the new teams in the company and improved the process${separator} Supervisé campañas públicas y mejoré ventas.`
+    assert.equal(doc([...resume, text]).quality.withheldReason, 'language-coverage', 'mixed prose sentences require their own coverage')
+    assert.equal(match(python, [evidence('mixed', text)]).match.withheldReason, 'language-coverage')
+  }
 })
 
 test('a header-adjacent non-English sentence is not a personal name', () => {
@@ -299,6 +301,11 @@ test('contradictory present and fixed-end dates are inadmissible', () => {
   })]
   assert.equal(match('5+ years of Python experience required.', units).match.withheldReason, 'invalid-evidence',
     'present and a fixed ending cannot both authorize a duration')
+  const endMonthOnly = evidence('bad-month', 'Built tools using Python.', {
+    dates: { startYear: 2016, endMonth: 12, present: true, raw: '2016–Present' },
+  })
+  assert.equal(match(python, [endMonthOnly]).match.withheldReason, 'invalid-evidence',
+    'present and a fixed end month cannot coexist')
 })
 
 test('ordinary words cannot impersonate ambiguous technology aliases', () => {
@@ -379,4 +386,33 @@ test('a known empty score explains why the denominator is unavailable', () => {
   const result = match('Responsibilities:\n- Manage stakeholder expectations.')
   assert.equal(result.match.available, false)
   assert.ok(result.findings.some((finding) => finding.code === 'match.no-assessable'))
+})
+
+test('a colleague’s use does not demonstrate the candidate’s skill', () => {
+  for (const text of [
+    'Worked on the team in which another engineer used Python.',
+    'Worked with a colleague who built tools with Python.',
+    'Built tools for customers who asked us to use Python.',
+    'Our team used Python for the release process.',
+  ]) {
+    const result = match(python, [evidence('other-actor', text)])
+    assert.notEqual(result.matches[0]?.status, 'confirmed', 'another actor cannot demonstrate candidate use')
+  }
+  const result = match(python, [py, evidence('another', 'A teammate has never used Python.')])
+  assert.equal(result.matches[0]?.status, 'confirmed', 'another actor’s denial cannot contradict the candidate')
+})
+
+test('a substantial comma-delimited clause has independent language eligibility', () => {
+  const text = 'Built tools for the new teams in the company and improved the process, supervisé campañas públicas y mejoré ventas.'
+  assert.equal(doc([...resume, text]).quality.withheldReason, 'language-coverage',
+    'a comma cannot hide an unsupported substantive clause')
+  assert.equal(match(python, [evidence('mixed', text)]).match.withheldReason, 'language-coverage')
+})
+
+test('cited source dates must agree with structured dates', () => {
+  const units = [evidence('wrong-source', 'Built deployment tools with Python.', {
+    dates: { startYear: 2016, endYear: 2022, raw: '2026–2027' },
+  })]
+  assert.equal(match('5+ years of Python experience required.', units).match.withheldReason, 'invalid-evidence',
+    'structured years cannot overwrite the cited source range')
 })
