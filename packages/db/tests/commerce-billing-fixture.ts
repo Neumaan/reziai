@@ -80,6 +80,9 @@ export type BillingWorld = {
   attest(person: BillingPerson): Promise<void>
   accept(person: BillingPerson): Promise<void>
   admit(person: BillingPerson): Promise<string>
+  publishQuoteWindow(quoteWindowMinutes: number): Promise<unknown>
+  insertCheckout(person: BillingPerson, options: { expiresAt: Date; state?: 'pending' | 'resolved' | 'unfulfilled' }): Promise<string>
+  seedUncertain(checkoutId: string): Promise<void>
   dispatchRef(checkoutId: string): string
   dispatch(checkoutId: string): Promise<void>
   ingressCapture(eventId: string, checkoutId: string, occurredMinute?: number, override?: Record<string, string>, merchantId?: string, txnRef?: string): ReturnType<CommerceStore['recordVerifiedEvent']>
@@ -106,6 +109,51 @@ export type BillingWorld = {
   atMinute(minutes: number): string
   digestHex(value: string): string
   recordedEventId(receipt: { status: string; eventId: string | null }): string
+}
+
+// Topic 12.3 §5.1/§5.4 (checkpoint 12.3.2, approved D8): the owner-side seed of a
+// committed authorized-start row. The generic start branch is removed from
+// record_dispatch_transition, so a fixture that needs an uncertain checkout seeds
+// the complete start tuple directly - the guard accepts the complete shape on the
+// not_dispatched -> dispatch_started_uncertain transition and is equality-only
+// afterwards. The tuple is fixture provenance: it qualifies the row for no
+// authority beyond the shipped 6.6 state machine.
+export async function seedUncertainDispatch(db: { execute: (query: never) => Promise<{ rows: unknown[] }> },
+  environment: 'test' | 'development', deploymentId: string, checkoutId: string) {
+  const { rows: [start] } = await db.execute(sql`
+    select i.id as identity_id, p.id as publication_id,
+      (select s.settings->'identity'->'policy'->>'version' from public.settings_versions s
+        where s.environment = p.environment and s.id = p.settings_id) as policy_version,
+      (select e.id from public.policy_acceptance_events e
+        join public.checkouts c on c.account_id = e.account_id
+        where c.id = ${checkoutId} and e.publication_id = p.id
+        order by e.accepted_at desc limit 1) as acceptance_id
+    from public.active_config_publications a
+    join public.config_publications p on p.environment = a.environment and p.id = a.publication_id
+    join public.auth_identities i on i.account_id = (select account_id from public.checkouts where id = ${checkoutId})
+      and i.provider = 'clerk' and i.revoked_at is null
+    where a.environment = ${environment} limit 1
+  ` as never) as { rows: {
+    identity_id: string, publication_id: string, policy_version: string, acceptance_id: string
+  }[] }
+  if (!start?.identity_id || !start.publication_id || !start.policy_version || !start.acceptance_id) {
+    throw new Error('Uncertain dispatch seed provenance unavailable')
+  }
+  const sessionExpiresAtMs = Date.now() + 10 * 60_000
+  const { rows: [seeded] } = await db.execute(sql`
+    update public.checkout_dispatch_state set dispatch_state = 'dispatch_started_uncertain',
+      start_invocation_id = ${randomUUID()}::uuid, start_at = clock_timestamp(),
+      plan_digest = ${createHash('sha256').update(`seed:${checkoutId}`).digest('hex')},
+      actor_identity_id = ${start.identity_id}, bound_deployment = ${deploymentId},
+      start_publication_id = ${start.publication_id}, identity_policy_version = ${start.policy_version},
+      acceptance_evidence_id = ${start.acceptance_id},
+      session_expires_at_ms = ${sessionExpiresAtMs}::bigint,
+      deadline_ms = ${sessionExpiresAtMs - 60_000}::bigint,
+      send_by = clock_timestamp() + interval '5 minutes', updated_at = clock_timestamp()
+    where checkout_id = ${checkoutId} and dispatch_state = 'not_dispatched'
+    returning checkout_id
+  ` as never) as { rows: { checkout_id: string }[] }
+  if (!seeded?.checkout_id) throw new Error('Uncertain dispatch seed failed')
 }
 
 export async function installBillingWorld(t: TestContext, prefix: string, options: { providerPolicy?: boolean; beforeProviderIngress?: boolean; withoutCredentials?: boolean; scopedGovernance?: boolean } = {}): Promise<BillingWorld> {
@@ -528,44 +576,17 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
   const dispatchRef = (checkoutId: string) => `${prefix}-${checkoutId}`
   // The D8 world: the generic start branch is gone, so the owner-side seed of an
   // uncertain/dispatched checkout carries the complete authorized-start tuple
-  // directly (the trigger accepts the complete shape on the not_dispatched ->
-  // dispatch_started_uncertain transition and equality-only afterwards).
+  // directly (seedUncertainDispatch), then the shipped reference transition runs.
   async function dispatch(checkoutId: string) {
-    const { rows: [start] } = await admin.db.execute<{
-      identity_id: string, publication_id: string, policy_version: string, acceptance_id: string
-    }>(sql`
-      select i.id as identity_id, p.id as publication_id,
-        (select s.settings->'identity'->'policy'->>'version' from public.settings_versions s
-          join public.config_publications cp on cp.environment = s.environment and cp.id = p.settings_id
-          where s.environment = 'test' and cp.id = p.id) as policy_version,
-        (select e.id from public.policy_acceptance_events e
-          join public.checkouts c on c.account_id = e.account_id
-          where c.id = ${checkoutId} and e.publication_id = p.id
-          order by e.accepted_at desc limit 1) as acceptance_id
-      from public.active_config_publications a
-      join public.config_publications p on p.environment = a.environment and p.id = a.publication_id
-      join public.auth_identities i on i.account_id = (select account_id from public.checkouts where id = ${checkoutId})
-        and i.provider = 'clerk' and i.revoked_at is null
-      where a.environment = 'test' limit 1
-    `)
-    assertEqual(Boolean(start.identity_id && start.publication_id && start.policy_version && start.acceptance_id), true)
-    const sessionExpiresAtMs = Date.now() + 10 * 60_000
-    await admin.db.execute(sql`
-      update public.checkout_dispatch_state set dispatch_state = 'dispatch_started_uncertain',
-        start_invocation_id = ${randomUUID()}::uuid, start_at = clock_timestamp(),
-        plan_digest = ${createHash('sha256').update(`seed:${checkoutId}`).digest('hex')},
-        actor_identity_id = ${start.identity_id}, bound_deployment = ${deploymentId},
-        start_publication_id = ${start.publication_id}, identity_policy_version = ${start.policy_version},
-        acceptance_evidence_id = ${start.acceptance_id},
-        session_expires_at_ms = ${sessionExpiresAtMs}::bigint,
-        deadline_ms = ${sessionExpiresAtMs - 60_000}::bigint,
-        send_by = clock_timestamp() + interval '5 minutes', updated_at = clock_timestamp()
-      where checkout_id = ${checkoutId} and dispatch_state = 'not_dispatched'`)
+    await seedUncertainDispatch(admin.db, 'test', deploymentId, checkoutId)
     const done = await store.recordDispatchTransition(context(), {
       checkoutId, targetState: 'dispatched', providerCheckoutRef: dispatchRef(checkoutId),
     })
     assertEqual(done.status, 'recorded')
     assertEqual(done.dispatchState, 'dispatched')
+  }
+  async function seedUncertain(checkoutId: string) {
+    return seedUncertainDispatch(admin.db, 'test', deploymentId, checkoutId)
   }
 
   const digestHex = (value: string) => createHash('sha256').update(value).digest('hex')
@@ -892,6 +913,7 @@ export async function installBillingWorld(t: TestContext, prefix: string, option
     governanceDb, governanceActor: govActor, policyDb, eligibilityDb,
     price,
     newMerchant, newBuyer, attest, accept, admit, dispatch, dispatchRef,
+    publishQuoteWindow, insertCheckout, seedUncertain,
     ingressCapture, ingressKind, claim, lookup, queueRow, receiptRow, paymentRow, storedCounts,
     withQueueGuard, expireLease, makeAvailable, setQueueAttempts, setPause, setAccountControl,
     actor, resolve, currentPublication, publishCommercePrice, publishCommerceWithRoutes, publishPresentationChange, rollbackPublication,

@@ -1,4 +1,3 @@
-import type { CommerceStore } from './commerce.ts'
 import type { IdentityContext } from './identity.ts'
 import { canonicalDodoTime, dodoText, dodoWireMinor, jsonObject, parseStrictJson } from './dodo-webhook.ts'
 import { once } from 'node:events'
@@ -37,6 +36,8 @@ export type PrivateRequest = {
   invocationId: string
   localId: string
   deadlineMs: number
+  /** Topic 12.3 §5.2: the original server-derived wire deadline, retained unchanged at socket decode before any clipping. */
+  originalDeadlineMs?: number
   planDigest?: string
   signal?: AbortSignal
   receivedMs?: number
@@ -90,7 +91,12 @@ export function parsePrivateRequest(frame: string | Uint8Array): { request: Priv
         exact(value, create ? ['deadlineMs', 'planDigest'] : ['deadlineMs']) &&
         Number.isSafeInteger(deadlineMs) && deadlineMs > 0 && (!create || digest(value.planDigest))) {
       return { request: { version: 1, operation, invocationId: value.invocationId, localId: value.localId,
-        deadlineMs, ...(create ? { planDigest: value.planDigest as string } : {}) } }
+        // Topic 12.3 §5.2 (checkpoint 12.3.2): retain the original wire deadline
+        // separately at decode; the handler-facing deadlineMs is the clipped
+        // execution cap and the original integer is what the start SQL, the
+        // evidence record and the final comparison pin.
+        deadlineMs, originalDeadlineMs: deadlineMs,
+        ...(create ? { planDigest: value.planDigest as string } : {}) } }
     }
   } catch { /* All malformed wire inputs share one denial. */ }
   return { error: 'invalid_request' }
@@ -207,6 +213,51 @@ function guard(socket: Socket, duration: number) {
   return abort.signal
 }
 
+// Topic 12.3 §§1.3/5.1-5.3 (checkpoint 12.3.2, approved D8): the commerce-side
+// seam for the first-dispatch orchestration. The private client drives the four
+// commerce-owned stages - the zero-write prepare gate, the committed authorized
+// start, the confirmed reference persistence and the zero-write exposure gate -
+// through these narrowly scoped store calls; no browser selector reaches any of
+// them. Every typed denial commits zero writes; the closed start/exposure inputs
+// carry the original deadline integer, the verified gateway session expiry and
+// the current verified identity-policy version.
+export type CheckoutDispatchGateOutcome =
+  | { outcome: 'allowed'; merchantAccountId: string }
+  | { outcome: 'recorded' }
+  | { outcome: string }
+
+type CheckoutDispatchBaseInput = {
+  checkoutId: string; checkoutRequestId: string; invocationId: string
+  deadlineMs: number; sessionExpiresAtMs: number; identityPolicyVersion: string
+}
+
+export type CheckoutDispatchSeam = {
+  prepare(context: IdentityContext, input: CheckoutDispatchBaseInput): Promise<CheckoutDispatchGateOutcome>
+  start(context: IdentityContext, input: CheckoutDispatchBaseInput & {
+    planDigest: string; sendByUtc: string; expectedMerchantAccountId: string
+  }): Promise<CheckoutDispatchGateOutcome>
+  saveReference(context: IdentityContext, input: { checkoutId: string; providerCheckoutRef: string }): Promise<CheckoutDispatchGateOutcome>
+  expose(context: IdentityContext, input: CheckoutDispatchBaseInput & {
+    planDigest: string; sendByUtc: string; expectedMerchantAccountId: string
+    expectedProviderCheckoutRef: string; providerSessionExpiresAtUtc: string
+  }): Promise<CheckoutDispatchGateOutcome>
+}
+
+// The request-scoped RS-002 observation surface (§1.3): the two live checks run
+// outside database transactions within the original operation budget, invoke the
+// same RS-002 verifier with its current validated policy and existing limiter,
+// and bind each successful observation to the identity-policy version used by the
+// gateway. A pre-start recheck expiry earlier than the original private deadline
+// refuses before start.
+export type CheckoutSessionRecheck = { status: 'verified'; expiresAtMs?: number } | { status: string }
+
+export type CheckoutSessionContext = IdentityContext & {
+  sessionExpiresAtMs: number
+  identityPolicyVersion: string
+  recheckBeforeStart: () => Promise<CheckoutSessionRecheck>
+  recheckBeforeExposure: () => Promise<CheckoutSessionRecheck>
+}
+
 export function createDodoPrivateClient(options: PrivateSocketBinding & { remainingBudgetMs?: () => number }) {
   const socketPath = options.socketDirectory + '/' + socketFileName
   const refused = 'provider_unavailable'
@@ -259,43 +310,99 @@ export function createDodoPrivateClient(options: PrivateSocketBinding & { remain
     return response
   }
 
+  // Topic 12.3 §§1.3/5.2-5.3 (checkpoint 12.3.2, approved D8): the first-dispatch
+  // orchestration. The stages run in order - the zero-write prepare gate, the
+  // private prepare frame, the request-scoped RS-002 recheck, the committed
+  // authorized start, the same-connection continuation (verifier evidence + final
+  // authorization + the single send), the confirmed reference persistence, the
+  // disclosure recheck and the zero-write exposure gate - and only the original
+  // validated response can carry the URL. Every post-start failure retains
+  // uncertainty with zero re-dispatch; the original deadline integer is pinned
+  // through start, evidence and disclosure unchanged.
   async function checkoutSession(admission: {
-    checkoutId: string; checkoutRequestId: string; merchantAccountId: string
-  }, store: Pick<CommerceStore, 'recordDispatchTransition'>, context: IdentityContext,
-  canExpose: (context: IdentityContext) => Promise<boolean>): Promise<PrivateResponse> {
-    const { checkoutId, checkoutRequestId, merchantAccountId } = admission
+    checkoutId: string; checkoutRequestId: string
+  }, seam: CheckoutDispatchSeam, session: CheckoutSessionContext): Promise<PrivateResponse> {
+    const { checkoutId, checkoutRequestId } = admission
+    const context: IdentityContext = session
     const invocationId = randomUUID()
     const deadlineMs = Math.min(context.deadline, Date.now() + Math.min(privateHardCeilingMs,
       options.remainingBudgetMs?.() ?? privateHardCeilingMs))
     const base = { version: 1 as const, invocationId, localId: checkoutId }
-    const unavailable = { ...base, operation: 'checkout_prepare' as const, status: 'checkout_unavailable' }
     const uncertain = { ...base, operation: 'checkout_create' as const, status: 'dispatch_uncertain' }
-    if (context.signal.aborted || !await verifySocketPath()) return unavailable
+    if (context.signal.aborted || !Number.isSafeInteger(session.sessionExpiresAtMs) ||
+        session.sessionExpiresAtMs <= 0 || deadlineMs > session.sessionExpiresAtMs) {
+      return { ...base, operation: 'checkout_prepare' as const, status: 'checkout_unavailable' }
+    }
+    // Stage: the zero-write prepare gate resolves the originating merchant before
+    // the private socket opens (§5.1 check-only prepare mode).
+    const gate = await seam.prepare({ deadline: deadlineMs, signal: context.signal }, {
+      checkoutId, checkoutRequestId, invocationId, deadlineMs,
+      sessionExpiresAtMs: session.sessionExpiresAtMs, identityPolicyVersion: session.identityPolicyVersion,
+    })
+    const gateMerchant = 'merchantAccountId' in gate ? gate.merchantAccountId : undefined
+    if (gate.outcome !== 'allowed' || typeof gateMerchant !== 'string' || !uuid(gateMerchant)) {
+      return { ...base, operation: 'checkout_prepare' as const, status: gate.outcome }
+    }
+    if (!await verifySocketPath()) return { ...base, operation: 'checkout_prepare' as const, status: 'checkout_unavailable' }
     const socket = await openSocket(deadlineMs)
-    if (!socket) return unavailable
+    if (!socket) return { ...base, operation: 'checkout_prepare' as const, status: 'checkout_unavailable' }
     const abort = () => socket.destroy()
     context.signal.addEventListener('abort', abort, { once: true })
     const budget = { deadline: deadlineMs, signal: context.signal }
     const live = () => !context.signal.aborted && Date.now() < deadlineMs
+    const baseInput = {
+      checkoutId, checkoutRequestId, invocationId, deadlineMs,
+      sessionExpiresAtMs: session.sessionExpiresAtMs,
+      identityPolicyVersion: session.identityPolicyVersion,
+    }
+    const startInput = (planDigest: string, sendByUtc: string) => ({
+      ...baseInput, planDigest, sendByUtc, expectedMerchantAccountId: gateMerchant,
+    })
     try {
+      // Stage: the private prepare frame. The verifier holds the plan on this
+      // connection; a restart or a new connection can never adopt it.
       const plan = await exchange(socket, { ...base, operation: 'checkout_prepare', deadlineMs })
       if (!plan || plan.status !== 'prepared' || plan.checkoutRequestId !== checkoutRequestId ||
-          plan.merchantAccountId !== merchantAccountId || !plan.planDigest || !live() ||
-          Date.now() >= Date.parse(plan.sendByUtc!)) return unavailable
-      const start = await store.recordDispatchTransition(budget, {
-        checkoutId, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null,
-      })
-      if (start.status !== 'recorded' || start.dispatchState !== 'dispatch_started_uncertain' ||
-          !live() || Date.now() >= Date.parse(plan.sendByUtc!)) return uncertain
+          plan.merchantAccountId !== gateMerchant || !plan.planDigest || !plan.sendByUtc ||
+          !live() || Date.now() >= Date.parse(plan.sendByUtc)) {
+        return { ...base, operation: 'checkout_prepare' as const, status: 'checkout_unavailable' }
+      }
+      // Stage: the request-scoped RS-002 live check before the start transaction
+      // (§1.3). A recheck expiry earlier than the original private deadline
+      // refuses before start; a new authorized invocation can use the shorter
+      // budget.
+      const beforeStart = await session.recheckBeforeStart()
+      if (beforeStart.status !== 'verified' || !live()) {
+        return { ...base, operation: 'checkout_prepare' as const, status: 'checkout_unavailable' }
+      }
+      // Stage: the committed authorized start (§5.1 start mode) - the
+      // linearization point for admission to dispatch.
+      const start = await seam.start(budget, startInput(plan.planDigest, plan.sendByUtc))
+      if (start.outcome !== 'recorded' || !live() || Date.now() >= Date.parse(plan.sendByUtc)) return uncertain
+      // Stage: the same original continuation - the verifier consumes the held
+      // plan, records the one-use dispatch evidence, performs the final locked
+      // authorization and sends once (§5.2).
       const result = await exchange(socket, { ...base, operation: 'checkout_create', deadlineMs, planDigest: plan.planDigest })
       if (!result || result.status !== 'verified_session' || result.checkoutRequestId !== checkoutRequestId ||
-          result.merchantAccountId !== merchantAccountId || result.planDigest !== plan.planDigest ||
-          !result.providerCheckoutRef || !live()) return uncertain
-      const saved = await store.recordDispatchTransition(budget, {
-        checkoutId, targetState: 'dispatched', providerCheckoutRef: result.providerCheckoutRef,
+          result.merchantAccountId !== gateMerchant || result.planDigest !== plan.planDigest ||
+          !result.providerCheckoutRef || !result.sessionExpiresAtUtc || !result.checkoutUrl || !live()) return uncertain
+      // Stage: reference persistence - only a confirmed commit enables disclosure
+      // checks; the durable reference contains no URL (§5.3).
+      const saved = await seam.saveReference(budget, { checkoutId, providerCheckoutRef: result.providerCheckoutRef })
+      if (saved.outcome !== 'recorded' || !live() ||
+          Date.now() >= Date.parse(result.sessionExpiresAtUtc!)) return uncertain
+      // Stage: the disclosure-time RS-002 observation, then the zero-write
+      // exposure gate with the exact confirmed reference and the qualified
+      // session expiry (§1.3/§5.1 check_exposure mode).
+      const beforeExposure = await session.recheckBeforeExposure()
+      if (beforeExposure.status !== 'verified' || !live()) return uncertain
+      const exposure = await seam.expose(budget, {
+        ...startInput(plan.planDigest, plan.sendByUtc),
+        expectedProviderCheckoutRef: result.providerCheckoutRef,
+        providerSessionExpiresAtUtc: result.sessionExpiresAtUtc!,
       })
-      if (saved.status !== 'recorded' || saved.dispatchState !== 'dispatched' || !live() ||
-          !await canExpose(budget) || !live() || Date.now() >= Date.parse(result.sessionExpiresAtUtc!)) return uncertain
+      if (exposure.outcome !== 'allowed' || !live() ||
+          Date.now() >= Date.parse(result.sessionExpiresAtUtc!)) return uncertain
       return result
     } catch { return uncertain }
     finally {

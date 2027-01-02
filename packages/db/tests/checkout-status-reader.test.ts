@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import { sql } from 'drizzle-orm'
 import { syntheticMarketA } from '../../config/tests/eligibility-fixture.ts'
 import { CommerceError as CommerceErrorClass } from '../src/commerce.ts'
-import { installBillingWorld, type BillingPerson } from './commerce-billing-fixture.ts'
+import { installBillingWorld, seedUncertainDispatch, type BillingPerson } from './commerce-billing-fixture.ts'
 
 // Checkpoint 12.3.1 acceptance (Topic 12.3 §6, §11): the ownership-bound read-only
 // checkout-status reader on the disposable PostgreSQL 16 fixture through the real
@@ -112,10 +112,7 @@ test('the read-only checkout-status reader serves the ownership-bound account pr
   await t.test('V2: a committed uncertain dispatch projects the S2 pending state, never a failure', async () => {
     const buyer = await world.newBuyer('uncertain')
     const checkoutId = await world.admit(buyer)
-    const uncertain = await world.store.recordDispatchTransition(context(), {
-      checkoutId, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null,
-    })
-    assert.equal(uncertain.status, 'recorded')
+    await seedUncertainDispatch(world.admin.db, 'test', world.deploymentId, checkoutId)
     const view = await readStatus(buyer)
     assert.equal(view.status, 'selected')
     if (view.status !== 'selected') return
@@ -433,10 +430,7 @@ test('the read-only checkout-status reader serves the ownership-bound account pr
     // pending with the null reference preserved.
     const uncertainBuyer = await world.newBuyer('uncertain-kept')
     const uncertainCheckout = await world.admit(uncertainBuyer)
-    const uncertain = await world.store.recordDispatchTransition(context(), {
-      checkoutId: uncertainCheckout, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null,
-    })
-    assert.equal(uncertain.status, 'recorded')
+    await seedUncertainDispatch(world.admin.db, 'test', world.deploymentId, uncertainCheckout)
     await world.admin.db.execute(sql`update public.checkouts set expires_at = clock_timestamp() - interval '1 second'
       where id = ${uncertainCheckout}`)
     const attempted = await world.store.recordDispatchTransition(context(), {

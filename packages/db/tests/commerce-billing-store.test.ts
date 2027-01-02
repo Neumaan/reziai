@@ -26,6 +26,7 @@ import {
   accounts, authIdentities, paymentMerchantAccounts, sellerProfiles, settlementRouteVersions,
 } from '../src/schema.ts'
 import { settings } from './settings.ts'
+import { seedUncertainDispatch } from './commerce-billing-fixture.ts'
 
 // Checkpoint 6.6.2 acceptance (Topic 6.6 §5 + approved §3.1 amendment): the sixth-pool
 // billing store, typed contracts, billing lease worker, readiness and F-02 parity —
@@ -378,11 +379,7 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
 
   const dispatchRef = (checkoutId: string) => `c66s-${checkoutId}`
   async function dispatch(checkoutId: string) {
-    const uncertain = await store.recordDispatchTransition(context(), {
-      checkoutId, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null,
-    })
-    assert.equal(uncertain.status, 'recorded')
-    assert.equal(uncertain.dispatchState, 'dispatch_started_uncertain')
+    await seedUncertainDispatch(admin.db, 'test', deploymentId, checkoutId)
     const done = await store.recordDispatchTransition(context(), {
       checkoutId, targetState: 'dispatched', providerCheckoutRef: dispatchRef(checkoutId),
     })

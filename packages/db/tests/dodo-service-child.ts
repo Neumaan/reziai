@@ -71,9 +71,17 @@ async function main() {
       const next = await messages.next()
       if (next.done) break
       const command = JSON.parse(next.value)
-      if (Object.keys(command).sort().join() !== 'admission,operation,uncertainId') throw new Error()
+      if (Object.keys(command).sort().join() !== 'actor,admission,identityPolicyVersion,operation,sessionExpiresAtMs,uncertainId') throw new Error()
       if (command.operation === 'dispatch') {
-        const result = await commerce.checkout(command.admission, budget(), async () => true)
+        // Topic 12.3 §1.3 (checkpoint 12.3.2): the request-scoped RS-002 observation
+        // surface. The isolated-service fixture supplies affirmative rechecks and the
+        // gateway-observed identity-policy version; the SQL boundary compares the
+        // version against the authoritative policy under #1.
+        const session = { ...budget(), sessionExpiresAtMs: command.sessionExpiresAtMs,
+          identityPolicyVersion: command.identityPolicyVersion,
+          recheckBeforeStart: async () => ({ status: 'verified' as const }),
+          recheckBeforeExposure: async () => ({ status: 'verified' as const }) }
+        const result = await commerce.checkout(command.admission, command.actor, session)
         report(result.status, { exposed: result.checkoutUrl !== undefined })
       } else if (command.operation === 'reconcile') {
         const pass = await commerce.driver.reconcileObligations(budget(), 10)

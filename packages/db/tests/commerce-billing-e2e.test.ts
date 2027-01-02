@@ -7,7 +7,7 @@ import { syntheticMarketA } from '../../config/tests/eligibility-fixture.ts'
 import { routes } from '@resume-studio/config/routes'
 import { CommerceError as CommerceErrorClass } from '../src/commerce.ts'
 import { createOutboxDelivery } from '../src/outbox.ts'
-import { installBillingWorld, type BillingPerson, type BillingWorld } from './commerce-billing-fixture.ts'
+import { installBillingWorld, seedUncertainDispatch, type BillingPerson, type BillingWorld } from './commerce-billing-fixture.ts'
 
 // Checkpoint 6.6.3 acceptance (Topic 6.6 §5): end-to-end billing verification on the
 // disposable PostgreSQL 16 fixture through the real store, worker and SQL entry points —
@@ -516,10 +516,7 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
   await t.test('dispatch uncertainty retention gates unfulfilled behind committed evidence', async () => {
     const buyer = await world.newBuyer('uncertain')
     const checkoutId = await world.admit(buyer)
-    const uncertain = await world.store.recordDispatchTransition(context(), {
-      checkoutId, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null,
-    })
-    assert.equal(uncertain.status, 'recorded')
+    await seedUncertainDispatch(world.admin.db, 'test', world.deploymentId, checkoutId)
     // Expire the quote window.
     await world.admin.db.execute(sql`update public.checkouts
       set expires_at = clock_timestamp() - interval '1 second' where id = ${checkoutId}`)

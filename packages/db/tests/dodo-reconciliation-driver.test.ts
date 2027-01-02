@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import timers from 'node:timers/promises'
 import { sql } from 'drizzle-orm'
 import { fixtureLatch } from './provider-fixture.ts'
-import { installBillingWorld } from './commerce-billing-fixture.ts'
+import { installBillingWorld, seedUncertainDispatch } from './commerce-billing-fixture.ts'
 import { createBillingReconciliation, type BillingReconciliationStore } from '../src/billing-reconciliation.ts'
 import { createBillingReconciliationPrivateClient, createDodoPrivateClient } from '../src/dodo-private-invocation.ts'
 import { createDodoVerifierService, type DodoProviderTransportRequest } from '../src/dodo-verifier-service.ts'
@@ -251,9 +251,7 @@ test('an uncommitted uncertain target is denied, a lost fetch retains the obliga
   // the restricted read denies it: it cannot be resolved by a known-ID lookup.
   const uncertainBuyer = await world.newBuyer('uncertainbuyer')
   const uncertain = await world.admit(uncertainBuyer)
-  await world.ownerStore.recordDispatchTransition(world.actor(), {
-    checkoutId: uncertain, targetState: 'dispatch_started_uncertain', providerCheckoutRef: null,
-  })
+  await seedUncertainDispatch(world.admin.db, 'test', world.deploymentId, uncertain)
   // The dispatched checkout lost its provider response: the obligation stays
   // and nothing is recorded.
   const buyer = await world.newBuyer('lostfetchbuyer')

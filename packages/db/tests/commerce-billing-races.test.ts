@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { verificationRuntimeFixture } from '@resume-studio/config/runtime'
 import { test } from 'node:test'
 import { sql } from 'drizzle-orm'
-import { CommerceError as CommerceErrorClass, ProtectedDomainError, type CommerceStore } from '../src/commerce.ts'
+import { CommerceError, ProtectedDomainError, type CommerceStore } from '../src/commerce.ts'
 import { createBillingReconciliation, type BillingReconciliationTarget } from '../src/billing-reconciliation.ts'
 import { backendPid, holdBillingTransaction, untilDatabase, waitForBlocker } from './commerce-billing-locks.ts'
 import { syntheticMarketA } from '../../config/tests/eligibility-fixture.ts'
@@ -15,7 +16,7 @@ import { installBillingWorld, type BillingPerson, type BillingTx } from './comme
 // lock before #7 commerce writes and the existing commit-buffered outcomes.
 
 const hasStatus = (status: string) => (error: unknown) =>
-  error instanceof CommerceErrorClass && error.status === status
+  error instanceof CommerceError && error.status === status
 
 const attempt = async <T>(promise: Promise<T>): Promise<{ value?: T; error?: unknown }> =>
   promise.then((value) => ({ value }), (error: unknown) => ({ error }))
@@ -553,20 +554,42 @@ test('the deterministic billing race matrix holds invariants under observed lock
     const first = world.createCommerceStore(1)
     const second = world.createCommerceStore(1)
     const secondPid = await backendPid(second.db)
+    const policyVersion = verificationRuntimeFixture('test').policies.identity!.policy.version
+    // Topic 12.3 §§2.3/5.1 (checkpoint 12.3.2, approved D8): the generic start branch
+    // is removed, so the dispatch side of the race is the real authorized start
+    // (start_checkout_dispatch mode 'start') and the expiry side keeps the shipped
+    // not_dispatched transition. Both commit orders serialize through the same #2/#7
+    // account and evidence locks.
     for (const dispatchFirst of [true, false]) {
       const buyer = await world.newBuyer(dispatchFirst ? 'dispatch-first' : 'expiry-first')
-      const checkout = await world.admit(buyer)
-      const window = dispatchFirst ? '2 seconds' : '-1 second'
-      await observe.execute(sql`update public.checkouts set expires_at = clock_timestamp() + ${window}::interval
-        where id = ${checkout}`)
-      const firstTarget = dispatchFirst ? 'dispatch_started_uncertain' : 'not_dispatched'
+      // The controlled expiry window is fixed at insert: both quote pins are frozen
+      // after admission (§3.3), so the short-window row is the owner-side seed.
+      const checkout = await world.insertCheckout(buyer, {
+        expiresAt: new Date(Date.now() + (dispatchFirst ? 2_000 : -1_000)),
+      })
+      const { rows: [requestRow] } = await world.admin.db.execute<{ request_id: string }>(sql`
+        select request_id::text as request_id from public.checkouts where id = ${checkout}`)
+      const startArgs = (invocationId: string) => sql`
+        select * from commerce_access.start_checkout_dispatch(
+          'test'::public.governance_environment, ${world.deploymentId}, ${world.store.issuer},
+          3600000::bigint, true, 300000::bigint, ${buyer.identity.subject},
+          ${buyer.account.id}::uuid, ${checkout}::uuid, ${requestRow.request_id}::uuid,
+          ${invocationId}::uuid, ${createHash('sha256').update(`race:${checkout}`).digest('hex')},
+          ${policyVersion}, ${Date.now() + 10 * 60_000}::bigint, ${Date.now() + 10_000}::bigint,
+          clock_timestamp() + interval '5 minutes', 'start', ${world.merchantId}::uuid, null, null)
+      `
       const holder = await holdBillingTransaction(first.db, async (tx) => {
+        if (dispatchFirst) {
+          const { rows: [row] } = await tx.execute<{ outcome: string; dispatch_state: string | null }>(startArgs(randomUUID()))
+          return row
+        }
         const { rows: [row] } = await tx.execute<{ outcome: string }>(sql`
-          select * from commerce_access.record_dispatch_transition('test', ${checkout}, ${firstTarget}, null)
+          select * from commerce_access.record_dispatch_transition('test', ${checkout}, 'not_dispatched', null)
         `)
         return row
       })
-      let waiting: ReturnType<typeof attempt<Awaited<ReturnType<CommerceStore['recordDispatchTransition']>>>> | undefined
+      type WaitingResult = Awaited<ReturnType<CommerceStore['recordDispatchTransition']>> | Awaited<ReturnType<CommerceStore['startCheckoutDispatch']>>
+      let waiting: ReturnType<typeof attempt<WaitingResult>> | undefined
       try {
         assert.equal(holder.result.outcome, dispatchFirst ? 'recorded' : 'unfulfilled')
         await untilDatabase(async () => {
@@ -574,18 +597,37 @@ test('the deterministic billing race matrix holds invariants under observed lock
             select expires_at <= clock_timestamp() as expired from public.checkouts where id = ${checkout}`)
           return row.expired
         }, 'Expected the checkout quote window to expire')
-        waiting = attempt(second.store.recordDispatchTransition(context(), {
-          checkoutId: checkout, targetState: dispatchFirst ? 'not_dispatched' : 'dispatch_started_uncertain',
-          providerCheckoutRef: null,
-        }))
+        const waitingAttempt: Promise<WaitingResult> = dispatchFirst
+          ? second.store.recordDispatchTransition(context(), {
+            checkoutId: checkout, targetState: 'not_dispatched', providerCheckoutRef: null,
+          })
+          : second.store.startCheckoutDispatch(buyer, context(), {
+            checkoutId: checkout, checkoutRequestId: requestRow.request_id, invocationId: randomUUID(),
+            operation: 'start', identityPolicyVersion: policyVersion,
+            sessionExpiresAtMs: Date.now() + 10 * 60_000, deadlineMs: Date.now() + 10_000,
+            planDigest: createHash('sha256').update(`race:${checkout}:second`).digest('hex'),
+            sendByUtc: new Date(Date.now() + 5 * 60_000).toISOString(),
+            expectedMerchantAccountId: world.merchantId,
+          })
+        waiting = attempt(waitingAttempt)
         await waitForBlocker(observe, secondPid, holder.pid)
       } finally {
         await holder.release()
         await waiting
       }
-      assert.deepEqual((await waiting)?.value, dispatchFirst
-        ? { status: 'provider_unavailable', dispatchState: 'dispatch_started_uncertain' }
-        : { status: 'checkout_unresolved', dispatchState: 'not_dispatched' })
+      const outcome = (await waiting)?.value
+      if (dispatchFirst) {
+        // The start won: the sweep cannot release the committed uncertainty.
+        assert.deepEqual(outcome, { status: 'provider_unavailable', dispatchState: 'dispatch_started_uncertain' })
+      } else {
+        // The expiry won: a start cannot reopen the unfulfilled checkout (the typed
+        // checkout_unavailable denial commits zero start transitions).
+        assert.ok(outcome instanceof CommerceError && outcome.status === 'checkout_unavailable',
+          `expected the typed start denial, received ${JSON.stringify(outcome)}`)
+        const { rows: [phase] } = await world.admin.db.execute<{ dispatch_state: string }>(sql`
+          select dispatch_state from public.checkout_dispatch_state where checkout_id = ${checkout}`)
+        assert.equal(phase.dispatch_state, 'not_dispatched')
+      }
       assert.deepEqual(await world.storedCounts(checkout, buyer.account.id), {
         state: dispatchFirst ? 'pending' : 'unfulfilled', payments: 0, grants: 0, ledger: 0,
       })

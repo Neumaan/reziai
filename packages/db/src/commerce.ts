@@ -4,6 +4,7 @@ import type { readCommerceCredentials } from '@resume-studio/config/commerce-dep
 import { canonicalMarketCode } from '@resume-studio/config/eligibility-policy'
 import type { RuntimeContext } from '@resume-studio/config/runtime'
 import type { connectDatabase } from './client.ts'
+import type { CheckoutDispatchSeam, CheckoutDispatchGateOutcome } from './dodo-private-invocation.ts'
 import { assertBoundIdentityDeployment, isInfrastructureFailure, ProtectedDomainError, scopeTransaction } from './identity.ts'
 import type { Identity, IdentityContext } from './identity.ts'
 
@@ -1724,7 +1725,7 @@ export function createCommerceStore(db: Database, deployment: {
     // fail-closed reset) return as typed results.
     async recordDispatchTransition(context: IdentityContext, request: {
       checkoutId: string
-      targetState: 'not_dispatched' | 'dispatch_started_uncertain' | 'dispatched'
+      targetState: 'not_dispatched' | 'dispatched'
       providerCheckoutRef: string | null
     }): Promise<BillingDispatchTransitionResult> {
       const checkoutId = requireUuid(request.checkoutId, invalidRequest)
@@ -1889,6 +1890,68 @@ export function createCommerceStore(db: Database, deployment: {
           }
         })
       })
+    },
+  }
+}
+
+// Topic 12.3 §§1.3/5.1-5.3 (checkpoint 12.3.2, approved D8): the commerce-side seam
+// adapter for the first-dispatch orchestration. The private client drives the four
+// commerce-owned stages through these narrowly scoped store calls; the verified
+// actor is fixed at construction and no browser selector reaches any mode. Every
+// typed denial maps to the closed dispatch vocabulary with zero writes.
+export function createCheckoutDispatchSeam(
+  store: Pick<CommerceStore, 'startCheckoutDispatch' | 'recordDispatchTransition'>,
+  actor: Pick<CommerceActor, 'identity'>,
+): CheckoutDispatchSeam {
+  const gateOutcome = (gate: CheckoutDispatchGate): CheckoutDispatchGateOutcome => {
+    if (gate.outcome === 'allowed' && gate.dispatchState === 'not_dispatched' && 'merchantAccountId' in gate) {
+      return { outcome: 'allowed', merchantAccountId: gate.merchantAccountId }
+    }
+    if (gate.outcome === 'recorded') return { outcome: 'recorded' }
+    return { outcome: gate.outcome }
+  }
+  return {
+    async prepare(context, input) {
+      return gateOutcome(await store.startCheckoutDispatch(actor, context, {
+        checkoutId: input.checkoutId, checkoutRequestId: input.checkoutRequestId,
+        invocationId: input.invocationId, operation: 'check_prepare',
+        identityPolicyVersion: input.identityPolicyVersion,
+        sessionExpiresAtMs: input.sessionExpiresAtMs, deadlineMs: input.deadlineMs,
+      }))
+    },
+    async start(context, input) {
+      return gateOutcome(await store.startCheckoutDispatch(actor, context, {
+        checkoutId: input.checkoutId, checkoutRequestId: input.checkoutRequestId,
+        invocationId: input.invocationId, operation: 'start',
+        identityPolicyVersion: input.identityPolicyVersion,
+        sessionExpiresAtMs: input.sessionExpiresAtMs, deadlineMs: input.deadlineMs,
+        planDigest: input.planDigest, sendByUtc: input.sendByUtc,
+        expectedMerchantAccountId: input.expectedMerchantAccountId,
+      }))
+    },
+    async saveReference(context, { checkoutId, providerCheckoutRef }) {
+      try {
+        const saved = await store.recordDispatchTransition(context, {
+          checkoutId, targetState: 'dispatched', providerCheckoutRef,
+        })
+        if (saved.status === 'recorded' && saved.dispatchState === 'dispatched') return { outcome: 'recorded' }
+        return { outcome: saved.status }
+      } catch (error) {
+        if (error instanceof CommerceError) return { outcome: error.status }
+        throw error
+      }
+    },
+    async expose(context, input) {
+      return gateOutcome(await store.startCheckoutDispatch(actor, context, {
+        checkoutId: input.checkoutId, checkoutRequestId: input.checkoutRequestId,
+        invocationId: input.invocationId, operation: 'check_exposure',
+        identityPolicyVersion: input.identityPolicyVersion,
+        sessionExpiresAtMs: input.sessionExpiresAtMs, deadlineMs: input.deadlineMs,
+        planDigest: input.planDigest, sendByUtc: input.sendByUtc,
+        expectedMerchantAccountId: input.expectedMerchantAccountId,
+        expectedProviderCheckoutRef: input.expectedProviderCheckoutRef,
+        providerSessionExpiresAtUtc: input.providerSessionExpiresAtUtc,
+      }))
     },
   }
 }
