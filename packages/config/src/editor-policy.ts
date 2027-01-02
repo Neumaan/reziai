@@ -169,6 +169,105 @@ export function deepFreeze<T>(value: T): T {
   return value
 }
 
+// Snapshot-before-validation for boundaries that accept objects from outside
+// the validated contract (RS-009 E5, independent-review follow-up #264:
+// "snapshot-before-validation hardening for renderDocx and renderInputsFor").
+// Nominal typing, branding and even an immediately preceding validation do not
+// close the time-of-check-to-time-of-use gap on the CALLER's object: a
+// stateful getter, a Proxy trap or a concurrent mutator can serve one value to
+// the validator and a different value to the recorder or generator. This
+// primitive closes the gap mechanically: it reads every own enumerable string
+// property of the input EXACTLY ONCE into fresh plain objects and arrays, and
+// the caller validates, records and generates from that private snapshot, so
+// all consumers provably share the values that were actually validated.
+//
+// The snapshot is bounded and fail-closed (allocation-bounded execution):
+//   - functions and symbols as values are rejected (they cannot be validated
+//     data and would smuggle executable behavior through the boundary);
+//   - only plain objects (Object.prototype or null prototype), arrays and
+//     primitives are accepted — class instances, dates, maps and other exotic
+//     shapes are rejected instead of lossily copied;
+//   - node count, nesting depth and array length are bounded; a hostile
+//     deep or wide input is rejected before it can exhaust memory;
+//   - properties are defined with defineProperty semantics, so a hostile
+//     `__proto__` key cannot redirect the copy's prototype (it is copied as
+//     an ordinary own property, where strict schemas reject it);
+//   - a getter that throws propagates the throw — the boundary fails closed.
+export type ValidationSnapshotBounds = {
+  maxNodes: number
+  maxDepth: number
+  maxArrayLength: number
+}
+
+// Technical safety bounds for snapshotting one render-settings-shaped value
+// (seven scalar fields plus one bounded section-order array). These are not
+// product policy: they bound the capture cost of one validation boundary.
+export const renderSettingsSnapshotBounds: ValidationSnapshotBounds = {
+  maxNodes: 128,
+  maxDepth: 8,
+  maxArrayLength: 128,
+}
+
+export function snapshotForValidation<T>(value: T, bounds: ValidationSnapshotBounds = renderSettingsSnapshotBounds): T {
+  let nodes = 0
+  const capture = (input: unknown, depth: number): unknown => {
+    if (input === null) return input
+    if (typeof input === 'function' || typeof input === 'symbol') {
+      throw new TypeError(`Unsafe validation input: ${typeof input} values cannot be snapshotted or validated`)
+    }
+    if (typeof input !== 'object') return input
+    nodes += 1
+    if (nodes > bounds.maxNodes) {
+      throw new RangeError(`Unsafe validation input: the object graph exceeds the bounded node count (${bounds.maxNodes})`)
+    }
+    if (depth >= bounds.maxDepth) {
+      throw new RangeError(`Unsafe validation input: the object graph exceeds the bounded nesting depth (${bounds.maxDepth})`)
+    }
+    if (Array.isArray(input)) {
+      // The length is read EXACTLY ONCE and the capture loop iterates against
+      // that captured value: a Proxy or subclass whose length trap drifts
+      // after the bound check cannot extend the capture (adversarial-review
+      // finding: re-reading `length` per iteration let a drifting trap bypass
+      // the bound and allocate unboundedly).
+      const length = input.length
+      if (length > bounds.maxArrayLength) {
+        throw new RangeError(`Unsafe validation input: an array of ${length} entries exceeds the bounded length (${bounds.maxArrayLength})`)
+      }
+      const items: unknown[] = []
+      for (let index = 0; index < length; index += 1) {
+        items.push(capture(input[index], depth + 1))
+      }
+      return items
+    }
+    const prototype = Object.getPrototypeOf(input)
+    if (prototype !== Object.prototype && prototype !== null) {
+      throw new TypeError('Unsafe validation input: only plain objects, arrays and primitives can be snapshotted')
+    }
+    // The key list is captured ONCE and its width is bounded by the same
+    // technical limit as array length: a hostile wide object (an ownKeys trap
+    // reporting hundreds of thousands of keys) is rejected before the copy
+    // allocates, instead of exhausting memory one property at a time.
+    const keys = Object.keys(input)
+    if (keys.length > bounds.maxArrayLength) {
+      throw new RangeError(`Unsafe validation input: an object with ${keys.length} keys exceeds the bounded width (${bounds.maxArrayLength})`)
+    }
+    // defineProperty semantics for every key: a hostile `__proto__` key is
+    // copied as an ordinary own data property instead of redirecting the
+    // prototype, and getters are read exactly once through the property get.
+    const copy: Record<string, unknown> = Object.create(Object.prototype)
+    for (const key of keys) {
+      Object.defineProperty(copy, key, {
+        value: capture((input as Record<string, unknown>)[key], depth + 1),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      })
+    }
+    return copy
+  }
+  return capture(value, 0) as T
+}
+
 function unique<T>(values: readonly T[]): boolean {
   return new Set(values).size === values.length
 }
@@ -571,16 +670,22 @@ export function applyFitScale(settings: EffectiveRenderSettings, scale: number, 
  * backend export validation remains RS-017).
  */
 export function renderInputsFor(settings: EffectiveRenderSettings, policy: EditorPolicy): RenderInputs {
-  // The record boundary validates rather than normalizes: settings outside
-  // the policy bounds, a duplicated or incomplete section order, or unsafe
-  // geometry throw instead of being silently corrected, because a record that
-  // disagrees with the generated bytes is a correctness defect. The record is
-  // deep-frozen: versioned evidence cannot be mutated after the fact.
-  assertRendererSafeSettings(settings, policy)
+  // #264 (RS-009 E5): snapshot BEFORE validation. The caller's object is read
+  // exactly once per property here; the assert below and the schema parse
+  // both consume this private snapshot. A stateful getter, a Proxy trap or a
+  // concurrently mutating impostor therefore cannot serve one value to the
+  // validator and a different value to the recorded evidence — every value
+  // the record carries is a value that was validated. The record boundary
+  // still validates rather than normalizes: unsafe settings throw instead of
+  // being silently corrected, because a record that disagrees with the
+  // generated bytes is a correctness defect. The record is deep-frozen:
+  // versioned evidence cannot be mutated after the fact.
+  const snapshot = snapshotForValidation(settings)
+  assertRendererSafeSettings(snapshot, policy)
   return deepFreeze(renderInputsSchema.parse({
     schemaVersion: editorRenderInputsSchemaVersion,
     policyVersion: policy.version,
-    settings,
+    settings: snapshot,
   }))
 }
 
