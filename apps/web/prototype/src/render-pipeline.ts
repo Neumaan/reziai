@@ -67,11 +67,22 @@ export async function renderWithAdaptiveFit<T extends { pages: number }>(options
     const settings = applyFitScale(base, scale, policy)
     // Validate BEFORE generation: unsafe or invalid settings must never reach
     // a renderer, and the evidence for the emitted bytes must already be
-    // known to be acceptable when the bytes are generated.
+    // known to be acceptable when the bytes are generated. The record's
+    // settings are a freshly materialized, frozen snapshot of `settings` —
+    // the generator consumes THAT EXACT SNAPSHOT, so the emitted bytes and
+    // the recorded evidence share one immutable object and can never
+    // disagree, even when a mutating impostor was cast into the pipeline
+    // (adversarial-review finding: generating from the original reference
+    // let a getter "time bomb" produce bytes that differed from the record).
     const inputs = renderInputsFor(settings, policy)
-    const output = await generate(settings)
+    // The record's settings are the freshly materialized, frozen snapshot of
+    // the validated effective settings: the snapshot IS an
+    // EffectiveRenderSettings instance (produced by the record boundary's own
+    // validation), so bytes and evidence share one immutable object.
+    const attempt = inputs.settings as EffectiveRenderSettings
+    const output = await generate(attempt)
     if (output.pages === 1 || index === scales.length - 1) {
-      return { output, settings, fitScale: scale, pages: output.pages, inputs }
+      return { output, settings: attempt, fitScale: scale, pages: output.pages, inputs }
     }
     // Rejected attempt: released exactly once, immediately, before the next
     // attempt allocates anything.

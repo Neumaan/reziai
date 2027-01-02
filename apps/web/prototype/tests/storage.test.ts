@@ -63,7 +63,7 @@ test('a valid stored record restores content, versions and generation verbatim',
 })
 
 test('invalid JSON, non-objects and unrecognized shapes are unrecoverable, never absent', () => {
-  for (const raw of ['{not json', '42', '"a string"', '[1,2,3]', 'true', '{}', JSON.stringify({ unrelated: true })]) {
+  for (const raw of ['{not json', '42', '"a string"', '[1,2,3]', 'true', 'null', '{}', JSON.stringify({ unrelated: true })]) {
     const read = classifyStoredWorkspace(raw)
     assert.equal(read.status, 'unrecoverable', `raw ${raw.slice(0, 24)} is present-but-unusable data, never confirmed absence`)
     assert.equal((read as { raw: string }).raw, raw, 'the original bytes are preserved for the recovery slot')

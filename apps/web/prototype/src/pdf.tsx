@@ -60,16 +60,14 @@ async function buildPreview(resume: Resume, onePage: boolean, isCurrent: () => b
       try {
         const document = await loadingTask.promise
         if (!isCurrent()) {
-          await document.loadingTask.destroy()
+          // Superseded: the catch below destroys the loading task exactly once.
           throw new Error('Preview superseded')
         }
         return { pages: document.numPages, blob, pdf: document }
       } catch (error) {
-        try {
-          await loadingTask.destroy()
-        } catch {
-          // The loading task was already torn down (supersede path).
-        }
+        // The generator owns a failed or superseded attempt's resources and
+        // releases them exactly once before the error propagates.
+        await loadingTask.destroy()
         throw error
       }
     },

@@ -392,9 +392,12 @@ export type WorkspaceStateRead = {
  * treated as confirmed absence and never restored destructively.
  */
 export function readWorkspaceState(storage: StorageLike): WorkspaceStateRead {
-  let raw: string
+  let raw: string | null
   try {
-    raw = storage.getItem(key) ?? 'null'
+    // A missing key (null) is the ONLY confirmed absence; a key holding any
+    // bytes — including the literal text "null" — is present data and is
+    // classified (unusable shapes become unrecoverable, never absent).
+    raw = storage.getItem(key)
   } catch {
     return { read: { status: 'unreadable' }, tombstones: emptyTombstones(), fenced: false }
   }
@@ -406,7 +409,7 @@ export function readWorkspaceState(storage: StorageLike): WorkspaceStateRead {
     // content whose deletion authority cannot be verified.
     return { read: { status: 'unreadable' }, tombstones: emptyTombstones(), fenced: false }
   }
-  const read = classifyStoredWorkspace(raw === 'null' ? null : raw)
+  const read = classifyStoredWorkspace(raw)
   if (read.status === 'restored' && isDeadWorkspace(read.workspace.generation, read.workspace.resume.id, tombstones)) {
     const deletion = newestDeletion(tombstones)
     return { read: { status: 'cleared', generation: deletion?.generation }, tombstones, fenced: true }
@@ -767,7 +770,12 @@ export function useResumeHistory() {
       try {
         localStorage.setItem(recoveryKey, JSON.stringify({ quarantinedAt: new Date().toISOString(), generation, raw }))
       } catch {
-        setHistory(historyForRead(read))
+        // The safe-recovery slot is still unwritable: automatic persistence
+        // must NEVER destructively commit over lossy data without it — mirror
+        // the mount path and stay blocked (adversarial-review finding: the
+        // retry path previously unblocked a restored-lossy workspace and let
+        // autosave destroy the only copy of the malformed-field content).
+        setHistory({ ...historyForRead(read), persistence: { mode: 'blocked', reason: 'unreadable' } })
         return
       }
     }

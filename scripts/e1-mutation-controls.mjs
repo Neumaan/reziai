@@ -319,13 +319,16 @@ export const defaultSettings: RenderSettings = defaultSettingsFor(activeEditorPo
     mutation: 'Treat a storage read failure as confirmed absence',
     file: 'apps/web/prototype/src/history.ts',
     apply: () => [{
-      find: `    raw = storage.getItem(key) ?? 'null'
+      find: `    // A missing key (null) is the ONLY confirmed absence; a key holding any
+    // bytes — including the literal text "null" — is present data and is
+    // classified (unusable shapes become unrecoverable, never absent).
+    raw = storage.getItem(key)
   } catch {
     return { read: { status: 'unreadable' }, tombstones: emptyTombstones(), fenced: false }
   }`,
-      replace: `    raw = storage.getItem(key) ?? 'null'
+      replace: `    raw = storage.getItem(key)
   } catch {
-    return { read: { status: 'absent' }, tombstones: emptyTombstones(), fenced: false } // mutation 11
+    return { read: { status: 'absent' }, tombstones: emptyTombstones(), fenced: false } // mutation 11: read failure treated as absence
   }`,
     }],
     designated: protoTest('storage.test.ts', 'a storage-access failure is unreadable and blocks persistence'),
@@ -550,7 +553,10 @@ try {
 } finally {
   removeWorktree(worktree)
   const list = worktreeList()
-  if (!list.trim().startsWith(repo) || list.split('\n').filter(Boolean).length > 1) {
+  const listLines = list.split('\n').filter(Boolean)
+  const mainWorktreePath = repo.replace(/\/+$/, '')
+  const onlyMainWorktreeRemains = listLines.length === 1 && listLines[0].split(/\s+/)[0] === mainWorktreePath
+  if (!onlyMainWorktreeRemains) {
     console.error(`worktree cleanup verification failed:\n${list}`)
     exitCode = 1
   }

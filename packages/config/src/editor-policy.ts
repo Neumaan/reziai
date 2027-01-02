@@ -93,18 +93,23 @@ export const rendererUnitConversions = {
 // supported document representations serialize measures as integers: OOXML
 // ST_TwipsMeasure/ST_HpsMeasure and the docx serializer write 32-bit integers,
 // and every conversion result must therefore be a finite, safely-representable
-// integer within the signed 32-bit range after rounding. This is a technical
-// bound justified by the representations themselves, not product policy: the
-// policy control bounds stay far below it, and values like Number.MAX_VALUE
-// (whose doubled form is Infinity) or 1e308 (whose line-spacing form
-// overflows) must be rejected BEFORE generation instead of throwing inside the
-// generator or emitting "Infinity" into the document XML.
+// POSITIVE integer within the signed 32-bit range after rounding. A measure
+// that rounds to zero is not a renderable measure (adversarial-review
+// finding: a schema-valid hostile policy could previously emit w:sz="0" and
+// w:line="0" — degenerate, invisible output). This is a technical bound
+// justified by the representations themselves, not product policy: the policy
+// control bounds stay far above it, and values like Number.MAX_VALUE (whose
+// doubled form is Infinity) or 1e308 (whose line-spacing form overflows) must
+// be rejected BEFORE generation instead of throwing inside the generator or
+// emitting "Infinity" into the document XML.
 export const maxRendererMeasure = 2 ** 31 - 1
 
 export function isSafeRendererMeasure(value: number): boolean {
   if (!Number.isFinite(value)) return false
   const rounded = Math.round(value)
-  return Number.isSafeInteger(rounded) && rounded >= -maxRendererMeasure && rounded <= maxRendererMeasure
+  // Renderer measures are magnitudes in this domain: they must survive
+  // rounding as a positive, safely-representable 32-bit integer.
+  return Number.isSafeInteger(rounded) && rounded >= 1 && rounded <= maxRendererMeasure
 }
 
 // Absolute renderer-safety violations for one settings value: numeric

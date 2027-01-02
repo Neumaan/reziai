@@ -327,10 +327,14 @@ test('without one-page fitting the pipeline renders exactly one attempt at the b
     },
   })
   assert.equal(attempts.length, 1)
-  assert.equal(attempts[0], base)
+  assert.deepEqual(attempts[0], base, 'the single attempt renders the base settings values')
   assert.equal(outcome.fitScale, 1)
   assert.equal(outcome.pages, 3, 'a multi-page result is returned without forced fitting')
-  assert.deepEqual(outcome.inputs.settings, { ...base })
+  // The generator consumed the record's validated snapshot: bytes and
+  // evidence share ONE immutable object (adversarial-review hardening).
+  assert.equal(outcome.settings, outcome.inputs.settings, 'the selected attempt settings ARE the recorded evidence object')
+  assert.equal(attempts[0], outcome.inputs.settings, 'the generator consumed the recorded evidence snapshot itself')
+  assert.equal(Object.isFrozen(attempts[0]), true, 'the snapshot handed to the generator is frozen')
 })
 
 test('repeated rendering of the same document is deterministic in content, layout and recorded inputs', async () => {
@@ -542,6 +546,36 @@ test('no renderer invocation happens for input whose recorded evidence would be 
     generate: async () => { generations += 1; return { pages: 1 } },
   } as never), /permutation|Unsafe effective render settings/)
   assert.equal(generations, 0, 'mutation target: invalid input must be rejected before the renderer runs')
+})
+
+test('a mutating impostor cannot make the emitted bytes disagree with the recorded evidence', async () => {
+  const resume = sampleResume()
+  const { settings: base } = resolveEffectiveRenderSettings(resume.metadata, activeEditorPolicy)
+  // A getter "time bomb": every value is individually valid at every check,
+  // but reads drift over time — the exact adversarial-review impostor.
+  let reads = 0
+  const timeBomb = {
+    ...base,
+    get template() {
+      reads += 1
+      return reads < 3 ? 'classic' : 'modern'
+    },
+  } as typeof base
+  let generations = 0
+  let generatedTemplate = ''
+  const outcome = await renderWithAdaptiveFit({
+    base: timeBomb, policy: activeEditorPolicy, onePage: false,
+    generate: async (attemptSettings) => {
+      generations += 1
+      generatedTemplate = attemptSettings.template
+      assert.equal(Object.isFrozen(attemptSettings), true, 'the generator consumes the frozen validated snapshot')
+      return { pages: 1 }
+    },
+  } as never)
+  assert.equal(generations, 1)
+  assert.equal(generatedTemplate, outcome.inputs.settings.template,
+    'mutation target: the bytes were generated from the exact recorded evidence values, not from a later drift of the impostor')
+  assert.deepEqual({ ...outcome.settings }, { ...outcome.inputs.settings })
 })
 
 test('fitted settings are immutable: a mid-flight mutation attempt cannot corrupt the record or the bytes', async () => {

@@ -443,6 +443,11 @@ test('renderer-numeric safety: overflowing typography is rejected at the schema,
   assert.equal(renderSettingsSchema.safeParse({ ...validSettings, fontSize: 1e6 }).success, true,
     'a large but safely-representable font size still passes the representation check (product bounds stay policy-owned)')
   assert.equal(renderSettingsSchema.safeParse({ ...validSettings, spacing: 1e6 }).success, true)
+  // Zero-converting values are rejected: a zero measure is not renderable.
+  assert.equal(renderSettingsSchema.safeParse({ ...validSettings, fontSize: 0.2 }).success, false,
+    'a font size that converts to zero half-points is rejected')
+  assert.equal(renderSettingsSchema.safeParse({ ...validSettings, spacing: 1e-300 }).success, false,
+    'a spacing that converts to a zero line measure is rejected')
   // The runtime assert enforces the same representation-level guarantees.
   assert.throws(() => assertRendererSafeSettings(asEffective({ ...validSettings, fontSize: Number.MAX_VALUE }), defaultEditorPolicy),
     /safe renderer measure|Unsafe effective render settings/,
@@ -537,4 +542,8 @@ test('the authoritative renderer-unit conversions match the emitted representati
   assert.equal(isSafeRendererMeasure(12240), true)
   assert.equal(isSafeRendererMeasure(2 ** 31 - 1), true)
   assert.equal(isSafeRendererMeasure(2 ** 31), false)
+  // A measure that rounds to zero is not a renderable measure (no w:sz="0").
+  assert.equal(isSafeRendererMeasure(0), false)
+  assert.equal(isSafeRendererMeasure(0.2), false, 'a value whose converted measure rounds to zero is rejected')
+  assert.equal(isSafeRendererMeasure(-5), false)
 })

@@ -395,6 +395,47 @@ test('prototype browser regressions through the real application', async (t) => 
       assert.ok(tombstones.deletions.every((deletion) => typeof deletion.generation === 'string'), 'every fence record carries a deletion generation')
     })
 
+    await t.test('P1-1: an unwritable safe-recovery slot blocks persistence at mount AND on retry', async () => {
+      // The adversarial-review finding: a lossy draft whose recovery slot
+      // cannot be written must never be autosaved over — at mount, and also
+      // when the candidate clicks "Try again" (the retry path previously
+      // unblocked persistence and destroyed the only copy of the malformed
+      // field's original value).
+      const damaged = { ...seededDraft, summary: 42 }
+      const lossy = JSON.stringify({ resume: damaged, versions: [namedVersion] })
+      const script = await page.preinstall(`
+        const nativeSetItem = Object.getOwnPropertyDescriptor(Storage.prototype, 'setItem').value
+        Storage.prototype.setItem = function (key, value) {
+          if (key === '${recoveryKeyOf()}') throw new Error('QuotaExceededError: recovery slot unwritable')
+          return nativeSetItem.call(this, key, value)
+        }
+      `)
+      try {
+        await page.navigate(origin)
+        await settle(page)
+        await page.evalJs(`localStorage.setItem('${storageKey}', ${JSON.stringify(lossy)}); true`)
+        await page.navigate(origin)
+        await waitFor(page, `!!document.querySelector('.storage-banner[role="alert"]')`)
+        await sleep(300)
+        const storedAfterBoot = await page.evalJs<string | null>(`localStorage.getItem('${storageKey}')`)
+        assert.equal(storedAfterBoot, lossy, 'mount with an unwritable recovery slot leaves the lossy bytes untouched')
+        const bannerAfterBoot = await page.evalJs<string>(`document.querySelector('.storage-banner').textContent`)
+        assert.ok(bannerAfterBoot.length > 0, 'the blocked banner explains the state')
+        // Retry: the read succeeds (the data is lossy-restorable) but the
+        // recovery slot is STILL unwritable — persistence must stay blocked.
+        await page.evalJs(`[...document.querySelectorAll('.storage-banner button')].find((b) => b.textContent?.includes('Try again')).click(); true`)
+        await sleep(700)
+        assert.equal(await page.evalJs<string | null>(`localStorage.getItem('${storageKey}')`), lossy,
+          'the retry with an unwritable recovery slot never lets autosave destroy the lossy bytes')
+        assert.ok(await page.evalJs<boolean>(`!!document.querySelector('.storage-banner[role="alert"]')`),
+          'the workspace stays blocked after the failed retry (no destructive unblock)')
+        const status = await page.evalJs<string>(`document.querySelector('.document-name small')?.textContent ?? ''`)
+        assert.ok(status.includes('needs attention'), 'the status still reports the blocked state')
+      } finally {
+        await page.removePreinstall(script)
+      }
+    })
+
     await t.test('explicit design edits write candidate choices; undo restores the saved preferences', async () => {
       const prefs = { template: 'elegant', font: 'Lora', fontSize: 16, margins: 10, spacing: 0.5, pageSize: 'FOLIO', sectionOrder: ['summary', 'summary', 'skills'] }
       const draft = { ...seededDraft, basics: { ...seededDraft.basics, name: 'Prefs Probe' }, metadata: prefs }
