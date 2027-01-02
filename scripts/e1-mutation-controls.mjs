@@ -157,6 +157,16 @@ const configTest = (namePattern) => ({
   command: { args: ['node', ...nodeFlags, '--test', '--test-reporter=tap', '--test-name-pattern', namePattern, 'tests/editor-policy.test.ts'] },
   env: {},
 })
+// RS-009 E5: the adaptive-fit pipeline and its suite moved into the shared
+// document/render package; the controls that guard pipeline invariants run
+// their designated tests there (same invariants, same assertions, new home).
+const packageDir = 'packages/document-render'
+const packageTest = (testFile, namePattern) => ({
+  name: namePattern,
+  cwdRelative: packageDir,
+  command: { args: ['node', ...nodeFlags, '--test', '--test-reporter=tap', '--test-name-pattern', namePattern, `tests/${testFile}`] },
+  env: {},
+})
 const browserTest = () => ({
   cwdRelative: prototypeDir,
   command: { args: ['node', ...nodeFlags, '--test', '--test-reporter=tap', 'tests/browser.test.ts'] },
@@ -225,12 +235,12 @@ const controls = [
   {
     id: 5,
     mutation: 'Disable adaptive fitting',
-    file: 'apps/web/prototype/src/render-pipeline.ts',
+    file: 'packages/document-render/src/pipeline.ts',
     apply: () => [{
       find: `  const scales = (onePage ? policy.onePageFit.scaleLadder : [1] as const).slice(0, maxFitScaleRungs)`,
       replace: `  const scales = [1] as const // mutation 5: adaptive fitting disabled`,
     }],
-    designated: protoTest('render.test.ts', 'adaptive fitting selects a condensed rung'),
+    designated: packageTest('pipeline.test.ts', 'adaptive fitting selects a condensed rung'),
     expectedReason: 'the fitted document fits on one page',
   },
   {
@@ -238,8 +248,8 @@ const controls = [
     mutation: 'Generate PDF bytes from raw saved settings while recording the authoritative inputs (fit loop and disposal intact)',
     file: 'apps/web/prototype/src/pdf.tsx',
     apply: () => [{
-      find: `      const blob = await pdf(<ResumePDF resume={resume} settings={attemptSettings} />).toBlob()`,
-      replace: `      const blob = await pdf(<ResumePDF resume={resume} settings={(resume.metadata ?? {}) as never} />).toBlob() // mutation 6`,
+      find: `      const { blob } = await renderPdf(resume, attemptSettings, activeEditorPolicy)`,
+      replace: `      const { blob } = await renderPdf(resume, (resume.metadata ?? {}) as never, activeEditorPolicy) // mutation 6`,
     }],
     designated: { ...browserTest(), name: 'P1-2: the app preview renders the recovered complete order through its normal entry' },
     expectedReason: 'must appear exactly once as a rendered section heading',
@@ -362,12 +372,12 @@ export const defaultSettings: RenderSettings = defaultSettingsFor(activeEditorPo
   {
     id: 14,
     mutation: 'Skip disposal of rejected render attempts',
-    file: 'apps/web/prototype/src/render-pipeline.ts',
+    file: 'packages/document-render/src/pipeline.ts',
     apply: () => [{
       find: `    await dispose?.(output)`,
       replace: `    await Promise.resolve() // mutation 14: rejected attempts are never released`,
     }],
-    designated: protoTest('render.test.ts', 'full ladder exhaustion releases all rejected attempts and returns the final rung'),
+    designated: packageTest('pipeline.test.ts', 'full ladder exhaustion releases all rejected attempts and returns the final rung'),
     expectedReason: 'every rejected rung of the exhausted ladder was released exactly once',
   },
   {
@@ -409,12 +419,12 @@ export const defaultSettings: RenderSettings = defaultSettingsFor(activeEditorPo
   {
     id: 18,
     mutation: 'Bypass the execution-time fit-attempt bound',
-    file: 'apps/web/prototype/src/render-pipeline.ts',
+    file: 'packages/document-render/src/pipeline.ts',
     apply: () => [{
       find: `  const scales = (onePage ? policy.onePageFit.scaleLadder : [1] as const).slice(0, maxFitScaleRungs)`,
       replace: `  const scales = onePage ? policy.onePageFit.scaleLadder : ([1] as const) // mutation 18: execution bound removed`,
     }],
-    designated: protoTest('render.test.ts', 'the fit ladder is capped at the execution boundary regardless of the supplied policy'),
+    designated: packageTest('pipeline.test.ts', 'the fit ladder is capped at the execution boundary regardless of the supplied policy'),
     expectedReason: 'a 40-rung ladder must be capped at the execution boundary',
   },
   {
@@ -491,6 +501,7 @@ try {
   let baselineOk = true
   for (const baseline of [
     { label: 'prototype suite', ...protoTest('*.test.ts', '.*') },
+    { label: 'document-render suite', ...packageTest('*.test.ts', '.*') },
     { label: 'config editor-policy suite', ...configTest('.*') },
   ]) {
     if (baseline.label === 'prototype suite' && !browserBin) {
