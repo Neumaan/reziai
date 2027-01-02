@@ -206,6 +206,7 @@ test('Topic 12.1 commerce store, activation and Fastify loopback benchmarks', as
       expectedActivePublication: active,
       changes: [{ section: 'commerce', values: {
         activeSellerProfileId: commercePolicy.activeSellerProfileId, routes: commercePolicy.routes,
+        checkout: { quoteWindowMinutes: 60 },
         offers: { schemaVersion: 1, offers: commercePolicy.offers!.offers },
       } }],
     },
@@ -266,9 +267,8 @@ test('Topic 12.1 commerce store, activation and Fastify loopback benchmarks', as
   async function admit(who: (typeof buyers)[number], quote: { priceId: string; merchantAccountId: string; amountMinor: number; currency: string }) {
     return store.admitCheckout(actor(who), context(), {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: quote.priceId,
-      requestId: randomUUID(), merchantAccountId: quote.merchantAccountId,
+      requestId: randomUUID(),
       quotedAmountMinor: quote.amountMinor, quotedCurrency: quote.currency,
-      quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
     })
   }
 

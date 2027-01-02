@@ -287,6 +287,7 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
       expectedActivePublication: { kind: 'published' as const, publication: { id: pubRows[0].id, version: pubRows[0].version } },
       changes: [{ section: 'commerce', values: {
         activeSellerProfileId: commercePolicy.activeSellerProfileId, routes: commercePolicy.routes,
+        checkout: { quoteWindowMinutes: 60 },
         offers: { schemaVersion: 1, offers: commercePolicy.offers!.offers },
       } }],
     },
@@ -369,8 +370,8 @@ test('the billing store serves typed ingress, fenced processing and the lease wo
   async function admit(person: { account: { id: string }; identity: typeof buyer.identity }) {
     const checkout = await store.admitCheckout({ ...context(), accountId: person.account.id, identity: person.identity }, context(), {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: price.id,
-      requestId: randomUUID(), merchantAccountId: merchant.id, quotedAmountMinor: Number(price.amount_minor),
-      quotedCurrency: 'CAD', quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
+      requestId: randomUUID(), quotedAmountMinor: Number(price.amount_minor),
+      quotedCurrency: 'CAD',
     })
     return checkout.checkoutId
   }

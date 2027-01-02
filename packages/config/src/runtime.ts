@@ -4,7 +4,7 @@ import { identityPolicyMatchesDeployment, storedIdentityPolicySchema } from './a
 import { capabilityRegistry, orderCapabilities } from './capabilities.ts'
 import type { CapabilityId, PolicySection } from './capabilities.ts'
 import { commerceOffersSchema, resolveCommerceOfferBindings } from './commerce-offers.ts'
-import { commercePolicySchema, commerceRouteMatchesQualification, checkoutStatusPollingSchema, localCommerceRouteQualification } from './commerce-route.ts'
+import { commercePolicySchema, commerceRouteMatchesQualification, checkoutExpirySweepSchema, checkoutQuotePolicySchema, checkoutStatusPollingSchema, localCommerceRouteQualification } from './commerce-route.ts'
 import type { CommercePolicy, CommerceRouteQualification } from './commerce-route.ts'
 import { deploymentEnvironment } from './deployment.ts'
 import {
@@ -122,20 +122,25 @@ export function decodeRuntimeForRead(input: unknown) {
   }
   let commerce: CommercePolicy | undefined
   if (rawCommerce && typeof rawCommerce === 'object' && !Array.isArray(rawCommerce)) {
-    // Runtime isolation (Topic 12.3 §3.4/§3.6): the checkoutStatusPolling slice is
+    // Runtime isolation (Topic 12.3 §3.4/§3.6): the optional feature slices are
     // separated from the route object before strict route validation and parsed
-    // independently, in the same manner as the offers isolation. A malformed polling
-    // slice drops only its own projection; valid routes, offers and provider
-    // operations stay available.
-    const { offers, checkoutStatusPolling, ...routePolicy } = rawCommerce as Record<string, unknown>
+    // independently, in the same manner as the offers isolation. A malformed
+    // checkout, expiry-sweep or polling slice drops only its own projection;
+    // valid routes, offers and provider operations stay available (V18: an
+    // invalid active checkout slice alone never impairs the other projections).
+    const { offers, checkoutStatusPolling, checkout, checkoutExpirySweep, ...routePolicy } = rawCommerce as Record<string, unknown>
     const routes = commercePolicySchema.safeParse(routePolicy)
     if (routes.success && routes.data.environment === core.data.environment) {
       const offerPolicy = commerceOffersSchema.safeParse(offers)
       const polling = checkoutStatusPollingSchema.safeParse(checkoutStatusPolling)
+      const quotePolicy = checkoutQuotePolicySchema.safeParse(checkout)
+      const sweepPolicy = checkoutExpirySweepSchema.safeParse(checkoutExpirySweep)
       commerce = {
         ...routes.data,
         ...(offerPolicy.success ? { offers: offerPolicy.data } : {}),
         ...(polling.success ? { checkoutStatusPolling: polling.data } : {}),
+        ...(quotePolicy.success ? { checkout: quotePolicy.data } : {}),
+        ...(sweepPolicy.success ? { checkoutExpirySweep: sweepPolicy.data } : {}),
       }
     }
   }

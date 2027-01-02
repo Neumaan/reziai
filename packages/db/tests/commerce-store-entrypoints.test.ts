@@ -357,25 +357,17 @@ test('commerce store entry points serve admission, activation and pass reads wit
   await assert.rejects(
     () => store.admitCheckout(actor(), context(), {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: priceSynthetic.id,
-      requestId: randomUUID(), merchantAccountId: merchant.id,
+      requestId: randomUUID(),
       quotedAmountMinor: Number(priceSynthetic.amount_minor) + 1, quotedCurrency: 'CAD',
-      quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
     }),
     (error: unknown) => error instanceof CommerceError && error.status === 'offer_unavailable',
   )
   assert.equal(await buyerCheckoutCount(), 0)
 
-  // An expired quote is a typed offer_unavailable at entry with zero insert attempts.
-  await assert.rejects(
-    () => store.admitCheckout(actor(), context(), {
-      market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: priceSynthetic.id,
-      requestId: randomUUID(), merchantAccountId: merchant.id,
-      quotedAmountMinor: Number(priceSynthetic.amount_minor), quotedCurrency: 'CAD',
-      quotedExpiresAt: new Date(Date.now() - 60_000),
-    }),
-    (error: unknown) => error instanceof CommerceError && error.status === 'offer_unavailable',
-  )
-  assert.equal(await buyerCheckoutCount(), 0)
+  // Topic 12.3 §1.2/§3.2 (checkpoint 12.3.2): the caller supplies no expiry - the
+  // quote window is server-derived from the published commerce.checkout policy - so
+  // the former caller-expired-quote denial has no input surface anymore. The
+  // server-derived window and the publication pin are asserted on the receipt below.
 
   // invalid_request parity: structurally invalid input rejects before any SQL. Malformed
   // UUIDs reject invalid_request (never a 22P02 infrastructure failure), and a monetary
@@ -383,25 +375,24 @@ test('commerce store entry points serve admission, activation and pass reads wit
   await assert.rejects(
     () => store.admitCheckout(actor(), context(), {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: priceSynthetic.id,
-      requestId: randomUUID(), merchantAccountId: merchant.id,
-      quotedAmountMinor: 0, quotedCurrency: 'CAD', quotedExpiresAt: new Date(Date.now() + 60_000),
+      requestId: randomUUID(),
+      quotedAmountMinor: 0, quotedCurrency: 'CAD',
     }),
     (error: unknown) => error instanceof CommerceError && error.status === 'invalid_request',
   )
   await assert.rejects(
     () => store.admitCheckout(actor(), context(), {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: 'not-a-uuid',
-      requestId: randomUUID(), merchantAccountId: merchant.id,
-      quotedAmountMinor: 1000, quotedCurrency: 'CAD', quotedExpiresAt: new Date(Date.now() + 60_000),
+      requestId: randomUUID(),
+      quotedAmountMinor: 1000, quotedCurrency: 'CAD',
     }),
     (error: unknown) => error instanceof CommerceError && error.status === 'invalid_request',
   )
   await assert.rejects(
     () => store.admitCheckout(actor(), context(), {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: priceSynthetic.id,
-      requestId: randomUUID(), merchantAccountId: merchant.id,
+      requestId: randomUUID(),
       quotedAmountMinor: Number.MAX_SAFE_INTEGER + 1, quotedCurrency: 'CAD',
-      quotedExpiresAt: new Date(Date.now() + 60_000),
     }),
     (error: unknown) => error instanceof CommerceError && error.status === 'invalid_request',
   )
@@ -566,41 +557,67 @@ test('commerce store entry points serve admission, activation and pass reads wit
 
   // The successful admission: the store runs admit_checkout as the final SQL operation
   // before commit; the receipt is commit-buffered. Every typed denial leaves zero rows.
-  const quotedExpiresAt = new Date(Date.now() + 10 * 60_000)
+  // Topic 12.3 §1.2/§3.3 (checkpoint 12.3.2): the receipt carries the server-derived
+  // window - the published 60-minute fixture policy - and the SQL resolves the merchant
+  // from the immutable price; the caller supplies neither expiry nor merchant.
   const admitted = await store.admitCheckout(actor(), context(), {
     market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: priceSynthetic.id,
-    requestId: randomUUID(), merchantAccountId: merchant.id,
-    quotedAmountMinor: Number(priceSynthetic.amount_minor), quotedCurrency: 'CAD', quotedExpiresAt,
+    requestId: randomUUID(),
+    quotedAmountMinor: Number(priceSynthetic.amount_minor), quotedCurrency: 'CAD',
   })
   assert.equal(admitted.status, 'admitted')
   assert.equal(admitted.accountId, buyer.account.id)
   assert.equal(admitted.merchantAccountId, merchant.id)
+  assert.ok(Date.parse(admitted.expiresAt) > Date.now() + 55 * 60_000,
+    'the quote window is server-derived from the published checkout policy')
+  assert.ok(Date.parse(admitted.expiresAt) <= Date.now() + 61 * 60_000,
+    'the server-derived window equals the published policy')
   assert.equal(await buyerCheckoutCount(), 1)
+  const { rows: pinnedRow } = await admin.db.execute<{ quote_publication_id: string | null }>(sql`
+    select quote_publication_id::text as quote_publication_id from public.checkouts where id = ${admitted.checkoutId}::uuid
+  `)
+  assert.match(pinnedRow[0].quote_publication_id ?? '', /^[0-9a-f-]{36}$/,
+    'the admission pins the publication the window was derived from')
 
-  // pending_checkout: re-admission with the SAME request id is NOT an idempotent replay —
-  // the SQL contract has no replay path for admission (idempotency exists only for
-  // activation per payment and restoration per resolution event; the account-wide
-  // pending recheck in §1.4.10 step 6 precedes any insert, and checkouts carries the
-  // unique (account_id, request_id) constraint). The exact derived behavior: the second
-  // admission with the same request id denies pending_checkout, exactly as a different
-  // request id does, and the durable state stays at exactly one pending checkout row.
+  // Topic 12.3 §1.2 (checkpoint 12.3.2): receipt recovery. An EXACT replay of the same
+  // request id - the closed tuple without a quote re-resolution - returns the frozen
+  // receipt unchanged while the checkout is pending: recovery never renews expiry,
+  // performs resolution or takes the new-admission path, so the account-wide pending
+  // recheck cannot block it. The receipt is byte-identical (same checkout, same expiry).
   const { rows: admittedRow } = await admin.db.execute<{ request_id: string }>(sql`
     select request_id::text as request_id from public.checkouts where id = ${admitted.checkoutId}::uuid
   `)
+  const replayed = await store.admitCheckout(actor(), context(), {
+    market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: priceSynthetic.id,
+    requestId: admittedRow[0].request_id,
+    quotedAmountMinor: Number(priceSynthetic.amount_minor), quotedCurrency: 'CAD',
+  })
+  assert.equal(replayed.status, 'admitted')
+  assert.equal(replayed.checkoutId, admitted.checkoutId)
+  assert.equal(replayed.expiresAt, admitted.expiresAt)
+  assert.equal(replayed.merchantAccountId, admitted.merchantAccountId)
+  assert.equal(await buyerCheckoutCount(), 1)
+
+  // An authorized tuple mismatch under the same request id is the typed conflict with
+  // zero checkout fields and zero writes (§1.2).
   await assert.rejects(
     () => store.admitCheckout(actor(), context(), {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: priceSynthetic.id,
-      requestId: admittedRow[0].request_id, merchantAccountId: merchant.id,
-      quotedAmountMinor: Number(priceSynthetic.amount_minor), quotedCurrency: 'CAD', quotedExpiresAt,
+      requestId: admittedRow[0].request_id,
+      quotedAmountMinor: Number(priceSynthetic.amount_minor) + 1, quotedCurrency: 'CAD',
     }),
-    (error: unknown) => error instanceof CommerceError && error.status === 'pending_checkout',
+    (error: unknown) => error instanceof CommerceError && error.status === 'conflict',
   )
+  assert.equal(await buyerCheckoutCount(), 1)
+
+  // A DIFFERENT request id while pending still denies pending_checkout through the
+  // new-admission path (the account-wide recheck), and the durable state stays at
+  // exactly one pending checkout row.
   await assert.rejects(
     () => store.admitCheckout(actor(), context(), {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: priceSynthetic.id,
-      requestId: randomUUID(), merchantAccountId: merchant.id,
+      requestId: randomUUID(),
       quotedAmountMinor: Number(priceSynthetic.amount_minor), quotedCurrency: 'CAD',
-      quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
     }),
     (error: unknown) => error instanceof CommerceError && error.status === 'pending_checkout',
   )
@@ -682,8 +699,8 @@ test('commerce store entry points serve admission, activation and pass reads wit
   await assert.rejects(
     () => store.admitCheckout({ ...context(), accountId: randomUUID(), identity: buyer.identity }, context(), {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: priceSynthetic.id,
-      requestId: randomUUID(), merchantAccountId: merchant.id,
-      quotedAmountMinor: Number(priceSynthetic.amount_minor), quotedCurrency: 'CAD', quotedExpiresAt,
+      requestId: randomUUID(),
+      quotedAmountMinor: Number(priceSynthetic.amount_minor), quotedCurrency: 'CAD',
     }),
     (error: unknown) => error instanceof CommerceError && error.status === 'access_denied',
   )
@@ -704,8 +721,8 @@ test('commerce store entry points serve admission, activation and pass reads wit
   await assert.rejects(
     () => store.admitCheckout(actor(), { deadline: Date.now() - 1_000, signal: AbortSignal.abort() }, {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: priceSynthetic.id,
-      requestId: randomUUID(), merchantAccountId: merchant.id,
-      quotedAmountMinor: Number(priceSynthetic.amount_minor), quotedCurrency: 'CAD', quotedExpiresAt,
+      requestId: randomUUID(),
+      quotedAmountMinor: Number(priceSynthetic.amount_minor), quotedCurrency: 'CAD',
     }),
     (error: unknown) => error instanceof CommerceError && error.status === 'commerce_unavailable',
   )

@@ -793,9 +793,8 @@ test('the billing E2E verification covers financial integrity, lifecycle, reconc
     assert.equal(quote.amountMinor, 2000, 'a new checkout resolves the current offer price')
     const freshAdmission = await world.store.admitCheckout(actor(freshBuyer), context(), {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: quote.priceId,
-      requestId: randomUUID(), merchantAccountId: quote.merchantAccountId,
+      requestId: randomUUID(),
       quotedAmountMinor: quote.amountMinor, quotedCurrency: quote.currency,
-      quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
     })
     assert.equal(freshAdmission.status, 'admitted')
     await world.dispatch(freshAdmission.checkoutId)

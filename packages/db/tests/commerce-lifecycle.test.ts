@@ -252,6 +252,7 @@ test('the pass lifecycle runs end-to-end through the store with pinned terms and
         expectedActivePublication: { kind: 'published', publication: { id: active.id, version: active.version } },
         changes: [{ section: 'commerce', values: {
           activeSellerProfileId: next.activeSellerProfileId, routes: next.routes,
+          checkout: { quoteWindowMinutes: 60 },
           ...(next.offers ? { offers: { schemaVersion: 1, offers: next.offers.offers } } : {}),
         } }],
       },
@@ -350,9 +351,8 @@ test('the pass lifecycle runs end-to-end through the store with pinned terms and
   async function admit(who: typeof buyer, quote: { priceId: string; merchantAccountId: string; amountMinor: number; currency: string }) {
     return store.admitCheckout(actor(who), context(), {
       market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: quote.priceId,
-      requestId: randomUUID(), merchantAccountId: quote.merchantAccountId,
+      requestId: randomUUID(),
       quotedAmountMinor: quote.amountMinor, quotedCurrency: quote.currency,
-      quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
     })
   }
   const settle = (who: typeof buyer, checkoutId: string, amountMinor: number, reference: string) =>

@@ -223,6 +223,20 @@ ALTER TABLE "checkout_dispatch_state" ADD CONSTRAINT "checkout_dispatch_start_tu
       and "checkout_dispatch_state"."session_expires_at_ms" is null
       and "checkout_dispatch_state"."deadline_ms" is null
       and "checkout_dispatch_state"."send_by" is null)
+  -- Topic 12.3 §5.4: legacy uncertain/dispatched rows with no start pins never
+  -- qualify for the new path - the pins are all-or-nothing, so an authorized-start
+  -- row carries the complete tuple and a pre-0020 row keeps NULL provenance.
+  and ("checkout_dispatch_state"."start_invocation_id" is null or (
+      "checkout_dispatch_state"."start_at" is not null
+      and "checkout_dispatch_state"."plan_digest" is not null
+      and "checkout_dispatch_state"."actor_identity_id" is not null
+      and "checkout_dispatch_state"."bound_deployment" is not null
+      and "checkout_dispatch_state"."start_publication_id" is not null
+      and "checkout_dispatch_state"."identity_policy_version" is not null
+      and "checkout_dispatch_state"."acceptance_evidence_id" is not null
+      and "checkout_dispatch_state"."session_expires_at_ms" is not null
+      and "checkout_dispatch_state"."deadline_ms" is not null
+      and "checkout_dispatch_state"."send_by" is not null))
   and ("checkout_dispatch_state"."plan_digest" is null or "checkout_dispatch_state"."plan_digest" ~ '^[0-9a-f]{64}$')
   and ("checkout_dispatch_state"."bound_deployment" is null or btrim("checkout_dispatch_state"."bound_deployment") <> '')
   and ("checkout_dispatch_state"."identity_policy_version" is null
@@ -1112,7 +1126,7 @@ BEGIN
         AND c.provider_checkout_ref IS NOT NULL)
       OR pinned.provider_checkout_ref IS NOT NULL
       OR EXISTS (SELECT 1 FROM public.payments p WHERE p.checkout_id = start_checkout_dispatch.checkout_id) THEN
-      RETURN QUERY SELECT 'checkout_unavailable'::text, pinned.dispatch_state, NULL::uuid;
+      RETURN QUERY SELECT 'checkout_unavailable'::text, NULL::text, NULL::uuid;
       RETURN;
     END IF;
     -- The live predicate's durable SQL portion: Gate 1 through the startup binding
@@ -1133,7 +1147,7 @@ BEGIN
         RETURN QUERY SELECT gate_one.outcome::text, pinned.dispatch_state, NULL::uuid;
         RETURN;
       END IF;
-      RETURN QUERY SELECT 'unavailable'::text, pinned.dispatch_state, NULL::uuid;
+      RETURN QUERY SELECT 'unavailable'::text, NULL::text, NULL::uuid;
       RETURN;
     END IF;
     -- The account-wide checks: an active pass blocks, and the pending check
@@ -1142,28 +1156,28 @@ BEGIN
       SELECT 1 FROM public.access_grants g
       WHERE g.account_id = resolved_account AND g.state = 'granted'
         AND g.starts_at <= now_ts AND now_ts < g.ends_at) THEN
-      RETURN QUERY SELECT 'active_pass'::text, pinned.dispatch_state, NULL::uuid;
+      RETURN QUERY SELECT 'active_pass'::text, NULL::text, NULL::uuid;
       RETURN;
     END IF;
     IF EXISTS (
       SELECT 1 FROM public.checkouts c
       WHERE c.account_id = resolved_account AND c.state = 'pending'
         AND c.id IS DISTINCT FROM start_checkout_dispatch.checkout_id) THEN
-      RETURN QUERY SELECT 'pending_checkout'::text, pinned.dispatch_state, NULL::uuid;
+      RETURN QUERY SELECT 'pending_checkout'::text, NULL::text, NULL::uuid;
       RETURN;
     END IF;
     -- Live checkout pause/release authority through its owning fail-closed
     -- predicate; unknown or stale authority fails closed (§1.3).
     IF NOT EXISTS (SELECT 1 FROM commerce_access.activation_controls_allow(bound_environment, resolved_account)
       WHERE allowed) THEN
-      RETURN QUERY SELECT 'authority_unavailable'::text, pinned.dispatch_state, NULL::uuid;
+      RETURN QUERY SELECT 'authority_unavailable'::text, NULL::text, NULL::uuid;
       RETURN;
     END IF;
     -- Live quote time with a fresh database clock read after the final waits (the
     -- verifier's own preflight enforces the stricter TTL floor).
     now_ts := clock_timestamp();
     IF target.expires_at <= now_ts THEN
-      RETURN QUERY SELECT 'checkout_unavailable'::text, pinned.dispatch_state, NULL::uuid;
+      RETURN QUERY SELECT 'checkout_unavailable'::text, NULL::text, NULL::uuid;
       RETURN;
     END IF;
     RETURN QUERY SELECT 'allowed'::text, pinned.dispatch_state, chain.merchant_account_id;
@@ -1183,18 +1197,18 @@ BEGIN
       OR EXISTS (SELECT 1 FROM public.checkouts c WHERE c.id = start_checkout_dispatch.checkout_id
         AND c.provider_checkout_ref IS NOT NULL)
       OR EXISTS (SELECT 1 FROM public.payments p WHERE p.checkout_id = start_checkout_dispatch.checkout_id) THEN
-      RETURN QUERY SELECT 'checkout_unavailable'::text, pinned.dispatch_state, NULL::uuid;
+      RETURN QUERY SELECT 'checkout_unavailable'::text, NULL::text, NULL::uuid;
       RETURN;
     END IF;
     IF expected_merchant_account_id IS DISTINCT FROM chain.merchant_account_id
       OR pinned.start_invocation_id IS NOT NULL THEN
-      RETURN QUERY SELECT 'checkout_unavailable'::text, pinned.dispatch_state, NULL::uuid;
+      RETURN QUERY SELECT 'checkout_unavailable'::text, NULL::text, NULL::uuid;
       RETURN;
     END IF;
     -- Zero prior start: a legacy row with no complete start tuple can never start,
     -- and an already-started row cannot start again (§5.1 start binding).
     IF pinned.start_invocation_id IS NOT NULL THEN
-      RETURN QUERY SELECT 'checkout_unavailable'::text, pinned.dispatch_state, NULL::uuid;
+      RETURN QUERY SELECT 'checkout_unavailable'::text, NULL::text, NULL::uuid;
       RETURN;
     END IF;
     -- The live predicate's durable SQL portion reruns under the held locks, and
@@ -1216,26 +1230,26 @@ BEGIN
         RETURN QUERY SELECT gate_one.outcome::text, pinned.dispatch_state, NULL::uuid;
         RETURN;
       END IF;
-      RETURN QUERY SELECT 'unavailable'::text, pinned.dispatch_state, NULL::uuid;
+      RETURN QUERY SELECT 'unavailable'::text, NULL::text, NULL::uuid;
       RETURN;
     END IF;
     IF EXISTS (
       SELECT 1 FROM public.access_grants g
       WHERE g.account_id = resolved_account AND g.state = 'granted'
         AND g.starts_at <= now_ts AND now_ts < g.ends_at) THEN
-      RETURN QUERY SELECT 'active_pass'::text, pinned.dispatch_state, NULL::uuid;
+      RETURN QUERY SELECT 'active_pass'::text, NULL::text, NULL::uuid;
       RETURN;
     END IF;
     IF EXISTS (
       SELECT 1 FROM public.checkouts c
       WHERE c.account_id = resolved_account AND c.state = 'pending'
         AND c.id IS DISTINCT FROM start_checkout_dispatch.checkout_id) THEN
-      RETURN QUERY SELECT 'pending_checkout'::text, pinned.dispatch_state, NULL::uuid;
+      RETURN QUERY SELECT 'pending_checkout'::text, NULL::text, NULL::uuid;
       RETURN;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM commerce_access.activation_controls_allow(bound_environment, resolved_account)
       WHERE allowed) THEN
-      RETURN QUERY SELECT 'authority_unavailable'::text, pinned.dispatch_state, NULL::uuid;
+      RETURN QUERY SELECT 'authority_unavailable'::text, NULL::text, NULL::uuid;
       RETURN;
     END IF;
     -- All time limits are checked after the waits with a fresh database clock,
@@ -1248,7 +1262,7 @@ BEGIN
       OR send_by <= now_ts
       OR deadline_ms <= now_ms
       OR session_expires_at_ms <= now_ms THEN
-      RETURN QUERY SELECT 'checkout_unavailable'::text, pinned.dispatch_state, NULL::uuid;
+      RETURN QUERY SELECT 'checkout_unavailable'::text, NULL::text, NULL::uuid;
       RETURN;
     END IF;
     -- The start transition atomically pins the session expiry, operation deadline
@@ -1285,7 +1299,7 @@ BEGIN
     OR target.state IS DISTINCT FROM 'pending'
     OR (SELECT c.provider_checkout_ref FROM public.checkouts c
         WHERE c.id = start_checkout_dispatch.checkout_id) IS DISTINCT FROM expected_provider_checkout_ref THEN
-    RETURN QUERY SELECT 'checkout_unresolved'::text, pinned.dispatch_state, NULL::uuid;
+    RETURN QUERY SELECT 'checkout_unresolved'::text, NULL::text, NULL::uuid;
     RETURN;
   END IF;
   IF pinned.start_invocation_id IS DISTINCT FROM invocation_id
@@ -1298,7 +1312,7 @@ BEGIN
     OR pinned.deadline_ms IS DISTINCT FROM deadline_ms
     OR pinned.send_by IS DISTINCT FROM send_by
     OR pinned.start_publication_id IS NULL THEN
-    RETURN QUERY SELECT 'checkout_unresolved'::text, pinned.dispatch_state, NULL::uuid;
+    RETURN QUERY SELECT 'checkout_unresolved'::text, NULL::text, NULL::uuid;
     RETURN;
   END IF;
   -- The committed request record with its exact deadline and scope digest must
@@ -1310,7 +1324,7 @@ BEGIN
       AND request.plan_digest = plan_digest
       AND request.deadline_ms = deadline_ms
       AND request.merchant_account_id = expected_merchant_account_id) THEN
-    RETURN QUERY SELECT 'checkout_unresolved'::text, pinned.dispatch_state, NULL::uuid;
+    RETURN QUERY SELECT 'checkout_unresolved'::text, NULL::text, NULL::uuid;
     RETURN;
   END IF;
   -- Clocks rechecked after the waits with a fresh database clock: the original
@@ -1323,7 +1337,7 @@ BEGIN
     OR session_expires_at_ms <= now_ms
     OR target.expires_at <= now_ts
     OR provider_session_expires_at <= now_ts THEN
-    RETURN QUERY SELECT 'checkout_unresolved'::text, pinned.dispatch_state, NULL::uuid;
+    RETURN QUERY SELECT 'checkout_unresolved'::text, NULL::text, NULL::uuid;
     RETURN;
   END IF;
   -- The original pinned publication must remain the active publication, and the
@@ -1334,7 +1348,7 @@ BEGIN
       WHERE a.environment = bound_environment) IS DISTINCT FROM pinned.start_publication_id
     OR NOT commerce_access.has_provisioned_merchant_binding(bound_environment, bound_deployment,
       expected_merchant_account_id) THEN
-    RETURN QUERY SELECT 'binding_changed'::text, pinned.dispatch_state, NULL::uuid;
+    RETURN QUERY SELECT 'binding_changed'::text, NULL::text, NULL::uuid;
     RETURN;
   END IF;
   -- The live predicate's durable SQL portion reruns under the held locks with the
@@ -1350,7 +1364,7 @@ BEGIN
   END LOOP;
   IF gate_one_rows <> 1 OR gate_one.outcome IS DISTINCT FROM 'admitted'
     OR gate_one.account_id IS DISTINCT FROM resolved_account THEN
-    RETURN QUERY SELECT 'checkout_unresolved'::text, pinned.dispatch_state, NULL::uuid;
+    RETURN QUERY SELECT 'checkout_unresolved'::text, NULL::text, NULL::uuid;
     RETURN;
   END IF;
   -- Live checkout pause/release authority through its owning fail-closed predicate;
@@ -1358,7 +1372,7 @@ BEGIN
   -- credential/route authority, not the account-wide admission checks (§1.3).
   IF NOT EXISTS (SELECT 1 FROM commerce_access.activation_controls_allow(bound_environment, resolved_account)
     WHERE allowed) THEN
-    RETURN QUERY SELECT 'authority_unavailable'::text, pinned.dispatch_state, NULL::uuid;
+    RETURN QUERY SELECT 'authority_unavailable'::text, NULL::text, NULL::uuid;
     RETURN;
   END IF;
   RETURN QUERY SELECT 'allowed'::text, pinned.dispatch_state, NULL::uuid;

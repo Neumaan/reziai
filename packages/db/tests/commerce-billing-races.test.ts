@@ -246,9 +246,8 @@ test('the deterministic billing race matrix holds invariants under observed lock
       assert.equal(work.webhookEventId, receiptId)
       const admit = () => admission.store.admitCheckout(actor(buyer), context(), {
         market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: world.price.id,
-        requestId: randomUUID(), merchantAccountId: world.merchantId,
+        requestId: randomUUID(),
         quotedAmountMinor: Number(world.price.amount_minor), quotedCurrency: 'CAD',
-        quotedExpiresAt: new Date(Date.now() + 10 * 60_000),
       })
       if (admissionFirst) {
         const holder = await holdBillingTransaction(observe, (tx) =>

@@ -65,6 +65,13 @@ export type CommerceStatus =
   // The claimed billing fence is gone (reclaimed, expired or foreign): the caller
   // holds no authority and must neither complete, fail nor reapply (§3.1).
   | 'lost'
+  // Topic 12.3 §§1.3/2.4/5.1-5.2 (checkpoint 12.3.2): the first-dispatch surface
+  // vocabulary. checkout_unavailable is the deterministic pre-start refusal (no
+  // verifier configured, an ineligible or expired checkout, a refused preflight);
+  // binding_changed is the evidence writer's closed scope/generation denial; both
+  // commit no start, evidence or reference and never broaden the admission surface.
+  | 'checkout_unavailable'
+  | 'binding_changed'
 
 // SQL-to-domain outcome translation tables (authoritative sources: migration 0012
 // resolve_catalog_price / admit_checkout / activate_pass / revoke_pass / restore_pass /
@@ -85,6 +92,10 @@ export const commerceAdmissionErrorMap: Readonly<Record<string, CommerceStatus>>
   offer_unavailable: 'offer_unavailable',
   active_pass: 'active_pass',
   pending_checkout: 'pending_checkout',
+  // Topic 12.3 §1.2 (checkpoint 12.3.2): an authorized replay whose immutable
+  // tuple mismatches the frozen row is the typed 409 conflict with zero checkout
+  // fields and zero writes.
+  conflict: 'conflict',
   unavailable: 'commerce_unavailable',
 })
 const resolutionErrorMap: Readonly<Record<string, CommerceStatus>> = Object.freeze({
@@ -253,6 +264,69 @@ export type CheckoutAdmissionReceipt = {
   expiresAt: string
 }
 
+// Topic 12.3 §5.1 (checkpoint 12.3.2): the authorized-start ABI's closed results.
+// The zero-write prepare gate resolves only the originating merchant UUID for the
+// trusted server-side caller (matching the Topic 7.8 prepared result); the
+// committed start pins the complete provenance and is the only transition into
+// dispatch_started_uncertain; the zero-write exposure gate authorizes the one URL
+// disclosure after the confirmed reference persistence. Typed denials carry zero
+// payload fields and commit zero writes.
+export type CheckoutDispatchPrepare = { outcome: 'allowed'; dispatchState: 'not_dispatched'; merchantAccountId: string }
+export type CheckoutDispatchStart = { outcome: 'recorded'; dispatchState: 'dispatch_started_uncertain' }
+export type CheckoutDispatchExposure = { outcome: 'allowed'; dispatchState: 'dispatched' }
+export type CheckoutDispatchGate =
+  | CheckoutDispatchPrepare
+  | CheckoutDispatchStart
+  | CheckoutDispatchExposure
+  | { outcome: CommerceStatus }
+
+// Topic 12.3 §5.1: the store fixes the mode; no browser selector reaches it.
+export type CheckoutDispatchOperation = 'check_prepare' | 'start' | 'check_exposure'
+
+export type CheckoutDispatchRequest = {
+  checkoutId: string
+  checkoutRequestId: string
+  invocationId: string
+  operation: CheckoutDispatchOperation
+  identityPolicyVersion: string
+  sessionExpiresAtMs: number
+  deadlineMs: number
+  planDigest?: string
+  sendByUtc?: string
+  expectedMerchantAccountId?: string
+  expectedProviderCheckoutRef?: string
+  providerSessionExpiresAtUtc?: string
+}
+
+// The dispatch-surface denial translation: the closed 12.3 vocabulary maps to the
+// commerce error statuses; unknown outcomes fail closed as commerce_unavailable.
+const dispatchGateErrorMap: Readonly<Record<string, CommerceStatus>> = Object.freeze({
+  invalid_request: 'invalid_request',
+  access_denied: 'access_denied',
+  unavailable: 'commerce_unavailable',
+  offer_unavailable: 'offer_unavailable',
+  active_pass: 'active_pass',
+  pending_checkout: 'pending_checkout',
+  stale_policy: 'stale_policy',
+  acceptance_required: 'acceptance_required',
+  eligibility_required: 'eligibility_required',
+  market_unavailable: 'market_unavailable',
+  policy_unavailable: 'policy_unavailable',
+  scope_unavailable: 'scope_unavailable',
+  scope_mismatch: 'scope_mismatch',
+  authority_unavailable: 'authority_unavailable',
+  checkout_unavailable: 'checkout_unavailable',
+  checkout_unresolved: 'checkout_unresolved',
+  binding_changed: 'binding_conflict',
+  binding_conflict: 'binding_conflict',
+  conflict: 'conflict',
+  not_found: 'not_found',
+})
+
+// Topic 12.3 §2.7: the bounded expiry sweep's keyset cursor and candidate row.
+export type ExpiredCheckoutCandidate = { checkoutId: string; expiresAt: string }
+export type ExpirySweepCursor = { afterExpiresAt: string; afterCheckoutId: string } | null
+
 export type PassActivationReceipt = {
   status: 'granted'
   grantId: string
@@ -393,6 +467,12 @@ type AdmissionRow = {
   account_id: string | null
   merchant_account_id: string | null
   expires_at: Date | null
+}
+
+type DispatchGateRow = {
+  outcome: string
+  dispatch_state: string | null
+  merchant_account_id: string | null
 }
 
 type ActivationRow = {
@@ -800,7 +880,20 @@ export function createCommerceStore(db: Database, deployment: {
           and has_function_privilege(current_user,
             'commerce_access.resolve_catalog_price(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, char, uuid)', 'EXECUTE')
           and has_function_privilege(current_user,
-            'commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, uuid, bigint, char, timestamptz)', 'EXECUTE')
+            'commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, bigint, char)', 'EXECUTE')
+          and to_regprocedure('commerce_access.admit_checkout(public.governance_environment, text, text, bigint, boolean, bigint, text, text, text, uuid, uuid, uuid, uuid, bigint, char, timestamptz)') is null
+          and has_function_privilege(current_user,
+            'commerce_access.start_checkout_dispatch(public.governance_environment, text, text, bigint, boolean, bigint, text, uuid, uuid, uuid, uuid, text, text, bigint, bigint, timestamptz, text, uuid, text, timestamptz)', 'EXECUTE')
+          and has_function_privilege(current_user,
+            'commerce_access.read_expired_undispatched_checkouts(public.governance_environment, text, timestamptz, uuid, integer)', 'EXECUTE')
+          and not has_function_privilege(current_user,
+            'commerce_access.start_checkout_dispatch(public.governance_environment, text, text, bigint, boolean, bigint, text, uuid, uuid, uuid, uuid, text, text, bigint, bigint, timestamptz, text, uuid, text, timestamptz)', 'EXECUTE WITH GRANT OPTION')
+          and not has_function_privilege(to_regrole('resume_provider_verifier'),
+            'commerce_access.start_checkout_dispatch(public.governance_environment, text, text, bigint, boolean, bigint, text, uuid, uuid, uuid, uuid, text, text, bigint, bigint, timestamptz, text, uuid, text, timestamptz)', 'EXECUTE')
+          and not has_function_privilege(to_regrole('resume_provider_verifier'),
+            'commerce_access.read_expired_undispatched_checkouts(public.governance_environment, text, timestamptz, uuid, integer)', 'EXECUTE')
+          and not has_function_privilege(current_user,
+            'commerce_access.record_dodo_dispatch_request(uuid, jsonb)', 'EXECUTE')
           and has_function_privilege(current_user,
             'commerce_access.effective_pass(public.governance_environment, text, text, text, uuid)', 'EXECUTE')
           and has_function_privilege(current_user,
@@ -852,18 +945,20 @@ export function createCommerceStore(db: Database, deployment: {
       `)
       if (billing[0]?.restricted !== true) throw new Error('Commerce database role unavailable or overprivileged')
       const { rows: provider } = await db.execute<{ restricted: boolean }>(sql`
-        with expected(signature, allowed, allowed_role) as (values
+        with expected(signature, allowed, allowed_role, required_volatility) as (values
           ('commerce_access.has_provisioned_merchant_binding(public.governance_environment,text,uuid)', true,
-            'resume_commerce_runtime'),
-          ('commerce_access.read_dodo_verifier_candidates()', false, 'resume_provider_verifier'),
-          ('commerce_access.record_dodo_evidence(uuid,uuid,jsonb)', false, 'resume_provider_verifier'),
-          ('commerce_access.read_dodo_invocation_target(text,uuid)', false, 'resume_provider_verifier')
+            'resume_commerce_runtime', 'stable'),
+          ('commerce_access.read_dodo_verifier_candidates()', false, 'resume_provider_verifier', 'stable'),
+          ('commerce_access.record_dodo_evidence(uuid,uuid,jsonb)', false, 'resume_provider_verifier', 'volatile'),
+          ('commerce_access.read_dodo_invocation_target(text,uuid)', false, 'resume_provider_verifier', 'volatile'),
+          ('commerce_access.record_dodo_dispatch_request(uuid,jsonb)', false, 'resume_provider_verifier', 'volatile')
         )
         select not exists (
           select from expected left join pg_proc p on p.oid = to_regprocedure(expected.signature)
           join pg_namespace n on n.nspname = 'commerce_access'
           where p.oid is null or p.proowner <> n.nspowner or not p.prosecdef
             or p.proconfig is distinct from array['search_path=pg_catalog, pg_temp']
+            or p.provolatile <> expected.required_volatility
             or has_function_privilege(current_user, p.oid, 'EXECUTE') is distinct from expected.allowed
             or has_function_privilege(to_regrole(expected.allowed_role), p.oid, 'EXECUTE') is not true
             or has_function_privilege(to_regrole(expected.allowed_role), p.oid, 'EXECUTE WITH GRANT OPTION') is distinct from false
@@ -1079,19 +1174,22 @@ export function createCommerceStore(db: Database, deployment: {
       })
     },
 
-    // Checkout admission (Topic 12.1 §1.4.10): admit_checkout runs as the final SQL
-    // operation before commit inside the store-owned transaction; the receipt is
-    // returned only after the transaction commits. Every typed denial aborts the
-    // transaction with zero checkout rows.
+    // Checkout admission and receipt recovery (Topic 12.3 §1.2/§5.1, checkpoint
+    // 12.3.2): the replacement admit_checkout runs as the final SQL operation before
+    // commit inside the store-owned transaction; the receipt is returned only after
+    // the transaction commits. The caller supplies the original closed tuple only -
+    // no expiry and no merchant; SQL resolves the merchant from the immutable price,
+    // derives the quote window from the active commerce.checkout publication and pins
+    // that publication. An exact replay of a known (account, requestId) returns the
+    // frozen receipt unchanged with zero writes; an authorized tuple mismatch is the
+    // typed conflict. Every typed denial aborts the transaction with zero rows.
     admitCheckout(actor: CommerceActor, context: IdentityContext, request: {
       market: string
       offerId: string
       catalogPriceId: string
       requestId: string
-      merchantAccountId: string
       quotedAmountMinor: number
       quotedCurrency: string
-      quotedExpiresAt: Date
     }): Promise<CheckoutAdmissionReceipt> {
       if (actor.identity.provider !== 'clerk' || actor.identity.issuer !== issuer) {
         return Promise.reject(new CommerceError('access_denied'))
@@ -1107,13 +1205,11 @@ export function createCommerceStore(db: Database, deployment: {
         requireUuid(actor.accountId, () => new CommerceError('access_denied'))
         requireUuid(request.catalogPriceId, invalidRequest)
         requireUuid(request.requestId, invalidRequest)
-        requireUuid(request.merchantAccountId, invalidRequest)
         requirePositiveAmountMinor(request.quotedAmountMinor, invalidRequest)
       } catch (error) {
         return Promise.reject(error)
       }
-      if (typeof request.quotedCurrency !== 'string' || !currencyPattern.test(request.quotedCurrency) ||
-          !(request.quotedExpiresAt instanceof Date) || !Number.isFinite(request.quotedExpiresAt.getTime())) {
+      if (typeof request.quotedCurrency !== 'string' || !currencyPattern.test(request.quotedCurrency)) {
         return Promise.reject(new CommerceError('invalid_request'))
       }
       return transact(context, async (tx) => {
@@ -1121,8 +1217,8 @@ export function createCommerceStore(db: Database, deployment: {
           select * from commerce_access.admit_checkout(
             ${binding}, ${actor.identity.subject},
             ${request.market}, ${request.offerId}, ${actor.accountId}::uuid,
-            ${request.catalogPriceId}::uuid, ${request.requestId}::uuid, ${request.merchantAccountId}::uuid,
-            ${request.quotedAmountMinor}::bigint, ${request.quotedCurrency}, ${request.quotedExpiresAt})
+            ${request.catalogPriceId}::uuid, ${request.requestId}::uuid,
+            ${request.quotedAmountMinor}::bigint, ${request.quotedCurrency})
         `)
         if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
         const row = rows[0]
@@ -1130,8 +1226,9 @@ export function createCommerceStore(db: Database, deployment: {
         // verifier's own typed outcome — acceptance_required, eligibility_required,
         // market_unavailable, policy_unavailable, scope_unavailable, scope_mismatch,
         // stale_policy — with setup_required mapping to access_denied and the SQL's own
-        // unavailable mapping to commerce_unavailable, the policy.ts precedent); every
-        // typed denial aborts with zero insert attempts and zero receipts.
+        // unavailable mapping to commerce_unavailable, the policy.ts precedent); the
+        // 12.3.2 conflict and every other typed denial aborts with zero insert
+        // attempts, zero writes and zero receipts.
         const denial = typedDenial(commerceAdmissionErrorMap, row)
         if (denial) throw denial
         if (row.outcome !== 'admitted' || !row.checkout_id || !row.account_id ||
@@ -1146,6 +1243,132 @@ export function createCommerceStore(db: Database, deployment: {
           merchantAccountId: row.merchant_account_id,
           expiresAt: iso(row.expires_at, 'commerce_unavailable'),
         }
+      })
+    },
+
+    // Topic 12.3 §1.3/§5.1 (checkpoint 12.3.2): the authorized-start ABI. One
+    // narrowly scoped grant carries the three modes - the zero-write check-only
+    // prepare gate (before the private socket), the committed start transition
+    // that pins the complete provenance, and the zero-write check-only exposure
+    // gate (after the confirmed reference persistence). The store fixes the mode;
+    // every typed denial commits zero writes and surfaces with zero payload
+    // fields. The original deadline and the verified gateway session expiry are
+    // exact safe-integer UTC milliseconds, and the current verified
+    // identity-policy version binds the observation to the authoritative policy
+    // under #1.
+    async startCheckoutDispatch(actor: Pick<CommerceActor, 'identity'>, context: IdentityContext,
+      request: CheckoutDispatchRequest): Promise<CheckoutDispatchGate> {
+      if (actor.identity.provider !== 'clerk' || actor.identity.issuer !== issuer) {
+        throw new CommerceError('access_denied')
+      }
+      if (request.operation !== 'check_prepare' && request.operation !== 'start' && request.operation !== 'check_exposure') {
+        throw new CommerceError('invalid_request')
+      }
+      const prepare = request.operation === 'check_prepare'
+      const start = request.operation === 'start'
+      // Pre-SQL input discipline for the closed mode shape (§5.1): check_prepare
+      // requires NULL plan digest, cutoff, expected merchant, reference and
+      // provider expiry; start requires the digest, cutoff and exact prepared
+      // merchant with NULL reference and provider expiry; check_exposure requires
+      // all of them from the held invocation and the exact private result.
+      try {
+        requireUuid(request.checkoutId, invalidRequest)
+        requireUuid(request.checkoutRequestId, invalidRequest)
+        requireUuid(request.invocationId, invalidRequest)
+        if (typeof request.identityPolicyVersion !== 'string' || !request.identityPolicyVersion ||
+            !Number.isSafeInteger(request.sessionExpiresAtMs) || request.sessionExpiresAtMs <= 0 ||
+            !Number.isSafeInteger(request.deadlineMs) || request.deadlineMs <= 0 ||
+            request.deadlineMs > request.sessionExpiresAtMs) {
+          throw invalidRequest()
+        }
+        if (prepare) {
+          if (request.planDigest !== undefined || request.sendByUtc !== undefined ||
+              request.expectedMerchantAccountId !== undefined ||
+              request.expectedProviderCheckoutRef !== undefined ||
+              request.providerSessionExpiresAtUtc !== undefined) throw invalidRequest()
+        } else {
+          if (typeof request.planDigest !== 'string' || !/^[0-9a-f]{64}$/.test(request.planDigest) ||
+              typeof request.sendByUtc !== 'string' || !Number.isFinite(Date.parse(request.sendByUtc)) ||
+              typeof request.expectedMerchantAccountId !== 'string') throw invalidRequest()
+          requireUuid(request.expectedMerchantAccountId, invalidRequest)
+          if (start) {
+            if (request.expectedProviderCheckoutRef !== undefined ||
+                request.providerSessionExpiresAtUtc !== undefined) throw invalidRequest()
+          } else {
+            if (typeof request.expectedProviderCheckoutRef !== 'string' ||
+                request.expectedProviderCheckoutRef.length < 1 || request.expectedProviderCheckoutRef.length > 256 ||
+                typeof request.providerSessionExpiresAtUtc !== 'string' ||
+                !Number.isFinite(Date.parse(request.providerSessionExpiresAtUtc))) throw invalidRequest()
+          }
+        }
+      } catch (error) {
+        throw error instanceof CommerceError ? error : invalidRequest()
+      }
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<DispatchGateRow>(sql`
+          select * from commerce_access.start_checkout_dispatch(
+            ${binding}, ${actor.identity.subject}, ${request.checkoutId}::uuid,
+            ${request.checkoutRequestId}::uuid, ${request.invocationId}::uuid,
+            ${request.planDigest ?? null}, ${request.identityPolicyVersion},
+            ${request.sessionExpiresAtMs}::bigint, ${request.deadlineMs}::bigint,
+            ${request.sendByUtc ? new Date(request.sendByUtc) : null}, ${request.operation},
+            ${request.expectedMerchantAccountId ? request.expectedMerchantAccountId : null}::uuid,
+            ${request.expectedProviderCheckoutRef ?? null},
+            ${request.providerSessionExpiresAtUtc ? new Date(request.providerSessionExpiresAtUtc) : null})
+        `)
+        if (rows.length !== 1) throw new CommerceError('commerce_unavailable')
+        const row = rows[0]
+        // Typed denials carry zero payload fields (§5.1: both payload columns NULL)
+        // and never broaden the surface; the three success shapes are closed.
+        if (row.outcome !== 'allowed' && row.outcome !== 'recorded') {
+          const denial = typedDenial(dispatchGateErrorMap, row)
+          if (denial) throw denial
+          throw new CommerceError('commerce_unavailable')
+        }
+        if (request.operation === 'check_prepare') {
+          if (row.outcome !== 'allowed' || row.dispatch_state !== 'not_dispatched' || !row.merchant_account_id) {
+            throw new CommerceError('commerce_unavailable')
+          }
+          return { outcome: 'allowed' as const, dispatchState: 'not_dispatched' as const, merchantAccountId: row.merchant_account_id }
+        }
+        if (request.operation === 'start') {
+          if (row.outcome !== 'recorded' || row.dispatch_state !== 'dispatch_started_uncertain' ||
+              row.merchant_account_id !== null) {
+            throw new CommerceError('commerce_unavailable')
+          }
+          return { outcome: 'recorded' as const, dispatchState: 'dispatch_started_uncertain' as const }
+        }
+        if (row.outcome !== 'allowed' || row.dispatch_state !== 'dispatched' || row.merchant_account_id !== null) {
+          throw new CommerceError('commerce_unavailable')
+        }
+        return { outcome: 'allowed' as const, dispatchState: 'dispatched' as const }
+      })
+    },
+
+    // Topic 12.3 §2.7 (checkpoint 12.3.2): the commerce-only expiry selector for
+    // the bounded sweep. Read-only, keyset-paginated, capped in SQL at the 25-row
+    // code-enforced ceiling, projecting only (checkout_id, expires_at) ordered
+    // ascending by (expires_at, checkout_id). The store requires the bound local
+    // deployment; no buyer, provider or payment fields cross this boundary.
+    async readExpiredUndispatchedCheckouts(context: IdentityContext, cursor: ExpirySweepCursor,
+      rowLimit: number): Promise<ExpiredCheckoutCandidate[]> {
+      if (!Number.isInteger(rowLimit) || rowLimit < 1 || rowLimit > 25) {
+        throw new CommerceError('invalid_request')
+      }
+      return transact(context, async (tx) => {
+        const { rows } = await tx.execute<{ checkout_id: string; expires_at: Date }>(sql`
+          select checkout_id, expires_at from commerce_access.read_expired_undispatched_checkouts(
+            ${environment}, ${deploymentId},
+            ${cursor ? new Date(cursor.afterExpiresAt) : null}, ${cursor ? cursor.afterCheckoutId : null}::uuid,
+            ${rowLimit})
+        `)
+        return rows.map((row) => {
+          if (typeof row.checkout_id !== 'string' || !(row.expires_at instanceof Date) ||
+              !Number.isFinite(row.expires_at.getTime())) {
+            throw new CommerceError('commerce_unavailable')
+          }
+          return { checkoutId: row.checkout_id, expiresAt: iso(row.expires_at, 'commerce_unavailable') }
+        })
       })
     },
 

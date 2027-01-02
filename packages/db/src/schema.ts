@@ -993,6 +993,17 @@ export const checkoutDispatchState = pgTable('checkout_dispatch_state', {
         and ${table.sessionExpiresAtMs} is null
         and ${table.deadlineMs} is null
         and ${table.sendBy} is null)
+    and (${table.startInvocationId} is null or (
+        ${table.startAt} is not null
+        and ${table.planDigest} is not null
+        and ${table.actorIdentityId} is not null
+        and ${table.boundDeployment} is not null
+        and ${table.startPublicationId} is not null
+        and ${table.identityPolicyVersion} is not null
+        and ${table.acceptanceEvidenceId} is not null
+        and ${table.sessionExpiresAtMs} is not null
+        and ${table.deadlineMs} is not null
+        and ${table.sendBy} is not null))
     and (${table.planDigest} is null or ${table.planDigest} ~ '^[0-9a-f]{64}$')
     and (${table.boundDeployment} is null or btrim(${table.boundDeployment}) <> '')
     and (${table.identityPolicyVersion} is null
