@@ -438,73 +438,94 @@ for (const control of controls) {
   }
 }
 
-// ---- baseline ---------------------------------------------------------------
+// ---- baseline and the shared control worktree -------------------------------
+// One disposable, dependency-installed worktree hosts the baseline and every
+// control. The MAIN working tree is never mutated. Before and after every
+// control the worktree is verified pristine (git status empty) so a mutation
+// can never leak into the next control; the worktree is removed at the end
+// and `git worktree list` is verified clean.
 if (gitStatus() !== '') {
   console.error('Refusing to run mutation controls on a dirty working tree (restore reliability).')
   process.exit(1)
 }
-const baselineWorktree = createWorktree()
-let baselineOk = true
+function worktreeStatus(dir) {
+  return execFileSync('git', ['status', '--porcelain'], { cwd: dir, encoding: 'utf8' })
+}
+function restoreWorktreeFile(dir, file) {
+  execFileSync('git', ['checkout', '--', file], { cwd: dir, encoding: 'utf8' })
+}
+
+const worktree = createWorktree()
+let exitCode = 0
 try {
+  let baselineOk = true
   for (const baseline of [
     { label: 'prototype suite', ...protoTest('*.test.ts', '.*') },
     { label: 'config editor-policy suite', ...configTest('.*') },
   ]) {
     if (baseline.label === 'prototype suite' && !browserBin) {
-      console.log(`baseline NOTE: prototype suite runs without BROWSER_BIN; the browser suite skips loudly (hosted CI runs it with its standard browser)`)
+      console.log('baseline NOTE: prototype suite runs without BROWSER_BIN; the browser suite skips loudly (hosted CI runs it with its standard browser)')
     }
-    const result = run(baseline.command, join(baselineWorktree, baseline.cwdRelative), baseline.env)
+    const result = run(baseline.command, join(worktree, baseline.cwdRelative), baseline.env)
     if (result.status !== 0) {
-      console.error(`BASELINE FAILED: ${baseline.label}\n${result.stdout}\n${result.stderr}`)
+      console.error(`BASELINE FAILED: ${baseline.label}\n${result.stdout.slice(-4000)}\n${result.stderr.slice(-2000)}`)
       baselineOk = false
       break
     }
     console.log(`baseline PASS: ${baseline.label}`)
   }
+  if (!baselineOk) {
+    exitCode = 1
+  } else {
+    // ---- controls ------------------------------------------------------------
+    const outcomes = []
+    for (const control of controls) {
+      if (control.requiresBrowser && !browserBin) {
+        outcomes.push({ id: control.id, status: 'SKIPPED', detail: 'BROWSER_BIN not provided' })
+        console.log(`SKIP  control ${control.id}: ${control.mutation} (no BROWSER_BIN; run in an environment with a Chromium binary)`)
+        continue
+      }
+      let status = 'UNEXPECTED'
+      let detail = ''
+      try {
+        if (worktreeStatus(worktree) !== '') {
+          throw new Error('the control worktree is not pristine before the mutation')
+        }
+        applyMutation(worktree, control.file, control.apply())
+        const designated = control.designated
+        const result = run(designated.command, join(worktree, designated.cwdRelative), designated.env)
+        const output = `${result.stdout}\n${result.stderr}`
+        if (result.status === 0) {
+          status = 'FAIL'
+          detail = 'the designated regression test still passed under the mutation (insufficient coverage)'
+        } else {
+          const verdict = controlPasses({ output, designatedName: designated.name, expectedReason: control.expectedReason })
+          status = verdict.pass ? 'PASS' : 'FAIL'
+          detail = verdict.detail
+        }
+      } catch (error) {
+        status = 'FAIL'
+        detail = `mutation harness error: ${error instanceof Error ? error.message : String(error)}`
+      } finally {
+        restoreWorktreeFile(worktree, control.file)
+        if (worktreeStatus(worktree) !== '') {
+          status = 'FAIL'
+          detail = `worktree restoration verification failed:\n${worktreeStatus(worktree)}`
+        }
+      }
+      outcomes.push({ id: control.id, status, detail })
+      console.log(`${status === 'PASS' ? 'PASS ' : 'FAIL '} control ${control.id}: ${control.mutation} — ${detail}`)
+    }
+    const failed = outcomes.filter((outcome) => outcome.status !== 'PASS')
+    console.log(`\n${outcomes.filter((o) => o.status === 'PASS').length}/${controls.length} mutation controls passed`)
+    if (failed.length > 0) exitCode = 1
+  }
 } finally {
-  removeWorktree(baselineWorktree)
-}
-if (!baselineOk) process.exit(1)
-
-// ---- controls ----------------------------------------------------------------
-const outcomes = []
-for (const control of controls) {
-  if (control.requiresBrowser && !browserBin) {
-    outcomes.push({ id: control.id, status: 'SKIPPED', detail: 'BROWSER_BIN not provided' })
-    console.log(`SKIP  control ${control.id}: ${control.mutation} (no BROWSER_BIN; run in an environment with a Chromium binary)`)
-    continue
+  removeWorktree(worktree)
+  const list = worktreeList()
+  if (!list.trim().startsWith(repo) || list.split('\n').filter(Boolean).length > 1) {
+    console.error(`worktree cleanup verification failed:\n${list}`)
+    exitCode = 1
   }
-  let worktree
-  let status = 'UNEXPECTED'
-  let detail = ''
-  try {
-    worktree = createWorktree()
-    applyMutation(worktree, control.file, control.apply())
-    const designated = control.designated
-    const result = run(designated.command, join(worktree, designated.cwdRelative), designated.env)
-    const output = `${result.stdout}\n${result.stderr}`
-    if (result.status === 0) {
-      status = 'FAIL'
-      detail = 'the designated regression test still passed under the mutation (insufficient coverage)'
-    } else {
-      const verdict = controlPasses({ output, designatedName: designated.name, expectedReason: control.expectedReason })
-      status = verdict.pass ? 'PASS' : 'FAIL'
-      detail = verdict.detail
-    }
-  } catch (error) {
-    status = 'FAIL'
-    detail = `mutation harness error: ${error instanceof Error ? error.message : String(error)}`
-  } finally {
-    if (worktree) removeWorktree(worktree)
-    if (!worktreeList().includes(repo) || worktreeList().split('\n').length > 2) {
-      status = 'FAIL'
-      detail = `worktree cleanup verification failed:\n${worktreeList()}`
-    }
-  }
-  outcomes.push({ id: control.id, status, detail })
-  console.log(`${status === 'PASS' ? 'PASS ' : 'FAIL '} control ${control.id}: ${control.mutation} — ${detail}`)
 }
-
-const failed = outcomes.filter((outcome) => outcome.status !== 'PASS')
-console.log(`\n${outcomes.filter((o) => o.status === 'PASS').length}/${controls.length} mutation controls passed`)
-process.exit(failed.length === 0 ? 0 : 1)
+process.exit(exitCode)
