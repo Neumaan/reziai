@@ -781,7 +781,7 @@ test('the HTTP checkout surface serves the closed quote, admission and first-dis
   // §1.2 the advisory quote: the closed projection, the strict query discipline and the
   // no-store boundary.
   const quote = await quoteRead(buyer, `?market=${encodeURIComponent(syntheticMarketA)}&offerId=pass.synthetic&currency=CAD`)
-  assert.equal(quote.status, 200)
+  assert.equal(quote.status, 200, 'the advisory quote serves only the closed projection')
   assert.equal(quote.headers.get('cache-control'), 'no-store')
   const quoteBody = await quote.json()
   assert.deepEqual(Object.keys(quoteBody).sort(),
@@ -900,7 +900,7 @@ test('the HTTP checkout surface serves the closed quote, admission and first-dis
     await assert.rejects(() => world.admin.db.execute(attempt), (error: unknown) => {
       const code = (error as { code?: string })?.code ?? ((error as { cause?: { code?: string } })?.cause?.code)
       return code === '23514'
-    })
+    }, 'both quote pins are immutable after admission')
   }
   const pinsBefore = await world.admin.db.execute<{ expires_at: string; publication: string | null }>(sql`
     select expires_at::text, quote_publication_id::text as publication from public.checkouts where id = ${receipt.checkoutId}`)

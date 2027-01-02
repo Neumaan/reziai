@@ -320,7 +320,8 @@ test('the staged 0019 publication guard validates polling and rejects both defer
       await assert.rejects(world.store.admitCheckout(actor(resolver), context(), {
         market: syntheticMarketA, offerId: 'pass.synthetic', catalogPriceId: quote.priceId,
         requestId: randomUUID(), quotedAmountMinor: quote.amountMinor, quotedCurrency: quote.currency,
-      }), (error: unknown) => error instanceof Error && (error as { status?: string }).status === 'offer_unavailable')
+      }), (error: unknown) => error instanceof Error && (error as { status?: string }).status === 'offer_unavailable',
+        'an invalid active window never admits a new checkout')
     } finally {
       await stripCommerceKey('checkout')
       await world.publishQuoteWindow(60)
