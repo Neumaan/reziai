@@ -269,7 +269,8 @@ test('resolution resets unregistered identifiers and invalid section orders to p
   assert.equal(settings.template, defaultEditorPolicy.newDraftDefaults.template)
   assert.equal(settings.font, defaultEditorPolicy.newDraftDefaults.font)
   assert.equal(settings.pageSize, defaultEditorPolicy.newDraftDefaults.pageSize)
-  assert.deepEqual(settings.sectionOrder, [...defaultEditorPolicy.sections.defaultOrder])
+  assert.deepEqual(settings.sectionOrder, [...defaultEditorPolicy.sections.defaultOrder],
+    'mutation target: an invalid section order resets to the complete unique default')
   assert.deepEqual(adjustments.map(({ field, reason }) => `${field}:${reason}`), [
     'template:unregistered',
     'font:malformed',
@@ -503,8 +504,8 @@ test('validated policies and resolved settings are runtime-immutable', () => {
   // Resolved effective settings and their nested arrays are frozen; ordinary
   // typed mutation throws and the resolved order stays complete and unique.
   const { settings } = resolveEffectiveRenderSettings(validSettings, defaultEditorPolicy)
-  assert.equal(Object.isFrozen(settings), true)
-  assert.equal(Object.isFrozen(settings.sectionOrder), true)
+  assert.equal(Object.isFrozen(settings), true, 'mutation target: resolved effective settings are deep-frozen at the resolution boundary')
+  assert.equal(Object.isFrozen(settings.sectionOrder), true, 'mutation target: the resolved section order array is deep-frozen')
   assert.throws(() => { (settings.sectionOrder as string[])[2] = 'summary' }, TypeError,
     'mutation target: the resolved section order cannot be mutated in place')
   assert.deepEqual([...settings.sectionOrder], [...validSettings.sectionOrder],

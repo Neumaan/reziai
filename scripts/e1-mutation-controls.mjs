@@ -93,17 +93,27 @@ function applyMutation(root, file, replacements) {
 
 // ---- TAP failure diagnostics ----------------------------------------------
 function parseTapFailures(tap) {
+  // Failures are collected at EVERY TAP nesting depth: top-level test failures
+  // and nested subtest failures (the browser suite reports scenario failures
+  // as indented subtests whose diagnostics carry the assertion messages).
   const failures = []
   const lines = tap.split('\n')
   for (let index = 0; index < lines.length; index += 1) {
-    const match = lines[index].match(/^not ok \d+ - (.+)$/)
+    const match = lines[index].match(/^(\s*)not ok \d+ - (.+)$/)
     if (!match) continue
+    const indent = match[1]
     const block = []
     for (let next = index + 1; next < lines.length; next += 1) {
-      if (/^(not )?ok \d+ |^# |^1\.\.\d/.test(lines[next])) break
-      block.push(lines[next])
+      const line = lines[next]
+      if (line.trim() === '' || line.trim() === '...') { block.push(line); continue }
+      const lineIndent = line.match(/^(\s*)/)?.[1] ?? ''
+      if (lineIndent.length <= indent.length && /^(not )?ok \d+ |^# |^1\.\.\d|^TAP/.test(line.trim() === line ? line : line.trimStart())) {
+        if (/^(not )?ok \d+ |^# |^1\.\.\d/.test(line.trim())) break
+      }
+      block.push(line)
+      if (block.length > 400) break
     }
-    failures.push({ name: match[1], block: block.join('\n') })
+    failures.push({ name: match[2], block: block.join('\n') })
   }
   return failures
 }
@@ -117,14 +127,15 @@ function controlPasses({ output, designatedName, expectedReason }) {
   if (failures.length === 0) {
     return { pass: false, detail: 'no failing test was reported at all' }
   }
-  const designated = failures.find((failure) => failure.name.includes(designatedName))
-  if (!designated) {
-    return { pass: false, detail: `the designated test "${designatedName}" did not fail (failing: ${failures.map((f) => f.name.slice(0, 40)).join(' | ')})` }
+  const designated = failures.filter((failure) => failure.name.includes(designatedName) && failure.block.includes('ERR_ASSERTION'))
+  if (designated.length === 0) {
+    const named = failures.find((failure) => failure.name.includes(designatedName))
+    if (!named) {
+      return { pass: false, detail: `the designated test "${designatedName}" did not fail (failing: ${failures.map((f) => f.name.slice(0, 40)).join(' | ')})` }
+    }
+    return { pass: false, detail: `the designated test failed without an assertion diagnostic (wrong-reason failure): ${named.block.split('\n').filter((line) => line.includes('error') || line.includes('code')).join(' | ').slice(0, 160)}` }
   }
-  if (!designated.block.includes('ERR_ASSERTION')) {
-    return { pass: false, detail: `the designated test failed without an assertion diagnostic (wrong-reason failure): ${designated.block.split('\n').filter((line) => line.includes('error') || line.includes('code')).join(' | ').slice(0, 160)}` }
-  }
-  if (!designated.block.includes(expectedReason)) {
+  if (!designated.some((failure) => failure.block.includes(expectedReason))) {
     return { pass: false, detail: `the designated test failed at a different assertion than the intended one; expected the diagnostic to contain "${expectedReason}"` }
   }
   if (designatedName.includes(expectedReason)) {
@@ -230,24 +241,30 @@ const controls = [
       find: `      const blob = await pdf(<ResumePDF resume={resume} settings={attemptSettings} />).toBlob()`,
       replace: `      const blob = await pdf(<ResumePDF resume={resume} settings={(resume.metadata ?? {}) as never} />).toBlob() // mutation 6`,
     }],
-    designated: { ...browserTest(), name: 'prototype browser regressions through the real application' },
+    designated: { ...browserTest(), name: 'P1-2: the app preview renders the recovered complete order through its normal entry' },
     expectedReason: 'must appear exactly once as a rendered section heading',
     requiresBrowser: true,
   },
   {
     id: 7,
-    mutation: 'Remove the unique-section check from permutation validation',
+    mutation: 'Remove effective section-order validation (resolution and schema, the one invariant both implement)',
     file: 'packages/config/src/editor-policy.ts',
-    apply: () => [{
-      find: `function isPermutation(candidate: readonly string[], reference: readonly string[]): boolean {
-  return candidate.length === reference.length && unique(candidate) && reference.every((id) => candidate.includes(id))
-}`,
-      replace: `function isPermutation(candidate: readonly string[], reference: readonly string[]): boolean {
-  return candidate.length === reference.length && reference.every((id) => candidate.includes(id)) // mutation 7: duplicates accepted
-}`,
-    }],
+    apply: () => [
+      {
+        find: `  const isValid = Array.isArray(value) && value.every((id) => typeof id === 'string') && isPermutation(value as string[], policy.sections.ids)
+  if (isValid) return { value: [...(value as EditorSectionId[])] }`,
+        replace: `  if (Array.isArray(value) && value.every((id) => typeof id === 'string')) return { value: [...(value as EditorSectionId[])] } // mutation 7: any string array is accepted`,
+      },
+      {
+        find: `  sectionOrder: z.array(z.enum(editorSectionIds)).refine((order) => isPermutation(order, editorSectionIds),
+    'Effective section order must be a complete, unique permutation of the registered V1.0 sections'),
+}).superRefine((settings, ctx) => {`,
+        replace: `  sectionOrder: z.array(z.enum(editorSectionIds)), // mutation 7: no permutation requirement
+}).superRefine((settings, ctx) => {`,
+      },
+    ],
     designated: configTest('resolution resets unregistered identifiers and invalid section orders'),
-    expectedReason: 'a duplicated order is not a permutation and resets to the complete unique default',
+    expectedReason: 'mutation target: an invalid section order resets to the complete unique default',
   },
   {
     id: 8,
@@ -319,14 +336,16 @@ export const defaultSettings: RenderSettings = defaultSettingsFor(activeEditorPo
   },
   {
     id: 13,
-    mutation: 'Disable the stale-generation deletion fence on the write path',
+    mutation: 'Disable the stale-generation deletion fence (read and write paths)',
     file: 'apps/web/prototype/src/history.ts',
     apply: () => [{
-      find: `        if (isDeadWorkspace(state.generation, state.resume.id, tombstones)) {`,
-      replace: `        if (false && isDeadWorkspace(state.generation, state.resume.id, tombstones)) { // mutation 13`,
+      find: `export function isDeadWorkspace(generation: string | undefined, contentId: string | undefined, tombstones: Tombstones): boolean {
+  return tombstones.deletions.some((deletion) => {`,
+      replace: `export function isDeadWorkspace(generation: string | undefined, contentId: string | undefined, tombstones: Tombstones): boolean {
+  return false && tombstones.deletions.some((deletion) => { // mutation 13: deletion fencing disabled`,
     }],
-    designated: { ...browserTest(), name: 'prototype browser regressions through the real application' },
-    expectedReason: 'the stale save wrote nothing: its lineage is dead',
+    designated: { ...browserTest(), name: 'P1-2: a stale pre-deletion autosave cannot resurrect deleted content' },
+    expectedReason: 'the deleted draft is not resurrected by the stale write',
     requiresBrowser: true,
   },
   {
@@ -374,7 +393,7 @@ export const defaultSettings: RenderSettings = defaultSettingsFor(activeEditorPo
       replace: `  return { settings: validated, adjustments } // mutation 17: resolved settings stay mutable`,
     }],
     designated: configTest('validated policies and resolved settings are runtime-immutable'),
-    expectedReason: 'mutation target: the resolved section order cannot be mutated in place',
+    expectedReason: 'mutation target: resolved effective settings are deep-frozen at the resolution boundary',
   },
   {
     id: 18,
@@ -407,7 +426,7 @@ export const defaultSettings: RenderSettings = defaultSettingsFor(activeEditorPo
       || from < 0 || to < 0 || from >= order.length || to >= order.length) return current`,
       replace: `    if (from === to) return current // mutation 20: boundary no-ops fall through again`,
     }],
-    designated: { ...browserTest(), name: 'prototype browser regressions through the real application' },
+    designated: { ...browserTest(), name: 'P2-3: no-op design actions never persist recovered settings' },
     expectedReason: 'Alt+Up on the first section persists nothing despite no movement',
     requiresBrowser: true,
   },
