@@ -272,7 +272,7 @@ const controls = [
       },
     ],
     designated: configTest('resolution resets unregistered identifiers and invalid section orders'),
-    expectedReason: 'mutation target: an invalid section order resets to the complete unique default',
+    expectedReason: 'mutation target: a duplicated order is not a permutation and resets to the complete unique default',
   },
   {
     id: 8,
