@@ -57,7 +57,7 @@ test('approved 70/30 blend is applied as experimental policy evidence', () => {
   const assessment = assessDocument({ document: doc(weak), expected: expectedAll, now }, DEVELOPMENT_PROFILE)
   assert.ok(assessment.overall, 'overall must exist')
   assert.ok(assessment.readability.score! > assessment.quality.score!, 'fixture must separate the dimensions')
-  assert.equal(assessment.overall.score, Math.round(0.7 * assessment.readability.score! + 0.3 * assessment.quality.score!))
+  assert.equal(assessment.overall.score, Math.round(0.7 * assessment.readability.score! + 0.3 * assessment.quality.score!), 'blend must apply the admitted 70/30 weights')
   assert.deepEqual(assessment.overall.weights, { readability: 0.7, quality: 0.3 })
 })
 

@@ -49,6 +49,7 @@ export const FINDING_CATALOG: readonly FindingCatalogEntry[] = [
   { code: 'match.related', title: 'Related (transferable) evidence', severity: 'low', dimension: 'match', meaning: 'Evidence exists in an adjacent area but not for the exact requirement; candidate confirmation is needed.' },
   { code: 'match.stuffing-suspected', title: 'Concentrated keyword matches', severity: 'medium', dimension: 'match', meaning: 'Most matched requirements are supported only by the same dense keyword line.' },
   { code: 'posting.language', title: 'Language coverage unavailable', severity: 'high', dimension: 'match', meaning: 'Posting or evidence text falls outside supported experimental language coverage.' },
+  { code: 'match.no-assessable', title: 'No assessable weighted requirements', severity: 'low', dimension: 'match', meaning: 'The posting lacks supported scoring semantics or assessable requirements have zero weight.' },
   { code: 'match.invalid-evidence', title: 'Invalid evidence', severity: 'high', dimension: 'match', meaning: 'Evidence violates the input shape or identity rules.' },
   { code: 'match.evidence-bounds', title: 'Evidence exceeds supported bounds', severity: 'high', dimension: 'match', meaning: 'Evidence exceeds the experimental character or unit limit.' },
   { code: 'export.essential-field-unknown', title: 'Essential field preservation unknown', severity: 'export-blocker', dimension: 'readability', meaning: 'The fixture did not establish exact field preservation.' },

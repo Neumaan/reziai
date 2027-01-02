@@ -31,16 +31,21 @@ export function parseQualification(text: string): Qualification {
       if (inherited !== undefined || +duration[1] < 1 || (duration[2] !== undefined && +duration[2] < +duration[1])) return UNSUPPORTED
       minimum = Number(duration[1]) * 12
       body = body.slice(duration[0].length).trim()
-      if (/^(?:professional |relevant )?experience$/.test(body)) return { type: 'experience', minimumMonths: minimum }
+      if (/^(?:professional )?experience$/.test(body)) return { type: 'experience', minimumMonths: minimum }
     }
     const fragments: string[] = []
     const operators = new Set<'and' | 'or'>()
     let balance = 0
     let start = 0
     let wrapped = false
+    const aliases = findSkillMentions(body)
+    let aliasIndex = 0
     // Scan grammar punctuation, including connectors at the current depth.
-    for (const token of body.matchAll(/\(|\)|\b(?:and|or)\b|[,/]/g)) {
+    for (const token of body.matchAll(/\(|\)|,\s+(?:and|or)\b|\b(?:and|or)\b|[,/]/g)) {
       const at = token.index
+      while (aliasIndex < aliases.length && aliases[aliasIndex].end <= at) aliasIndex++
+      const alias = aliases[aliasIndex]
+      if (alias && at >= alias.start && at + token[0].length <= alias.end) continue
       if (token[0] === '(') { balance++; continue }
       if (token[0] === ')') {
         balance--
@@ -49,8 +54,7 @@ export function parseQualification(text: string): Qualification {
         continue
       }
       if (balance !== 0) continue
-      // Commas before "or" still leave an unclear ungrouped list.
-      operators.add(token[0] === 'or' || token[0] === '/' ? 'or' : 'and')
+      if (token[0] !== ',') operators.add(token[0].endsWith('or') || token[0] === '/' ? 'or' : 'and')
       fragments.push(body.slice(start, at))
       if (fragments.length >= MAX_NODES) return UNSUPPORTED
       start = at + token[0].length
@@ -80,9 +84,8 @@ export function parseQualification(text: string): Qualification {
       }
       return UNSUPPORTED
     }
-    const hits = findSkillMentions(body)
-    if (hits.length !== 1) return UNSUPPORTED
-    const [hit] = hits
+    if (aliases.length !== 1) return UNSUPPORTED
+    const [hit] = aliases
     if (!SKILL_MODIFIERS.test(body.slice(0, hit.start).trim()) || !SKILL_MODIFIERS.test(body.slice(hit.end).trim())) {
       return UNSUPPORTED
     }
@@ -98,7 +101,10 @@ export function qualificationKey(value: Qualification): string {
     case 'education': return JSON.stringify(['education', value.level, value.field ?? ''])
     case 'experience': return JSON.stringify(['experience', value.minimumMonths])
     case 'and':
-    case 'or': return JSON.stringify([value.type, [...new Set(value.children.map(qualificationKey))].sort()])
+    case 'or': {
+      const children = [...new Set(value.children.map(qualificationKey))].sort()
+      return children.length === 1 ? children[0] : JSON.stringify([value.type, children])
+    }
     case 'unsupported': return ''
   }
 }

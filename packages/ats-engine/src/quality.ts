@@ -36,7 +36,7 @@ export type ContentBlock = {
  * (no structured resume available): map lines to sections, mark bullet-like
  * lines, parse entry date ranges.
  */
-export function deriveContentBlocks(lines: readonly ExtractedLine[], sections: readonly Section[], name?: { readonly page: number; readonly line: number }): ContentBlock[] {
+export function deriveContentBlocks(lines: readonly ExtractedLine[], sections: readonly Section[], name?: { readonly page: number; readonly line: number; readonly text: string }): ContentBlock[] {
   const sorted = sections.slice().sort((left, right) => left.page - right.page || left.line - right.line)
   const blocks: ContentBlock[] = []
   let currentSection = 'header'
@@ -53,7 +53,9 @@ export function deriveContentBlocks(lines: readonly ExtractedLine[], sections: r
     const bulletLike = /^[-•▪●*·◦o]\s+/.test(trimmed)
     const parsed = parseDateRange(trimmed)
     const isDateLine = !('reason' in parsed)
-    const incidental = headings.has(`${line.page}:${line.line}`) || (name?.page === line.page && name.line === line.line)
+    const isNameLine = name?.page === line.page && name.line === line.line
+    const content = isNameLine ? trimmed.slice(name.text.length).replace(/^\s*\|\s*/, '') : trimmed
+    const incidental = headings.has(`${line.page}:${line.line}`) || (isNameLine && !content)
     const kind: ContentBlockKind = bulletLike && !isDateLine ? 'bullet'
       : isDateLine ? 'entry-header'
       : currentSection === 'skills' ? 'skill-list'
@@ -61,7 +63,7 @@ export function deriveContentBlocks(lines: readonly ExtractedLine[], sections: r
       : 'other'
     blocks.push({
       id: `line-${line.page}-${line.line}`,
-      text: trimmed.replace(/^[-•▪●*·◦o]\s+/, ''),
+      text: content.replace(/^[-•▪●*·◦o]\s+/, ''),
       kind,
       section: currentSection,
       page: line.page,

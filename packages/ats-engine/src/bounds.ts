@@ -29,7 +29,7 @@ export function documentIssue(document: ExtractedDocument, limits: Limits): Admi
     }
     chars += item.text.length
     if (item.text.length > limits.maxItemChars || chars > limits.maxDocumentChars) return 'unassessable-input'
-    selectable ||= /[\p{L}\p{N}\p{S}]/u.test(item.text)
+    selectable ||= /[\p{L}\p{N}]/u.test(item.text)
   }
   return selectable ? undefined : 'empty-input'
 }
@@ -57,6 +57,7 @@ function validMonth(month: unknown): month is number {
 function validDate(range: DateRange): boolean {
   return !!range && typeof range === 'object' && typeof range.raw === 'string' && range.raw.length <= 256
     && (range.present === undefined || typeof range.present === 'boolean')
+    && !(range.present && (range.endYear !== undefined || range.endMonth !== undefined))
     && (range.startYear === undefined || validYear(range.startYear))
     && (range.endYear === undefined || validYear(range.endYear))
     && (range.startMonth === undefined || validMonth(range.startMonth))

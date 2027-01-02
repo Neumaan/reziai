@@ -102,11 +102,16 @@ export type MatchScoreInputs = {
  * - No assessable requirements, or zero assessable weight, withholds the
  *   score — never NaN, never an invented default.
  */
+function unavailableMatch(rationale: string): DimensionScore {
+  return { dimension: 'match', available: false, withheldReason: 'unassessable-input',
+    deductions: [{ code: 'match.no-assessable', severity: 'low', dimension: 'match', points: 0, evidence: [], rationale }] }
+}
+
 export function scoreMatch(inputs: MatchScoreInputs): DimensionScore {
   const { requirements, matches, weights } = inputs
   const assessable = requirements.filter((requirement) => requirement.assessable)
   if (assessable.length === 0) {
-    return { dimension: 'match', available: false, withheldReason: 'unassessable-input', deductions: [] }
+    return unavailableMatch('The posting has no requirements with supported scoring semantics.')
   }
   const byRequirement = new Map(matches.map((match) => [match.requirementId, match]))
   let total = 0
@@ -117,7 +122,7 @@ export function scoreMatch(inputs: MatchScoreInputs): DimensionScore {
     total += weight
   }
   if (total <= 0) {
-    return { dimension: 'match', available: false, withheldReason: 'unassessable-input', deductions: [] }
+    return unavailableMatch('Assessable requirements carry zero weight under the selected experimental profile.')
   }
   let earned = 0
   for (const requirement of assessable) {
@@ -130,11 +135,11 @@ export function scoreMatch(inputs: MatchScoreInputs): DimensionScore {
   }
   const score = boundedScore(earned * 100)
   const findings: Finding[] = []
-  const assessableIds = new Set(assessable.map((requirement) => requirement.id))
+  const assessableById = new Map(assessable.map((requirement) => [requirement.id, requirement]))
   for (const match of matches) {
-    if (!assessableIds.has(match.requirementId)) continue
+    const requirement = assessableById.get(match.requirementId)
+    if (!requirement) continue
     if (match.status === 'missing') {
-      const requirement = requirements.find((candidate) => candidate.id === match.requirementId)
       const code = requirement?.kind === 'preferred' ? 'match.missing-preferred' : 'match.missing-mandatory'
       findings.push({
         code, severity: code === 'match.missing-preferred' ? 'low' : 'high', dimension: 'match', points: 0,

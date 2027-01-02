@@ -10,7 +10,7 @@ import { assessBlockLanguage } from './language.ts'
 import { isTechnicalTerm } from './taxonomy.ts'
 import { checkReadability } from './readability.ts'
 import { checkQuality, deriveContentBlocks, assessCoverage, evidenceToBlocks } from './quality.ts'
-import { extractRequirements, segmentPosting } from './requirements.ts'
+import { requirementsFromSegments, segmentPosting } from './requirements.ts'
 import { matchRequirement, prepareEvidence } from './matching.ts'
 import { orderFindings, overallScore, scoreDimension, scoreMatch, stuffingFinding } from './scoring.ts'
 import { ENGINE_NAME, ENGINE_VERSION, LANGUAGE_DETECTOR_VERSION, TAXONOMY_VERSION, TOKENIZER_VERSION } from './version.ts'
@@ -128,6 +128,7 @@ function fieldFinding(field: string, verdict: 'lost' | 'replaced' | 'unknown'): 
  */
 export function assessDocument(input: AssessDocumentInput, supplied: ScoringProfile = DEVELOPMENT_PROFILE): DocumentAssessment {
   const profile = resolveProfile(supplied)
+  if (!input || typeof input !== 'object') return withheldDocument(profile, 'unassessable-input', [documentLimit()])
   const { document, now } = input
   const budget = new WorkBudget(profile.bounds.maxWork)
   if (document?.metadata?.encrypted === true) {
@@ -143,7 +144,7 @@ export function assessDocument(input: AssessDocumentInput, supplied: ScoringProf
       evidence: [], rationale: 'No assessable selectable text was found.',
     }])
   }
-  if (issue || !validNow(now)) return withheldDocument(profile, 'unassessable-input', [documentLimit()])
+  if (issue || !validNow(now) || (input.inapplicableSections !== undefined && !(input.inapplicableSections instanceof Set))) return withheldDocument(profile, 'unassessable-input', [documentLimit()])
   let readability: ReturnType<typeof checkReadability>
   try {
     for (const item of document.items) budget.use(item.text.length + 2)
@@ -183,7 +184,7 @@ export function assessDocument(input: AssessDocumentInput, supplied: ScoringProf
     language = assessCoverage([...derivedBlocks, ...evidenceBlocks], profile.language, budget)
     qualityWithheld ??= language.scoringLanguage !== 'english' ? 'language-coverage' : readability.withheld
     if (!qualityWithheld) {
-      qualityFindings = checkQuality(evidenceBlocks.length ? evidenceBlocks : derivedBlocks,
+      qualityFindings = checkQuality(derivedBlocks,
         { ...profile.quality, stuffingUnitSkillThreshold: profile.match.stuffingUnitSkillThreshold }, now, budget)
     }
   } catch (error) {
@@ -247,6 +248,7 @@ function documentLimit(): Finding {
 
 export function assessMatch(input: AssessMatchInput, supplied: ScoringProfile = DEVELOPMENT_PROFILE): MatchAssessment {
   const profile = resolveProfile(supplied)
+  if (!input || typeof input !== 'object') return withheldMatch(profile, 'unassessable-input', 'Assessment input is required.')
   const { posting, evidence, now } = input
   if (typeof posting !== 'string' || !validNow(now)) {
     return withheldMatch(profile, 'unassessable-input', 'The posting or assessment date is invalid.')
@@ -261,7 +263,7 @@ export function assessMatch(input: AssessMatchInput, supplied: ScoringProfile = 
   const budget = new WorkBudget(profile.bounds.maxWork)
   try {
     budget.use(posting.length)
-    const segments = segmentPosting(posting)
+    const segments = segmentPosting(posting, profile.bounds.maxRequirements)
     if (segments.length > profile.bounds.maxRequirements) {
       return withheldMatch(profile, 'work-limit', 'The posting exceeds the experimental segment limit.')
     }
@@ -276,7 +278,8 @@ export function assessMatch(input: AssessMatchInput, supplied: ScoringProfile = 
     }
     // Unsupported prose in the evidence must not be interpreted by English
     // negation or qualification rules. Structured metadata cannot override it.
-    for (const unit of evidence) {
+    const orderedEvidence = [...evidence].sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0)
+    for (const unit of orderedEvidence) {
       budget.use(unit.text.length * 2 + 1)
       const verdict = assessBlockLanguage(unit.text, profile.language, isTechnicalTerm)
       if (verdict.verdict === 'unsupported' || (verdict.verdict === 'inconclusive' && unit.kind !== 'skill-entry')) {
@@ -284,8 +287,8 @@ export function assessMatch(input: AssessMatchInput, supplied: ScoringProfile = 
           [{ kind: 'evidence', evidenceId: unit.id, excerpt: unit.text.slice(0, 120) }])
       }
     }
-    const requirements = extractRequirements(posting, budget)
-    const evidenceIndex = prepareEvidence(evidence, profile.match, budget)
+    const requirements = requirementsFromSegments(segments, budget)
+    const evidenceIndex = prepareEvidence(orderedEvidence, profile.match, budget)
     const matches = requirements.map((requirement) => matchRequirement(requirement, evidenceIndex, profile.match, now, budget))
     const match = scoreMatch({ requirements, matches, weights: profile.match })
     const stuffing = stuffingFinding(matches, evidenceIndex.stuffedIds, profile.match.stuffingSuspicionRatio)

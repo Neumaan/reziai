@@ -4,7 +4,7 @@ import type {
 } from './types.ts'
 import { findSkillMentions, SKILL_ENTRIES, skillById } from './taxonomy.ts'
 import { normalizeKey } from './unicode.ts'
-import { degreeRank, degreeName } from './degrees.ts'
+import { degreeMention, degreeName } from './degrees.ts'
 import { totalMonthsMerged } from './dates.ts'
 import type { WorkBudget } from './bounds.ts'
 
@@ -12,7 +12,7 @@ type Policy = ScoringProfile['match']
 type Polarity = 'affirmative' | 'negative' | 'qualified'
 type EvidenceRecord = { readonly unit: EvidenceUnit; readonly source: EvidenceSupport; readonly stuffed: boolean }
 type Signal = { readonly record: EvidenceRecord; readonly polarity: Polarity; readonly clause: string }
-type DegreeSignal = Signal & { readonly level: number }
+type DegreeSignal = Signal & { readonly level: number; readonly field?: string }
 type EvidenceIndex = {
   readonly skills: ReadonlyMap<string, readonly Signal[]>
   readonly degrees: readonly DegreeSignal[]
@@ -28,9 +28,9 @@ type Match = {
 }
 
 const NEGATION = /\b(?:no|not|never|without|neither|lacks?|lacking|none|didn't|don't|doesn't|haven't|hasn't|cannot|can't)\b/
-const QUALIFICATION = /\b(?:limited|basic|beginner|familiar with|exposure to|aware of|learning|currently enrolled|in progress|pursuing|candidate for|expected)\b/
+const QUALIFICATION = /\b(?:limited|basic|beginner|familiar with|exposure to|aware of|learning|currently enrolled|in progress|pursuing|candidate for|expected|plan(?:s|ned|ning)? to|a plan to|a proposal to|intend(?:s|ed)? to|will (?:complete|earn|graduate|be (?:completed|awarded)))\b/
 const AFTER_NEGATION = /^(?:\s*[:,–—-]\s*|\s+)(?:(?:i |we )?(?:have |had |was |were |is |are |am |do |did |has )?)(?:no\b|not\b(?! only\b)|never\b|none\b|without\b)/
-const AFTER_QUALIFICATION = /^(?:\s*[:,–—-]\s*|\s+)(?:is |was )?(?:in progress|pending|expected|incomplete|unfinished|candidate|coursework only)\b/
+const AFTER_QUALIFICATION = /^(?:\s*[:,–—-]\s*|\s+)(?:(?:experience|proficiency|knowledge)\s+)?(?:is |was )?(?:in progress|pending|expected|incomplete|unfinished|candidate|coursework only|limited|basic|reading only)\b/
 const CLAIM_CONTEXT = /\b(?:built|designed|used|ran|developed|deployed|implemented|improved|created|configured|worked|managed|led|tested|maintained|shipped|automated|operated|wrote|analyzed|debugged|migrated|supported|applied|demonstrated|completed|earned|graduated|received|experience|engineer|developer|consultant|analyst|designer|manager|administrator)\b/i
 const CLAUSE_BOUNDARY = /[;!?\r\n]+|(?<!\b[a-z])\.(?=\s|$)|\b(?:but|however|whereas|although|instead)\b|(?:,|\band)\s+(?:(?:i|we|they)\s+)?(?=(?:built|designed|used|ran|developed|deployed|implemented|created|worked|managed|led|have)\b)/
 
@@ -67,7 +67,7 @@ export function prepareEvidence(units: readonly EvidenceUnit[], policy: Policy, 
   const degrees: DegreeSignal[] = []
   const datedClaims: EvidenceRecord[] = []
   const stuffedIds = new Set<string>()
-  for (const unit of [...units].sort((a, b) => compareIds(a.id, b.id))) {
+  for (const unit of units) {
     budget.use(4 * unit.text.length + 1)
     const clauses = normalizeKey(unit.text.replace(/[\r\n]+/g, ';')).split(CLAUSE_BOUNDARY)
     const occurrences = clauses.map((clause) => ({ clause, hits: findSkillMentions(clause) }))
@@ -85,12 +85,14 @@ export function prepareEvidence(units: readonly EvidenceUnit[], policy: Policy, 
         skills.set(hit.skillId, signals)
       }
       if (unit.kind !== 'education-entry' && unit.kind !== 'bullet' && unit.kind !== 'project-bullet' && unit.kind !== 'confirmed-fact') continue
-      const level = degreeRank(clause)
-      if (level !== undefined) {
+      const degree = degreeMention(clause)
+      if (degree) {
         const clean = clause.replace(/\bnot only\b/g, '')
         const state = NEGATION.test(clean) ? 'negative' : QUALIFICATION.test(clean) || /\b(?:incomplete|unfinished|pending|coursework only)\b/.test(clean)
           ? 'qualified' : 'affirmative'
-        degrees.push({ record, clause, level, polarity: state })
+        const field = clause.slice(degree.end).trim().replace(/^(?:degree|diploma)\b\s*/, '')
+          .replace(/^(?:in|of)\s+/, '').split(/[,|]|\b(?:and|or|from|at|with|will|was|is|completed|earned)\b/)[0].trim()
+        degrees.push({ record, clause, level: degree.level, field, polarity: state })
       }
     }
   }
@@ -178,7 +180,7 @@ function evaluateDuration(minimumMonths: number, skillId: string | undefined, in
   const disputed = conflict(signals, signals.some(supports))
   if (disputed) return disputed
   const records = skillId ? [...new Set(signals.filter(supports).map((signal) => signal.record))]
-    .filter((record) => record.unit.dates) : index.datedClaims
+    .filter((record) => record.unit.dates && ['bullet', 'project-bullet'].includes(record.unit.kind)) : index.datedClaims
   const dated = records.filter(({ unit }) => totalMonthsMerged([unit.dates!], now) > 0)
   const months = totalMonthsMerged(dated.map(({ unit }) => unit.dates!), now)
   if (!months) return { status: 'missing', records: [], rationale: 'No valid dates are attached to affirmative evidence of this qualification.' }
@@ -188,7 +190,7 @@ function evaluateDuration(minimumMonths: number, skillId: string | undefined, in
 
 function evaluateEducation(level: number, field: string | undefined, index: EvidenceIndex, policy: Policy, budget: WorkBudget): Match {
   budget.use(index.degrees.length + 1)
-  const applicable = index.degrees.filter((signal) => !field || ` ${signal.clause.replace(/[^\p{L}\p{N} -]+/gu, ' ')} `.includes(` ${field} `))
+  const applicable = index.degrees.filter((signal) => !field || signal.field === field)
   const disputed = conflict(applicable.filter((signal) => signal.level >= level), applicable.some((signal) => signal.level >= level && supports(signal)))
   if (disputed) return disputed
   const candidates: Match[] = []

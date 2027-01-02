@@ -49,14 +49,13 @@ const entry = (
   aliases: string[],
   category: SkillEntry['category'],
   contextRequired: string[] = [],
-): SkillEntry => ({ id, name, aliases: [name, ...aliases], category, sources: ['curated-seed.1'], contextRequired })
+): SkillEntry => Object.freeze({ id, name, aliases: Object.freeze([name, ...aliases]), category,
+  sources: Object.freeze(['curated-seed.2']), contextRequired: Object.freeze(contextRequired) })
 
 /**
- * Curated seed taxonomy. Skills are chosen to cover the six proposed
- * evaluation job families (see fixtures/README.md). Every alias rule here is
- * covered by regression fixtures in tests/taxonomy.test.ts.
+ * Curated experimental seed taxonomy. It carries no job-family qualification.
  */
-export const SKILL_ENTRIES: readonly SkillEntry[] = [
+export const SKILL_ENTRIES: readonly SkillEntry[] = Object.freeze([
   entry('javascript', 'JavaScript', ['JS', 'ECMAScript'], 'programming-language'),
   entry('typescript', 'TypeScript', ['TS'], 'programming-language'),
   entry('python', 'Python', [], 'programming-language'),
@@ -156,7 +155,7 @@ export const SKILL_ENTRIES: readonly SkillEntry[] = [
   entry('clinical-documentation', 'Clinical documentation', [], 'domain'),
   entry('hipaa', 'HIPAA', [], 'domain'),
   entry('sales-forecasting', 'Sales forecasting', ['pipeline forecasting'], 'analytics'),
-]
+])
 
 /** Fast lookup: normalized alias -> entry (longest aliases first). */
 const ALIAS_INDEX: ReadonlyMap<string, SkillEntry> = (() => {
@@ -214,9 +213,11 @@ export function findSkillMentions(text: string): TaxonomyHit[] {
       const start = match.index
       const end = start + match[0].length
       if (claimed.subarray(start, end).includes(1)) continue
+      const before = normalized.slice(Math.max(0, start - 40), start)
+      const after = normalized.slice(end, end + 40)
+      if ((alias === 'react' && /^\s+to\b/.test(after))
+        || (alias === 'spring' && (/\b(?:the|this|last|next)\s+$/.test(before) || /^\s+(?:release|season|semester|quarter|20\d{2})\b/.test(after)))) continue
       if (contextMatch) {
-        const before = normalized.slice(Math.max(0, start - 40), start)
-        const after = normalized.slice(end, end + 40)
         if (!`${before} ${after}`.split(/[^a-z0-9]+/).some((token) => CONTEXT_HINTS.has(token))) continue
       }
       claimed.fill(1, start, end)

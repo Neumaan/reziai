@@ -21,8 +21,13 @@ const DEGREE_PATTERNS: ReadonlyArray<readonly [RegExp, number]> = [
  * 5 = doctorate), or undefined when no anchored degree phrase is present.
  */
 export function degreeRank(text: string): number | undefined {
-  for (const [pattern, rank] of DEGREE_PATTERNS) {
-    if (pattern.test(text)) return rank
+  return degreeMention(text)?.level
+}
+
+export function degreeMention(text: string): { level: number; end: number } | undefined {
+  for (const [pattern, level] of DEGREE_PATTERNS) {
+    const match = pattern.exec(text)
+    if (match) return { level, end: match.index + match[0].length }
   }
   return undefined
 }

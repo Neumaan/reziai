@@ -17,4 +17,4 @@ export const TOKENIZER_VERSION = 'unicode-word-regex.2' as const
 export const LANGUAGE_DETECTOR_VERSION = 'english-block-heuristic.3' as const
 
 /** Deterministic skill taxonomy shipped with the engine (curated seed). */
-export const TAXONOMY_VERSION = 'curated-seed.1' as const
+export const TAXONOMY_VERSION = 'curated-seed.2' as const

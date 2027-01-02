@@ -5,6 +5,7 @@ import { findSkillMentions } from './taxonomy.ts'
 import { normalizeKey } from './unicode.ts'
 import { parseQualification, qualificationKey } from './qualifications.ts'
 import type { WorkBudget } from './bounds.ts'
+import { BOUND_CEILINGS } from './profile.ts'
 
 const MANDATORY_SIGNALS = [
   'required', 'must have', 'must be', 'you must', 'minimum of', 'at least', 'needs to have',
@@ -62,7 +63,7 @@ export type PostingSegment = {
  * segment keeps exact character offsets into the original text, including
  * CRLF line endings and full-width Unicode content.
  */
-export function segmentPosting(posting: string): PostingSegment[] {
+export function segmentPosting(posting: string, maxSegments: number = BOUND_CEILINGS.maxRequirements): PostingSegment[] {
   const segments: PostingSegment[] = []
   let inRequirements = false
   let inPreferred = false
@@ -98,6 +99,7 @@ export function segmentPosting(posting: string): PostingSegment[] {
           inPreferredSection: inPreferred,
           inResponsibilitiesSection: inResponsibilities,
         })
+        if (segments.length > maxSegments) return segments
       }
       withinLine = startInLine + sentence.length + 1
     }
@@ -122,11 +124,16 @@ const KIND_RANK: Readonly<Record<RequirementKind, number>> = { unlabeled: 0, pre
 
 const BENEFIT = /^(?:(?:we|our company)\s+(?:offer|provide|cover|sponsor|pay for)|(?:benefits|perks|training provided))/i
 
-export function extractRequirements(posting: string, budget?: WorkBudget): readonly Requirement[] {
+export function extractRequirements(posting: string): readonly Requirement[] {
+  const segments = segmentPosting(posting)
+  return segments.length > BOUND_CEILINGS.maxRequirements ? [] : requirementsFromSegments(segments)
+}
+
+export function requirementsFromSegments(segments: readonly PostingSegment[], budget?: WorkBudget): readonly Requirement[] {
   const requirements: Requirement[] = []
   const byCanonical = new Map<string, number>()
   const spansByIndex: Array<Requirement['span'][]> = []
-  for (const segment of segmentPosting(posting)) {
+  for (const segment of segments) {
     budget?.use(segment.text.length * 3 + 1)
     const clause = segment.text.replace(/^[-•▪●*·◦]\s+|^\d+[.)]\s+/, '')
     const skillIds = [...new Set(findSkillMentions(segment.text).map((hit) => hit.skillId))]

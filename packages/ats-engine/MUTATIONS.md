@@ -1,34 +1,66 @@
-# Mutation-control results
+# Mutation verification
 
-Baseline: all behavioral suites pass (57 tests across 3 files) before mutation. Each mutation runs in an isolated package copy; a mutation is KILLED when the designated test fails for the expected reason.
+The baseline passed 102 tests across 4 suites. 58 of 58 controls failed the named behavioral assertion with the designated diagnostic.
 
-Run: `pnpm --filter @resume-studio/ats-engine test:mutations`
+Run with `pnpm --filter @resume-studio/ats-engine test:mutations`. The runner checks the structured diagnostic from the one selected test and removes each isolated source copy. Output is deterministic. To refresh this file, redirect the successful output to a temporary file, then replace this report.
 
-Last run: 2027-01-01T22:45:55.341Z
-
-| Mutation | File | Killed by | Result |
-| --- | --- | --- | --- |
-| 01 AND evaluated as OR | src/matching.ts | AND requirements need every component | KILLED |
-| 02 related evidence promoted to confirmed | src/matching.ts | skills-list mention is not confirmed evidence | KILLED |
-| 03 candidate-attestation provenance ignored | src/matching.ts | attested fact rationale distinguishes candidate attestation | KILLED |
-| 04 negation bypassed in duration matching | src/matching.ts | negated dated claim does not satisfy duration matching | KILLED |
-| 05 overlapping periods counted multiple times | src/matching.ts | overlapping periods and same-period bullets are counted once | KILLED |
-| 06 unrelated skill duration accepted | src/matching.ts | unrelated skill duration is not accepted | KILLED |
-| 07 essential-field replacement accepted | src/index.ts | essential fields: replacement withholds and keeps separate findings | KILLED |
-| 08 name-loss detection removed | src/readability.ts | missing name produces a contact finding | KILLED |
-| 09 multiple field-loss findings collapsed | src/scoring.ts | essential fields: replacement withholds and keeps separate findings | KILLED |
-| 10 required withholding bypassed | src/index.ts | essential fields: replacement withholds and keeps separate findings | KILLED |
-| 11 short substantive non-English blocks exempted | src/language.ts | language: short substantive Chinese block withholds quality | KILLED |
-| 12 empty structured evidence bypasses original extraction coverage | src/index.ts | language: empty structured evidence still assesses original extraction | KILLED |
-| 13 tokenizer provenance ignored | src/version.ts | provenance: tokenizer and profile identity are recorded | KILLED |
-| 14 mandatory requirement discarded as a heading | src/requirements.ts | must have Python is not swallowed as a heading | KILLED |
-| 15 incidental substring converted into a qualification | src/degrees.ts | build systems is not a masters degree requirement | KILLED |
-| 16 duplicate requirements increase the score | src/requirements.ts | repeated covered requirement does not change the score | KILLED |
-| 17 non-assessable requirements scored | src/scoring.ts | boilerplate-only posting withholds the match score | KILLED |
-| 18 document-size rejection removed | src/index.ts | oversized document is withheld before processing | KILLED |
-| 19 evidence-unit limit bypassed | src/index.ts | evidence over the limit withholds the match score | KILLED |
-| 20 caller-reported counts trusted over actual inputs | src/index.ts | caller-reported counts are not authoritative over actual inputs | KILLED |
-| 21 approved 70/30 blend replaced with 50/50 | src/scoring.ts | approved 70/30 blend is applied as experimental policy evidence | KILLED |
-| 22 invalid profile weights accepted | src/profile.ts | invalid weights are rejected with a typed error | KILLED |
-| 23 zero-denominator withholding removed | src/scoring.ts | zero assessable weight withholds instead of producing a number | KILLED |
-| 24 effective profile provenance replaced with a fixed version | src/index.ts | profile identity and version are reported in provenance | KILLED |
+| Control | Designated test | Result |
+| --- | --- | --- |
+| 01 AND accepts a partial match | AND requirements need every component (conservative conjunction) | Killed |
+| 02 Listed evidence promotes to confirmed | skills-list mention is not confirmed evidence | Killed |
+| 03 Attestation labels claim authority | attested fact rationale distinguishes unverified labels from authority | Killed |
+| 04 Duration ignores negation | negated dated claim does not satisfy duration matching | Killed |
+| 05 Overlapping periods added together | overlapping periods and same-period bullets are counted once | Killed |
+| 06 Unrelated work counts for duration | unrelated skill duration is not accepted | Killed |
+| 07 Replaced essential fields count as preserved | essential fields: replacement withholds and keeps separate findings | Killed |
+| 08 Name uncertainty finding removed | missing name produces a contact finding | Killed |
+| 09 Essential field findings collapse | essential fields: replacement withholds and keeps separate findings | Killed |
+| 10 Required score withholding removed | essential fields: replacement withholds and keeps separate findings | Killed |
+| 11 Short non-English blocks exempted | language: short substantive Chinese block withholds quality with zero penalty | Killed |
+| 12 Empty structured evidence bypasses original language | language: empty structured evidence still assesses original extraction | Killed |
+| 13 Tokenizer version ignored | provenance: tokenizer and profile identity are recorded per assessment | Killed |
+| 14 Requirement swallowed as a heading | must have Python is not swallowed as a heading | Killed |
+| 15 Degree substring manufactures a qualification | build systems is not a masters degree requirement | Killed |
+| 16 Repeats change the score | repeated covered requirement does not change the score | Killed |
+| 17 Unassessable requirements enter scoring | boilerplate-only posting withholds the match score | Killed |
+| 18 Item count admission removed | oversized document is withheld before processing | Killed |
+| 19 Evidence count admission removed | evidence over the limit withholds the match score | Killed |
+| 20 Declared page count overrides actual extraction | caller-reported counts are not authoritative over actual inputs | Killed |
+| 21 Overall blend changes to 50/50 | approved 70/30 blend is applied as experimental policy evidence | Killed |
+| 22 Invalid profile weight silently accepted | invalid weights are rejected with a typed error | Killed |
+| 23 Zero-weight withholding removed | zero assessable weight withholds instead of producing a number | Killed |
+| 24 Profile name and version fixed in provenance | profile identity and version are reported in provenance | Killed |
+| 25 Unsupported authority creates a demonstrated claim | a caller label or forged source cannot confirm a fact | Killed |
+| 26 Explicit mention overridden by its bullet container | a mention stays a mention in a bullet container | Killed |
+| 27 Duplicate identifiers are admitted | duplicate evidence identities cannot lend an unrelated record to a match | Killed |
+| 28 Contradiction ignored | contradictory evidence is explained with its actual sources in any order | Killed |
+| 29 Compound duration accepts the first skill | nested duration evaluates each required branch | Killed |
+| 30 Disjoint alternatives pool duration | duration alternatives cannot pool disjoint periods | Killed |
+| 31 An education alternative discards other branches | education and experience alternatives use the same qualification expression | Killed |
+| 32 Postposed skill negation ignored | negation applies after the qualification and stops at a new clause | Killed |
+| 33 Negation leaks across clauses | negation applies after the qualification and stops at a new clause | Killed |
+| 34 A Skills heading exempts substantive prose | prose language eligibility is independent of section and evidence placement | Killed |
+| 35 Short Latin-script prose bypasses eligibility | short unsupported prose and unsupported posting language cannot score | Killed |
+| 36 Unsupported posting language is scored | short unsupported prose and unsupported posting language cannot score | Killed |
+| 37 Name script changes readability points | personal-name script cannot change a readability deduction | Killed |
+| 38 Whitespace qualifies as extracted text | whitespace-only extraction withholds all scores | Killed |
+| 39 Incomplete weight maps accepted | incomplete or malformed profiles throw the documented typed error | Killed |
+| 40 Arithmetic-extreme finite weights admitted | finite but excessive weights are rejected before arithmetic | Killed |
+| 41 Different configurations share provenance | profile identity binds the effective configuration and ignores key order | Killed |
+| 42 Per-item text budget bypassed | individual and aggregate text work are bounded at admission | Killed |
+| 43 Aggregate evidence text budget bypassed | individual and aggregate text work are bounded at admission | Killed |
+| 44 Equivalent requirement wording counts twice | assessable requirement dedup preserves original context and source spans | Killed |
+| 45 Unverifiable statements distort the scoring denominator | benefits and unassessable conditions earn no credit or denominator weight | Killed |
+| 46 Evidence selection depends on input order | weaker evidence cannot displace stronger evidence in any input order | Killed |
+| 47 Near-duplicate comparisons skip work accounting | near-duplicate comparison observes the work budget | Killed |
+| 48 Expression depth unbounded | excessive expression depth stays unassessable even with matching text | Killed |
+| 49 Reconstructed line length unbounded | a reconstructed line cannot exceed the line character ceiling | Killed |
+| 50 Unicode script and sentence coverage pooled | a substantive second sentence cannot borrow English coverage from the first | Killed |
+| 51 Over-count input gets inspected | the item count gate runs before inspecting item properties | Killed |
+| 52 Aggregate document text is admitted | individual and aggregate text work are bounded at admission | Killed |
+| 53 Reordered evidence changes coverage provenance | multiple unsupported evidence blocks cite a stable source under permutation | Killed |
+| 54 Education field is inferred across unrelated text | a specific degree field and completion must be evidenced by that degree | Killed |
+| 55 Contradictory dates admitted | contradictory present and fixed-end dates are inadmissible | Killed |
+| 56 Duplicate input segments bypass the admission budget | posting segment limits apply before duplicate collapse | Killed |
+| 57 Inverted evidence credit admitted | valid profile limits preserve finite scores and ordered evidence credit | Killed |
+| 58 Post-admission profile mutation changes scoring | accepted profiles are snapshotted before inspecting assessment inputs | Killed |

@@ -68,6 +68,7 @@ const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/
 const PHONE_PATTERN = /(?:\+?\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}/
 const LINK_PATTERN = /\b(?:https?:\/\/|www\.)[^\s,;]+|\b[a-z0-9-]+\.(?:com|net|org|io|dev|me|co|ai)\b[^\s,;]*/i
 const LOCATION_PATTERN = /\b([A-Z][a-zA-Z.'-]+(?:\s[A-Z][a-zA-Z.'-]+)*),\s*([A-Z]{2}|[A-Z][a-z]+)\b/
+const COMPACT_EAST_ASIAN = /^[\p{Script=Han}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{M}\s]+$/u
 const NAME_PATTERN = /^\p{L}[\p{L}\p{M}'’.-]*(?:\s+\p{L}[\p{L}\p{M}'’.-]*){0,3}$/u
 
 /** Detect contact fields over the first page's leading lines. */
@@ -92,8 +93,11 @@ export function detectContact(lines: ReadonlyArray<{ page: number; line: number;
     const location = LOCATION_PATTERN.exec(text)
     if (location && !result.location) result.location = { text: location[0], page, line }
     const trimmed = text.trim()
-    if (line === first?.line && hasNearbyContact && trimmed.length <= 64 && NAME_PATTERN.test(trimmed) && !SECTION_LABEL_KEYS.has(normalizeKey(trimmed))) {
-      result.name = { text: trimmed, page, line }
+    const candidate = trimmed.split(/\s+\|\s+/, 1)[0]
+    const eastAsianName = COMPACT_EAST_ASIAN.test(candidate)
+    const compact = eastAsianName ? [...candidate.replace(/\s/g, '')].length <= 4 : candidate.length <= 64 && !/[.!?]$/.test(candidate)
+    if (line === first?.line && hasNearbyContact && compact && NAME_PATTERN.test(candidate) && !SECTION_LABEL_KEYS.has(normalizeKey(candidate))) {
+      result.name = { text: candidate, page, line }
     }
   }
   return result

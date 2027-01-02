@@ -1,50 +1,39 @@
-# @resume-studio/ats-engine — isolated prototype (checkpoint C-1, remediated)
+# Resume Studio ATS engine
 
-Deterministic, explainable ATS assessment engine prototype for RS-007/RS-012/RS-014. **Isolated: not wired to any production route, browser surface, entitlement or export path.** Zero runtime dependencies; the engine is a pure library (no I/O, no environment reads, no clocks, no randomness).
+C-1 is an isolated experimental package for RS-007, RS-012 and RS-014. It uses supplied extraction and evidence fixtures and runs without I/O, clocks, randomness or runtime dependencies. The only workspace integration is discovery by the existing typecheck and test tasks.
 
-## Layers
+## Assessment contract
 
-| Layer | Module | What it does |
-| --- | --- | --- |
-| Foundations | `unicode.ts`, `language.ts`, `taxonomy.ts`, `dates.ts`, `sections.ts`, `degrees.ts` | NFKC lookup keys (display text untouched), script classification for all approved V1.0 script families, a single fixed regex tokenizer (identical behavior in every runtime; versioned as `uax29-regex.1`), deterministic English-coverage detection, curated skill taxonomy with alias/context rules, date parsing, overlap-merged duration, section/contact detection, word-boundary-anchored degree detection. |
-| A — Document readability | `readability.ts` | Line reconstruction from positioned items; extraction/reading-order/section/field/formatting checks; withholding for encrypted and image-only input. |
-| B — Structure & quality | `quality.ts` | Content blocks; summary/weak-verb/length/quantification/repetition/duplicate/chronology/stuffing checks; language-coverage report. |
-| C — Requirement extraction | `requirements.ts` | Span-traceable posting segmentation (exact offsets incl. CRLF and full-width content); exact-equality heading recognition; mandatory/preferred classification; anchored education detection; canonical deduplication with strongest-priority merge; assessability marking. |
-| D — Evidence matching | `matching.ts` | Approved four statuses; provenance tiers (`mention`/`claim`/`attested-fact`/`verified-fact`) gate confirmation; conservative AND/OR/unclear conjunction evaluation; consistent negation across skill, duration and education paths; duration tied to the affirmatively mentioned skill with overlapping periods counted once; related-taxonomy suggestions never confirm; eligibility always ambiguous. |
-| E — Scoring | `scoring.ts` | Validated profile-driven deductions; independent 0–100 dimension scores; experimental 70/30 blend (policy evidence, not a freeze); weighted match coverage over assessable requirements only; locator-aware deduplication; finite/range assertions; zero-denominator withholding. |
-| F — Findings | `findings.ts` | Versioned catalog; export-blockers-first ordering. |
-| Profile gate | `profile.ts` | Typed validation of every untrusted profile value; `ProfileValidationError` lists the exact issues; invalid profiles are rejected, never clamped. |
+- `assessDocument` validates the experimental profile and positioned input before scoring. Technical readability uses independently observable extraction evidence. Writing quality uses the original reconstructed text, and structured evidence can add language coverage constraints. The overall score requires both dimensions and uses the experimental 70/30 blend. Expected essential fields use explicit synthetic preservation verdicts. Loss, replacement, and unknown preservation withhold the overall and affected fixture results.
+- `assessMatch` separates requirements, responsibilities, benefits, eligibility conditions and unrecognized statements. A bounded grammar represents AND, OR, skill, skill-specific or explicitly generic duration, and education. Unsupported wording is available for review with its original span and excluded from scoring. Equivalent grammar-supported requirements keep all source spans and the strongest explicit priority. The scorer withholds when no supported requirements carry weight.
+- The matcher distinguishes a textual mention, a contextual resume claim and unverified fact metadata. “Confirmed” in a match describes support in supplied resume text. `attested-fact` and `verified-fact` are unverified fixture labels here. Neither a label nor a reference supplied alongside it grants RS-011 authority. Duplicate evidence IDs and malformed evidence withhold. Conflicts cite the actual positive and negative sources and remain ambiguous. OR considers each alternative independently. Duration merges only valid elapsed dates attached to that skill’s affirmative evidence.
+- English scoring eligibility follows the original substantive blocks and their clauses. Technical identifiers and compact contact/name candidates are handled under narrow exemptions. A section label or bullet marker grants no exemption. The detector withholds unsupported or inconclusive content, and technical readability can remain available independently. Name presence inferred from extraction is informational and carries zero points. This heuristic and word segmentation are experimental, with no Unicode word-boundary conformance or multilingual scoring qualification.
+- The profile is a closed, immutable snapshot with all required weights, thresholds and limits. Credits must follow evidence and requirement ordering. Effective identity is the canonical serialization of the resolved settings and the engine, tokenizer, detector and taxonomy versions. Caller-assigned version labels are recorded separately. Weight ceilings, normalized score arithmetic and a validated denominator keep available scores finite and within 0–100.
 
-## Evidence and provenance contract
+## Bounds and fixture authority
 
-- **Evidence tiers** (RS-011 semantics): a skills-list `mention` never confirms a requirement; contextual bullet `claim`s confirm; `attested-fact`s confirm but rationale text always says "candidate-attested fact" — never "verified"; only `verified-fact`s may be called independently verified. The engine never manufactures confirmation authority.
-- **Essential-field preservation** (RS-014): the caller supplies explicit validation verdicts (`preserved`/`lost`/`replaced`/`unknown`) per field. A missing verdict is `unknown` and withholds the combined assessment. Presence of a field-shaped string never implies preservation; separate findings stay separate per field. **Synthetic extraction comparison here does not implement RS-017** — authoritative production validation compares the actual exported bytes against the synced revision, current confirmed facts and the applicable validated digest.
-- **Language coverage** (RS-007 Q18): the original extracted content is always assessed — structured evidence adds to, never substitutes for, the extraction. Substantive non-Latin blocks (above the configured incidental maximum) are never exempted by the short-block rule; coverage limitations withhold quality and overall with zero penalty while readability stays visible.
-- **Tokenizer determinism**: one fixed regex tokenizer in every environment; the qualified implementation and version (`uax29-regex.1`) are reported in the engine provenance.
-- **Reported provenance**: every assessment reports the effective engine, detector, tokenizer, taxonomy AND profile `{id, version, audience, experimental}` actually used.
-- **Input trust**: actual collection sizes are authoritative over caller-reported counts; bounds are enforced before line reconstruction; postings, evidence sets and requirement counts are bounded and rejected/withheld when over limit.
-- **Fairness**: career gaps, concurrent roles and nontraditional paths are never penalized; inapplicable sections are excluded from deductions; no demographic or name-based signals exist.
+The default profile caps item count, page ordinal, text per item and reconstructed line, aggregate document and evidence text, evidence count, and original posting segments. The qualification grammar caps expression depth and node count. A deterministic work counter covers text analysis, evidence selection and near-duplicate comparisons. Exact duplicates are indexed and repeated hits do not accumulate all pairs. Over-limit inputs receive an explained unavailable result. If writing work expires after readability succeeds, readability remains available.
 
-## Approved invariants verified by tests (57) and mutation controls (24)
+Profile bounds are tunable experimental inputs beneath fixed implementation ceilings. These ceilings describe the current computation, not release resource policy. Production scoring policy belongs to RS-003. Authoritative factual provenance belongs to RS-011. Production preservation and delivery require RS-017 validation of the actual bytes and synced revision. The fixture verdict seam makes no claim of authoritative file validation.
 
-See `tests/*.test.ts` and `MUTATIONS.md`. Highlights: empty/encrypted/image-only/oversized withholding; essential-field replacement/loss/unknown with per-field findings; short substantive Chinese blocks; empty structured evidence; all approved script families; conjunction conservativeness; negation everywhere; duration overlap merging; duplicate-requirement merging; boilerplate withholding; zero-weight withholding; profile validation; 70/30 blend; actual-count bounds; provenance reporting.
+## Verification
 
-## Run
-
-```bash
+```sh
 pnpm --filter @resume-studio/ats-engine typecheck
 pnpm --filter @resume-studio/ats-engine test
 pnpm --filter @resume-studio/ats-engine test:mutations
 ```
 
-## Checkpoint dependency boundaries (updated per independent review)
+See [checkpoint evidence](VERIFICATION.md) and [mutation results](MUTATIONS.md).
 
-- **C-1 (this package):** corrected isolated experimental engine. Everything above is experimental; nothing is frozen or published.
-- **C-2:** development-only fixture corpus, reproducible benchmarks and evaluation infrastructure. Not started; tuning against the locked set remains forbidden.
-- **C-3:** coordinated RS-003 scoring-profile integration — only after the applicable specification (commercial topic 10.2) is approved.
-- **C-4a:** isolated extraction adapters (PDF.js worker output, bounded DOCX OOXML reads) behind the `ExtractedDocument` interface, qualified independently.
-- **C-4b:** product wiring — only after the applicable commercial and product decisions (public/free checker vs paid-only model remains an unresolved product-owner decision).
-- **C-5:** independently annotated locked 60-case validation dataset (requires product-owner approval of the case set, job families and reviewer panel; no ranking-accuracy claim exists or is implied).
-- **C-6:** proposed paid assessment and authoritative export integration — requires explicit scope, dependencies and applicable approvals (RS-014/RS-017).
+## Checkpoint dependencies
 
-Topics 10.2, 10.13 and 10.14 require approved follow-up specifications before their production behavior is implemented. No scoring weights are frozen, no job families approved, no locked evaluation set constructed, no ranking accuracy claimed. RS-003 remains the authoritative future publication mechanism for scoring profiles; this package's `ScoringProfile` is an isolated experimental type, not a competing production configuration engine.
+- **C-1** · Isolated experimental engine, subject to exact-head independent acceptance and product-owner merge approval.
+- **C-2** · Development-only fixture corpus, reproducible benchmarks and evaluation infrastructure after authorized C-1 merge.
+- **C-3** · Coordinated RS-003 scoring-profile integration after commercial topic 10.2 approval.
+- **C-4a** · Independently qualified extraction adapters for PDF.js worker output and bounded DOCX reads.
+- **C-4b** · Product wiring after applicable approvals. Approved RS-007 describes a free checker. Any change to public-versus-paid policy requires an approved product decision.
+- **C-5** · Separately approved locked 60-case validation protocol, with approved case set, job families, reviewers, and rubric freeze before blind evaluation. The approved pairwise ranking acceptance target is at least 90% on clear consensus comparisons. The public gate also requires zero reproducible unfair deductions confirmed by both reviewers.
+- **C-6** · Paid assessment and authoritative export integration after applicable RS-014 and RS-017 approvals.
+
+Topics 10.2, 10.13 and 10.14 require approved specifications for their production behavior. Scoring weights, job families, locked-set governance and revised checker policy remain open for the appropriate owners. Benchmark and ranking qualification belong to later checkpoints.
