@@ -262,6 +262,14 @@ const controls = [
         replace: `  sectionOrder: z.array(z.enum(editorSectionIds)), // mutation 7: no permutation requirement
 }).superRefine((settings, ctx) => {`,
       },
+      {
+        find: `  if (!isPermutation(settings.sectionOrder, policy.sections.ids)) {
+    violations.push('sectionOrder is not a complete, unique permutation of the policy section registry')
+  }`,
+        replace: `  if (false && !isPermutation(settings.sectionOrder, policy.sections.ids)) { // mutation 7: runtime permutation assert removed
+    violations.push('sectionOrder is not a complete, unique permutation of the policy section registry')
+  }`,
+      },
     ],
     designated: configTest('resolution resets unregistered identifiers and invalid section orders'),
     expectedReason: 'mutation target: an invalid section order resets to the complete unique default',
