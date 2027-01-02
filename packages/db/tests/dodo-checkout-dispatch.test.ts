@@ -432,7 +432,7 @@ test('a rechecked expiry earlier than the private deadline refuses before start 
   const shorterBuyer = await world.newBuyer('shorterexpiry')
   const shorter = await world.admit(shorterBuyer)
   const refused = await dispatch(shorter, { recheckBeforeStart: { verifiedWithExpiryMs: Date.now() + 2_000 } })
-  assert.equal(refused.status, 'checkout_unavailable')
+  assert.equal(refused.status, 'checkout_unavailable', 'a shorter rechecked expiry refuses before the start transaction')
   assert.deepEqual(await dispatchState(world, shorter), { state: 'pending', dispatch: 'not_dispatched', ref: null },
     'a shorter rechecked expiry commits zero start transitions')
   assert.equal(await dispatchEvidence(world, shorter), undefined)

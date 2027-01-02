@@ -311,9 +311,12 @@ const controls = [
     // condition from the post-wait identity re-read under #2 lets a concurrently
     // revoked identity reach the tuple comparison - producing a conflict or even a
     // receipt instead of the zero-field access_denied. The revocation-first race
-    // acceptance is the designated assertion.
+    // acceptance is the designated assertion. The pattern matches the top-level
+    // race-matrix suite: node:test runs a test only when the pattern matches its
+    // own name or an ancestor's, so a leaf-only pattern selects nothing and the
+    // mutated file would pass vacuously.
     name: '12.3.2 V20 revoked identity recheck omitted under the account lock',
-    file: migration20, tests: ['tests/commerce-billing-races.test.ts'], pattern: 'V20',
+    file: migration20, tests: ['tests/commerce-billing-races.test.ts'], pattern: 'the deterministic billing race matrix',
     edits: [[
       "  PERFORM i.id FROM public.auth_identities i\n    WHERE i.provider = 'clerk' AND i.issuer = bound_issuer AND i.subject = bound_subject\n      AND i.account_id = resolved_account AND i.revoked_at IS NULL\n    FOR SHARE;\n",
       "  PERFORM i.id FROM public.auth_identities i\n    WHERE i.provider = 'clerk' AND i.issuer = bound_issuer AND i.subject = bound_subject\n      AND i.account_id = resolved_account\n    FOR SHARE;\n",
@@ -324,9 +327,12 @@ const controls = [
     // Topic 12.3 §3.4 (checkpoint 12.3.2, V18): dropping the exact-integral window
     // check lets a malformed active checkout slice derive a window, admitting a new
     // checkout from invalid policy. The isolation acceptance is the designated
-    // assertion.
+    // assertion. The pattern matches the top-level publication-guard suite (the
+    // V18 acceptance is a subtest): node:test runs a test only when the pattern
+    // matches its own name or an ancestor's, so a leaf-only pattern selects
+    // nothing and the mutated file would pass vacuously.
     name: '12.3.2 V18 invalid active checkout slice admits',
-    file: migration20, tests: ['tests/checkout-status-publication.test.ts'], pattern: 'V18',
+    file: migration20, tests: ['tests/checkout-status-publication.test.ts'], pattern: 'the staged 0019 publication guard',
     edits: [[
       "  RETURN trunc(window_minutes) = window_minutes\n    AND window_minutes BETWEEN 20 AND 1440;\n",
       "  RETURN window_minutes BETWEEN 20 AND 1440;\n",
@@ -352,9 +358,12 @@ const controls = [
     // on a dispatch_started_uncertain checkout. The never-selected acceptance is
     // the designated assertion. (The busy-skip counterfactual hangs the stub
     // harness rather than failing an assertion, so the in-flight discipline stays
-    // a positive test assertion.)
+    // a positive test assertion.) The pattern matches the top-level real-chain
+    // suite containing the never-selected subtest: node:test runs a test only
+    // when the pattern matches its own name or an ancestor's, so a leaf-only
+    // pattern selects nothing and the mutated file would pass vacuously.
     name: '12.3.2 V11 expiry selector broadened to uncertain rows',
-    file: migration20, tests: ['tests/commerce-expiry-sweep.test.ts'], pattern: 'never selected',
+    file: migration20, tests: ['tests/commerce-expiry-sweep.test.ts'], pattern: 'on the real chain',
     edits: [[
       "    AND d.dispatch_state = 'not_dispatched'\n",
       '',
@@ -372,7 +381,7 @@ const controls = [
       "      const startExpiry = recheckedExpiryAtMs(beforeStart)\n      if (startExpiry !== undefined && startExpiry < deadlineMs) {\n        return { ...base, operation: 'checkout_prepare' as const, status: 'checkout_unavailable' }\n      }\n",
       '',
     ]],
-    assertion: 'a shorter rechecked expiry commits zero start transitions',
+    assertion: 'a shorter rechecked expiry refuses before the start transaction',
   },
   {
     // Topic 12.3 §1.3/§5.3 (checkpoint 12.3.2, V8): skipping the confirmed
