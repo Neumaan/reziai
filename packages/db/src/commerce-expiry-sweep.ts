@@ -79,7 +79,7 @@ function clampBatch(batchSize: unknown): number | undefined {
 export function createExpirySweep(store: Pick<CommerceStore,
   'readExpiredUndispatchedCheckouts' | 'recordDispatchTransition'
 >, options: ExpirySweepOptions) {
-  if (!Number.isInteger(options.fallbackIntervalMs) || options.fallbackIntervalMs < 1_000) {
+  if (!Number.isInteger(options.fallbackIntervalMs) || options.fallbackIntervalMs < 1) {
     throw new Error('Invalid expiry sweep fallback interval')
   }
   const commandDeadlineMs = options.commandDeadlineMs ?? EXPIRY_SWEEP_COMMAND_DEADLINE_MS
@@ -87,6 +87,8 @@ export function createExpirySweep(store: Pick<CommerceStore,
     throw new Error('Invalid expiry sweep command deadline')
   }
   const context = options.context ?? defaultContext
+  // §3.6: the degraded cadence is max(10,000, outboxPollIntervalMs) on the validated
+  // deployment setting - a fast test poll interval never shortens the 10-second floor.
   const fallbackIntervalMs = Math.max(EXPIRY_SWEEP_MIN_INTERVAL_MS, options.fallbackIntervalMs)
 
   // One transient per-process cursor (§2.7): advanced past every attempted row, even
